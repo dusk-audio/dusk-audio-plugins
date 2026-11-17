@@ -226,6 +226,30 @@ private:
     // through osL / osR, both channels whatever the routing.
     static void delayAsSaturation(int routing, OversamplerWide& osL, OversamplerWide& osR,
                                   float& l, float& r) noexcept;
+    // Saturate (l, r) through a band's oversamplers with this routing: what the
+    // band saturates goes through ws, the rest takes the same round trip as an
+    // identity, so both channels carry the band's delay.
+    template <class Shaper>
+    static void saturateWithRouting(int routing, OversamplerWide& osL, OversamplerWide& osR,
+                                    const Shaper& ws, float& l, float& r) noexcept
+    {
+        const auto identity = [](float s) noexcept { return s; };
+        switch (routing)
+        {
+            case 0: l = osL.processSample(l, ws);
+                    r = osR.processSample(r, ws); break;
+            case 1: l = osL.processSample(l, ws);
+                    r = osR.processSample(r, identity); break;
+            case 2: l = osL.processSample(l, identity);
+                    r = osR.processSample(r, ws); break;
+            case 3: { float mid=(l+r)*0.5f, side=(l-r)*0.5f; mid=osL.processSample(mid, ws); side=osR.processSample(side, identity); l=mid+side; r=mid-side; break; }
+            case 4: { float mid=(l+r)*0.5f, side=(l-r)*0.5f; mid=osL.processSample(mid, identity); side=osR.processSample(side, ws); l=mid+side; r=mid-side; break; }
+            default: break;
+        }
+    }
+    // Oversamplers routed Mid or Side carry mid and side; any other routing
+    // carries left and right.
+    static constexpr bool inMidSide(int routing) noexcept { return routing == 3 || routing == 4; }
     // Start band 2-7's (1-based `band`) reference: empty, then the stored
     // history of its input replayed through it with this routing.
     void startReference(int band, int routing) noexcept;
@@ -303,6 +327,28 @@ private:
     // its place, so its oversampler holds only its new input before it fades
     // in: kRoundTripMemory from the restart (as of the previous block's end).
     std::array<int, NUM_BANDS> bandHold {};
+    // A band's oversamplers hold the history of what they ran: left and right,
+    // or mid and side for a band routed Mid or Side. A routing change between
+    // those (Stereo, Left, Right against Mid, Side) must not go on with them,
+    // or they play that history as the other pair until it drains (on the same
+    // signal in both channels, a channel difference of up to twice the signal
+    // for 2 ms). The band keeps them on the routing they hold (satRouting)
+    // while satNext* run the new routing from empty; once those have taken
+    // kRoundTripMemory samples the band crossfades to them over 3 ms
+    // (refBlendStep) and swaps them in. A band that holds anyway (it runs
+    // again) restarts its hold instead, and a change within left/right or
+    // within mid/side carries on as it is.
+    struct RoutingFade
+    {
+        bool active = false;
+        int from = 0, to = 0;    // routing of satOs* (the band's) and of satNext*
+        int hold = 0;            // samples satNext* still take before the crossfade
+        float blend = 0.0f;      // how far the band has crossfaded to satNext*
+    };
+    std::array<OversamplerWide, 6> satNextL, satNextR;
+    std::array<RoutingFade, NUM_BANDS> routingFade {};
+    std::array<int, NUM_BANDS> satRouting {};   // the routing whose history satOs* hold
+    std::array<int, NUM_BANDS> refRouting {};   // the routing a running reference runs
     int deltaDelayLayout = -1;        // soloed band + stage routings; the chain restarts when it changes
     // Rendered oversampler delay (base samples) per Oversampling setting 0/1/2:
     // one Digital saturating band, and the British core at the factor

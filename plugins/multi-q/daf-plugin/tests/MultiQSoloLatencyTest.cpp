@@ -19,7 +19,10 @@
 //     effect lined up with its delay, as they do without oversampling;
 //   * a delta solo's delay stages start empty when the Digital bands come
 //     back from another character;
-//   * and when the soloed band or the stages behind it change.
+//   * and when the soloed band or the stages behind it change;
+//   * a saturating band whose routing moves between left/right and mid/side
+//     while it plays never plays its oversamplers' history as the other pair,
+//     and the change crossfades without a click.
 //
 // Runs the real plugin through DAF's PluginExporter, its host parameters and
 // the editor's solo bridge.
@@ -561,6 +564,107 @@ void deltaChainLayoutChange(double sr)
           "a delta solo whose delay stages change starts them empty", after, 0.0);
 }
 
+// A routing at a sample: 1 Stereo, 2 Left, 3 Right, 4 Mid, 5 Side.
+struct RouteAt { long at; int route; };
+
+// Renders `in` with UI band 3 routed routes[0].route from the start and
+// switched to each later entry's route at its sample, where a host block ends.
+// With `soloUntil` > 0, UI band 2 is soloed (silencing band 3) until then.
+Signal renderRoutes(double sr, const Setup& s, const Signal& in, const std::vector<RouteAt>& routes,
+                    long soloUntil = -1)
+{
+    Plugin plugin(sr, s);
+    plugin.set(mqidx::routing(2), (float)routes[0].route);
+    if (soloUntil > 0) plugin.solo(2, false);
+    Signal out = in;
+    const long n = (long)in.l.size();
+    size_t next = 1;
+    for (long pos = 0; pos < n;)
+    {
+        if (pos == soloUntil) plugin.unsolo();
+        while (next < routes.size() && routes[next].at == pos) plugin.set(mqidx::routing(2), (float)routes[next++].route);
+        long end = std::min(n, pos + (long)kBlock);
+        if (next < routes.size()) end = std::min(end, routes[next].at);
+        if (soloUntil > pos) end = std::min(end, soloUntil);
+        plugin.process(out.l.data() + pos, out.r.data() + pos, (int)(end - pos));
+        pos = end;
+    }
+    return out;
+}
+
+void routingChange(double sr, int os)
+{
+    // UI band 3 saturates, flat (0 dB). Its oversamplers hold left and right,
+    // or mid and side while it is routed Mid or Side. A routing change between
+    // the two must not play that history as the other pair. The same tone in
+    // both channels renders the same samples through a flat band at drive 0
+    // whatever its routing, so the output must stay as the new routing renders
+    // it throughout: also with the band panned (its reference runs), with the
+    // change turned back during the band's fill or its crossfade, and with the
+    // change made while the band holds after a solo. Read as the other pair,
+    // the old history made the channels differ by up to twice the tone for
+    // 2 ms. At drive 0.6 the routings differ by their saturation: the change
+    // must crossfade without a click, then render as the new routing does.
+    // The tone is low (100 Hz) so that a seam stands well above its own steps;
+    // turned back mid-crossfade, a seam shows most in the channel difference,
+    // which the band's saturation of one channel makes (the tone itself has
+    // none), so that is checked there too.
+    enum { Stereo = 1, Left, Right, Mid, Side };
+    const int changes[][2] = {{Left, Side}, {Side, Left}, {Mid, Right}, {Right, Mid}, {Left, Mid}, {Mid, Left},
+                              {Right, Side}, {Side, Right}, {Stereo, Mid}, {Mid, Stereo}, {Stereo, Side}, {Side, Stereo}};
+    const Signal in = tone(sr, 0.6, -6.0, 100.0);
+    const long at = blockAt(sr, 0.3), fade = (long)std::floor(0.003 * sr);
+    const size_t end = in.l.size(), ms = (size_t)std::lround(0.001 * sr);
+    const size_t crossfaded = (size_t)(at + 128 + fade) + ms;   // the band's 128-sample fill, 3 ms, margin
+    Setup flat; flat.oversampling = os; flat.saturating = {3}; flat.edges = false;
+    Setup panned = flat; panned.panBand = 3;
+    Setup driven = flat; driven.drive = 0.6f;
+    double flatWorst = 0.0, pannedWorst = 0.0, turnedWorst = 0.0, stepWorst = 0.0, sideWorst = 0.0, settleWorst = 0.0;
+    bool clickFree = true;
+    auto stepAround = [&](const Signal& y, double& worst) {
+        const double steady = maxStep(y, (size_t)(0.1 * sr), (size_t)(0.2 * sr));
+        const double step = maxStep(y, (size_t)at - ms, crossfaded);
+        clickFree = clickFree && noClick(step, step, steady);
+        worst = std::max(worst, step / steady);
+    };
+    for (const auto& c : changes)
+    {
+        flatWorst = std::max(flatWorst, offBy(renderRoutes(sr, flat, in, {{0, c[0]}, {at, c[1]}}),
+                                              renderRoutes(sr, flat, in, {{0, c[1]}}), (size_t)at, end));
+        const Signal y = renderRoutes(sr, driven, in, {{0, c[0]}, {at, c[1]}});
+        stepAround(y, stepWorst);
+        settleWorst = std::max(settleWorst, offBy(y, renderRoutes(sr, driven, in, {{0, c[1]}}), crossfaded, end));
+    }
+    for (int k : {0, 1, 8, 9})   // Left to Side and back, Stereo to Mid and back
+        pannedWorst = std::max(pannedWorst, offBy(renderRoutes(sr, panned, in, {{0, changes[k][0]}, {at, changes[k][1]}}),
+                                                  renderRoutes(sr, panned, in, {{0, changes[k][1]}}), (size_t)at, end));
+    const Signal left = renderRoutes(sr, flat, in, {{0, Left}});
+    for (long back : {at + 64, at + 128 + fade / 2})   // during the fill, during the crossfade
+    {
+        turnedWorst = std::max(turnedWorst, offBy(renderRoutes(sr, flat, in, {{0, Left}, {at, Side}, {back, Left}}),
+                                                  left, (size_t)at, end));
+        const Signal y = renderRoutes(sr, driven, in, {{0, Left}, {at, Side}, {back, Left}});
+        stepAround(y, stepWorst);
+        const Signal side = minus({y.l, y.l}, {y.r, y.r});   // L - R in both
+        stepAround(side, sideWorst);
+    }
+    // Band 3 runs again when the solo ends at `at`, and holds; its routing
+    // changes 64 samples into the hold.
+    turnedWorst = std::max(turnedWorst, offBy(renderRoutes(sr, flat, in, {{0, Left}, {at + 64, Side}}, at),
+                                              renderRoutes(sr, flat, in, {{0, Side}}, at), (size_t)at, end));
+    std::printf("  sr=%.0f %dx, band 3 rerouted between L/R and M/S: flat %.1e, panned %.1e, turned back or "
+                "while holding %.1e from the routing throughout; at drive 0.6 largest step x%.2f (L - R turned "
+                "back x%.2f), %.1e once crossfaded\n", sr, os == 2 ? 4 : 2, flatWorst, pannedWorst, turnedWorst,
+                stepWorst, sideWorst, settleWorst);
+    check(flatWorst < 1e-6, "a routing change between L/R and M/S leaves a flat band's output as the new routing renders it",
+          flatWorst, 0.0);
+    check(pannedWorst < 1e-6, "so does a band whose reference runs (panned)", pannedWorst, 0.0);
+    check(turnedWorst < 1e-6, "and a change turned back during the fill or the crossfade, or made while the band holds",
+          turnedWorst, 0.0);
+    check(clickFree, "a routing change of a driven band does not click, also turned back", std::max(stepWorst, sideWorst), 1.5);
+    check(settleWorst < 1e-6, "once crossfaded, a driven band renders exactly as the new routing does", settleWorst, 0.0);
+}
+
 void helpersRejectNonFinite()
 {
     // A NaN never wins std::max or a comparison, so a reduction built on them
@@ -601,6 +705,7 @@ int main()
             shapingBandClick(sr, os, -6.0f, 0.71f, 0.3f);
             shapingBandClick(sr, os, 12.0f, 4.0f, 0.3f);
             shapingBandClick(sr, os, 3.0f, 0.71f, 0.0f);
+            routingChange(sr, os);
         }
         crossfade(sr);
         enableSwitch(sr);

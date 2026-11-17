@@ -8,7 +8,9 @@
 // below alongside Match EQ and the master-bus utilities.
 
 #include "MultiQDSP.hpp"
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace duskaudio
 {
@@ -39,9 +41,10 @@ void MultiQDSP::prepare(double sampleRate, int maxBlockSize)
 
     // Per-band saturation oversamplers, and their solo timing references, start
     // transparent (1x).
-    for (auto* set : {&satOsL, &satOsR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
+    for (auto* set : {&satOsL, &satOsR, &satNextL, &satNextR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
         for (auto& os : *set) { os.setFactor(1); os.reset(); }
     prevSatOsFactor = 1;
+    routingFade.fill(RoutingFade{});
     refRunning.fill(false);
     refBlend.fill(0.0f);
     refWarm.fill(0);
@@ -91,8 +94,9 @@ void MultiQDSP::reset()
     matchProc.reset();
     tubeEQ.reset();
     limiter.requestReset();
-    for (auto* set : {&satOsL, &satOsR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
+    for (auto* set : {&satOsL, &satOsR, &satNextL, &satNextR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
         for (auto& os : *set) os.reset();
+    routingFade.fill(RoutingFade{});
     refRunning.fill(false);
     refBlend.fill(0.0f);
     refWarm.fill(0);
@@ -244,6 +248,7 @@ void MultiQDSP::startReference(int band, int routing) noexcept
         delayAsSaturation(routing, osL, osR, l, r);
     }
     refWarm[(size_t)band] = replay;
+    refRouting[(size_t)band] = routing;
 }
 
 void MultiQDSP::computeTiltShelf(MqBiquadCoeffs& c, double sr, double freq, float gainDB)
@@ -571,6 +576,7 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         bandHold.fill(0);
         bandHistoryFill.fill(0);
         deltaDelayLayout = -1;
+        routingFade.fill(RoutingFade{});
     }
 
     // British character: route through the upgraded FourKEQDSP core (its own
@@ -770,12 +776,14 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         // Reset the OS state when the factor changes so no stale elevated-rate
         // samples leak. At 1x the wrapped waveshaper is a passthrough (bit-exact).
         const int satOsFactor = (p.oversampling == 2) ? 4 : (p.oversampling == 1) ? 2 : 1;
+        bool satOsEmpty = streamStart;   // every band's oversamplers start empty this block
         if (satOsFactor != prevSatOsFactor)
         {
-            for (auto* set : {&satOsL, &satOsR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
+            for (auto* set : {&satOsL, &satOsR, &satNextL, &satNextR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
                 for (auto& os : *set) { os.setFactor(satOsFactor); os.reset(); }
             prevSatOsFactor = satOsFactor;
             deltaDelayLayout = -1;
+            satOsEmpty = true;
         }
 
         // Bands whose oversampled saturation is part of the reported latency
@@ -810,7 +818,9 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
             const bool blending = refBlend[bi] != (timedBand[bi] ? 1.0f : 0.0f);
             const bool needed = (saturating && (silenced || fading || readsReference || blending))
                                 || (refRunning[bi] && blending);
-            if (needed && !refRunning[bi])
+            // A reference only delays, so one restarted from the band's history
+            // in the new routing renders as if it had run that way all along.
+            if (needed && (!refRunning[bi] || inMidSide(refRouting[bi]) != inMidSide(bandRouting(band))))
                 startReference(band, bandRouting(band));
             refRunning[bi] = needed;
         }
@@ -836,6 +846,59 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
             holdLeft[bi] = bandHold[bi];
             idle[bi] = !bandActive[bi] && !refRunning[bi] && !bandHistoryKept[bi];
             if (idle[bi]) ran[bi] = false;
+        }
+
+        // A routing change between left/right and mid/side (see RoutingFade):
+        // a band that holds restarts its hold, so its oversamplers take only
+        // the new routing; any other saturating band crossfades to satNext*.
+        // A change back to the routing satOs* hold before the crossfade began
+        // just carries on with them; one during the crossfade turns it round.
+        std::array<bool, NUM_BANDS> routingFading{};
+        for (int band = 1; band < 7; ++band)
+        {
+            const size_t bi = (size_t)band;
+            auto& fade = routingFade[bi];
+            const int to = bandRouting(band);
+            if (satOsEmpty || satOsFactor == 1)
+            {
+                fade = RoutingFade{};
+                satRouting[bi] = to;
+            }
+            else if (bandSatType[bi] == 0)
+                fade = RoutingFade{};    // they rest, keeping the history of satRouting
+            else if (holdLeft[bi] > 0)
+            {
+                if (inMidSide(to) != inMidSide(satRouting[bi])) holdLeft[bi] = kRoundTripMemory;
+                fade = RoutingFade{};
+                satRouting[bi] = to;
+            }
+            else if (fade.active)
+            {
+                if (inMidSide(to) == inMidSide(fade.to))
+                    fade.to = to;
+                else if (fade.blend <= 0.0f)
+                {
+                    fade = RoutingFade{};
+                    satRouting[bi] = to;
+                }
+                else
+                {
+                    std::swap(satOsL[bi - 1], satNextL[bi - 1]);
+                    std::swap(satOsR[bi - 1], satNextR[bi - 1]);
+                    fade = RoutingFade{true, fade.to, to, 0, 1.0f - fade.blend};
+                    satRouting[bi] = fade.from;
+                }
+            }
+            else if (inMidSide(to) != inMidSide(satRouting[bi]))
+            {
+                satNextL[bi - 1].reset();
+                satNextR[bi - 1].reset();
+                fade = RoutingFade{true, satRouting[bi], to, kRoundTripMemory, 0.0f};
+            }
+            else
+                satRouting[bi] = to;
+            routingFading[bi] = fade.active;
+            if (fade.active) allStereoRouting = false;   // the crossfade runs in the routed path
         }
 
         // Delta solo outputs the soloed band's difference, but the bands after
@@ -1036,23 +1099,27 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
                         {
                             CT curve = bandSatCurve[(size_t)band];
                             float drive = bandSatDrive[(size_t)band];
-                            auto& osL = satOsL[(size_t)(band - 1)];
-                            auto& osR = satOsR[(size_t)(band - 1)];
+                            const size_t o = (size_t)(band - 1);
                             auto ws = [&](float s) noexcept { return waveshaperCurves.processWithDrive(s, curve, drive); };
-                            // What the band does not saturate still takes the same
-                            // round trip (identity), so both channels carry the
-                            // band's delay, as the latency reports, and stay together.
-                            const auto identity = [](float s) noexcept { return s; };
-                            switch (routing)
+                            if (!routingFading[(size_t)band])
+                                saturateWithRouting(routing, satOsL[o], satOsR[o], ws, sampleL, sampleR);
+                            else
                             {
-                                case 0: sampleL = osL.processSample(sampleL, ws);
-                                        sampleR = osR.processSample(sampleR, ws); break;
-                                case 1: sampleL = osL.processSample(sampleL, ws);
-                                        sampleR = osR.processSample(sampleR, identity); break;
-                                case 2: sampleL = osL.processSample(sampleL, identity);
-                                        sampleR = osR.processSample(sampleR, ws); break;
-                                case 3: { float mid=(sampleL+sampleR)*0.5f, side=(sampleL-sampleR)*0.5f; mid=osL.processSample(mid, ws); side=osR.processSample(side, identity); sampleL=mid+side; sampleR=mid-side; break; }
-                                case 4: { float mid=(sampleL+sampleR)*0.5f, side=(sampleL-sampleR)*0.5f; mid=osL.processSample(mid, identity); side=osR.processSample(side, ws); sampleL=mid+side; sampleR=mid-side; break; }
+                                // The routing satOs* hold, and the new one in
+                                // satNext*: those only fill until they hold
+                                // nothing else, then the band crossfades to them.
+                                auto& fade = routingFade[(size_t)band];
+                                float nextL = sampleL, nextR = sampleR;
+                                saturateWithRouting(fade.from, satOsL[o], satOsR[o], ws, sampleL, sampleR);
+                                saturateWithRouting(fade.to, satNextL[o], satNextR[o], ws, nextL, nextR);
+                                if (fade.hold > 0)
+                                    --fade.hold;
+                                else
+                                {
+                                    fade.blend = std::min(1.0f, fade.blend + refBlendStep);
+                                    if (fade.blend >= 1.0f) { sampleL = nextL; sampleR = nextR; }
+                                    else { sampleL += fade.blend * (nextL - sampleL); sampleR += fade.blend * (nextR - sampleR); }
+                                }
                             }
                         }
                     }
@@ -1096,6 +1163,17 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         }
         bandHold = holdLeft;
         bandRan = ran;
+        for (int band = 1; band < 7; ++band)
+        {
+            auto& fade = routingFade[(size_t)band];
+            if (fade.active && fade.blend >= 1.0f)
+            {
+                std::swap(satOsL[(size_t)(band - 1)], satNextL[(size_t)(band - 1)]);
+                std::swap(satOsR[(size_t)(band - 1)], satNextR[(size_t)(band - 1)]);
+                satRouting[(size_t)band] = fade.to;
+                fade = RoutingFade{};
+            }
+        }
 
         for (int b = 0; b < NUM_BANDS; ++b)
         {
