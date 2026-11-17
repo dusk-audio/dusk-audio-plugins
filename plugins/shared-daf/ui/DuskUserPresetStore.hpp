@@ -370,6 +370,15 @@ void scanUserPresets(const std::filesystem::path& directory,
     {
         if (it->path().extension() != extension)
             continue;
+        // Never list a dot-file. userPresetFilenameStem turns '.' into '_' like
+        // every other non-alphanumeric byte, so no preset this store saves (nor
+        // one the editors saved before it, with the same rule) starts with '.'.
+        // What does: the "._<name>" companion macOS writes beside a file it gives
+        // an extended attribute on FAT32 or exFAT, which several editors' readers
+        // would otherwise list as a preset.
+        const std::filesystem::path filename = it->path().filename();
+        if (!filename.empty() && filename.native().front() == '.')
+            continue;
         Preset preset{};
         preset.path = it->path().string();
         preset.name = it->path().stem().string();

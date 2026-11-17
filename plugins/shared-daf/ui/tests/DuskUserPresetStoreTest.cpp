@@ -380,6 +380,45 @@ static int failedCopyLeavesNothing()
 }
 #endif
 
+// On FAT32 and exFAT, macOS writes a "._<name>" companion beside every preset it
+// gives an extended attribute, extension included. The scan must not list one,
+// even where the reader would accept it (here it holds a valid preset, as several
+// editors' readers accept any file), and must still list every preset the store
+// saves, one whose display name starts with a dot included.
+static int sidecarsAreNotListed()
+{
+    publishBy(Publication::hardLink);
+    TempDirectory temporary;
+    const auto library = temporary.path / "sidecars";
+    const auto dotted = duskdaf::writeUserPreset(
+        library, ".preset", ".hidden", [](std::ostream& output) { output << "value=1\n"; });
+    const auto plain = duskdaf::writeUserPreset(
+        library, ".preset", "Plain", [](std::ostream& output) { output << "value=2\n"; });
+    {
+        std::ofstream sidecar(library / "._Plain.preset");
+        sidecar << "name=Sidecar\nvalue=3\n";
+    }
+    std::vector<Preset> presets;
+    duskdaf::scanUserPresets(library, ".preset", presets,
+        [](const std::filesystem::path& path, Preset& preset)
+        {
+            preset.name = duskdaf::storedUserPresetName(path);
+            return !preset.name.empty();
+        });
+    std::string listed;
+    for (const auto& preset : presets)
+        listed += preset.name + " <- " + std::filesystem::path(preset.path).filename().string() + "\n";
+    const std::string expected = ".hidden <- _hidden.preset\nPlain <- Plain.preset\n";
+    if (!dotted || !plain || listed != expected)
+    {
+        std::cerr << "FAIL: the scan lists every saved preset and no ._ companion\nexpected:\n"
+                  << expected << "actual:\n" << listed;
+        return 1;
+    }
+    std::cout << "PASS: the scan lists every saved preset and no ._ companion\n" << listed;
+    return 0;
+}
+
 int main()
 {
     int status = 0;
@@ -389,5 +428,6 @@ int main()
 #if !defined(_WIN32)
     status |= failedCopyLeavesNothing();
 #endif
+    status |= sidecarsAreNotListed();
     return status;
 }
