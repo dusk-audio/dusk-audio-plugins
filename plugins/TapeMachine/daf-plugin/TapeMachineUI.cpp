@@ -38,6 +38,21 @@ namespace {
     constexpr float kDesignW = 800.0f;
     constexpr float kDesignH = 470.0f;
 
+    // Smallest window. At least 0.85x of the design (owner, 2026-11-16), the
+    // scale at which 20 design px text reads 17 px, the readability floor for
+    // values. The face's own type (8.5 to 15 design px) is under the floor even
+    // at the design size, so it cannot set this; meeting the floor there takes a
+    // larger type scale.
+    // The pair sits EXACTLY on the design ratio: pugl advertises the minimum as
+    // the locked aspect too, so 400x260 once told hosts the window was 1.538
+    // wide when the design is 1.702. 800/470 reduces to 80:47, so the width is
+    // a multiple of 80: 680 (0.85x) is not, 720 (0.9x) is.
+    constexpr uint32_t kMinW = 720;
+    constexpr uint32_t kMinH = 423;
+    constexpr float kMinScale = kMinW / kDesignW;   // the grip's floor, the same minimum
+    static_assert(kMinW * kDesignH == kMinH * kDesignW, "the minimum sits on the design ratio");
+    static_assert(kMinW >= 0.85f * kDesignW, "the minimum is at least 0.85x of the design");
+
     // Warmed painted-steel greys (a touch of warmth vs. the old cool neutral).
     constexpr ImU32 kColPanel   = IM_COL32(190, 188, 183, 255);
     constexpr ImU32 kColPanelHi = IM_COL32(214, 212, 206, 255);
@@ -83,12 +98,9 @@ public:
     {
         for (uint32_t i = 0; i < kParamCount; ++i)
             values[i] = kTmParams[i].def;
-        // Aspect-locked, and the pair must sit EXACTLY on the design ratio: pugl
-        // advertises the minimum size as the fixed aspect too, so 400x260 told
-        // hosts the window was 1.538 wide when the design is 800x470 = 1.702, and
-        // they sized it off-design accordingly. 800/470 reduces to 80:47, so a
-        // minimum width that is a multiple of 80 makes the height exact.
-        setGeometryConstraints(400, 235, true);
+        // Aspect-locked, at the minimum above. DAF takes this pair in window
+        // pixels, not points, so on a 2x display it is half as large on screen.
+        setGeometryConstraints(kMinW, kMinH, true);
 
         // Bake the bold face at several native sizes (design px * DPI scaleFactor)
         // so body text and headers each render from a near-1x face (crisp, not an
@@ -179,7 +191,7 @@ protected:
         // on VST3/CLAP the host's grip stays available and this is simply a second
         // way to do the same thing.
         const duskdaf::ResizeGripState grip =
-            panel.resizeGrip(dl, winW, winH, kDesignW, kDesignH);
+            panel.resizeGrip(dl, winW, winH, kDesignW, kDesignH, kMinScale);
 
         ImGui::End();
         ImGui::PopStyleVar(2);
@@ -195,8 +207,19 @@ protected:
                                     : DGL_NAMESPACE::kMouseCursorArrow);
         }
 
+        // Once, on the first frame: a host can restore a window size saved under an
+        // older, smaller minimum before the editor first draws (Logic does, right
+        // after creating the view, and AU has no size negotiation to stop it).
+        // Asking for the size the window already has lets DAF clamp it to the
+        // geometry constraints, so it comes back at the minimum. 4K EQ 2 does the
+        // same through its graph-size sync on open.
         // Applied after End() so a host that services the resize synchronously
         // cannot re-enter the UI in the middle of this window's submission.
+        if (!openSizeChecked)
+        {
+            openSizeChecked = true;
+            setSize(getWidth(), getHeight());
+        }
         if (grip.resized)
             setSize(grip.width, grip.height);
     }
@@ -1208,6 +1231,7 @@ private:
     bool    showAdvanced = false;   // hidden advanced (Repro EQ) panel toggle
     bool    showSupporters = false; // Patreon "Special Thanks" overlay (click the title nameplate)
     bool    gripCursorSet = false;  // NWSE cursor currently pushed to the window
+    bool    openSizeChecked = false; // the first frame asked DAF to clamp the restored size
 
     DAF_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TapeMachineUI)
 };
