@@ -146,8 +146,10 @@ void everyChord(Rig& rig)
 // chords; a leading-tone chord is the dominant's, applied to another major or
 // minor triad (Secondary Dominant), or, aimed at a diminished triad, chromatic; a
 // major triad or dominant seventh where the key has a minor or diminished one is
-// applied, as is a dominant seventh on the tonic; a major key borrows bIII, bVI
-// and bVII; the Neapolitan, #IV and a minor key's raised degrees are chromatic.
+// applied, as is a dominant seventh on the tonic, but only to a major or minor
+// triad of the key (a minor key's VI7 aims at bII, so it is chromatic); a major
+// key borrows bIII, bVI and bVII; the Neapolitan, #IV and a minor key's raised
+// degrees are chromatic.
 void functionLabels(Rig& rig)
 {
     struct Case { Place place; const char* suffix; const char* expected; const char* what; };
@@ -174,7 +176,7 @@ void functionLabels(Rig& rig)
             for (const char* suffix : {"dim", "m7b5", "dim7"}) cases.push_back({{7, 1}, suffix, "Dominant", "leading-tone chord"});
             for (const char* suffix : {"", "7"}) cases.push_back({{2, 0}, suffix, applied, "V of V"});
             cases.push_back({{3, 0}, "7", applied, "V7 of VI"});
-            cases.push_back({{6, 0}, "7", applied, "V7 of bII"});
+            cases.push_back({{6, 0}, "7", "Chromatic", "VI7, aimed at bII, which is no triad of the key"});
             cases.push_back({{1, 0}, "7", applied, "V7 of iv"});
             cases.push_back({{1, 0}, "", "Tonic", "Picardy third"});
             for (int degree : {3, 4, 6}) for (const char* suffix : {"dim", "m7b5"})
@@ -376,11 +378,59 @@ std::string numerals(const std::vector<ChordSuggestionText>& list)
     return text;
 }
 // Every move in full: numeral, chord and reason.
+std::string tile(const std::string& numeral, const std::string& name, const std::string& reason)
+{
+    return numeral + " " + name + " (" + reason + "); ";
+}
 std::string movesOf(const std::vector<ChordSuggestionText>& list)
 {
     std::string text;
-    for (const auto& s : list) text += s.romanNumeral + " " + s.chordName + " (" + s.reason + "); ";
+    for (const auto& s : list) text += tile(s.romanNumeral, s.chordName, s.reason);
     return text;
+}
+
+// The moves of a chord labeled Secondary Dominant, from the theory (owner rulings
+// 2026-11-17). First the major or minor triad it resolves to, a semitone above a
+// diminished chord's root and a fourth above a dominant seventh's or major
+// triad's, its degree as the reason. Then a second move where the chord has one
+// of its own: a diminished seventh applied to V also goes to the tonic, as the
+// cadential six-four or back over a held tonic note; a half-diminished seventh a
+// whole step above a major or minor triad of the key is that triad's ii, so it
+// offers its minor ii-V (Em7b5, A7 to Dm in C major). Above Basic, only the
+// borrowed chords every chord in the key is offered, and on V7 of V its tritone
+// substitute. None of the moves of the degree its root sits on is its own.
+constexpr std::array<const char*, 7> kMajorTriads {{"", "m", "m", "", "", "m", "dim"}};
+// The triads a minor key's chords resolve to: its dominant is the harmonic minor's major V.
+constexpr std::array<const char*, 7> kMinorTargets {{"m", "dim", "", "m", "", "", ""}};
+constexpr std::array<const char*, 7> kDegreeNames {{"tonic", "supertonic", "mediant", "subdominant",
+                                                    "dominant", "submediant", "subtonic"}};
+std::string appliedMoves(const Key& key, int root, const std::string& suffix, int target, SuggestionCategory level)
+{
+    const auto shapeOn = [&](int degree)
+    {
+        return std::string((key.minor ? kMinorTargets : kMajorTriads)[static_cast<std::size_t>(degree - 1)]);
+    };
+    const auto triad = [&](int degree, const std::string& reason)
+    {
+        return tile(numeralOf({degree, 0}, shapeOn(degree)), readable(spellingOf(key, {degree, 0})) + shapeOn(degree), reason);
+    };
+    std::string moves = triad(target, std::string("Resolve to ") + kDegreeNames[static_cast<std::size_t>(target - 1)]);
+    if (suffix == "dim7" && target == 5)
+        moves += triad(1, "Cadential six-four or common-tone return");
+    const int below = degreeOf(key, (root + 10) % 12);
+    if (suffix == "m7b5" && below != 0 && shapeOn(below) != "dim")
+        moves += tile("V/" + numeralOf({below, 0}, shapeOn(below)),
+                      readable(spellingOf(key, {(below + 3) % 7 + 1, 0})) + "7", "Minor ii-V");
+    if (level == SuggestionCategory::Basic)
+        return moves;
+    if (key.minor)
+        moves += tile("IV", readable(spellingOf(key, {4, 0})), "Borrowed from parallel major");
+    else
+        moves += tile("iv", readable(spellingOf(key, {4, 0})) + "m", "Minor iv from parallel")
+               + tile("bVII", readable(spellingOf(key, {7, -1})), "Borrowed from parallel minor");
+    if (suffix == "7" && target == 5)
+        moves += tile("bII7", readable(spellingOf(key, {2, -1})) + "7", "Tritone substitution");
+    return moves;
 }
 
 void suggestions(Rig& rig)
@@ -505,32 +555,50 @@ void suggestions(Rig& rig)
             check(numerals(own.suggestions) == "III, i", std::string(key.name) + " " + own.chord.name + own.chord.extensions
                   + " on the subtonic keeps its degree's moves, offers " + numerals(own.suggestions));
         }
-        // Only the diminished chords there are leading-tone chords: a major or
-        // minor chord on the raised seventh keeps the moves of its degree.
-        for (const char* suffix : {"", "m"})
-        {
-            const auto chromatic = rig.play(rootPosition(leading, suffix));
-            check(numerals(chromatic.suggestions) == "III, i", std::string(key.name) + " " + chromatic.chord.name
-                  + " on the raised seventh is no leading-tone chord, offers " + numerals(chromatic.suggestions));
-        }
+        // Only the diminished chords there are leading-tone chords. Any other chord
+        // on the raised seventh has one move of its own, a semitone up to the tonic:
+        // VII's fifth down to III is a diminished fourth from there, and a dominant
+        // seventh there is no V7 for the tritone substitute to stand in for.
+        const std::string up = tile("i", tonic, "Up a semitone to the tonic");
+        const std::string borrowedIV = tile("IV", readable(spellingOf(key, {4, 0})), "Borrowed from parallel major");
+        for (const char* suffix : {"", "m", "7", "maj7", "m7"})
+            for (const auto level : {SuggestionCategory::Basic, SuggestionCategory::Intermediate})
+            {
+                rig.level(level);
+                const auto chromatic = rig.play(rootPosition(leading, suffix));
+                const std::string want = level == SuggestionCategory::Basic ? up : up + borrowedIV;
+                check(movesOf(chromatic.suggestions) == want, std::string(key.name) + " " + chromatic.chord.name
+                      + " on the raised seventh should offer " + want + ", offers " + movesOf(chromatic.suggestions));
+            }
+        rig.level(SuggestionCategory::Basic);
     }
 
-    // A diminished chord applied to a major or minor triad of the key (its function
-    // reads Secondary Dominant) resolves a semitone up to it, so every level offers
-    // that triad first, the degree it resolves to as the reason (owner ruling
-    // 2026-11-17). The degree its own root sits on is not its place, so none of
-    // that degree's moves follows (G#dim7 in C major is no vi): only the borrowed
-    // chords every chord in the key is offered. The chords on a major key's
-    // leading tone, which lead to the tonic, keep their own moves.
-    static constexpr std::array<const char*, 7> majorTargets {{"", "m", "m", "", "", "m", "dim"}};
-    // A minor key resolves to the harmonic minor's major V, as its lists offer it.
-    static constexpr std::array<const char*, 7> minorTargets {{"m", "dim", "", "m", "", "", ""}};
-    static constexpr std::array<const char*, 7> degreeNames {{"tonic", "supertonic", "mediant", "subdominant",
-                                                              "dominant", "submediant", "subtonic"}};
+    // Each reason states its own move: I to V goes from tonic to dominant, and iii
+    // to vi is a fifth down (E to A in C major), not the descending thirds of
+    // I, vi, IV.
+    rig.level(SuggestionCategory::Basic);
+    for (const auto& key : kKeys)
+    {
+        if (key.minor) continue;
+        rig.key(key);
+        const auto tonic = rig.play(rootPosition(pitchOf(key.scale[0]), "")).suggestions;
+        const auto mediant = rig.play(rootPosition(pitchOf(key.scale[2]), "m")).suggestions;
+        check(tonic.size() == 3 && tonic[1].romanNumeral == "V" && tonic[1].reason == "Tonic to dominant"
+              && mediant.size() == 2 && mediant[0].romanNumeral == "vi" && mediant[0].reason == "Down a fifth",
+              std::string(key.name) + " I and iii should read Tonic to dominant and Down a fifth: " + movesOf(tonic)
+              + movesOf(mediant));
+    }
+
+    // Every chord labeled Secondary Dominant offers, at every level, the moves
+    // appliedMoves states (owner rulings 2026-11-17).
+    constexpr std::array<SuggestionCategory, 3> levels {{SuggestionCategory::Basic, SuggestionCategory::Intermediate,
+                                                         SuggestionCategory::Advanced}};
     int applied = 0;
     for (const auto& key : kKeys)
     {
         rig.key(key);
+        // Diminished chords on every pitch, a diminished seventh taking the root
+        // the key gives it.
         for (int pitch = 0; pitch < 12; ++pitch)
             for (const std::string suffix : {"dim", "m7b5", "dim7"})
             {
@@ -539,7 +607,7 @@ void suggestions(Rig& rig)
                 for (int note : notes) pitches.push_back(note % 12);
                 const int root = suffix == "dim7" ? diminishedSeventhRoot(key, pitches, pitch) : pitch;
                 const int target = appliedTarget(key, root, suffix);
-                for (const auto level : {SuggestionCategory::Basic, SuggestionCategory::Intermediate, SuggestionCategory::Advanced})
+                for (const auto level : levels)
                 {
                     rig.level(level);
                     const auto view = rig.play(notes);
@@ -549,34 +617,66 @@ void suggestions(Rig& rig)
                         check((target != 0) == (view.chord.function == HarmonicFunction::SecondaryDom),
                               where + ": applied exactly when its function reads Secondary Dominant");
                     // One applied to nothing keeps the moves of its root's degree, the
-                    // major triad's there; a minor key's leading-tone chords resolve
+                    // minor triad's there; a minor key's leading-tone chords resolve
                     // to i (above).
                     if (target == 0)
                     {
                         if (!(key.minor && (root + 1) % 12 == key.root))
                         {
-                            const auto triad = rig.play(rootPosition(root, "")).suggestions;
+                            const auto triad = rig.play(rootPosition(root, "m")).suggestions;
                             check(movesOf(view.suggestions) == movesOf(triad), where + " is applied to nothing, so it keeps"
                                   " the moves of its root's degree: offers " + numerals(view.suggestions)
-                                  + ", the major triad there " + numerals(triad));
+                                  + ", the minor triad there " + numerals(triad));
                         }
                         continue;
                     }
                     ++applied;
-                    const auto d = static_cast<std::size_t>(target - 1);
-                    const std::string shape = (key.minor ? minorTargets : majorTargets)[d];
-                    const std::string name = readable(spellingOf(key, {target, 0})) + shape;
-                    const std::string reason = std::string("Resolve to ") + degreeNames[d];
-                    std::string want = numeralOf({target, 0}, shape);
-                    if (level != SuggestionCategory::Basic) want += key.minor ? ", IV" : ", iv, bVII";
-                    const auto& list = view.suggestions;
-                    check(numerals(list) == want && list.front().chordName == name && list.front().reason == reason,
-                          where + " should offer " + want + " (" + name + ", " + reason + "), offers " + numerals(list)
-                          + (list.empty() ? std::string() : " (" + list.front().chordName + ", " + list.front().reason + ")"));
+                    const std::string want = appliedMoves(key, root, suffix, target, level);
+                    check(movesOf(view.suggestions) == want,
+                          where + " should offer " + want + " but offers " + movesOf(view.suggestions));
                 }
             }
-        if (key.minor) continue;
+        // The applied dominants: a major triad or dominant seventh on II, III or
+        // VI, or on a major key's VII, where the key has a minor or diminished
+        // triad (a minor key's III and VI are its own major triads, so only their
+        // sevenths), and a dominant seventh on the tonic. Triads also over their
+        // third.
+        const std::vector<std::pair<int, std::string>> dominants = key.minor
+            ? std::vector<std::pair<int, std::string>> {{2, ""}, {2, "7"}, {3, "7"}, {1, "7"}}
+            : std::vector<std::pair<int, std::string>> {{2, ""}, {2, "7"}, {3, ""}, {3, "7"}, {6, ""}, {6, "7"},
+                                                        {7, ""}, {7, "7"}, {1, "7"}};
+        for (const auto& [degree, suffix] : dominants)
+        {
+            const int root = pitchOf(key.scale[static_cast<std::size_t>(degree - 1)]);
+            const int target = degreeOf(key, (root + 5) % 12);
+            std::vector<std::vector<int>> voicings {rootPosition(root, suffix)};
+            if (suffix.empty()) voicings.push_back(firstInversion(root, suffix));
+            for (const auto& notes : voicings)
+                for (const auto level : levels)
+                {
+                    rig.level(level);
+                    const auto view = rig.play(notes);
+                    const std::string want = target == 0 ? std::string("?") : appliedMoves(key, root, suffix, target, level);
+                    ++applied;
+                    check(view.chord.function == HarmonicFunction::SecondaryDom && movesOf(view.suggestions) == want,
+                          std::string(key.name) + " " + view.chord.name + view.chord.extensions + " " + view.chord.romanNumeral
+                          + " " + functionName(view.chord.function) + " at level " + std::to_string(static_cast<int>(level))
+                          + " should offer " + want + " but offers " + movesOf(view.suggestions));
+                }
+        }
         rig.level(SuggestionCategory::Basic);
+        if (key.minor)
+        {
+            // A minor key's VI7 aims at bII, which is no triad of the key: it reads
+            // Chromatic and keeps VI's moves, Chord Analyzer 1.x's.
+            const auto vi7 = rig.play(rootPosition(pitchOf(key.scale[5]), "7"));
+            check(vi7.chord.function == HarmonicFunction::Chromatic && numerals(vi7.suggestions) == "VII, III",
+                  std::string(key.name) + " " + vi7.chord.name + " reads " + functionName(vi7.chord.function)
+                  + " and offers " + numerals(vi7.suggestions));
+            continue;
+        }
+        // The chords on a major key's leading tone lead to the tonic: the
+        // dominant's own, they keep its moves.
         for (const char* suffix : {"dim", "m7b5", "dim7"})
         {
             const auto own = rig.play(rootPosition(pitchOf(key.scale[6]), suffix));
@@ -584,7 +684,10 @@ void suggestions(Rig& rig)
                   + " on the leading tone keeps its own moves, offers " + numerals(own.suggestions));
         }
     }
-    check(applied > 1000, "applied diminished chords were checked at every level in all 24 keys");
+    // 420 applied diminished voicings and 216 applied dominant voicings in the 24
+    // keys, each at three levels.
+    check(applied == 3 * (420 + 216), "chords labeled Secondary Dominant checked at every level in all 24 keys: "
+          + std::to_string(applied));
     rig.level(SuggestionCategory::Advanced);
 
     // The chromatic mediants and the major-third move belong to a major tonic.

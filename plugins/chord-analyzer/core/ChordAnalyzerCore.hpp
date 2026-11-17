@@ -83,16 +83,24 @@ enum class SuggestionCategory
 //    A minor is G#dim7 over D, not Ddim7.
 //  - Function labels: a minor key's III and VI are its own; leading-tone
 //    chords are the dominant's or applied (Secondary Dominant); a dominant
-//    seventh on the tonic and a major key's VII are applied chords too.
+//    seventh on the tonic and a major key's VII are applied chords too. A chord
+//    is applied only to a major or minor triad of the key, so a minor key's
+//    VI7, aimed at bII, is chromatic.
 //  - Every suggestion names the chord its numeral stands for: bII7 is a
 //    semitone above the tonic, a minor key's secondary dominant to the
 //    submediant is V/VI, and a minor key offers no chromatic mediants on its own
-//    VI and III. In a major key the minor iv comes before bVII. A diminished
-//    chord applied to a major or minor triad of the key (Secondary Dominant), or
-//    a minor key's leading-tone chord, offers the triad it resolves to first
-//    (owner ruling 2026-11-17), then only the borrowed chords: none of the moves
-//    of the degree its root sits on. A minor key's VII to III reads as the fifth
-//    down it is.
+//    VI and III. In a major key the minor iv comes before bVII.
+//  - Suggestions follow what a chord is (owner rulings 2026-11-17). A chord
+//    labeled Secondary Dominant, and a minor key's leading-tone chord, offers
+//    first the triad it resolves to, a semitone above a diminished chord and a
+//    fourth above any other; a diminished seventh applied to V adds I, and a
+//    half-diminished seventh a whole step above a triad of the key its minor
+//    ii-V; then only the borrowed chords, and on V7 of V its tritone
+//    substitute, none of the moves of the degree its root sits on. Any other
+//    chord on a minor key's raised seventh rises a semitone to i. Every other
+//    chord keeps the moves of its root's degree, Chord Analyzer 1.x's tables,
+//    which may not fit a borrowed or chromatic chord. Reasons say what the move
+//    does: I to V and iii to vi, and a minor key's VII to III, read as such.
 enum class TheoryRules
 {
     Original,
@@ -265,10 +273,10 @@ protected:
                         const SuggestionSeed& seed) noexcept;
     int collectSuggestions(SuggestionSeed* out, int maxOut, int currentRoot,
                            ChordQuality quality, SuggestionCategory maxLevel) const noexcept;
-    int addBasicSuggestions(SuggestionSeed* out, int count, int maxOut,
-                            int currentDegree, ChordQuality quality, int resolvesTo) const noexcept;
+    int addBasicSuggestions(SuggestionSeed* out, int count, int maxOut, int currentDegree,
+                            ChordQuality quality, int resolvesTo, bool risesToTonic) const noexcept;
     int addIntermediateSuggestions(SuggestionSeed* out, int count, int maxOut,
-                                   int currentDegree, ChordQuality quality) const noexcept;
+                                   int currentDegree, bool tritoneSubstitute) const noexcept;
     int addAdvancedSuggestions(SuggestionSeed* out, int count, int maxOut,
                                int currentDegree, ChordQuality quality) const noexcept;
 

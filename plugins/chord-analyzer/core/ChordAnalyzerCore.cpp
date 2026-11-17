@@ -703,6 +703,11 @@ HarmonicFunction ChordAnalyzerCore::keyAwareFunction(int chordRoot, ChordQuality
     // dominant seventh on the tonic is V7 of IV (of iv in a minor key).
     if (quality == ChordQuality::Major || quality == ChordQuality::Dominant7)
     {
+        // A minor key's VI7 would be V7 of bII, the Neapolitan, which is no
+        // triad of the key: it is applied to nothing in the key, and its seventh
+        // (Gb in C minor) is outside both modes, so it is chromatic.
+        if (minorKey && quality == ChordQuality::Dominant7 && place.degree == 6)
+            return HarmonicFunction::Chromatic;
         const bool ownMajorTriad = minorKey && quality == ChordQuality::Major && (place.degree == 3 || place.degree == 6);
         const bool applied = place.degree == 2 || place.degree == 3 || place.degree == 6
                           || (! minorKey && place.degree == 7);
@@ -744,25 +749,48 @@ int ChordAnalyzerCore::emitSeed(SuggestionSeed* out, int count, int maxOut,
 int ChordAnalyzerCore::collectSuggestions(SuggestionSeed* out, int maxOut, int currentRoot,
                                       ChordQuality quality, SuggestionCategory maxLevel) const noexcept
 {
-    // Key-aware: a diminished chord applied to a major or minor triad of the key
-    // (its function reads Secondary Dominant), or a minor key's leading-tone
-    // chord, resolves a semitone up to that triad, so it offers the triad first.
-    // The degree its own root sits on is not its place (G#dim7 in C major is no
-    // vi), so none of that degree's moves is its own: degree 0 matches none of
-    // them below, which leaves the ones every chord in the key is offered.
+    // Key-aware, a chord's moves follow what it is (owner rulings 2026-11-17):
+    //  - a chord labeled Secondary Dominant resolves to the major or minor triad
+    //    it is applied to, a semitone above a diminished chord's root and a
+    //    fourth above a dominant seventh's or major triad's (G#dim7 and E7 in C
+    //    major both resolve to Am), and a minor key's leading-tone chords
+    //    resolve to i;
+    //  - any other chord on a minor key's raised seventh rises a semitone to i;
+    //  - every other chord takes the moves of the degree its root sits on,
+    //    Chord Analyzer 1.x's tables: they fit the key's own chords, and may not
+    //    fit a borrowed or chromatic one (a known limit).
+    // A chord that resolves or rises is not at home on its root's degree (G#dim7
+    // in C major is no vi), so none of that degree's moves is its own: degree 0
+    // matches none of them below, which leaves the ones every chord in the key
+    // is offered.
     int resolvesTo = 0;
-    if (rules == TheoryRules::KeyAware && isDiminishedFamily(quality))
+    bool risesToTonic = false;
+    if (rules == TheoryRules::KeyAware)
     {
-        const int above = (currentRoot + 1) % 12;
-        if ((minorKey && above == keyRoot % 12)
-            || keyAwareFunction(currentRoot, quality) == HarmonicFunction::SecondaryDom)
-            resolvesTo = getScaleDegree(above);
+        const bool diminished = isDiminishedFamily(quality);
+        if (minorKey && (currentRoot + 1) % 12 == keyRoot % 12)
+        {
+            if (diminished)
+                resolvesTo = 1;
+            else
+                risesToTonic = true;
+        }
+        else if (keyAwareFunction(currentRoot, quality) == HarmonicFunction::SecondaryDom)
+        {
+            resolvesTo = getScaleDegree(currentRoot + (diminished ? 1 : 5));
+        }
     }
-    const int currentDegree = resolvesTo != 0 ? 0 : getScaleDegree(currentRoot);
-    int count = addBasicSuggestions(out, 0, maxOut, currentDegree, quality, resolvesTo);
+    const bool ownDegree = resolvesTo == 0 && ! risesToTonic;
+    const int currentDegree = ownDegree ? getScaleDegree(currentRoot) : 0;
+    int count = addBasicSuggestions(out, 0, maxOut, currentDegree, quality, resolvesTo, risesToTonic);
 
+    // The tritone substitute stands in for the V7 a dominant seventh leads to: it
+    // follows V7 and V7 of V (D7, Db7, C in C major), and any dominant seventh
+    // that keeps its degree's moves, but no other applied dominant, which leads
+    // elsewhere, and no chord on a minor key's raised seventh.
+    const bool tritoneSubstitute = quality == ChordQuality::Dominant7 && (ownDegree || resolvesTo == 5);
     if (maxLevel >= SuggestionCategory::Intermediate)
-        count = addIntermediateSuggestions(out, count, maxOut, currentDegree, quality);
+        count = addIntermediateSuggestions(out, count, maxOut, currentDegree, tritoneSubstitute);
 
     if (maxLevel >= SuggestionCategory::Advanced)
         count = addAdvancedSuggestions(out, count, maxOut, currentDegree, quality);
@@ -800,8 +828,8 @@ int ChordAnalyzerCore::getSuggestionFacts(const ChordFacts& currentChord,
     return written;
 }
 
-int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int maxOut,
-                                        int currentDegree, ChordQuality /*quality*/, int resolvesTo) const noexcept
+int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int maxOut, int currentDegree,
+                                        ChordQuality quality, int resolvesTo, bool risesToTonic) const noexcept
 {
     // Common progressions based on current chord. The root is a scale degree,
     // so it is spelled by the key signature.
@@ -813,12 +841,13 @@ int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int m
                            commonality, roman, reason, RootSpelling::KeyAware, nullptr });
     };
 
-    // A diminished chord that resolves to a triad of the key (see
-    // collectSuggestions) offers that triad alone. The triad on each degree, as
-    // the lists below name it: a minor key's dominant is the harmonic minor's
-    // major V. Every degree has an entry, though four are never reached: a chord
-    // leading to the key's diminished triad is chromatic, and the ones leading to
-    // a major tonic or to a minor key's III are the key's own vii and ii.
+    // A chord that resolves to a triad of the key (see collectSuggestions) offers
+    // that triad first. The triad on each degree, as the lists below name it: a
+    // minor key's dominant is the harmonic minor's major V. Every degree has an
+    // entry, though four are never reached: nothing resolves to a major tonic
+    // (the chords on its leading tone are the dominant's and keep their moves) or
+    // to a minor key's III (the diminished chords below it are the key's own ii),
+    // and a chord aimed at the key's diminished triad is chromatic.
     if (resolvesTo != 0)
     {
         struct Resolution { const char* roman; ChordQuality quality; const char* reason; };
@@ -840,6 +869,35 @@ int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int m
             {"VII", ChordQuality::Major, "Resolve to subtonic"}};
         const Resolution& target = (minorKey ? inMinor : inMajor)[resolvesTo - 1];
         addSuggestion(resolvesTo, target.roman, target.quality, target.reason, 0.95f);
+
+        // Two applied chords have a second move of their own. A diminished
+        // seventh applied to V also goes to the tonic: as the cadential six-four,
+        // or back over a held tonic note (C D# F# A over C reads F#dim7/C). A
+        // half-diminished seventh whose root lies a whole step above a major or
+        // minor triad of the key is that triad's ii, so it offers its minor ii-V:
+        // the dominant seventh a fourth above its root (Em7b5, A7, Dm in C major).
+        // The tables give, for the degree the chord resolves to, that dominant's
+        // degree and numeral.
+        if (quality == ChordQuality::Diminished7 && resolvesTo == 5)
+            addSuggestion(1, minorKey ? "i" : "I", minorKey ? ChordQuality::Minor : ChordQuality::Major,
+                          "Cadential six-four or common-tone return", 0.6f);
+        if (quality == ChordQuality::HalfDiminished7)
+        {
+            struct IiV { int resolvesTo; int dominant; const char* roman; };
+            static constexpr IiV inMajorIiV[2] = {{4, 6, "V/ii"}, {5, 7, "V/iii"}};
+            static constexpr IiV inMinorIiV[2] = {{6, 1, "V/iv"}, {7, 2, "V/V"}};
+            for (const IiV& iiV : minorKey ? inMinorIiV : inMajorIiV)
+                if (iiV.resolvesTo == resolvesTo)
+                    addSuggestion(iiV.dominant, iiV.roman, ChordQuality::Dominant7, "Minor ii-V", 0.6f);
+        }
+        return count;
+    }
+
+    // Any other chord on a minor key's raised seventh rises a semitone to the
+    // tonic. VII's move to III, a fifth down, is a diminished fourth from there.
+    if (risesToTonic)
+    {
+        addSuggestion(1, "i", ChordQuality::Minor, "Up a semitone to the tonic", 0.8f);
         return count;
     }
 
@@ -889,8 +947,11 @@ int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int m
         switch (currentDegree)
         {
             case 1:  // I -> IV, V, vi, ii
+                // I to V goes from tonic to dominant; "Dominant preparation"
+                // names what IV and ii do, and stays for Chord Analyzer 1.x.
                 addSuggestion(4, "IV", ChordQuality::Major, "Classic I-IV motion", 0.9f);
-                addSuggestion(5, "V", ChordQuality::Major, "Dominant preparation", 0.95f);
+                addSuggestion(5, "V", ChordQuality::Major,
+                              rules == TheoryRules::KeyAware ? "Tonic to dominant" : "Dominant preparation", 0.95f);
                 addSuggestion(6, "vi", ChordQuality::Minor, "Relative minor", 0.8f);
                 break;
             case 2:  // ii -> V, vii°
@@ -898,7 +959,10 @@ int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int m
                 addSuggestion(7, "vii\xC2\xB0", ChordQuality::Diminished, "Leading tone chord", 0.5f);
                 break;
             case 3:  // iii -> vi, IV
-                addSuggestion(6, "vi", ChordQuality::Minor, "Descending thirds", 0.8f);
+                // iii to vi is a fifth down (E to A in C major), not the
+                // descending thirds of I, vi, IV; the original text stays for 1.x.
+                addSuggestion(6, "vi", ChordQuality::Minor,
+                              rules == TheoryRules::KeyAware ? "Down a fifth" : "Descending thirds", 0.8f);
                 addSuggestion(4, "IV", ChordQuality::Major, "Subdominant function", 0.7f);
                 break;
             case 4:  // IV -> V, I, ii
@@ -926,7 +990,7 @@ int ChordAnalyzerCore::addBasicSuggestions(SuggestionSeed* out, int count, int m
 }
 
 int ChordAnalyzerCore::addIntermediateSuggestions(SuggestionSeed* out, int count, int maxOut,
-                                               int currentDegree, ChordQuality quality) const noexcept
+                                               int currentDegree, bool tritoneSubstitute) const noexcept
 {
     auto addSuggestion = [&](const char* roman, int rootNote, ChordQuality q,
                              RootSpelling spelling, const char* reason, float commonality)
@@ -984,8 +1048,8 @@ int ChordAnalyzerCore::addIntermediateSuggestions(SuggestionSeed* out, int count
                       "Borrowed from parallel major", 0.6f);
     }
 
-    // Applied chords based on quality
-    if (quality == ChordQuality::Dominant7)
+    // On a dominant seventh (collectSuggestions decides which), its tritone substitute
+    if (tritoneSubstitute)
     {
         // bII7, the tritone substitute for V7, a semitone above the tonic. The
         // original rules put its root a tritone above the tonic instead, so the

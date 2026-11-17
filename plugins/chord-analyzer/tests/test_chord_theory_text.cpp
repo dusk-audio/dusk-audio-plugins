@@ -421,6 +421,14 @@ void originalRulesUnchanged()
     const auto passing = original.getSuggestions(original.analyze({56, 59, 62, 65}), SuggestionCategory::Basic);
     check(numerals(passing) == "IV, ii, V" && passing.front().reason == "Common pop progression",
           "Original rules keep offering G#dim7 in C major the moves of vi");
+    const auto a7 = original.getSuggestions(original.analyze({57, 61, 64, 67}), SuggestionCategory::Intermediate);
+    check(numerals(a7) == "IV, ii, V, bVII, iv, bII7" && a7.front().reason == "Common pop progression",
+          "Original rules keep offering A7 in C major the moves of vi: " + numerals(a7));
+    const auto tonic = original.getSuggestions(original.analyze({48, 52, 55}), SuggestionCategory::Basic);
+    const auto mediant = original.getSuggestions(original.analyze({52, 55, 59}), SuggestionCategory::Basic);
+    check(tonic.size() == 3 && tonic[1].reason == "Dominant preparation" && !mediant.empty()
+              && mediant.front().reason == "Descending thirds",
+          "Original rules keep the reason texts of I to V and iii to vi");
     check(original.analyze({48, 63}).name == "C+D# (m3)", "Original rules keep naming intervals by semitones");
     original.setKey(9, true);
     const auto inverted = original.analyze({50, 53, 56, 59});
@@ -429,6 +437,11 @@ void originalRulesUnchanged()
     const auto subtonic = original.getSuggestions(original.analyze({55, 59, 62}), SuggestionCategory::Basic);
     check(numerals(subtonic) == "III, i" && subtonic.front().reason == "Resolve up by fifth",
           "Original rules keep the reason text of a minor key's VII to III");
+    const auto raised = original.getSuggestions(original.analyze({56, 60, 63}), SuggestionCategory::Basic);
+    check(numerals(raised) == "III, i" && raised.front().reason == "Resolve up by fifth",
+          "Original rules keep offering G# major in A minor the moves of VII");
+    check(original.analyze({53, 57, 60, 63}).function == HarmonicFunction::SecondaryDom,
+          "Original rules keep labelling a minor key's VI7 Secondary Dominant");
 
     // The numeric suggestions the headless LV2 publishes follow the rules too.
     const auto bII7Root = [](const ChordAnalyzerCore& model)
