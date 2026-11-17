@@ -137,7 +137,19 @@ void ChordAnalyzerRuntime::analyzeLocked(const Frame& frame)
         if (frame.words[static_cast<std::size_t>(n / 64)] & (std::uint64_t{1} << (n % 64)))
             model.notes.push_back(n);
     const auto settings = inputs.values();
-    analyzer.setKey(static_cast<int>(settings[PARAM_KEY_ROOT]), settings[PARAM_KEY_MODE] != 0.0f);
+    const int keyRoot = static_cast<int>(settings[PARAM_KEY_ROOT]);
+    const bool minorKey = settings[PARAM_KEY_MODE] != 0.0f;
+    if (keyRoot != analyzer.getKeyRoot() || minorKey != analyzer.isMinorKey())
+    {
+        // Names are spelled in the key. Respell the history and the held chord
+        // in the new key before comparing: the same notes then compare equal, so
+        // a key change adds no chip and does not split a recorded chord, even
+        // when it arrives with a new voicing of that chord. The strip, a preview
+        // and the display all read in the current key.
+        analyzer.setKey(keyRoot, minorKey);
+        history.respell([this](const ChordDescription& c) { return analyzer.analyze(c.midiNotes); });
+        model.chord = analyzer.analyze(model.chord.midiNotes);
+    }
     auto chord = analyzer.analyze(model.notes);
     if (chord != model.chord)
     {
@@ -154,8 +166,8 @@ void ChordAnalyzerRuntime::analyzeLocked(const Frame& frame)
         valid && c.quality != ChordQuality::Unknown ? static_cast<float>(static_cast<int>(c.quality) + 1) : 0.0f,
         valid && c.bassNote >= 0 ? static_cast<float>(c.bassNote + 1) : 0.0f,
         valid ? static_cast<float>(c.inversion + 1) : 0.0f,
-        static_cast<float>(ChordAnalyzerText::encodeLabel(c, model.notes.data(),
-            static_cast<int>(model.notes.size()), settings[PARAM_SHOW_INVERSIONS] != 0.0f))
+        // Written as the display writes it, spelling included.
+        static_cast<float>(ChordAnalyzerText::encodeSpelledLabel(c, settings[PARAM_SHOW_INVERSIONS] != 0.0f))
     }};
     for (unsigned i = 0; i < detected.size(); ++i)
         outputs[i].store(detected[i], std::memory_order_relaxed);

@@ -237,6 +237,14 @@ struct Fixture
     }
     double value(const char* name)
     {double value = -1; check(params->get_value(plugin, id(name), &value), "named host parameter is readable"); return value;}
+    // Host automation: a parameter event in an audio block, never a UI gesture.
+    void automate(const char* name, double to)
+    {
+        Events events; clap_event_param_value_t change{};
+        change.header = {sizeof(change), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+        change.param_id = id(name); change.note_id = -1; change.port_index = -1; change.channel = -1; change.key = -1; change.value = to;
+        events.values.push_back(change); audio(std::move(events)); pump(8); moveAway();
+    }
     std::uint64_t play(std::initializer_list<int> notes)
     {
         Events events;
@@ -337,9 +345,17 @@ int main(int argc, char** argv)
     f.play({52, 55, 60}); f.capture("inversion.ppm");
     check(f.pixels(20, 248, 506, 156) != emptyKeys && f.pixels(538, 248, 402, 156) != emptyStaff,
           "real MIDI changes both keyboard and staff pixels");
-    check(ChordAnalyzerText::decodeLabel(static_cast<int>(f.value("Detected Chord"))) == "C/E", "host observes voiced inversion");
+    check(ChordAnalyzerText::decodeSpelledLabel(static_cast<int>(f.value("Detected Chord"))) == "C/E", "host observes voiced inversion");
     const auto inversion = f.pixels(36, 127, 710, 53);
     const auto checked = f.pixels(520, 78, 205, 30);
+    // The history strip holds one chip, C/E, the major tonic of the default key.
+    const auto slashChip = f.pixels(32, 451, 896, 44);
+    const auto allTiles = f.pixels(20, 509, 920, 120);
+    f.automate("Suggestion Level", 1);
+    check(f.pixels(20, 509, 920, 120) != allTiles,
+          "on a major tonic, All (+ Advanced) shows an advanced tile that Basic + Intermediate does not");
+    f.automate("Suggestion Level", 2);
+    check(f.pixels(20, 509, 920, 120) == allTiles, "returning to All restores its tiles");
     f.echoUiEdits = false;
     f.click(531, 91); f.moveAway();
     check(f.value("Show Inversions") == 0 && f.pixels(520, 78, 205, 30) != checked,
@@ -347,8 +363,9 @@ int main(int argc, char** argv)
     f.echoUiEdits = true; f.pump(6);
     check(f.value("Show Inversions") == 0 && f.output.begins == 1 && f.output.ends == 1,
           "checkbox sends a complete host gesture and its value reaches DSP");
-    check(ChordAnalyzerText::decodeLabel(static_cast<int>(f.value("Detected Chord"))) == "C"
+    check(ChordAnalyzerText::decodeSpelledLabel(static_cast<int>(f.value("Detected Chord"))) == "C"
           && f.pixels(36, 127, 710, 53) != inversion, "inversion option updates host label and rendered title");
+    check(f.pixels(32, 451, 896, 44) != slashChip, "the history chip shows the slash bass, and drops it with the display");
 
     const auto single = f.artifacts / "chord.mid";
     {std::ofstream file(single, std::ios::binary); file << "keep-me";}
@@ -446,13 +463,33 @@ int main(int argc, char** argv)
           "sustain option reaches MIDI processing and releases the displayed deferred keys");
     check(f.output.begins == 5 && f.output.ends == 5, "all five writable controls send balanced host gestures");
     const auto beforeAutomation = f.pixels(24, 75, 120, 27);
-    Events automation; clap_event_param_value_t change{};
-    change.header = {sizeof(change), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
-    change.param_id = f.id("Key Root"); change.note_id = -1; change.port_index = -1; change.channel = -1; change.key = -1; change.value = 7;
-    automation.values.push_back(change); f.audio(std::move(automation)); f.pump(8); f.moveAway();
+    f.automate("Key Root", 7);
     check(f.value("Key Root") == 7 && f.pixels(24, 75, 120, 27) != beforeAutomation,
           "host automation updates the rendered selector after local editing");
     check(f.output.begins == 5 && f.output.ends == 5, "host automation does not create extra UI gestures");
+
+    // Written accidentals. Each pair holds the staff step (or, for the read-out,
+    // the pitch) fixed, so only the spelling can tell the two apart: a flat
+    // from a sharp, a double sharp and a double flat from a single one, and the
+    // key's name for a pitch in the read-out. Staff card at 538, 248, 402, 156;
+    // the read-out line at 36, 209, 712, 27 (kNotesClipY0 to kNotesClipY1).
+    const auto inKey = [&](int root, int mode, std::initializer_list<int> notes)
+    {f.automate("Key Mode", mode); f.automate("Key Root", root); f.play(notes); f.moveAway();};
+    inKey(5, 0, {61});                                 // F major: Db4, on D4's step with a flat
+    const auto flatStaff = f.pixels(538, 248, 402, 156), flatReadout = f.pixels(36, 209, 712, 27);
+    inKey(4, 0, {63});                                 // E major: D#4, the same step with a sharp
+    check(f.pixels(538, 248, 402, 156) != flatStaff, "the staff draws a flat and a sharp as different signs");
+    inKey(9, 0, {61});                                 // A major: the pitch of Db4 is C#4
+    check(f.pixels(36, 209, 712, 27) != flatReadout, "the read-out writes the key's name for a pitch, Db4 or C#4");
+    inKey(8, 1, {51, 54, 58});                         // G# minor v: D#3 F#3 A#3
+    const auto sharpStaff = f.pixels(538, 248, 402, 156);
+    inKey(8, 1, {51, 55, 58});                         // its V: D#3 F##3 A#3, a double sharp on F3's step
+    check(f.pixels(538, 248, 402, 156) != sharpStaff, "the staff draws a double sharp");
+    inKey(1, 0, {48, 51, 54, 58});                     // Db major vii half-diminished: C3 Eb3 Gb3 Bb3
+    const auto singleFlatStaff = f.pixels(538, 248, 402, 156);
+    inKey(1, 0, {48, 51, 54, 57});                     // its vii dim7: C3 Eb3 Gb3 Bbb3, a double flat on B3's step
+    check(f.pixels(538, 248, 402, 156) != singleFlatStaff, "the staff draws a double flat");
+    f.play({}); f.moveAway();                          // an empty live display again, for the drag checks below
     {
         FileDropTarget empty(f.display);
         f.startDrag(empty, 120, 150);

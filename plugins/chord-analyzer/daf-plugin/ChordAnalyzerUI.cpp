@@ -112,7 +112,7 @@ constexpr StyleColour kStyleColours[] = {
 // them, not looks.
 constexpr float kTypeLegend  = 16;  // section legends, octave names, clef names, display state
 constexpr float kTypeVersion = 17;  // nameplate version (family top row)
-constexpr float kTypeBody    = 18;  // ImGui controls, tooltips, save dialog, read-out lines, status, staff sharps
+constexpr float kTypeBody    = 18;  // ImGui controls, tooltips, save dialog, read-out lines, status, staff accidentals
 constexpr float kTypeBadge   = 20;  // nameplate model badge (family top row)
 constexpr float kTypeBrand   = 22;  // DUSK AUDIO (family top row)
 constexpr float kTypeTitle   = 24;  // nameplate title (family top row); Roman numeral
@@ -155,7 +155,7 @@ constexpr float kDisplayY0 = 113, kDisplayY1 = 237;
 constexpr float kHeroX = 36, kHeroY = 127, kHeroW = 710, kHeroH = 107;  // dragged from (120, 150); hashed at 36, 127, 710, 53
 constexpr float kReadoutX = 38, kNumeralY = 186, kNotesY = 211;
 constexpr float kFunctionX = 128, kFunctionY = 190, kFunctionGap = 16;  // the function clears the numeral by this
-constexpr float kNotesClipY0 = 209, kNotesClipX1 = 748, kNotesClipY1 = 236;
+constexpr float kNotesClipY0 = 209, kNotesClipX1 = 748, kNotesClipY1 = 236;  // the read-out line, hashed at 36, 209, 712, 27
 constexpr float kDragFrameX0 = 28, kDragFrameY0 = 121, kDragFrameX1 = 750, kDragFrameY1 = 233, kDragFrameRounding = 5;
 constexpr float kSideX = 770, kSideW = 154, kSideTagY = 123;  // the display's right-hand column
 constexpr float kSaveChordY = 153, kSaveChordH = 34;       // clicked at (840, 169)
@@ -173,8 +173,11 @@ constexpr int kBassLine = 18, kTrebleLine = 30, kMiddleC = 28;    // bottom line
 constexpr int kStaffLines = 5, kLineStep = 2;              // a line on every second position
 constexpr float kClefX = 550;
 constexpr float kNoteX0 = 636, kNoteSpacing = 32, kNoteSpan = 284;  // heads step at most this far within the span
-constexpr float kNoteRadius = 4.5f, kNoteRadiusPerStep = 0.9f, kLedgerHalfW = 7, kSharpGap = 2;
-// History card, hashed at 20, 415, 920, 82.
+constexpr float kNoteRadius = 4.5f, kNoteRadiusPerStep = 0.9f, kLedgerHalfW = 7, kAccidentalGap = 2;
+// The double sharp, drawn (the face has no music glyphs): an engraver's bold X
+// about as wide as the face's # at the accidentals' size.
+constexpr float kDoubleSharpW = 8, kDoubleSharpStroke = 2.4f;
+// History card, hashed at 20, 415, 920, 82; its chip strip hashed at 32, 451, 896, 44.
 constexpr float kHistoryY0 = 415, kHistoryY1 = 497;
 constexpr float kClearHistoryX = 830, kClearHistoryY = kHistoryY0 + 4, kClearHistoryW = 96, kClearHistoryH = 28;  // clicked at (875, 433)
 constexpr float kChipStripX = 32, kChipStripY = kHistoryY0 + 36, kChipStripW = 896, kChipStripH = 44;  // clicked and dragged at (42, 460)
@@ -213,11 +216,6 @@ bool blackKey(int note)
 {
     const int pc = note % 12;
     return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
-}
-int staffPosition(int note)
-{
-    constexpr int degrees[] = {0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6};
-    return (note / 12 - 1) * 7 + degrees[note % 12];
 }
 }
 
@@ -286,7 +284,7 @@ protected:
         }
         else
         {
-            view.chord.name = ChordAnalyzerText::decodeLabel(static_cast<int>(values[PARAM_DETECTED_CHORD]));
+            view.chord.name = ChordAnalyzerText::decodeSpelledLabel(static_cast<int>(values[PARAM_DETECTED_CHORD]));
             view.chord.isValid = values[PARAM_DETECTED_ROOT] != 0;
         }
         // A Return/Clear action can reset preview later in this same frame.
@@ -297,7 +295,7 @@ protected:
         const auto* displayedSuggestions = &view.suggestions;
         if (previewing)
         {
-            ChordAnalyzerText context;
+            ChordAnalyzerText context{TheoryRules::KeyAware};
             context.setKey(static_cast<int>(values[PARAM_KEY_ROOT]), values[PARAM_KEY_MODE] != 0);
             shown = context.analyze(preview->midiNotes);
             previewSuggestions = context.getSuggestions(shown,
@@ -340,8 +338,7 @@ protected:
         // right, the display state and the voicing's export.
         draw->AddRectFilled(point(kLeft, kDisplayY0), point(kRight, kDisplayY1), kTheme.well, kCardRounding * scale);
         draw->AddRect(point(kLeft, kDisplayY0), point(kRight, kDisplayY1), kTheme.edge, kCardRounding * scale);
-        std::string label = shown.name;
-        if (values[PARAM_SHOW_INVERSIONS] != 0 && shown.slashBass) label += shown.extensions;
+        std::string label = ChordAnalyzerText::displayLabel(shown, values[PARAM_SHOW_INVERSIONS] != 0);
         if (label.empty() || label == "-") label = "Play some notes";
         const float labelWidth = textWidth(kTypeHero, label.c_str(), true);
         text(kHeroX, kHeroY, labelWidth > kHeroW ? std::max(kTypeHeroMin, kTypeHero * kHeroW / labelWidth) : kTypeHero,
@@ -351,12 +348,14 @@ protected:
         const auto function = shown.isValid ? ChordAnalyzerText::functionToString(shown.function) : std::string{};
         const float functionX = std::max(kFunctionX, kReadoutX + textWidth(kTypeTitle, shown.romanNumeral.c_str(), true) + kFunctionGap);
         text(functionX, kFunctionY, kTypeBody, kTheme.legend, function.c_str());
+        // The analysed notes as the analysis writes them: in the key, as tones of
+        // the chord. Live, these are the held notes. It writes one spelling per note.
         std::string notes;
-        const auto& displayNotes = previewing ? shown.midiNotes : view.notes;
-        for (int note : displayNotes)
+        const auto& displayNotes = shown.midiNotes;
+        for (std::size_t i = 0; i < std::min(displayNotes.size(), shown.noteSpellings.size()); ++i)
         {
             if (!notes.empty()) notes += "  ";
-            notes += ChordAnalyzerText::noteToName(note);
+            notes += ChordAnalyzerText::spelledNoteName(displayNotes[i], shown.noteSpellings[i]);
         }
         draw->PushClipRect(point(kHeroX, kNotesClipY0), point(kNotesClipX1, kNotesClipY1), true);
         text(kReadoutX, kNotesY, kTypeBody, kTheme.legend, notes.empty() ? "MIDI input / all channels" : notes.c_str());
@@ -380,7 +379,7 @@ protected:
         if (previewing && button("Return to live", kSideX, kReturnY, kSideW, kReturnH)) preview.reset();
 
         keyboard(displayNotes, previewing);
-        staff(displayNotes);
+        staff(shown);
         history(view, engine);
         suggestions(*displayedSuggestions);
         recording(view, engine);
@@ -443,6 +442,14 @@ private:
         ImVec2 at = point(x, y);
         if (align != -1) at.x -= (align == 0 ? 0.5f : 1.0f) * textWidth(size, value, heavy) * scale;
         draw->AddText(fontFor(size, heavy), size * scale, {std::floor(at.x + 0.5f), std::floor(at.y + 0.5f)}, color, value);
+    }
+    // A double sharp ending at x, centred on the line or space at y: the
+    // engraver's bold X, in the colour the other accidentals take.
+    void doubleSharp(float x, float y)
+    {
+        const float half = 0.5f * kDoubleSharpW, centre = x - half;
+        draw->AddLine(point(centre - half, y - half), point(centre + half, y + half), kTheme.legend, kDoubleSharpStroke * scale);
+        draw->AddLine(point(centre - half, y + half), point(centre + half, y - half), kTheme.legend, kDoubleSharpStroke * scale);
     }
     // The Dusk DAF top row, Tape Echo 2's drawHeader geometry. Chord Analyzer 2 has
     // no presets, so the row carries the nameplate and the brand only.
@@ -585,15 +592,20 @@ private:
                                     active(n) ? kTheme.accentKey : kTheme.ebony, kKeyRounding * scale);
             }
     }
-    void staff(const std::vector<int>& notes)
+    // Each note sits on its written letter's line or space, Bb on the B, A# on the A
+    // and F## on the F, with its written accidental beside it: the spelling the
+    // analysis gives the chord in the key. It writes one spelling per note.
+    void staff(const ChordDescription& chord)
     {
         card(kStaffX0, kNotesY0, kRight, kNotesY1);
         text(kStaffX0 + kCardInset, kNotesY0 + kCardLegendDy, kTypeLegend, kTheme.legend, "STAFF / C4 IS MIDDLE C", true);
+        const std::size_t count = std::min(chord.midiNotes.size(), chord.noteSpellings.size());
+        const auto position = [&](std::size_t i) {return ChordAnalyzerText::staffStep(chord.midiNotes[i], chord.noteSpellings[i]);};
         int low = kStaffLow, high = kStaffHigh;
-        for (int n : notes)
+        for (std::size_t i = 0; i < count; ++i)
         {
-            low = std::min(low, staffPosition(n) - kStaffMargin);
-            high = std::max(high, staffPosition(n) + kStaffMargin);
+            low = std::min(low, position(i) - kStaffMargin);
+            high = std::max(high, position(i) + kStaffMargin);
         }
         const float step = kStaffSpanH / static_cast<float>(high - low);
         const auto y = [&](int position) {return kStaffBottomY - (position - low) * step;};
@@ -604,10 +616,10 @@ private:
         constexpr int middleLine = kStaffLines / 2 * kLineStep;
         text(kClefX, y(kTrebleLine + middleLine) - kTypeLegend * kCapMiddle, kTypeLegend, kTheme.legend, "Treble");
         text(kClefX, y(kBassLine + middleLine) - kTypeLegend * kCapMiddle, kTypeLegend, kTheme.legend, "Bass");
-        const float spacing = std::min(kNoteSpacing, kNoteSpan / static_cast<float>(std::max<std::size_t>(1, notes.size())));
-        for (std::size_t i = 0; i < notes.size(); ++i)
+        const float spacing = std::min(kNoteSpacing, kNoteSpan / static_cast<float>(std::max<std::size_t>(1, count)));
+        for (std::size_t i = 0; i < count; ++i)
         {
-            const int n = notes[i], pos = staffPosition(n), base = pos >= kMiddleC ? kTrebleLine : kBassLine;
+            const int pos = position(i), base = pos >= kMiddleC ? kTrebleLine : kBassLine;
             const float x = kNoteX0 + static_cast<float>(i) * spacing;
             for (int ledger = base - kLineStep; ledger >= pos; ledger -= kLineStep)
                 draw->AddLine(point(x - kLedgerHalfW, y(ledger)), point(x + kLedgerHalfW, y(ledger)), kTheme.legend);
@@ -615,9 +627,16 @@ private:
                 draw->AddLine(point(x - kLedgerHalfW, y(ledger)), point(x + kLedgerHalfW, y(ledger)), kTheme.legend);
             const float radius = std::min(kNoteRadius, step * kNoteRadiusPerStep);
             draw->AddCircleFilled(point(x, y(pos)), radius * scale, kTheme.accent);
-            // The sharp reads out the held note, so it takes the read-out size.
-            if (blackKey(n))
-                text(x - radius - kSharpGap, y(pos) - kTypeBody * kCapMiddle, kTypeBody, kTheme.legend, "#", false, 1);
+            // The accidental reads out the held note, so it takes the read-out size.
+            // The face has no music glyphs: a sharp and a flat are its # and b, a
+            // double flat two b (as the engraved sign is), and a double sharp is drawn.
+            const int accidental = chord.noteSpellings[i].accidental;
+            const float accidentalX = x - radius - kAccidentalGap;
+            if (accidental == 2)
+                doubleSharp(accidentalX, y(pos));
+            else if (accidental != 0)
+                text(accidentalX, y(pos) - kTypeBody * kCapMiddle, kTypeBody, kTheme.legend,
+                     accidental > 0 ? "#" : accidental == -1 ? "b" : "bb", false, 1);
         }
     }
     void history(const AnalyzerView& view, ChordAnalyzerRuntime* engine)
@@ -638,7 +657,9 @@ private:
         {
             if (i != 0) ImGui::SameLine();
             ImGui::PushID(static_cast<int>(i));
-            const bool clicked = ImGui::Button(view.history[i].name.c_str(), {0, kChipH * scale});
+            // A chip reads like the chord display: C/E, not C, with Show Inversions on.
+            const auto chip = ChordAnalyzerText::displayLabel(view.history[i], values[PARAM_SHOW_INVERSIONS] != 0);
+            const bool clicked = ImGui::Button(chip.c_str(), {0, kChipH * scale});
             const bool dragged = fileDragSource([&] {return midi::temporaryChordFile(view.history[i]);});
             if (clicked && !dragged) preview = view.history[i];
             tip("Click to preview this chord. Drag it into a DAW MIDI track to export its original voicing.");
@@ -647,9 +668,13 @@ private:
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
     }
-    void suggestions(const std::vector<ChordSuggestionText>& items)
+    void suggestions(const std::vector<ChordSuggestionText>& all)
     {
         text(kTextX, kTryY, kTypeLegend, kTheme.legend, "TRY NEXT", true);
+        // A chord can have more suggestions than tiles. Every level SUGGESTIONS
+        // asks for keeps a tile, so All (+ Advanced) shows an advanced move on a
+        // major tonic too, where the basic and intermediate ones alone fill six.
+        const auto items = ChordAnalyzerText::fitSuggestions(all, kTiles);
         for (std::size_t i = 0; i < kTiles; ++i)
         {
             const float x = kLeft + static_cast<float>(i % kTileColumns) * kTilePitchX;

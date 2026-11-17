@@ -63,6 +63,42 @@ enum class SuggestionCategory
     Advanced        // Modal interchange, tritone subs, chromatic mediants
 };
 
+// The rules a model names and labels chords by, fixed when it is constructed.
+//
+// Original is what Chord Analyzer 1.x released: the JUCE plugins and the
+// headless LV2. The #183 preservation proofs freeze its output byte for byte,
+// so those products keep it, and it stays the default.
+//
+// KeyAware is Chord Analyzer 2's. Names, numerals and notes follow the key (the
+// spelling rules are in ChordAnalyzerText.hpp), and so do these:
+//  - A chord's place in the key is quality-aware (romanDegree): a diminished
+//    chord a semitone below a scale tone is that tone's leading-tone chord, the
+//    raised degree below it, so C#dim7 in C major is #i dim7 in every key.
+//  - A diminished seventh or an augmented triad has no root in its notes alone,
+//    so the key gives it one (keyAwareRoot). A diminished seventh: a bass off the
+//    scale that leads up to a major or minor triad on the second to sixth degree
+//    (owner ruling 2026-11-17: G# B D F over G# in C major is G#dim7, passing to
+//    vi), then the key's leading tone, then a secondary leading tone. An
+//    augmented triad: the one with the fewest notes outside the key. D F G# B in
+//    A minor is G#dim7 over D, not Ddim7.
+//  - Function labels: a minor key's III and VI are its own; leading-tone
+//    chords are the dominant's or applied (Secondary Dominant); a dominant
+//    seventh on the tonic and a major key's VII are applied chords too.
+//  - Every suggestion names the chord its numeral stands for: bII7 is a
+//    semitone above the tonic, a minor key's secondary dominant to the
+//    submediant is V/VI, and a minor key offers no chromatic mediants on its own
+//    VI and III. In a major key the minor iv comes before bVII. A diminished
+//    chord applied to a major or minor triad of the key (Secondary Dominant), or
+//    a minor key's leading-tone chord, offers the triad it resolves to first
+//    (owner ruling 2026-11-17), then only the borrowed chords: none of the moves
+//    of the degree its root sits on. A minor key's VII to III reads as the fifth
+//    down it is.
+enum class TheoryRules
+{
+    Original,
+    KeyAware
+};
+
 // Inversion numbering. An inversion is the ordinal of the bass tone in the
 // chord's stacked-thirds spelling, judged against the pattern that matched:
 //
@@ -116,6 +152,9 @@ class ChordAnalyzerCore
 {
 public:
     ChordAnalyzerCore() noexcept = default;
+    explicit ChordAnalyzerCore(TheoryRules theory) noexcept : rules(theory) {}
+    TheoryRules theoryRules() const noexcept { return rules; }
+    // Resets the key only; the rules are fixed at construction.
     void reset() noexcept { keyRoot = 0; minorKey = false; }
     ChordFacts analyzeFacts(const int* midiNotes, int numNotes) const noexcept;
     void setKey(int rootNote, bool isMinor);
@@ -130,6 +169,7 @@ public:
 protected:
     int keyRoot = 0;        // C
     bool minorKey = false;
+    TheoryRules rules = TheoryRules::Original;
 
     //==========================================================================
     // Interval pattern matching
@@ -170,7 +210,11 @@ protected:
 
     //==========================================================================
     // Analysis helpers. All operate on masks and allocate nothing.
-    static int findRoot(std::uint16_t pitchMask, int bassPitch) noexcept;
+    // Equal-scoring candidates go to the first tried, from firstCandidate up:
+    // C under the original rules, the key's tonic under the key-aware ones, so
+    // there the same voicing reads the same in every key (Csus2/D in C major,
+    // Fsus2/G in F major, never Csus4/G).
+    static int findRoot(std::uint16_t pitchMask, int bassPitch, int firstCandidate = 0) noexcept;
     static std::uint32_t intervalsFrom(std::uint16_t pitchMask, int root) noexcept;
     static bool patternMatches(int patternIndex, std::uint32_t intervals) noexcept;
     static int countPitchClasses(std::uint16_t mask) noexcept;
@@ -180,6 +224,26 @@ protected:
 
     int getScaleDegree(int chordRoot) const noexcept;
     bool isChromatic(int chordRoot) const noexcept;
+
+    // A chord's place in the key, as its Roman numeral states it: the scale
+    // degree (1-7) and the sharp (+1) or flat (-1) the numeral puts on it. Off
+    // the scale a numeral is bII bIII #IV bVI bVII in a major key and bII #III
+    // #IV #VI #VII in a minor key, except that under the key-aware rules a
+    // diminished chord (dim, dim7, m7b5) is the leading-tone chord of the scale
+    // tone a semitone above it: the raised degree below that tone.
+    struct RomanDegree
+    {
+        int degree = 1;
+        int alteration = 0;
+    };
+    RomanDegree romanDegree(int chordRoot, ChordQuality quality) const noexcept;
+    static bool isDiminishedFamily(ChordQuality quality) noexcept;
+
+    // Key-aware only (see TheoryRules): the root the key gives a diminished
+    // seventh or an augmented triad, whose notes alone do not decide one, and
+    // the function labels. Allocation-free, like the rest of the analysis.
+    int keyAwareRoot(std::uint16_t pitchMask, int bassPitch, int root) const noexcept;
+    HarmonicFunction keyAwareFunction(int chordRoot, ChordQuality quality) const noexcept;
 
     enum class RootSpelling { KeyAware, Sharp, Flat };
 
@@ -199,10 +263,10 @@ protected:
     // never writing past maxOut.
     static int emitSeed(SuggestionSeed* out, int count, int maxOut,
                         const SuggestionSeed& seed) noexcept;
-    int collectSuggestions(SuggestionSeed* out, int maxOut, int currentDegree,
+    int collectSuggestions(SuggestionSeed* out, int maxOut, int currentRoot,
                            ChordQuality quality, SuggestionCategory maxLevel) const noexcept;
     int addBasicSuggestions(SuggestionSeed* out, int count, int maxOut,
-                            int currentDegree, ChordQuality quality) const noexcept;
+                            int currentDegree, ChordQuality quality, int resolvesTo) const noexcept;
     int addIntermediateSuggestions(SuggestionSeed* out, int count, int maxOut,
                                    int currentDegree, ChordQuality quality) const noexcept;
     int addAdvancedSuggestions(SuggestionSeed* out, int count, int maxOut,
