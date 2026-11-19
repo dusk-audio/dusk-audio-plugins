@@ -16,16 +16,31 @@ namespace duskaudio
 static constexpr float kGainTau  = 0.0067f; // ~20 ms settle (juce::dsp::Gain 20 ms ramp)
 static constexpr float kSatTau   = 0.05f;   // ~150 ms settle (smoothedSaturation 150 ms)
 static constexpr float kParamTau = 0.0067f; // ~20 ms settle (wow / flutter / noise 20 ms)
-static constexpr float kLinkedMatchTau = 0.05f; // ~150 ms settle for linked peak makeup
-static constexpr float kLinkedGuardMatchTau = 0.0005f; // fast, continuous guard correction
-static constexpr float kLinkedGuardSec = 0.25f; // prevent preset-transition overshoot
+static constexpr float kLinkedGuardSec = 0.25f; // how long the transition guard may attenuate
+static constexpr float kLinkedGuardRecoverSec = 0.01f; // inside the window the gain rises with this tau
+static constexpr float kLinkedGuardReleaseSec = 0.05f; // ...and after it, back to unity, with this one
+static constexpr float kLinkedGuardReleaseAim = 1.01f; // ...aimed just past unity and clamped there:
+                                                       // a one-pole aimed AT 1.0f stalls short of it
+                                                       // in float and would scale the output for good
+static constexpr float kLinkedLevelHoldSec = 0.15f;    // peak levels of input and output: held this long
+static constexpr float kLinkedLevelReleaseSec = 0.02f; // (flat on programme), then falling with this tau
+static constexpr float kLinkedRatioSec = 0.15f;        // "what was playing": output level over input level,
+static constexpr float kLinkedRatioWarmSec = 0.05f;    // smoothed; unknown until this much programme is in
+static constexpr float kLinkedRatioFloor = 1.0e-3f;    // -60 dBFS: below this the input says nothing about
+                                                       // level (the output is tails and hiss)
+static constexpr float kLinkedGuardHeadroom = 1.01f;   // 0.09 dB over what was playing passes untouched
+static constexpr float kLinkedEnvHoldSec = 0.03f;    // the guard's detector holds a peak this long (flat
+                                                     // on anything periodic above 33 Hz), then falls
+static constexpr float kLinkedEnvReleaseSec = 0.01f; // ...with this tau, to let go once a burst is over
+static constexpr float kLinkedEnvMax = 64.0f;        // +36 dBFS: an inf or runaway sample must not
+                                                     // park an envelope where it never comes back
 static constexpr float kLinkedSlewReleaseSec = 0.05f;
 static constexpr float kLinkedSlewStartScale = 4.0f;
 static constexpr float kLinkedSlewTightScale = 1.5f;
 static constexpr float kLinkedSlewCeilingDb = -12.0f;
 static constexpr float kLinkedDirectGuardDb = 3.0f; // catch abrupt jumps, not normal UI gestures
-static constexpr float kLinkedGuardSnapFloor = 1.0e-3f; // -60 dBFS: below this a block peak is
-                                                        // noise/tail, not a usable match reference
+static constexpr float kLinkedGuardFloor = 1.0e-6f; // -120 dBFS: below this the aligned input is
+                                                    // silence, not a level to hold the output to
 
 //==============================================================================
 // Signal-level FR compensation (Phase B). The tape core's FR drifts with record
@@ -147,7 +162,6 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
     // is advanced at the oversampled rate so it is configured there.
     inGain.prepare  (baseSampleRate, kGainTau);
     outGain.prepare (currentOsRate,  kGainTau);
-    linkedMakeupDb.prepare (baseSampleRate, kLinkedMatchTau);
     smSat.prepare     (baseSampleRate, kSatTau);
     smBias.prepare    (baseSampleRate, kSatTau);
     smWow.prepare     (baseSampleRate, kParamTau);
@@ -159,14 +173,20 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
     const float inGainDb = pInputGainDb.load (std::memory_order_relaxed);
     inGain.snap  (inGainDb);
     lastLinkedInputGainDb = pAutoComp.load (std::memory_order_relaxed) ? inGainDb : 1000.0f;
-    linkedMakeupDb.snap (0.0f);
+    linkedGuardGain = 1.0f;
     linkedGuardSamples = 0;
-    linkedGuardFirstBlock = false;
     linkedGuardDiscontinuity = false;
     linkedGuardSlewScale = kLinkedSlewStartScale;
     lastLinkedOutputL = lastLinkedOutputR = 0.0f;
     linkedRecentOutputSlewL = linkedRecentOutputSlewR = 0.0f;
-    linkedInputMatchPeak = linkedOutputMatchPeak = 0.0f;
+    linkedInputLevel.reset();
+    linkedOutputLevel.reset();
+    linkedOutputEnv.reset();
+    linkedPrevInputLevel = 0.0f;
+    linkedLevelRatio = 0.0f;
+    linkedRatioLive = 0;
+    linkedGuardRatio = 0.0f;
+    linkedGuardInputAtArm = 0.0f;
     linkedTopologyKey = pAutoComp.load (std::memory_order_relaxed)
         ? currentLinkedTopologyKey() : UINT32_MAX;
     lastLinkedBatchRevision = pLinkedBatchRevision.load (std::memory_order_relaxed);
@@ -198,6 +218,7 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
 
     // Scratch buffers (allocated here; never on the audio thread).
     inGainArr.assign  (static_cast<size_t> (maxBlock), 0.0f);
+    linkedInputLevelArr.assign (static_cast<size_t> (maxBlock), 0.0f);
     const size_t linkedDelaySize =
         static_cast<size_t> (std::max (0, activeLatencySamples()));
     linkedInputDelayL.assign (linkedDelaySize, 0.0f);
@@ -222,11 +243,20 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
     }
     // Clip-lamp peak hold: instant attack, 300 ms release (unchanged ballistic).
     peakDecayCoeff = std::exp (-1.0f / (0.3f * static_cast<float> (baseSampleRate)));
-    // Gain-link matching uses a 50 ms shared peak envelope. The same release on the latency-
-    // aligned input and output makes its ratio stable across host block sizes without turning
-    // isolated block maxima into a block-rate gain modulator.
-    linkedMatchPeakDecay =
-        std::exp (-1.0f / (0.050f * static_cast<float> (baseSampleRate)));
+    // The Gain Link transition guard knows what was playing from two peak levels, the
+    // latency-aligned input's and the output's, which share one hold and one release, and
+    // from their smoothed ratio. Its detector on the output is faster.
+    {
+        const float rate = static_cast<float> (baseSampleRate);
+        linkedLevelHoldSamples = static_cast<int> (kLinkedLevelHoldSec * rate);
+        linkedLevelDecay = std::exp (-1.0f / (kLinkedLevelReleaseSec * rate));
+        linkedRatioCoeff = 1.0f - std::exp (-1.0f / (kLinkedRatioSec * rate));
+        linkedRatioWarmSamples = static_cast<int> (kLinkedRatioWarmSec * rate);
+        linkedEnvHoldSamples = static_cast<int> (kLinkedEnvHoldSec * rate);
+        linkedEnvDecay = std::exp (-1.0f / (kLinkedEnvReleaseSec * rate));
+        linkedGuardRecoverCoeff = 1.0f - std::exp (-1.0f / (kLinkedGuardRecoverSec * rate));
+        linkedGuardReleaseCoeff = 1.0f - std::exp (-1.0f / (kLinkedGuardReleaseSec * rate));
+    }
     linkedOutputSlewDecay =
         std::exp (-1.0f / (0.020f * static_cast<float> (baseSampleRate)));
 
@@ -295,19 +325,20 @@ void TapeMachineDSP::reset()
     const bool gainLinked = pAutoComp.load (std::memory_order_relaxed);
     lastLinkedInputGainDb = gainLinked
         ? pInputGainDb.load (std::memory_order_relaxed) : 1000.0f;
-    // Re-prepare with the steady-state tau, matching the bypass/Thru/unlinked branches. A
-    // reset landing mid-guard would otherwise clear linkedGuardSamples while the smoother
-    // still held the fast guard coefficient, and the "guard ended" re-prepare in
-    // processBlock only runs when a guard counts down to zero — never after this.
-    linkedMakeupDb.prepare (baseSampleRate, kLinkedMatchTau);
-    linkedMakeupDb.snap (0.0f);
+    linkedGuardGain = 1.0f;
     linkedGuardSamples = 0;
-    linkedGuardFirstBlock = false;
     linkedGuardDiscontinuity = false;
     linkedGuardSlewScale = kLinkedSlewStartScale;
     lastLinkedOutputL = lastLinkedOutputR = 0.0f;
     linkedRecentOutputSlewL = linkedRecentOutputSlewR = 0.0f;
-    linkedInputMatchPeak = linkedOutputMatchPeak = 0.0f;
+    linkedInputLevel.reset();
+    linkedOutputLevel.reset();
+    linkedOutputEnv.reset();
+    linkedPrevInputLevel = 0.0f;
+    linkedLevelRatio = 0.0f;
+    linkedRatioLive = 0;
+    linkedGuardRatio = 0.0f;
+    linkedGuardInputAtArm = 0.0f;
     std::fill (linkedInputDelayL.begin(), linkedInputDelayL.end(), 0.0f);
     std::fill (linkedInputDelayR.begin(), linkedInputDelayR.end(), 0.0f);
     linkedInputDelayIndex = 0;
@@ -335,6 +366,28 @@ int TapeMachineDSP::activeLatencySamples() const noexcept
     const float localAaBase = 2.0f * duskaudio::LocalAAStage::latency()
                             / static_cast<float> (currentFactor > 0 ? currentFactor : 1);
     return static_cast<int> (std::lround (osL.latency() + localAaBase));
+}
+
+// One sample of "what is playing": the output's peak level, and its ratio to the aligned
+// input's. The ratio learns only where the pair means something: input above the floor and
+// not falling (in a gap the output is the tape's tail), and it is unknown (0) until
+// kLinkedRatioWarmSec of such programme has gone by, so the output's latency and the filters
+// filling up after a start are never taken for a level.
+void TapeMachineDSP::trackLinkedLevel (float outputAbs, float inputLevel) noexcept
+{
+    const float outputLevel =
+        linkedOutputLevel.next (outputAbs, linkedLevelHoldSamples, linkedLevelDecay);
+    const bool usable = inputLevel > kLinkedRatioFloor && inputLevel >= linkedPrevInputLevel;
+    linkedPrevInputLevel = inputLevel;
+    if (! usable)
+        return;
+    if (linkedRatioLive < linkedRatioWarmSamples)
+    {
+        if (++linkedRatioLive == linkedRatioWarmSamples)
+            linkedLevelRatio = outputLevel / inputLevel;
+        return;
+    }
+    linkedLevelRatio += (outputLevel / inputLevel - linkedLevelRatio) * linkedRatioCoeff;
 }
 
 int TapeMachineDSP::latencySamples() const noexcept
@@ -432,6 +485,11 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const bool linkedBatchStarted = linkedBatchRevision != lastLinkedBatchRevision;
     lastLinkedBatchRevision = linkedBatchRevision;
     const uint32_t topologyKey = currentLinkedTopologyKey();
+    // Unlinked, bypassed and Thru blocks invalidate the key (and the last Input Gain), so
+    // the first linked block after any of them is a transition. On steady programme nothing
+    // bursts there and the guard, armed, has nothing to do. But a preset can arrive from an
+    // unlinked state spread over two blocks, and a bypass keeps the processing state of the
+    // moment it was switched on, which is dumped into whatever plays when it is switched off.
     bool linkedTransition = gainLinked && topologyKey != linkedTopologyKey;
     linkedTopologyKey = gainLinked ? topologyKey : UINT32_MAX;
 
@@ -444,10 +502,10 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     }
 
     // Delay the raw input reference by the active path's reported latency so its peak and
-    // slew are compared with the samples that actually produced this output block. Keep
-    // advancing it in bypass/Thru and while unlinked so the history is ready on transitions.
-    float linkedInputPeak = linkedInputMatchPeak;
-    float linkedInputBlockPeak = 0.0f;
+    // slew are compared with the samples that actually produced this output block. The delay
+    // and the input's peak level keep advancing in bypass/Thru and while unlinked, so both
+    // are ready when a transition comes. Only the active path reads the per-sample copy.
+    const bool keepInputLevel = ! useRawInputPeak;
     {
         const size_t delaySize = linkedInputDelayL.size();
         size_t delayIndex = linkedInputDelayIndex;
@@ -467,25 +525,26 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
                     delayIndex = 0;
             }
             const float alignedAbs =
-                std::max (std::abs (alignedL), std::abs (alignedR));
-            linkedInputBlockPeak = std::max (linkedInputBlockPeak, alignedAbs);
-            linkedInputPeak = alignedAbs > linkedInputPeak
-                ? alignedAbs : linkedInputPeak * linkedMatchPeakDecay;
+                std::min (std::max (std::abs (alignedL), std::abs (alignedR)), kLinkedEnvMax);
+            const float level =
+                linkedInputLevel.next (alignedAbs, linkedLevelHoldSamples, linkedLevelDecay);
+            if (keepInputLevel)
+                linkedInputLevelArr[static_cast<size_t> (n)] = level;
         }
         linkedInputDelayIndex = delayIndex;
-        linkedInputMatchPeak = linkedInputPeak;
     }
 
     // --- bypass: pure passthrough + sample-peak refresh -----------------------
     if (hardBypass)
     {
-        linkedMakeupDb.prepare (baseSampleRate, kLinkedMatchTau);
-        linkedMakeupDb.snap (0.0f);
+        linkedGuardGain = 1.0f;
         linkedGuardSamples = 0;
-        linkedGuardFirstBlock = false;
         linkedGuardDiscontinuity = false;
         linkedGuardSlewScale = kLinkedSlewStartScale;
-        linkedInputMatchPeak = linkedOutputMatchPeak = 0.0f;
+        linkedOutputEnv.reset();
+        // The learned level ratio stands still here: on the way back the output is held to
+        // what the processed path was playing before. The output level starts over then.
+        linkedOutputLevel.reset();
         lastLinkedInputGainDb = 1000.0f;
         linkedTopologyKey = UINT32_MAX;
         for (int ch = 0; ch < nCh; ++ch)
@@ -502,8 +561,8 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
             pL = aL > pL ? aL : pL * peakDecayCoeff;
             pkOL = aL > pkOL ? aL : pkOL * peakDecayCoeff;
             // Keep the slew history moving with the passthrough. Leaving bypass invalidates
-            // the topology key above, so the first processed block arms a guard whose ceiling
-            // is derived from this history — and the fixed floor is only -12 dB/sample, below
+            // the topology key above, so the first processed block arms a guard whose slew
+            // ceiling is derived from this history — and the fixed floor is only -12 dB/sample, below
             // the per-sample delta of loud HF content. Freezing the history for the length of
             // the bypass would let a quiet pre-bypass passage impose that floor on whatever
             // plays after, clamping legitimate transients for the guard's 250 ms.
@@ -543,13 +602,14 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // --- Thru: passthrough + VU (input == output) ----------------------------
     if (signalPath == TapeCore::Thru)
     {
-        linkedMakeupDb.prepare (baseSampleRate, kLinkedMatchTau);
-        linkedMakeupDb.snap (0.0f);
+        linkedGuardGain = 1.0f;
         linkedGuardSamples = 0;
-        linkedGuardFirstBlock = false;
         linkedGuardDiscontinuity = false;
         linkedGuardSlewScale = kLinkedSlewStartScale;
-        linkedInputMatchPeak = linkedOutputMatchPeak = 0.0f;
+        linkedOutputEnv.reset();
+        // The learned level ratio stands still here: on the way back the output is held to
+        // what the processed path was playing before. The output level starts over then.
+        linkedOutputLevel.reset();
         lastLinkedInputGainDb = 1000.0f;
         linkedTopologyKey = UINT32_MAX;
         for (int ch = 0; ch < nCh; ++ch)
@@ -648,10 +708,10 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     float targetOutputGainDb;
     if (gainLinked)
     {
-        // The linked linear output stage is the exact inverse of input. The stored Output
-        // parameter is deliberately ignored so presets cannot introduce a hidden trim step.
-        // The post-tape matcher below then restores host-facing peak unity after nonlinear
-        // compression and topology changes.
+        // The linked output stage is the exact inverse of input, and nothing else: the level
+        // that comes out is what the tape model makes of the signal, the same on every pass.
+        // The stored Output parameter is deliberately ignored so presets cannot introduce a
+        // hidden trim step.
         targetOutputGainDb = -inputGainDb;
     }
     else
@@ -666,11 +726,11 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // of g and 1/g does NOT cancel: the product bulges to 1 + (r-1)^2/(4r) mid-ramp
     // (r = gain-change ratio) — a 23.8 dB preset-switch input step transiently boosted
     // the OUTPUT by ~+13 dB (audible pop over 0 dBFS on every large preset change).
-    // The paired ramps therefore cannot create their own gain bulge; the post-tape linked
-    // matcher below handles level changes produced by the nonlinear/model stages.
-    // A preset batch or an abrupt >3 dB Input Gain jump arms the hard guard. Normal
-    // sub-3 dB UI gesture updates keep the paired dB smoothers and the normal makeup
-    // smoother, avoiding repeated hard snaps and transition-only slew limiting.
+    // The paired ramps therefore cannot create their own gain bulge. What a topology change
+    // or a large gain step does create is a burst from filters that keep their state across
+    // new coefficients (tens of dB for ~100 ms on the worst preset switches). A preset batch
+    // or an abrupt >3 dB Input Gain jump arms the transition guard below for that; normal
+    // sub-3 dB UI gestures run on the paired dB smoothers alone.
     const float linkedGainDeltaDb = std::abs (inputGainDb - lastLinkedInputGainDb);
     const bool guardedLinkedGainStep =
         gainLinked
@@ -679,9 +739,13 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     linkedTransition = linkedTransition || guardedLinkedGainStep;
     if (linkedTransition)
     {
-        linkedMakeupDb.prepare (baseSampleRate, kLinkedGuardMatchTau);
+        // What was playing, as output level over input level, and the input level now. While
+        // the ratio is still unknown (0, the first 50 ms of programme after a start) there is
+        // nothing to hold the output to and the guard stays out. The ratio does not move
+        // while a window is open, so a change inside one gets the ceiling of the first.
+        linkedGuardRatio = linkedLevelRatio;
+        linkedGuardInputAtArm = linkedInputLevel.env;
         linkedGuardSamples = static_cast<int> (baseSampleRate * kLinkedGuardSec);
-        linkedGuardFirstBlock = true;
         linkedGuardDiscontinuity = false;
         linkedGuardSlewScale = kLinkedSlewStartScale;
     }
@@ -1087,81 +1151,99 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
         }
     }
 
-    // Gain Link is a host-level unity contract, not only a linear input/output-knob
-    // inverse. Measure the processed block before makeup and restore its peak to the
-    // latency-aligned raw-input peak. During steady processing makeup moves smoothly;
-    // during the short preset guard it starts from the first measured block, then follows
-    // subsequent block targets with a fast smoother to avoid hard gain steps.
+    // Transition guard. With Gain Link on, the output gain is the fixed inverse of the input
+    // gain; no level is measured into the gain in steady state. A topology change can throw a
+    // burst tens of dB above the programme (filters keep their state across new coefficients),
+    // so for kLinkedGuardSec after a transition the output's peak is held to the level that
+    // was playing before it: linkedGuardRatio (output level over input level, as learned up
+    // to then) times the input's peak level, at the transition or now, whichever is higher,
+    // so programme that gets louder inside the window is not mistaken for a burst. The
+    // guard only ever attenuates:
+    //   - it drops at once, on the sample where the output passes that ceiling, so the
+    //     result does not depend on the host block size;
+    //   - a new state that stays under the ceiling passes at a gain of exactly 1.0f;
+    //   - inside the window it rises again quickly (kLinkedGuardRecoverSec) as the burst dies
+    //     away, and its detector falls quickly too, so the programme behind a burst is not
+    //     held down once the burst is over;
+    //   - after the window it returns to exactly 1.0f (kLinkedGuardReleaseSec), where steady
+    //     state stays. A new state that is simply louder than the old one is held to the old
+    //     level for the window and then faded up.
+    // It is one ratio for all programme: material that enters inside the window and sits
+    // higher against the input than what was playing (a bass note under a tape with a head
+    // bump, after treble alone) is held to the old ratio until the window closes.
+    // Nothing is learned while a window is open (the output is the burst), so a second
+    // change inside the window is held to the same level as the first.
+    //
     // Must include the LIVE link state, not just the counter. The unlinked branch below
     // zeroes linkedGuardSamples, but this snapshot is taken first — so a guard armed while
     // linked would otherwise still gate the slew limiter for one block after Gain Link is
-    // switched off, clamping output the unlinked path never asked to limit. Inside the
-    // gainLinked branch the added term is a no-op, so peak-selection there is unchanged.
+    // switched off, clamping output the unlinked path never asked to limit.
     const bool linkedGuardActive = gainLinked && linkedGuardSamples > 0;
     if (gainLinked)
     {
-        float linkedOutputPeak = linkedOutputMatchPeak;
-        float linkedOutputBlockPeak = 0.0f;
+        float guardGain = linkedGuardGain;
+        const float ratio = linkedGuardRatio;
+        const float inputAtArm = linkedGuardInputAtArm;
         for (int n = 0; n < nSamples; ++n)
         {
             float outputAbs = std::abs (outputs[0][n]);
             if (nCh >= 2)
                 outputAbs = std::max (outputAbs, std::abs (outputs[1][n]));
-            linkedOutputBlockPeak = std::max (linkedOutputBlockPeak, outputAbs);
-            linkedOutputPeak = outputAbs > linkedOutputPeak
-                ? outputAbs : linkedOutputPeak * linkedMatchPeakDecay;
-        }
-        linkedOutputMatchPeak = linkedOutputPeak;
+            outputAbs = std::min (outputAbs, kLinkedEnvMax);
+            const float inputLevel = linkedInputLevelArr[static_cast<size_t> (n)];
 
-        const float matchInputPeak =
-            linkedGuardActive ? linkedInputBlockPeak : linkedInputPeak;
-        const float matchOutputPeak =
-            linkedGuardActive ? linkedOutputBlockPeak : linkedOutputPeak;
-        if (matchInputPeak > 1.0e-6f && matchOutputPeak > 1.0e-9f)
-        {
-            const float targetDb = std::clamp (
-                20.0f * std::log10 (matchInputPeak / matchOutputPeak),
-                -36.0f, 12.0f);
-            // The guard's first block hard-snaps so a preset change cannot overshoot before
-            // the smoother catches up. Only do that when BOTH block peaks are audible: the
-            // guard compares per-block maxima, so a transition landing in a quiet passage
-            // would otherwise derive its ratio from noise/tail samples and snap straight to
-            // the +/-clamp. Below the floor, ramp instead — the guard tau is ~0.5 ms, so it
-            // converges within a millisecond anyway.
-            if (linkedGuardActive && linkedGuardFirstBlock
-                && matchInputPeak > kLinkedGuardSnapFloor
-                && matchOutputPeak > kLinkedGuardSnapFloor)
-                linkedMakeupDb.snap (targetDb);
+            float target = 1.0f;
+            float riseCoeff = linkedGuardReleaseCoeff;
+            if (linkedGuardSamples - n > 0)
+            {
+                const float outputEnv =
+                    linkedOutputEnv.next (outputAbs, linkedEnvHoldSamples, linkedEnvDecay);
+                // A silent input gives no level to hold to (the path may still be emitting
+                // its tail or tape noise): the guard stays out.
+                const float inputRef = std::max (inputAtArm, inputLevel);
+                if (ratio > 0.0f && inputRef > kLinkedGuardFloor)
+                    target = std::min (1.0f, kLinkedGuardHeadroom * ratio * inputRef
+                                                 / std::max (outputEnv, kLinkedGuardFloor));
+                riseCoeff = linkedGuardRecoverCoeff;
+            }
             else
-                linkedMakeupDb.setTarget (targetDb);
+            {
+                trackLinkedLevel (outputAbs, inputLevel);
+            }
+
+            const float aim = target < 1.0f ? target : kLinkedGuardReleaseAim;
+            guardGain = target < guardGain
+                ? target
+                : std::min (1.0f, guardGain + (aim - guardGain) * riseCoeff);
+
+            outputs[0][n] *= guardGain;
+            if (nCh >= 2) outputs[1][n] *= guardGain;
         }
-
-        // Disarm after the guard's FIRST block whether or not it yielded a usable target.
-        // A silent first block skips the audibility gate above entirely, and leaving the
-        // snap armed would fire it on a later block once signal returns — a hard gain step
-        // mid-transition, the exact artifact the snap exists to prevent.
-        if (linkedGuardActive)
-            linkedGuardFirstBlock = false;
-
-        // Keep the current makeup active even when the aligned input is silent. The active
-        // path can still be emitting its delayed tail or tape noise in that block; bypassing
-        // this multiply there would create a block-boundary gain step.
-        for (int n = 0; n < nSamples; ++n)
+        linkedGuardGain = guardGain;
+        if (linkedGuardActive && linkedGuardSamples - nSamples <= 0)
         {
-            const float makeup = dbToGain (linkedMakeupDb.next());
-            outputs[0][n] *= makeup;
-            if (nCh >= 2) outputs[1][n] *= makeup;
+            // The window closes in this block: the detector starts clean at the next
+            // transition, and the output level starts over on the new state.
+            linkedOutputEnv.reset();
+            linkedOutputLevel.reset();
         }
     }
     else
     {
-        linkedMakeupDb.prepare (baseSampleRate, kLinkedMatchTau);
-        linkedMakeupDb.snap (0.0f);
+        linkedGuardGain = 1.0f;
         linkedGuardSamples = 0;
-        linkedGuardFirstBlock = false;
         linkedGuardDiscontinuity = false;
         linkedGuardSlewScale = kLinkedSlewStartScale;
-        linkedInputMatchPeak = linkedOutputMatchPeak = 0.0f;
+        linkedOutputEnv.reset();
+        // Keep learning what is playing while unlinked, Output trim and all: a preset loaded
+        // from here turns the link on and changes the topology, in one block or over two.
+        for (int n = 0; n < nSamples; ++n)
+        {
+            float outputAbs = std::abs (outputs[0][n]);
+            if (nCh >= 2)
+                outputAbs = std::max (outputAbs, std::abs (outputs[1][n]));
+            trackLinkedLevel (std::min (outputAbs, kLinkedEnvMax), linkedInputLevelArr[static_cast<size_t> (n)]);
+        }
     }
 
     // A topology change can also alter filter phase. During the short level guard, keep a
@@ -1218,12 +1300,6 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
                 lastLinkedOutputR = outputs[1][n];
             }
             linkedGuardSamples = std::max (0, linkedGuardSamples - 1);
-        }
-
-        if (linkedGuardSamples == 0)
-        {
-            linkedMakeupDb.prepare (baseSampleRate, kLinkedMatchTau);
-            linkedGuardFirstBlock = false;
         }
     }
     else

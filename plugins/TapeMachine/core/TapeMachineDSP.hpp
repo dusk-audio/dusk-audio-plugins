@@ -1601,7 +1601,7 @@ private:
     float m_gapWidth = 3.0f;
     // Per-machine linear trim making the tape core unity-gain (compensates the input
     // 0.95 scale + the tape's small insertion offset). Set in updateFilters. Chosen so
-    // -12 dBFS in -> -12 dBFS out at the reference (matches gain-link makeup on/off).
+    // -12 dBFS in -> -12 dBFS out at the reference.
     float m_machineMakeupGain = 1.0f;
 
     static constexpr float denormalPrevention = 1e-8f;
@@ -2376,21 +2376,46 @@ private:
     // inGain/outGain hold dB, not linear gain (dbToGain applied per ramp sample): with
     // the gain link on, dB-domain one-poles cancel exactly so in*out stays at unity
     // through a transition. Linear-domain smoothing of g and 1/g bulged the product
-    // by up to ~+13 dB on a large preset-switch gain step. linkedMakeupDb then restores
-    // host-facing peak unity across nonlinear and topology-dependent level changes.
+    // by up to ~+13 dB on a large preset-switch gain step. Nothing measures or matches
+    // level in steady state; linkedGuardGain only tames the burst of a transition.
     SmoothedValue inGain;                   // base-rate ramp, dB (shared by L/R)
     SmoothedValue outGain;                  // OS-rate ramp, dB (shared by L/R)
     float lastLinkedInputGainDb = 1000.0f;
-    SmoothedValue linkedMakeupDb;            // post-tape linked peak matching, dB
+    // Peak envelope that holds each peak for a while before it falls. On anything periodic
+    // faster than the hold it is flat, so it reads the same whatever the instant.
+    struct HeldPeak
+    {
+        float env = 0.0f;
+        int holdLeft = 0;
+        float next (float magnitude, int holdSamples, float decay) noexcept
+        {
+            if (magnitude >= env)   { env = magnitude; holdLeft = holdSamples; }   // false for NaN
+            else if (holdLeft > 0)  --holdLeft;
+            else                    env *= decay;
+            return env;
+        }
+        void reset() noexcept { env = 0.0f; holdLeft = 0; }
+    };
+    float linkedGuardGain = 1.0f;            // transition guard, linear, never above 1
+    float linkedLevelRatio = 0.0f;           // what is playing: output level over input level; 0 = unknown
+    float linkedPrevInputLevel = 0.0f;
+    float linkedRatioCoeff = 0.0f;
+    int linkedRatioLive = 0, linkedRatioWarmSamples = 0;
+    float linkedGuardRatio = 0.0f;           // linkedLevelRatio when the guard was armed; 0 = nothing to hold to
+    float linkedGuardInputAtArm = 0.0f;      // ...and the input peak level then
+    float linkedGuardRecoverCoeff = 0.0f, linkedGuardReleaseCoeff = 0.0f;
     int linkedGuardSamples = 0;
-    bool linkedGuardFirstBlock = false;
     bool linkedGuardDiscontinuity = false;
     float linkedGuardSlewScale = 4.0f;
     float lastLinkedOutputL = 0.0f, lastLinkedOutputR = 0.0f;
     float linkedRecentOutputSlewL = 0.0f, linkedRecentOutputSlewR = 0.0f;
     float linkedOutputSlewDecay = 0.0f;
-    float linkedInputMatchPeak = 0.0f, linkedOutputMatchPeak = 0.0f;
-    float linkedMatchPeakDecay = 0.0f;
+    HeldPeak linkedInputLevel, linkedOutputLevel;   // peak levels: latency-aligned input, and
+                                                    // output before the guard
+    HeldPeak linkedOutputEnv;                       // the guard's detector on the output (short hold)
+    int linkedLevelHoldSamples = 0, linkedEnvHoldSamples = 0;
+    float linkedLevelDecay = 0.0f, linkedEnvDecay = 0.0f;
+    void trackLinkedLevel (float outputAbs, float inputLevel) noexcept;
     std::vector<float> linkedInputDelayL, linkedInputDelayR;
     size_t linkedInputDelayIndex = 0;
     uint32_t linkedTopologyKey = UINT32_MAX;
@@ -2435,6 +2460,7 @@ private:
 
     // --- scratch (allocated in prepare) ---
     std::vector<float> inGainArr;           // base-rate  [maxBlock]
+    std::vector<float> linkedInputLevelArr; // base-rate  [maxBlock]: aligned input peak level
     std::vector<float> satArr, biasArr, wowFlutArr, noiseArr, sharedModArr, outGainArr; // OS-rate [maxBlock*4]
 
     // --- metering ---
