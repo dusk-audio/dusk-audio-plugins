@@ -316,8 +316,9 @@ private:
 //
 // What this stage does NOT remove is an image that is already in its input. A surrounding
 // oversampler with a shallower interpolator leaves its own image of the same tone (at
-// host rate - f), and the nonlinearity mixes that one just the same: TapeMachine 2's 2x
-// core interpolates with kA, and 2*19 - 29 = 9 kHz is what remains on a 48 kHz host.
+// host rate - f), and the nonlinearity mixes that one just the same (2*19 - 29 = 9 kHz on
+// a 48 kHz host). That is the surrounding oversampler's job: TapeMachine 2 runs its 2x
+// core through OversamplerWide for it.
 //
 // Group delay (in surrounding-rate samples) is reported by latency() so the host can
 // compensate it — unlike the shallow Local2xStage its 71+71-tap round trip is large.

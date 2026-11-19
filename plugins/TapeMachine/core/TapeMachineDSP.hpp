@@ -2365,7 +2365,15 @@ private:
     // --- per-channel DSP ---
     TapeCore   coreL, coreR;
     WowFlutterProcessor sharedWowFlutter;
-    Oversampler osL, osR;
+    // The wide 127-tap set, not the 47-tap one. The interpolator leaves an image of the input
+    // at (host rate - f); the limiter and the shaper mix it with the tone itself, and with
+    // the 47-tap set that product was the plugin's largest alias spur (a full-scale 21 kHz
+    // tone on a 48 kHz host: image at 27 kHz only 36 dB down, 2 x 21 - 27 = 15 kHz at -43 dB
+    // re the tone on a clean preset). The wide set holds -90 dB from 0.271 of the core rate
+    // (the 47-tap set -67 dB from 0.29), which puts that image 91 dB down, and it is flat at
+    // 20 kHz on a 44.1 kHz host, where the 47-tap round trip droops 1.2 dB. It costs 40
+    // samples of latency (63 instead of 23).
+    OversamplerWide osL, osR;
     DuskSVF hpL, hpR, lpL, lpR;
 
     // --- smoothers ---
