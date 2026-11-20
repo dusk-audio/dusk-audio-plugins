@@ -49,23 +49,25 @@ namespace duskaudio
 // above), and the fade starts at the first block that finds the settings as the block before
 // left them, which is the next block if nothing else arrives, and kMaxWaits blocks after
 // that at the latest. The new path then starts on everything set by then.
-// During a fade the incoming path takes what is set, except while a second switch is asked
-// for: then it keeps what it has, and the second switch is the next fade.
+// During a fade the incoming path takes what is set, except while a second deck switch is asked
+// for: then it keeps what it has, and a switch still requested at the end is the next fade.
 //
 // Each block takes ONE reading of the settings (`now`) and decides and acts on that alone.
 //
 // What is left to the paths, and which of a path's own clean starts (TapeMachineDSP::
 // processBlock) can still happen here:
-//   - Bypass and the Thru path: the running path passes the input through and starts clean
-//     on its way back, as before. Nothing is morphed while the input is passed through; a
-//     change of the deck made then goes to the path and is there when it comes back.
-//   - Bypass or Thru switched on DURING a fade reaches the incoming path only: the output is
-//     the dry input once the fade is over, not at once.
-//   - The latency reported is a single path's: none while the input is passed through. While
-//     the newest path is kept on its settings (in the wait, and in a fade while a second
-//     switch is asked for) that is what this path does, not what is asked for: a Thru path
-//     asked for together with a second switch is not there until the fade is over, and until
-//     then the output is the delayed one.
+//   - Standalone bypass and Thru still go to the path directly. Switching the deck while
+//     already passed through changes the settings on that path.
+//   - When passthrough and a deck switch overlap, wet and dry have different latencies.
+//     A passthrough request during a deck fade starts from the audible wet mix. The
+//     transition mixes wet with latency-delayed dry for 35 ms, then delayed dry with
+//     dry for 5 ms. Leaving passthrough with a switch runs those stages in reverse.
+//     A large unlinked gain change, including a ramp delivered in parts, before or on the way
+//     to dry finishes the wet tail within 2.5 ms. The delayed input continues until the scheduled dry timing change.
+//     Withdrawing a passthrough request fades back from the audible mix.
+//   - The host receives the processing latency for a block containing delayed audio,
+//     including a partial final block. A fully dry block reports zero. During the preset wait it
+//     receives the latency of the path being held. The getter only reads atomic state.
 //   - A path never sees a change of the deck in running programme, nor, with Gain Link on, a
 //     drop of Input beyond kInputDropDb: those are switches, and its clean start for them
 //     cannot fire. With Gain Link off a drop of Input reaches the paths and can.
@@ -87,7 +89,8 @@ public:
 
     void prepare (double sampleRate, int maxBlockSize);   // may allocate; setup thread only
     void reset();
-    void processBlock (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
+    // Returns the latency of the rendered host block, even if a setter arrives immediately afterward.
+    int  processBlock (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
     int  latencySamples() const noexcept;
 
     float getVuL() const noexcept      { return metered().getVuL(); }
@@ -101,18 +104,24 @@ public:
 
     // For tests, on the audio thread: fades started since prepare(), and whether one is running.
     int  fadesStarted() const noexcept { return fades; }
-    bool isFading() const noexcept     { return fading; }
+    bool isFading() const noexcept     { return fading || dryPos >= 0; }
 
 private:
-    const TapeMachineDSP& metered() const noexcept { return path[running.load (std::memory_order_relaxed)]; }
+    const TapeMachineDSP& metered() const noexcept { return path[running.load (std::memory_order_acquire)]; }
     bool isInputDrop() const noexcept;
     bool isSwitch() const noexcept;
     void follow() noexcept;
-    bool giveLevels (TapeMachineDSP& kept) const noexcept;
+    void rememberLevelStep (const TapeMachineDSP& previous) noexcept;
+    void updateWetTail (int nSamples) noexcept;
+    bool giveLevels (TapeMachineDSP& kept) noexcept;
     void keep (TapeMachineDSP& newest) noexcept;
     void decide() noexcept;
     void startFade() noexcept;
-    void processChunk (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
+    struct RenderState { bool delayed, held; };
+    void rememberDry (const float* const* inputs, int nCh, int nSamples, bool mixDry) noexcept;
+    int passthroughPosition (int elapsed) const noexcept;
+    void mixPassthrough (float* const* outputs, int nCh, int nSamples) noexcept;
+    RenderState processChunk (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
 
     TapeMachineDSP path[2];
     std::atomic<int> running { 0 };     // the path that runs, and during a fade the one going out
@@ -123,15 +132,21 @@ private:
     bool fading = false;
     int  fadePos = 0, fadeLen = 1;
     int  fades = 0;
+    // Sample position from all wet to aligned dry to undelayed dry. A negative
+    // value means that standalone passthrough is handled by the path as usual.
+    int dryPos = -1, wetDryLen = 1, dryBridgeLen = 1;
+    float blockGainStep = 0.0f, recentGainMove = 0.0f; // dB of actual unlinked movement
+    int levelHold = 0; // samples left to remember a large unlinked step across a deck morph
+    int splitLevelAt = -1; // first large unlinked gain step on the way to dry
+    std::vector<float> dry[2];  // previous path latency, then this chunk when aligning dry
 
     // What the newest path (the running one; during a fade the incoming one) is on: the deck
     // it was started on, and the Input it was last given.
     uint32_t runningKey = 0;
     float    runningInputDb = 0.0f;
 
-    // For latencySamples(), which another thread may call: a path's latency, and whether the
-    // newest path takes what is asked for or is kept on its settings, passing the input
-    // through or processing it.
+    // Published once per host block. In steady state the getter also responds to a
+    // passthrough setter before the next block, as the single path does.
     enum : int { kFollows = -1, kKeptProcessing = 0, kKeptThrough = 1 };
     std::atomic<int> pathLatency { 0 };
     std::atomic<int> keptPassthrough { kFollows };

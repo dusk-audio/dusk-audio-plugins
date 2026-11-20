@@ -148,7 +148,7 @@ protected:
     {
         dsp.prepare(getSampleRate(), (int)getBufferSize());
         pushAllParams();
-        updateLatency();
+        updateLatency(dsp.latencySamples());
     }
 
     void deactivate() override { dsp.reset(); }
@@ -157,7 +157,7 @@ protected:
     {
         dsp.prepare(newSampleRate, (int)getBufferSize());
         pushAllParams();
-        updateLatency();
+        updateLatency(dsp.latencySamples());
     }
 
     // Re-size the DSP scratch buffers when the host changes the block size. DAF
@@ -168,7 +168,7 @@ protected:
     {
         dsp.prepare(getSampleRate(), (int)newBufferSize);
         pushAllParams();
-        updateLatency();
+        updateLatency(dsp.latencySamples());
     }
 
     void ioChanged(uint16_t numInputs, uint16_t numOutputs) override
@@ -182,13 +182,10 @@ protected:
     //--- audio -----------------------------------------------------------------
     void run(const float** inputs, float** outputs, uint32_t frames) override
     {
-        dsp.processBlock(inputs, outputs, activeChannels, (int)frames);
-        // Re-query latency each block: it changes on an oversampling-factor change AND on a
-        // bypass toggle (bypass = zero-delay passthrough -> latencySamples() returns 0).
-        // updateLatency() only forwards to setLatency() when the value actually changes, so
-        // the host re-runs PDC once per transition, never per block. DAF permits setLatency()
-        // from run() (see DafPlugin.hpp setLatency docs).
-        updateLatency();
+        duskaudio::ScopedFlushDenormals guard;
+        if (frames == 0) return;
+        // Report the timing of this block even if a setter arrives after the render.
+        updateLatency(dsp.processBlock(inputs, outputs, activeChannels, (int)frames));
     }
 
 private:
@@ -240,9 +237,8 @@ private:
             applyToDsp(i, values[i].load(std::memory_order_relaxed));
     }
 
-    void updateLatency()
+    void updateLatency(int lat)
     {
-        const int lat = dsp.latencySamples();
         if (lat != lastLatency)
         {
             lastLatency = lat;

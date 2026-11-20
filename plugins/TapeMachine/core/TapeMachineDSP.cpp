@@ -478,17 +478,24 @@ bool TapeMachineSettings::isPassthrough() const noexcept
 
 void TapeMachineDSP::copyMeterStateFrom (const TapeMachineDSP& other) noexcept
 {
-    vuStateL = other.vuStateL; vuStateR = other.vuStateR;
+    copyOutputMeterStateFrom (other);
     inVuStateL = other.inVuStateL; inVuStateR = other.inVuStateR;
     inPeakStateL = other.inPeakStateL; inPeakStateR = other.inPeakStateR;
-    outPeakStateL = other.outPeakStateL; outPeakStateR = other.outPeakStateR;
     inputPeakUsesRawInput = other.inputPeakUsesRawInput;
-    const auto copy = [] (std::atomic<float>& to, const std::atomic<float>& from) noexcept
-    {
-        to.store (from.load (std::memory_order_relaxed), std::memory_order_relaxed);
-    };
-    copy (vuL, other.vuL); copy (vuR, other.vuR); copy (inVuL, other.inVuL); copy (inVuR, other.inVuR);
-    copy (inPeakL, other.inPeakL); copy (inPeakR, other.inPeakR); copy (outPeakL, other.outPeakL); copy (outPeakR, other.outPeakR);
+    inVuL.store (inVuStateL, std::memory_order_relaxed);
+    inVuR.store (inVuStateR, std::memory_order_relaxed);
+    inPeakL.store (inPeakStateL, std::memory_order_relaxed);
+    inPeakR.store (inPeakStateR, std::memory_order_relaxed);
+}
+
+void TapeMachineDSP::copyOutputMeterStateFrom (const TapeMachineDSP& other) noexcept
+{
+    vuStateL = other.vuStateL; vuStateR = other.vuStateR;
+    outPeakStateL = other.outPeakStateL; outPeakStateR = other.outPeakStateR;
+    vuL.store (vuStateL, std::memory_order_relaxed);
+    vuR.store (vuStateR, std::memory_order_relaxed);
+    outPeakL.store (outPeakStateL, std::memory_order_relaxed);
+    outPeakR.store (outPeakStateR, std::memory_order_relaxed);
 }
 
 // Machine, speed, calibration and signal path in range, the speed being the one the core
@@ -581,6 +588,12 @@ void TapeMachineDSP::applyFactor (int newFactor)
 //==============================================================================
 void TapeMachineDSP::processBlock (const float* const* inputs, float* const* outputs,
                                    int nCh, int nSamples) noexcept
+{
+    processPath (inputs, outputs, nCh, nSamples, true);
+}
+
+void TapeMachineDSP::processPath (const float* const* inputs, float* const* outputs,
+                                  int nCh, int nSamples, bool meterWetOutput) noexcept
 {
     ScopedFlushDenormals denormalGuard;
 
@@ -1293,6 +1306,11 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     lastOutL = outputs[0][nSamples - 1];
     lastOutR = outputs[nCh >= 2 ? 1 : 0][nSamples - 1];
 
+    if (meterWetOutput) meterOutputBlock (outputs, nCh, nSamples);
+}
+
+void TapeMachineDSP::meterOutputBlock (float* const* outputs, int nCh, int nSamples) noexcept
+{
     // --- VU meter (output; ANSI mean-abs one-pole, ~300 ms to 99%) + output sample peak ----
     // Retain the final-output sample peak as a diagnostic. This is post-tape /
     // post-output-gain / post-crosstalk, with instant attack and the ~300 ms

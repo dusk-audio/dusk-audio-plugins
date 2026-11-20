@@ -6,22 +6,27 @@
 //   - A switch (the machine, the speed or the calibration; with Gain Link on, a drop of Input
 //     beyond 6 dB):
 //       before the fade the output is the old path's, to the bit, the block of the wait included;
-//       during it, the old path and a path started afresh on the new settings at the fade's
-//       first block, mixed at equal gains along a raised cosine;
+//       during it, both channels are finite and match the old and freshly started paths
+//       mixed at equal gains along a raised cosine;
 //       after it, that new path alone, to the bit.
 //     On a chord the level never falls under the quieter nor rises over the louder of the two
 //     settings by more than a fraction of a dB, and nothing clicks.
-//   - A preset that arrives over two or three blocks is one fade, to the whole preset.
+//   - Presets delivered over one to five blocks, including a part that flips two signs.
+//     The first unchanged block starts the fade, subject to the two additional waits.
 //   - A second switch during a fade, of the deck or a drop of Input, waits for its end and is
-//     the next fade, and the incoming path takes nothing of it. reset() during a fade ends it.
+//     the next fade if still requested. Latency follows a held path during the wait or a
+//     second switch in a fade. Reset during a fade or its wait ends the transition.
 //   - Input, Output and the link are never held back from a path that is unlinked, so a
 //     preset whose level settings arrive blocks apart is off for as long as a single path
 //     would be, not for the length of a wait and a fade: held against a single path fed the
-//     same parts. A path that is linked is kept as it is.
+//     same parts. A linked path keeps its Input. Cancelled changes and a link-on Input
+//     drop exercise both the Input baseline and the count of fades.
 //   - The deck switched on every block: through six other settings in turn, fades follow one
 //     another and the programme stays; to another speed and back, nothing happens until it
 //     stays.
 //   - Input and output in the same memory, mono, a block larger than prepared for.
+//   - Split unlinked Input and Output during a bypass morph, in both orders, a balanced
+//     pair, and reversals before and after the wet tail reaches delayed dry.
 //   - The meters do not fall at the handover.
 //   - Nothing is allocated in processBlock, fades included.
 //
@@ -436,43 +441,317 @@ void checkSwitchTakenBack()
           std::to_string (differing (out, ofNew, (at + 1) * n + fadeLen, total)) + " samples after the fade differ from the incoming path given that Input and then the link (must be 0)");
 }
 
-// --- the latency that is reported while a path is kept on its settings ------------------------
-// The Thru path asked for ten blocks into a fade. Alone, it reaches the incoming path in that
-// block and no latency is reported from then on, as a single path does. Together with a
-// second switch the incoming path keeps what it has, and the output stays the two processing
-// paths', delayed, until the fade is over: the latency reported must be a path's until then.
-void checkLatencyInAFade (bool withSecondSwitch)
+// The dry side of a mixed fade has two timings. Compare both stereo channels
+// against an independently rendered wet path and the original input at both offsets.
+enum class LevelDelivery { none, inputFirst, outputFirst, together, beforeBypass, settled, ramp, alternating, spaced };
+void checkOverlappingPassthrough (bool toDry, bool bypass, bool duringDeckFade, bool secondSpeed, int block, bool monoInPlace, int cancelAfter = 0, LevelDelivery delivery = LevelDelivery::none)
 {
-    const int block = 64;
-    const std::size_t n = 64, at = kSwitchBlockAt, second = at + 10, blocks = at + 300, total = blocks * n;
-    const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
-    const std::size_t firstOver = ((at + 1) * n + fadeLen + n - 1) / n;     // the first block after the fade
-    const std::string what = std::string ("the Thru path asked for in a fade, ") + (withSecondSwitch ? "with a second switch" : "alone");
-    TapeMachineSwitcher switcher;
-    swissDeck (switcher);
-    switcher.prepare (kRate, block);
-    Render out (total), dry (total);
-    for (std::size_t i = 0; i < total; ++i) programme (i, dry.left[i], dry.right[i]);
-    int before = -1, inTheFade = -1, atItsEnd = -1, after = -1;
-    bool fadingThen = false, fadingAtItsEnd = false, fadingAfter = true;
-    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
-        if (b == at) switcher.setCalibration (3);
-        if (b == second) { before = switcher.latencySamples(); switcher.setSignalPath (3); if (withSecondSwitch) switcher.setTapeSpeed (2); }
-        if (b == second + 1) { inTheFade = switcher.latencySamples(); fadingThen = switcher.isFading(); }
-        if (b == firstOver - 1) { atItsEnd = switcher.latencySamples(); fadingAtItsEnd = switcher.isFading(); }
-        if (b == firstOver + 1) { after = switcher.latencySamples(); fadingAfter = switcher.isFading(); }
-    });
-    hold (what, before > 0 && fadingThen && fadingAtItsEnd && ! fadingAfter,
-          "a latency of " + std::to_string (before) + " samples before (must be more than 0); a fade is running in the block after and in its last block, none two blocks later");
-    hold (what, inTheFade == (withSecondSwitch ? before : 0) && atItsEnd == (withSecondSwitch ? before : 0),
-          "latency reported in the fade: " + std::to_string (inTheFade) + " after the block that asked, " + std::to_string (atItsEnd) + " in its last block (must be "
-          + (withSecondSwitch ? "the path's, " + std::to_string (before) + ": the output is still delayed)" : "0: the incoming path passes the input through)"));
-    hold (what, after == 0, "latency reported once the fade is over: " + std::to_string (after) + " (must be 0)");
-    hold (what, differing (out, dry, firstOver * n, total) == 0,
-          std::to_string (differing (out, dry, firstOver * n, total)) + " samples after the fade differ from the input (must be 0)");
-    if (withSecondSwitch)
-        hold (what, differing (out, dry, (second + 1) * n, (second + 2) * n) == n,
-              std::to_string (differing (out, dry, (second + 1) * n, (second + 2) * n)) + " of " + std::to_string (n) + " samples differ from the input in the block after it was asked for (must be all: nothing is passed through yet)");
+    const bool splitLevels = delivery == LevelDelivery::inputFirst || delivery == LevelDelivery::outputFirst
+                          || delivery == LevelDelivery::beforeBypass || delivery == LevelDelivery::ramp;
+    const int at = 200, request = duringDeckFade ? at + 3 : at;
+    const int start = duringDeckFade ? request : at + (toDry ? 0 : 1);
+    const int wetLength = 1680, bridgeLength = 240; // 35 ms wet/delayed dry and 5 ms dry/dry at 48 kHz
+    const int endSample = start * block + wetLength + bridgeLength;
+    const int blocks = std::max ((endSample + block - 1) / block, request + 2 * cancelAfter) + 4;
+    const std::string what = std::string (toDry ? "into " : "out of ") + (bypass ? "bypass" : "Thru")
+                           + (duringDeckFade ? " during a deck fade" : " with a deck change")
+                           + (secondSpeed ? " plus a second speed" : "") + (delivery == LevelDelivery::outputFirst ? " with Output first" :
+                               delivery == LevelDelivery::inputFirst ? " with Input first" :
+                               delivery == LevelDelivery::together ? " with balanced unlinked levels" :
+                               delivery == LevelDelivery::beforeBypass ? " with a preceding unlinked step" :
+                               delivery == LevelDelivery::settled ? " with settled unlinked levels" :
+                               delivery == LevelDelivery::ramp ? " with four 5 dB unlinked steps" :
+                               delivery == LevelDelivery::alternating ? " with alternating 4 dB steps" :
+                               delivery == LevelDelivery::spaced ? " with two separated 4 dB steps" : "") + ", block " + std::to_string (block)
+                           + (cancelAfter ? ", withdrawn after " + std::to_string (cancelAfter) + " blocks" : "");
+    const auto passthrough = [bypass] (TapeMachineSettings& d, bool on) {
+        if (bypass) d.setBypass (on); else d.setSignalPath (on ? 3 : 0);
+    };
+
+    const auto setup = delivery == LevelDelivery::none ? swissDeck : quietUnlinked;
+    const auto levels = [=] (TapeMachineSettings& d, int b) {
+        const int offset = b - request;
+        if (delivery == LevelDelivery::ramp || delivery == LevelDelivery::alternating)
+        {
+            if (offset >= 1 && offset <= 4)
+                d.setInputGainDb (-9.1f + (delivery == LevelDelivery::ramp ? 5.0f * offset : 4.0f * (offset % 2)));
+            return;
+        }
+        if (delivery == LevelDelivery::spaced)
+        {
+            if (offset == -80) d.setInputGainDb (-5.1f);
+            if (offset == 1) d.setInputGainDb (-1.1f);
+            return;
+        }
+        if (delivery == LevelDelivery::beforeBypass || delivery == LevelDelivery::settled)
+        {
+            if (b == request - (delivery == LevelDelivery::beforeBypass ? 1 : 100)) d.setInputGainDb (10.9f);
+            return;
+        }
+        if (delivery == LevelDelivery::none) return;
+        if (b == request + (delivery == LevelDelivery::outputFirst ? 2 : 1)) d.setInputGainDb (10.9f);
+        if (b == request + (delivery == LevelDelivery::inputFirst ? 2 : 1)) d.setOutputGainDb (-10.9f);
+    };
+    TapeMachineSwitcher engine;
+    setup (engine);
+    passthrough (engine, ! toDry);
+    engine.prepare (kRate, block);
+    TapeMachineDSP single;
+    swissDeck (single);
+    if (! toDry) single.setCalibration (3);
+    single.prepare (kRate, block);
+    const int delay = single.processingLatencySamples();
+
+    const int channels = monoInPlace ? 1 : 2;
+    Render wet (blocks * block), dry (blocks * block), actual (blocks * block);
+    if (duringDeckFade)
+    {
+        TapeMachineSwitcher deck;
+        setup (deck);
+        deck.prepare (kRate, block);
+        run (deck, wet, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) deck.setCalibration (3);
+            levels (deck, static_cast<int> (b));
+        }, channels);
+    }
+    else
+        run (single, wet, block, toDry ? 0 : start, blocks, {}, channels);
+
+    for (int i = 0; i < blocks * block; ++i) programme (i, dry.left[i], dry.right[i]);
+    actual = dry;
+    int wrongLatency = 0;
+    for (int b = 0; b < blocks; ++b)
+    {
+        if (b == at) engine.setCalibration (3);
+        if (b == request)
+        {
+            passthrough (engine, toDry);
+            if (secondSpeed) engine.setTapeSpeed (2);
+        }
+        levels (engine, b);
+        if (cancelAfter && b == request + cancelAfter) passthrough (engine, false);
+        const int i = b * block;
+        const float* ins[] = { (monoInPlace ? actual.left : dry.left).data() + i, dry.right.data() + i };
+        float* outs[] = { actual.left.data() + i, actual.right.data() + i };
+        engine.processBlock (ins, outs, channels, block);
+        const bool delayed = cancelAfter || (toDry ? i < endSample : b >= start);
+        if (engine.latencySamples() != (delayed ? delay : 0)) ++wrongLatency;
+    }
+
+    double worst = 0.0;
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        const auto& w = ch == 0 ? wet.left : wet.right;
+        const auto& raw = ch == 0 ? dry.left : dry.right;
+        const auto& rendered = ch == 0 ? actual.left : actual.right;
+        for (int i = 0; i < blocks * block; ++i)
+        {
+            int p = i - start * block;
+            // Independent wet weight, delay handover, and reversal. A 20 dB
+            // unpaired gain step finishes the wet tail in at most 120 samples.
+            const auto position = [&] (int elapsed) {
+                const int step = delivery == LevelDelivery::beforeBypass ? 0 : delivery == LevelDelivery::ramp ? 2 * block : block;
+                if (! splitLevels || elapsed <= step || elapsed >= wetLength) return elapsed;
+                return std::min (wetLength, step + (elapsed - step) * wetLength / 120);
+            };
+            if (cancelAfter && p > cancelAfter * block)
+                p = position (cancelAfter * block) - (p - cancelAfter * block);
+            else
+                p = position (p);
+            float expected = toDry ? w[i] : raw[i];
+            if (p >= wetLength + bridgeLength)
+                expected = toDry ? raw[i] : w[i];
+            else if (p >= 0)
+            {
+                const float aligned = raw[i - delay];
+                const int first = toDry ? wetLength : bridgeLength;
+                const double t = p < first ? double (p) / first : double (p - first) / (wetLength + bridgeLength - first);
+                const double g = 0.5 - 0.5 * std::cos (3.141592653589793 * t);
+                const float old = p < first ? expected : aligned;
+                const float next = p < first ? aligned : (toDry ? raw[i] : w[i]);
+                expected = static_cast<float> ((1.0 - g) * old + g * next);
+            }
+            const double error = std::abs (static_cast<double> (rendered[i]) - expected);
+            worst = std::isfinite (error) ? std::max (error, worst) : HUGE_VAL;
+        }
+    }
+    holdAtMost (what, "largest sample error against the wet and time-aligned dry transitions", worst, 1.0e-6);
+    hold (what, delay > 0 && wrongLatency == 0, std::to_string (wrongLatency) + " blocks with incorrect reported latency");
+}
+
+// A one-frame return from dry starts on the raw endpoint. The next frame
+// contains delayed audio. Compare the buffer and both host-facing readings.
+void checkSingleDryEndpoint()
+{
+    TapeMachineSwitcher e;
+    e.setBypass (true);
+    e.setCalibration (1);
+    e.prepare (kRate, 64);
+    float in = 0.11f, out = 0.0f;
+    const float* inputs[] = { &in };
+    float* outputs[] = { &out };
+    e.processBlock (inputs, outputs, 1, 1);
+    e.setBypass (false);
+    e.setCalibration (3);
+    in = 0.31f;
+    const int wait = e.processBlock (inputs, outputs, 1, 1);
+    in = 0.97f;
+    const int raw = e.processBlock (inputs, outputs, 1, 1);
+    const bool rawMatches = out == in && e.latencySamples() == raw;
+    in = 0.29f;
+    const int delayed = e.processBlock (inputs, outputs, 1, 1);
+    hold ("one-frame dry endpoint", wait == 0 && raw == 0 && rawMatches && out != in
+          && delayed > 0 && delayed == e.latencySamples(), "wait, raw endpoint and mixed frame report "
+          + std::to_string (wait) + "/" + std::to_string (raw) + "/" + std::to_string (delayed));
+}
+
+// An independent path in Thru meters the actual output buffer with the same
+// VU and peak ballistics. The hard-bypass path holds its VU on fully dry blocks.
+void checkMixedOutputMeters (bool bypass, int channels)
+{
+    constexpr int block = 64;
+    TapeMachineSwitcher e;
+    hotUnlinked (e);
+    e.prepare (kRate, block);
+    TapeMachineDSP meter;
+    meter.setSignalPath (3);
+    meter.prepare (kRate, block);
+    Render input (block), out (block), copy (block);
+    const float* ins[] = { input.left.data(), input.right.data() };
+    float* outs[] = { out.left.data(), out.right.data() };
+    const float* audible[] = { out.left.data(), out.right.data() };
+    float* unused[] = { copy.left.data(), copy.right.data() };
+    double vuError = 0.0, peakError = 0.0;
+    for (int b = 0; b < 320; ++b)
+    {
+        if (b == 200) e.setCalibration (3);
+        if (b == 203)
+        {
+            if (bypass) e.setBypass (true); else e.setSignalPath (3);
+            e.setOutputGainDb (9.1f);
+        }
+        for (int i = 0; i < block; ++i) programme (b * block + i, input.left[i], input.right[i]);
+        const int delay = e.processBlock (ins, outs, channels, block);
+        meter.setBypass (bypass && delay == 0);
+        meter.processBlock (audible, unused, channels, block);
+        const auto include = [] (double& largest, float measured, float expected) {
+            const double error = std::abs (double (measured) - expected);
+            largest = std::isfinite (error) ? std::max (largest, error) : HUGE_VAL;
+        };
+        include (vuError, e.getVuL(), meter.getVuL());
+        include (vuError, e.getVuR(), meter.getVuR());
+        include (peakError, e.getOutPeakL(), meter.getOutPeakL());
+        include (peakError, e.getOutPeakR(), meter.getOutPeakR());
+    }
+    const char* what = bypass ? "mono output meters through deck fade and bypass" : "stereo output meters through deck fade and Thru";
+    holdAtMost (what, "maximum VU deviation from the rendered output", vuError, 1.0e-6);
+    holdAtMost (what, "maximum peak deviation from the rendered output", peakError, 1.0e-6);
+}
+
+// A second deck request holds both linked paths. Withdrawing an unlinked
+// level edit they never received must leave the audible bypass fade identical.
+void checkWithdrawnLevelsInOverlap()
+{
+    constexpr int block = 64, blocks = 250;
+    const auto render = [&] (bool edit) {
+        TapeMachineSwitcher e;
+        swissDeck (e);
+        e.prepare (kRate, block);
+        Render out (block * blocks);
+        run (e, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == 180) e.setCalibration (3);
+            if (edit && b == 183)
+            {
+                e.setTapeSpeed (2); e.setAutoComp (false);
+                e.setInputGainDb (12.0f); e.setOutputGainDb (9.0f);
+            }
+            if (b == 184)
+            {
+                e.setAutoComp (true); e.setTapeSpeed (1); e.setInputGainDb (3.0f);
+                e.setOutputGainDb (0.0f); e.setBypass (true);
+            }
+        });
+        return out;
+    };
+    const Render control = render (false), edited = render (true);
+    const auto mismatches = differing (control, edited, 180 * block, blocks * block);
+    hold ("withdrawing levels never given to linked paths before bypass", mismatches == 0,
+          std::to_string (mismatches) + " samples differ from the unedited fade");
+}
+
+// Bypass arriving during the preset wait takes the path straight to dry. Keeping
+// the wet path audible here can prolong a 20 dB mismatch in an unlinked preset.
+void checkPassthroughCancelsWait()
+{
+    constexpr int block = 2048;
+    TapeMachineSwitcher engine;
+    hotUnlinked (engine);
+    engine.prepare (kRate, block);
+    const int pathDelay = engine.latencySamples();
+    Render dry (block), out (block);
+    for (int i = 0; i < block; ++i) programme (i + 177, dry.left[i], dry.right[i]);
+    const float* ins[] = { dry.left.data(), dry.right.data() };
+    float* outs[] = { out.left.data(), out.right.data() };
+    engine.processBlock (ins, outs, 2, block);
+    engine.setCalibration (3);
+    engine.setOutputGainDb (9.1f);
+    const int wetBlock = engine.processBlock (ins, outs, 2, block);
+    engine.setBypass (true);
+    const int dryBlock = engine.processBlock (ins, outs, 2, block);
+    engine.setBypass (false); // next request can already differ when the host receives the report
+    const auto wrong = differing (out, dry, 0, block);
+    hold ("bypass cancels an unstarted unlinked preset fade",
+          pathDelay > 0 && wetBlock == pathDelay && dryBlock == 0 && wrong == 0 && engine.fadesStarted() == 0,
+          std::to_string (wetBlock) + "/" + std::to_string (dryBlock) + " samples of rendered latency, "
+          + std::to_string (engine.fadesStarted()) + " fades, " + std::to_string (wrong) + " samples differing from dry");
+}
+
+// One host block can contain both stages and end in an entirely dry chunk.
+void checkPassthroughBlockBoundaries()
+{
+    constexpr int prepared = 16, large = 2049;
+    TapeMachineSwitcher engine;
+    swissDeck (engine);
+    engine.prepare (kRate, prepared);
+    const int wetLatency = engine.latencySamples();
+    Render in (large), out (large);
+    for (int i = 0; i < large; ++i) programme (i + 123, in.left[i], in.right[i]);
+    const float* inputs[] = { in.left.data(), in.right.data() };
+    float* outputs[] = { out.left.data(), out.right.data() };
+    engine.setCalibration (3);
+    engine.setBypass (true);
+    const long before = allocations.load (std::memory_order_relaxed);
+    engine.processBlock (inputs, outputs, 2, large);
+    const long allocated = allocations.load (std::memory_order_relaxed) - before;
+    const int mixedLatency = engine.latencySamples();
+    engine.processBlock (nullptr, nullptr, 2, 0);
+    const int emptyLatency = engine.latencySamples();
+    const bool tailDry = differing (out, in, large - prepared, large) == 0;
+    engine.processBlock (inputs, outputs, 2, prepared);
+    hold ("oversized wet-to-dry block", wetLatency > 0 && mixedLatency == wetLatency && emptyLatency == wetLatency
+          && tailDry && engine.latencySamples() == 0 && engine.fadesStarted() == 1 && allocated == 0,
+          std::to_string (mixedLatency) + " samples during the mixed host block, " + std::to_string (engine.latencySamples())
+          + " in the next fully dry block, " + std::to_string (allocated) + " allocations");
+
+    // The next transition starts before it has a full delay of new input. Audio
+    // from before reset or a repeated prepare must never reach the dry tap.
+    for (bool reprepare : { false, true })
+    {
+        engine.setBypass (true);
+        engine.processBlock (inputs, outputs, 2, large);
+        engine.setBypass (false);
+        engine.setCalibration (1);
+        if (reprepare) engine.prepare (kRate, prepared); else engine.reset();
+        engine.setCalibration (3);
+        engine.setBypass (true);
+        float silence[prepared] {};
+        const float* quiet[] = { silence, silence };
+        engine.processBlock (quiet, outputs, 2, prepared);
+        const bool silent = std::all_of (out.left.begin(), out.left.begin() + prepared, [] (float x) { return x == 0.0f; })
+                         && std::all_of (out.right.begin(), out.right.begin() + prepared, [] (float x) { return x == 0.0f; });
+        hold (reprepare ? "prepare clears dry history" : "reset clears dry history",
+              engine.isFading() && silent, "silent first transition block after a non-silent bypass");
+    }
 }
 
 // Bypass switched off and the deck switched in the same block: that is a switch, the running
@@ -656,6 +935,21 @@ void checkUnlinked()
                             { { 0, calibration }, { 5, output (9.1f) }, { 10, speed }, { 15, input (-9.1f) }, { 20, machine } } });
     deliveries.push_back ({ "a second preset 10 blocks into a fade", hotUnlinked, { { 0, calibration }, { 10, secondPreset } } });
     deliveries.push_back ({ "a second preset 30 blocks into a fade", hotUnlinked, { { 0, calibration }, { 30, secondPreset } } });
+
+    // With the deck unchanged, the linked Input drop is the only reason to fade.
+    // Giving that Input to the waiting unlinked path must preserve the pending fade.
+    const Delivery linkedDrop { "Gain Link on and Input 20 dB down in one block", hotUnlinked,
+                                { { 0, both (linkOn, input (-9.1f)) } } };
+    const int fades = fadesOf (linkedDrop, 64);
+    hold (linkedDrop.name, fades == 1, std::to_string (fades) + " fades started (must be 1)");
+
+    // The linked path keeps its Input during the preset wait. Withdrawing the
+    // calibration change and Input rise together returns to its original settings.
+    const Delivery withdrawnRise { "linked calibration and Input rise both withdrawn during the wait", quietLinked,
+                                   { { 0, both (calibration, input (10.9f)) },
+                                     { 1, both ([] (TapeMachineSettings& d) { d.setCalibration (1); }, input (-9.1f)) } } };
+    const int withdrawnFades = fadesOf (withdrawnRise, 64);
+    hold (withdrawnRise.name, withdrawnFades == 0, std::to_string (withdrawnFades) + " fades started (must be 0)");
 
     double worstBurst = -100.0;
     for (const Delivery& d : deliveries)
@@ -1050,9 +1344,31 @@ int main (int argc, char** argv)
     checkSecondSwitch();
     checkKnobsInAFade();
     checkSwitchTakenBack();
-    checkLatencyInAFade (false);
-    checkLatencyInAFade (true);
+    for (bool bypass : { false, true })
+    {
+        checkOverlappingPassthrough (true, bypass, true, false, 64, false);
+        checkOverlappingPassthrough (true, bypass, true, true, 16, true);
+        checkOverlappingPassthrough (true, bypass, false, false, 512, false);
+        checkOverlappingPassthrough (false, bypass, false, false, 16, true);
+    }
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 4);
+    checkOverlappingPassthrough (true, false, true, false, 64, false, 28);
     checkLatencyInTheWait();
+    checkPassthroughBlockBoundaries();
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::inputFirst);
+    checkOverlappingPassthrough (true, false, true, false, 64, false, 2, LevelDelivery::inputFirst);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 5, LevelDelivery::outputFirst);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::together);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::beforeBypass);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::settled);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::ramp);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::alternating);
+    checkOverlappingPassthrough (true, true, true, false, 64, false, 0, LevelDelivery::spaced);
+    checkSingleDryEndpoint();
+    checkWithdrawnLevelsInOverlap();
+    checkMixedOutputMeters (true, 1);
+    checkMixedOutputMeters (false, 2);
+    checkPassthroughCancelsWait();
     checkWaitsStartOver();
     checkUnlinked();
     checkInputDropInAFade();

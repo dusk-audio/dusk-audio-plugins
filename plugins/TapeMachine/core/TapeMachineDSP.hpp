@@ -2393,6 +2393,13 @@ public:
     float getOutPeakR() const noexcept { return outPeakR.load (std::memory_order_relaxed); }
 
 private:
+    friend class TapeMachineSwitcher;
+    // During a morph the switcher meters the final mix. Each wet path still
+    // meters its own input. Standalone processing and passthrough meter as usual.
+    void processPath (const float* const* inputs, float* const* outputs, int nCh, int nSamples, bool meterWetOutput) noexcept;
+    void meterOutputBlock (float* const* outputs, int nCh, int nSamples) noexcept;
+    void copyOutputMeterStateFrom (const TapeMachineDSP& other) noexcept;
+
     // Oversampling is PINNED at 2x. The reference decks this emulates have no OS control, and the
     // 4x mode is un-tuned (~0.3-0.5 dB dark in the top octave — the IIR chain and all 20
     // factory presets were joint-fit at the 2x core). The Oversampling parameter is retained

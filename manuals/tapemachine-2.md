@@ -204,24 +204,31 @@ link off and raise Output if you want to make it up.
 
 **A preset change takes a moment to arrive.** Changing the machine, the speed or
 the calibration, or (with Gain Link on) dropping Input by more than 6 dB at
-once, is a short morph: for about 60 ms the old setting and the new one both
-play, as on the tape machines this plugin is modelled on. There is no cut and no
-burst; between two very different presets the level can dip a few dB while both
-play. The morph starts one to three processing blocks after the change, so that
-a whole preset arrives together; a change made while a morph is running waits
-for that morph to end first. With Gain Link off, Input and Output are plain
-level controls at any size of step: they act at once and are not morphed. A drop
+once, blends the old and new settings for about 60 ms. Between two very
+different presets the level can dip a few dB while both play. Outside a morph
+the switcher waits one to three processing blocks for the preset to arrive. A
+second deck change waits for the current morph to finish first. With Gain Link
+off, Input and Output act as ordinary level controls at any step size. A drop
 of Input by more than 6 dB at once then restarts the tape path over a couple of
 milliseconds, as before, and a second such drop within a tenth of a second
 follows the knob smoothly instead. The same goes for a preset loaded while Gain
-Link is off: if it lowers Input by more than 6 dB, the old setting is cut over a
+Link is off. If it lowers Input by more than 6 dB, the old setting is cut over a
 couple of milliseconds. If the preset also changes the machine, the speed or
 the calibration, or turns Gain Link on, the morph to the new setting follows
 that cut.
 
-**There is a tiny gap when I switch bypass off.** Coming back from bypass or
-Thru starts the tape path from a clean state: the signal comes back in over a
+**There is a tiny gap when I switch bypass off.** On its own, leaving bypass or
+Thru starts the tape path from a clean state. The signal comes back in over a
 couple of milliseconds.
+
+When bypass or Thru overlaps a deck morph, the transition takes about 40 ms.
+Going dry, the audible tape signal blends with latency-delayed input over 35 ms.
+A large unlinked level move just before or during that blend fades out the
+remaining tape signal within 2.5 ms. This includes a fast move delivered in
+several smaller steps. The input stays aligned until the last 5 ms bring it
+back to its original timing. Coming back to
+a different deck setting runs those stages in reverse after the preset wait.
+Reversing the transition fades back from the mix you hear.
 
 **Bias does not respond.** Auto Bias is on. Disable it before adjusting Bias.
 
