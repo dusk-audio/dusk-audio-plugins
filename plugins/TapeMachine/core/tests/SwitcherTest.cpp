@@ -39,6 +39,9 @@
 #include <new>
 #include <string>
 #include <vector>
+#if defined (_WIN32)
+ #include <malloc.h>
+#endif
 
 namespace
 {
@@ -56,18 +59,38 @@ void operator delete[] (void* p) noexcept { std::free (p); }
 void operator delete (void* p, std::size_t) noexcept { std::free (p); }
 void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
 // The over-aligned forms count as well. (An allocation that went to malloc directly would not be seen.)
+// The Windows C runtime has no aligned_alloc: its own pair there, each freed by its own.
+namespace
+{
+void* allocateAligned (std::size_t alignment, std::size_t bytes) noexcept
+{
+   #if defined (_WIN32)
+    return _aligned_malloc (bytes, alignment);
+   #else
+    return std::aligned_alloc (alignment, bytes);
+   #endif
+}
+void freeAligned (void* p) noexcept
+{
+   #if defined (_WIN32)
+    _aligned_free (p);
+   #else
+    std::free (p);
+   #endif
+}
+}
 void* operator new (std::size_t size, std::align_val_t alignment)
 {
     allocations.fetch_add (1, std::memory_order_relaxed);
     const std::size_t a = static_cast<std::size_t> (alignment);
-    if (void* p = std::aligned_alloc (a, (std::max<std::size_t> (size, 1) + a - 1) / a * a)) return p;
+    if (void* p = allocateAligned (a, (std::max<std::size_t> (size, 1) + a - 1) / a * a)) return p;
     throw std::bad_alloc();
 }
 void* operator new[] (std::size_t size, std::align_val_t alignment) { return operator new (size, alignment); }
-void operator delete (void* p, std::align_val_t) noexcept { std::free (p); }
-void operator delete[] (void* p, std::align_val_t) noexcept { std::free (p); }
-void operator delete (void* p, std::size_t, std::align_val_t) noexcept { std::free (p); }
-void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept { std::free (p); }
+void operator delete (void* p, std::align_val_t) noexcept { freeAligned (p); }
+void operator delete[] (void* p, std::align_val_t) noexcept { freeAligned (p); }
+void operator delete (void* p, std::size_t, std::align_val_t) noexcept { freeAligned (p); }
+void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept { freeAligned (p); }
 
 namespace
 {
@@ -274,14 +297,18 @@ Switched checkSwitch (const char* name, const Setting& before, const std::vector
     hold (what, differing (s.ofSwitcher, s.ofNew, s.fadeEnd, total) == 0,
           std::to_string (differing (s.ofSwitcher, s.ofNew, s.fadeEnd, total)) + " samples after the fade differ from a path started afresh at its first block (must be 0)");
     double worst = 0.0, moved = 0.0;
+    std::size_t notNumbers = 0;     // a distance that is not a number would not show in `worst`
     for (std::size_t i = s.fadeFirst; i < s.fadeEnd; ++i)
     {
         const float t = static_cast<float> (i - s.fadeFirst) / static_cast<float> (fadeLen);
         const float g = 0.5f - 0.5f * std::cos (3.14159265358979f * t);
-        worst = std::max (worst, std::abs (static_cast<double> (s.ofSwitcher.left[i]) - (s.ofOld.left[i] + g * (s.ofNew.left[i] - s.ofOld.left[i]))));
-        worst = std::max (worst, std::abs (static_cast<double> (s.ofSwitcher.right[i]) - (s.ofOld.right[i] + g * (s.ofNew.right[i] - s.ofOld.right[i]))));
+        const double offLeft  = std::abs (static_cast<double> (s.ofSwitcher.left[i]) - (s.ofOld.left[i] + g * (s.ofNew.left[i] - s.ofOld.left[i])));
+        const double offRight = std::abs (static_cast<double> (s.ofSwitcher.right[i]) - (s.ofOld.right[i] + g * (s.ofNew.right[i] - s.ofOld.right[i])));
+        notNumbers += ! std::isfinite (offLeft) || ! std::isfinite (offRight);
+        worst = std::max (worst, std::max (offLeft, offRight));
         moved = std::max (moved, std::abs (static_cast<double> (s.ofNew.left[i]) - s.ofOld.left[i]));
     }
+    hold (what, notNumbers == 0, std::to_string (notNumbers) + " samples in the fade are not finite, in the switcher or in a path (must be 0)");
     holdAtMost (what, "largest distance, in the fade, from the two paths mixed at equal gains along a raised cosine", worst, 1.0e-6);
     holdAtLeast (what, "largest distance between the two paths in the fade (they must differ, or the mix holds nothing)", moved, 1.0e-3);
 
@@ -374,6 +401,105 @@ void checkKnobsInAFade()
     hold (what, switcher.fadesStarted() == 1, std::to_string (switcher.fadesStarted()) + " fades started (must be 1)");
     hold (what, differing (out, ofNew, (at + 1) * n + fadeLen, total) == 0,
           std::to_string (differing (out, ofNew, (at + 1) * n + fadeLen, total)) + " samples after the fade differ from the incoming path given the same knob moves (must be 0)");
+}
+
+// A level given to the incoming path while a second switch is asked for is the level that
+// path is on from then. Unlinked, ten blocks into a fade: another speed, and Input 20 dB
+// lower. A block later the speed is taken back and Gain Link turned on. Nothing is left to
+// switch then: the incoming path has that Input already, and the link goes to it as any
+// setting does. (Counted from the Input the fade started on, it would be a drop of 20 dB
+// with the link on, and a second fade.)
+void checkSwitchTakenBack()
+{
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, second = at + 10, blocks = at + 750, total = blocks * n;
+    const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
+    const char* what = "unlinked, a second switch with Input 20 dB down in a fade, taken back a block later with the link on";
+    TapeMachineSwitcher switcher;
+    hotUnlinked (switcher);
+    switcher.prepare (kRate, block);
+    Render out (total), ofNew (total);
+    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+        if (b == at) switcher.setCalibration (3);
+        if (b == second) { switcher.setTapeSpeed (2); switcher.setInputGainDb (-9.1f); }
+        if (b == second + 1) { switcher.setTapeSpeed (1); switcher.setAutoComp (true); }
+    });
+    TapeMachineDSP fresh;       // the fade's incoming path: Input in the one block, the link in the next
+    hotUnlinked (fresh); fresh.setCalibration (3);
+    fresh.prepare (kRate, block);
+    run (fresh, ofNew, block, at + 1, blocks, [&] (std::size_t b) {
+        if (b == second) fresh.setInputGainDb (-9.1f);
+        if (b == second + 1) fresh.setAutoComp (true);
+    });
+    hold (what, switcher.fadesStarted() == 1, std::to_string (switcher.fadesStarted()) + " fades started (must be 1)");
+    hold (what, differing (out, ofNew, (at + 1) * n + fadeLen, total) == 0,
+          std::to_string (differing (out, ofNew, (at + 1) * n + fadeLen, total)) + " samples after the fade differ from the incoming path given that Input and then the link (must be 0)");
+}
+
+// --- the latency that is reported while a path is kept on its settings ------------------------
+// The Thru path asked for ten blocks into a fade. Alone, it reaches the incoming path in that
+// block and no latency is reported from then on, as a single path does. Together with a
+// second switch the incoming path keeps what it has, and the output stays the two processing
+// paths', delayed, until the fade is over: the latency reported must be a path's until then.
+void checkLatencyInAFade (bool withSecondSwitch)
+{
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, second = at + 10, blocks = at + 300, total = blocks * n;
+    const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
+    const std::size_t firstOver = ((at + 1) * n + fadeLen + n - 1) / n;     // the first block after the fade
+    const std::string what = std::string ("the Thru path asked for in a fade, ") + (withSecondSwitch ? "with a second switch" : "alone");
+    TapeMachineSwitcher switcher;
+    swissDeck (switcher);
+    switcher.prepare (kRate, block);
+    Render out (total), dry (total);
+    for (std::size_t i = 0; i < total; ++i) programme (i, dry.left[i], dry.right[i]);
+    int before = -1, inTheFade = -1, atItsEnd = -1, after = -1;
+    bool fadingThen = false, fadingAtItsEnd = false, fadingAfter = true;
+    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+        if (b == at) switcher.setCalibration (3);
+        if (b == second) { before = switcher.latencySamples(); switcher.setSignalPath (3); if (withSecondSwitch) switcher.setTapeSpeed (2); }
+        if (b == second + 1) { inTheFade = switcher.latencySamples(); fadingThen = switcher.isFading(); }
+        if (b == firstOver - 1) { atItsEnd = switcher.latencySamples(); fadingAtItsEnd = switcher.isFading(); }
+        if (b == firstOver + 1) { after = switcher.latencySamples(); fadingAfter = switcher.isFading(); }
+    });
+    hold (what, before > 0 && fadingThen && fadingAtItsEnd && ! fadingAfter,
+          "a latency of " + std::to_string (before) + " samples before (must be more than 0); a fade is running in the block after and in its last block, none two blocks later");
+    hold (what, inTheFade == (withSecondSwitch ? before : 0) && atItsEnd == (withSecondSwitch ? before : 0),
+          "latency reported in the fade: " + std::to_string (inTheFade) + " after the block that asked, " + std::to_string (atItsEnd) + " in its last block (must be "
+          + (withSecondSwitch ? "the path's, " + std::to_string (before) + ": the output is still delayed)" : "0: the incoming path passes the input through)"));
+    hold (what, after == 0, "latency reported once the fade is over: " + std::to_string (after) + " (must be 0)");
+    hold (what, differing (out, dry, firstOver * n, total) == 0,
+          std::to_string (differing (out, dry, firstOver * n, total)) + " samples after the fade differ from the input (must be 0)");
+    if (withSecondSwitch)
+        hold (what, differing (out, dry, (second + 1) * n, (second + 2) * n) == n,
+              std::to_string (differing (out, dry, (second + 1) * n, (second + 2) * n)) + " of " + std::to_string (n) + " samples differ from the input in the block after it was asked for (must be all: nothing is passed through yet)");
+}
+
+// Bypass switched off and the deck switched in the same block: that is a switch, the running
+// path is kept for the wait, and it is still passing the input through. No latency is
+// reported for that block, and a path's from the block the fade starts in.
+void checkLatencyInTheWait()
+{
+    const int block = 64;
+    const std::size_t n = 64, at = 300, blocks = at + 300, total = blocks * n;
+    const char* what = "bypass switched off together with the calibration";
+    TapeMachineSwitcher switcher;
+    swissDeck (switcher); switcher.setBypass (true);
+    switcher.prepare (kRate, block);
+    Render out (total), dry (total);
+    for (std::size_t i = 0; i < total; ++i) programme (i, dry.left[i], dry.right[i]);
+    int bypassed = -1, inTheWait = -1, inTheFade = -1;
+    bool fadingInTheWait = true, fadingAfter = false;
+    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+        if (b == at) { bypassed = switcher.latencySamples(); switcher.setBypass (false); switcher.setCalibration (3); }
+        if (b == at + 1) { inTheWait = switcher.latencySamples(); fadingInTheWait = switcher.isFading(); }
+        if (b == at + 2) { inTheFade = switcher.latencySamples(); fadingAfter = switcher.isFading(); }
+    });
+    hold (what, bypassed == 0 && ! fadingInTheWait && fadingAfter, "no latency in bypass; no fade in the block that asked, one in the next");
+    hold (what, differing (out, dry, 0, (at + 1) * n) == 0,
+          std::to_string (differing (out, dry, 0, (at + 1) * n)) + " samples up to the end of the block that asked differ from the input (must be 0: the kept path is in bypass)");
+    hold (what, inTheWait == 0, "latency reported for the block of the wait: " + std::to_string (inTheWait) + " (must be 0: the input was passed through)");
+    hold (what, inTheFade > 0, "latency reported from the block the fade starts in: " + std::to_string (inTheFade) + " (must be more than 0)");
 }
 
 // After a preset that used up the waits, a switch that arrives during its fade waits one
@@ -916,8 +1042,17 @@ int main (int argc, char** argv)
     // new setting are not for it.
     checkSwitch ("linked to unlinked, with the calibration", hotLinked,
                  { [] (TapeMachineSettings& d) { d.setCalibration (3); d.setAutoComp (false); d.setInputGainDb (-9.1f); d.setOutputGainDb (9.1f); } }, 1);
+    // The second part changes the sign of two settings and nothing else: it is a part like any
+    // other, the fade waits for the block after it and starts on it.
+    checkSwitch ("a preset over two blocks, the second two changes of sign",
+                 [] (TapeMachineSettings& d) { swissDeck (d); d.setReproLf (3.0f); d.setReproLmf (2.0f); },
+                 { toThirty, [] (TapeMachineSettings& d) { d.setReproLf (-3.0f); d.setReproLmf (-2.0f); } }, 2);
     checkSecondSwitch();
     checkKnobsInAFade();
+    checkSwitchTakenBack();
+    checkLatencyInAFade (false);
+    checkLatencyInAFade (true);
+    checkLatencyInTheWait();
     checkWaitsStartOver();
     checkUnlinked();
     checkInputDropInAFade();
