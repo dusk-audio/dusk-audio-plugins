@@ -219,10 +219,19 @@ couple of milliseconds. If the preset also changes the machine, the speed or
 the calibration, or turns Gain Link on in the same moment as it lowers Input,
 the morph to the new setting follows that cut.
 
-**There is a tiny gap when I switch bypass off.** Coming back from bypass or
-Thru starts the tape path from a clean state: the signal comes back in over a
-couple of milliseconds. A preset loaded while on bypass or the Thru path comes
-in the same way, with no morph.
+**Bypass and Thru take a moment.** Switching Bypass or the Thru path on or off
+is a short morph too, of about 45 ms, as on the tape machines this plugin is
+modelled on: there is no click and no gap. While the tape path and the direct
+signal both play, the level can dip by a dB or two, a little more on very low
+and very high notes. Switched back before the morph is through, it turns round
+where it stands. A preset loaded while on bypass or the Thru path is all there
+when the tape path comes back.
+
+**The plugin has the same latency when it is bypassed.** On bypass and on the
+Thru path the signal is delayed by the plugin's latency (62 samples), as on the
+tape machines this plugin is modelled on, so a bypassed instance stays in time
+with the rest of the session and the host has nothing to re-align when you
+switch.
 
 **Bias does not respond.** Auto Bias is on. Disable it before adjusting Bias.
 
