@@ -30,17 +30,12 @@ static_assert((int)kParamModSrc0     == (int)msynth::pModSrc0,     "mod matrix d
 static_assert((int)kParamPrismAlgo   == (int)msynth::pPrismAlgo,   "prism block drift");
 static_assert((int)kParamOp1Ratio    == (int)msynth::pOp1Ratio,    "op block drift");
 static_assert((int)kParamOp4R        == (int)msynth::pOp4R,        "op block end drift");
-static_assert((int)kParamOp1D2       == (int)msynth::pOp1D2,       "op extra block drift");
-static_assert((int)kParamOp4RateScale == (int)msynth::pOp4RateScale, "op extra block end drift");
 static_assert((int)kParamSeqPitch0   == (int)msynth::pSeqPitch0,   "seq pitch drift");
 static_assert((int)kParamSeqSlide0   == (int)msynth::pSeqSlide0,   "seq slide drift");
 static_assert((int)kParamArpAccentPattern == (int)msynth::pArpAccentPattern,
               "appended param drift");
 static_assert((int)kParamModOsc3Filter == (int)msynth::pModOsc3Filter,
               "accuracy-upgrade block end drift");
-static_assert((int)kParamWheelLfoRate == (int)msynth::pWheelLfoRate
-              && (int)kParamWheelFilter == (int)msynth::pWheelFilter,
-              "wheel-mod block drift");
 static_assert((int)kNumCoreParams    == (int)msynth::kNumParams,   "core param count drift");
 
 //---------------------------------------------------------------------------
@@ -526,7 +521,7 @@ private:
     // MIDI program change (0xC0) -> factory preset, through the SAME loadProgram()
     // the host's own program change uses, so the preset rows and the smoothing snap
     // (notifyProgramChange) stay consistent with a host-driven change.
-    // Out-of-range programs are ignored (57 factory presets; the MIDI data byte
+    // Out-of-range programs are ignored (54 factory presets; the MIDI data byte
     // reaches 127).
     //
     // RT AUDIT — this is called from handleMidi on the audio thread. loadProgram()
