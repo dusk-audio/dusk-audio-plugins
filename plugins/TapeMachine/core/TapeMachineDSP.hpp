@@ -2322,6 +2322,12 @@ public:
     bool  isGainLinked() const noexcept { return pAutoComp.load (std::memory_order_relaxed); }
     // Bypass or the Thru path: the input goes out untouched and nothing is processed.
     bool isPassthrough() const noexcept;
+    int  signalPath() const noexcept { return clampI (pSignalPath.load (std::memory_order_relaxed), 0, 3); }
+    int  tapeMachine() const noexcept { return clampI (pMachine.load (std::memory_order_relaxed), 0, 1); }
+    float lowpassHz() const noexcept { return pLowpassHz.load (std::memory_order_relaxed); }
+    float lowpassQ() const noexcept  { return pLpQ.load (std::memory_order_relaxed); }
+    // The speed the deck runs at (the Swiss deck runs 3.75 IPS at 15).
+    int  tapeSpeed() const noexcept { return effectiveSpeedIndex (tapeMachine(), pSpeed.load (std::memory_order_relaxed)); }
 
 protected:
     template <class A, class B, class Fn>
