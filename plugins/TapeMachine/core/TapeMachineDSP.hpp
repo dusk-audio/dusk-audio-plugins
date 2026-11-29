@@ -2410,7 +2410,10 @@ private:
         uint32_t topologyKey() const noexcept;
     };
     BlockSettings readBlockSettings() const noexcept;
-    uint32_t settingsPrint (const BlockSettings& now) const noexcept;
+    // The settings a block is compared by, one 32-bit word each (see settingsPrint()).
+    static constexpr size_t kSettingsPrintWords = 29;
+    using SettingsPrint = std::array<uint32_t, kSettingsPrintWords>;
+    SettingsPrint settingsPrint (const BlockSettings& now) const noexcept;
     bool clearSignalState (bool keepOutputTail) noexcept;
     void clearLevelFollowers() noexcept;
     void applyFactor (int newFactor);   // reconfigure internal DSP for an OS-factor change
@@ -2444,7 +2447,7 @@ private:
     int sinceCleanStart = 0, cleanGainHoldSamples = 0;          // a lone Input jump counts once per hold
     int cleanSettleLeft = 0, cleanSettleSamples = 0;            // later parts of the same change
     int cleanSettleRestartsLeft = 0;
-    uint32_t lastSettingsPrint = 0u;
+    SettingsPrint lastSettingsPrint {};
     // What was playing runs out: a pulse that starts at the last value and comes back to
     // zero with no net area, v e^(-t/tau) (1 - t/tau). The cut is then neither a step (it
     // starts where the signal was) nor a thump (it has no DC). In samples it is

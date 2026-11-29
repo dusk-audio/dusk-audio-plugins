@@ -653,6 +653,126 @@ void checkSplitWithEverythingLater()
     hold (sc.label(), "level from 5 ms after the second part under the quieter of before and after, dB", worst, -3.0, true);
 }
 
+// Whatever a preset's second part sets makes it a later part: each setting alone, and a part
+// that only turns the sign of an even number of them. (Held as one 32-bit number, the
+// settings before and after such a part were the same number: the top bit of a value goes
+// through that sum as the top bit, and a second one takes it out again.)
+//
+// The instrument is a setting the path does not use but the comparison sees: Wow or Flutter
+// on the American deck with its Wow & Flutter switch off, or a Noise amount under the one
+// that switches the hiss in. Sent along with a part, it makes that part a later part
+// whatever else is in it. So a part that is one already renders the same bits with and
+// without it, and a part that is not seen renders others.
+void checkEverySettingIsALaterPart()
+{
+    const double rate = 48000.0; const int block = 64;
+    const size_t at = boundary (1.0, rate, block), next = at + static_cast<size_t> (block);
+    enum Unused { none, wow, flutter, noise };
+    const auto run = [=] (Setting part, Unused unused) {
+        return render ({ "a second part in the block after a machine switch", rate, block, 1.5,
+                         [] (TapeMachineDSP& d, bool) {
+                             d.setTapeMachine (0); d.setTapeSpeed (2); d.setTapeType (1); d.setCalibration (1);
+                             d.setSignalPath (0); d.setEqStandard (0); d.setHeadWidth (1);
+                             d.setBias (50.0f); d.setHighpassHz (30.0f); d.setLowpassHz (15000.0f); d.setLpQ (0.707f);
+                             d.setNoiseAmount (0.0f); d.setWow (0.0f); d.setFlutter (0.0f);
+                             d.setReproLf (3.0f); d.setReproLmf (2.0f); d.setReproHmf (1.5f); d.setReproHf (2.5f);
+                             d.setReproSubBell (0.0f); d.setLevelHmfTrim (0.0f); d.setLevelHfTrim (0.0f);
+                             d.setProgHmfTrim (0.0f); d.setProgHfTrim (0.0f); d.setProgLfTrim (0.0f);
+                             d.setAutoCal (false); d.setCrosstalk (true); d.setWowFlutterEnabled (false); d.setTransformer (true);
+                             d.setInputGainDb (3.0f); d.setOutputGainDb (-3.0f); d.setAutoComp (false);
+                         },
+                         [=] (TapeMachineDSP& d, bool, size_t pos) {
+                             if (pos == at) d.setTapeMachine (1);
+                             if (pos != next) return;
+                             part (d);
+                             if (unused == wow)     d.setWow (0.5f);
+                             if (unused == flutter) d.setFlutter (0.5f);
+                             if (unused == noise)   d.setNoiseAmount (0.02f);
+                         },
+                         [] (size_t) { return 0.7f; } }, true);
+    };
+    // The first sample at which two renders differ, or their length.
+    const auto firstDifference = [] (const Render& a, const Render& b) {
+        for (size_t i = 0; i < a.left.size(); ++i)
+            if (std::memcmp (&a.left[i], &b.left[i], sizeof (float)) != 0
+                || std::memcmp (&a.right[i], &b.right[i], sizeof (float)) != 0)
+                return i;
+        return a.left.size();
+    };
+    const auto isALaterPart = [&] (const char* name, Setting part, Unused unused = wow) {
+        const Render with = run (part, unused), without = run (part, none);
+        const bool ok = firstDifference (with, without) == with.left.size();
+        if (! ok) ++failures;
+        if (printValues || ! ok)
+            std::printf ("%s %s in the block after a machine switch: %s\n", ok ? "  ok" : "FAIL", name,
+                         ok ? "a later part (the bits of the same part sent with a setting the path does not use)"
+                            : "not taken as a later part (other bits than the same part sent with a setting the path does not use)");
+    };
+    const char* const what = "a second part in the block after a machine switch";
+    const Setting nothing = [] (TapeMachineDSP&) {};
+    const Render plain = run (nothing, none);
+    // Finite and not silent from the second part on: two renders with the same NaN in the
+    // same place have the same bits.
+    size_t notFinite = 0;
+    for (size_t i = 0; i < plain.left.size(); ++i)
+        notFinite += ! (std::isfinite (plain.left[i]) && std::isfinite (plain.right[i]));
+    hold (what, "non-finite samples in the render", static_cast<double> (notFinite), 0.0);
+    hold (what, "render peak from the second part on, dBFS (it must not be silent)", plain.peak (next, 0.0, 400.0), -40.0, true);
+    // The instrument itself. Alone it starts the path over, in the block it arrives in, and
+    // that is all it does: the three of them alone render the same bits.
+    const Render wowAlone = run (nothing, wow);
+    for (const Unused unused : { wow, flutter, noise })
+    {
+        const char* const name = unused == wow ? "Wow" : unused == flutter ? "Flutter" : "Noise";
+        const Render alone = run (nothing, unused);
+        const size_t differs = firstDifference (alone, plain);
+        const bool starts = differs >= next && differs < next + static_cast<size_t> (block);
+        if (! starts) ++failures;
+        if (printValues || ! starts)
+            std::printf ("%s the unused %s alone in the block after a machine switch: first other sample at %zu (the block is %zu to %zu)\n",
+                         starts ? "  ok" : "FAIL", name, differs, next, next + static_cast<size_t> (block));
+        if (unused == wow) continue;
+        const bool nothingElse = firstDifference (alone, wowAlone) == alone.left.size();
+        if (! nothingElse) ++failures;
+        if (printValues || ! nothingElse)
+            std::printf ("%s the unused %s alone in the block after a machine switch: %s\n", nothingElse ? "  ok" : "FAIL", name,
+                         nothingElse ? "the bits of the unused Wow alone" : "other bits than the unused Wow alone (the path uses it)");
+    }
+    // Each setting alone. (Machine, speed and calibration are a clean start of their own.)
+    isALaterPart ("tape type",             [] (TapeMachineDSP& d) { d.setTapeType (3); });
+    isALaterPart ("EQ standard",           [] (TapeMachineDSP& d) { d.setEqStandard (1); });
+    isALaterPart ("head width",            [] (TapeMachineDSP& d) { d.setHeadWidth (2); });
+    isALaterPart ("signal path",           [] (TapeMachineDSP& d) { d.setSignalPath (2); });
+    isALaterPart ("Input 1 dB down",       [] (TapeMachineDSP& d) { d.setInputGainDb (2.0f); });
+    isALaterPart ("bias",                  [] (TapeMachineDSP& d) { d.setBias (60.0f); });
+    isALaterPart ("highpass",              [] (TapeMachineDSP& d) { d.setHighpassHz (40.0f); });
+    isALaterPart ("lowpass",               [] (TapeMachineDSP& d) { d.setLowpassHz (12000.0f); });
+    isALaterPart ("lowpass Q",             [] (TapeMachineDSP& d) { d.setLpQ (0.9f); });
+    isALaterPart ("Noise",                 [] (TapeMachineDSP& d) { d.setNoiseAmount (0.03f); });
+    isALaterPart ("Wow",                   [] (TapeMachineDSP& d) { d.setWow (0.7f); }, flutter);
+    isALaterPart ("Flutter",               [] (TapeMachineDSP& d) { d.setFlutter (0.7f); });
+    isALaterPart ("reproduce EQ, low",     [] (TapeMachineDSP& d) { d.setReproLf (1.0f); });
+    isALaterPart ("reproduce EQ, low mid", [] (TapeMachineDSP& d) { d.setReproLmf (1.0f); });
+    isALaterPart ("reproduce EQ, high mid", [] (TapeMachineDSP& d) { d.setReproHmf (1.0f); });
+    isALaterPart ("reproduce EQ, high",    [] (TapeMachineDSP& d) { d.setReproHf (1.0f); });
+    isALaterPart ("reproduce EQ, sub bell", [] (TapeMachineDSP& d) { d.setReproSubBell (2.0f); });
+    isALaterPart ("level trim, high mid",  [] (TapeMachineDSP& d) { d.setLevelHmfTrim (1.0f); });
+    isALaterPart ("level trim, high",      [] (TapeMachineDSP& d) { d.setLevelHfTrim (1.0f); });
+    isALaterPart ("programme trim, high mid", [] (TapeMachineDSP& d) { d.setProgHmfTrim (1.0f); });
+    isALaterPart ("programme trim, high",  [] (TapeMachineDSP& d) { d.setProgHfTrim (1.0f); });
+    isALaterPart ("programme trim, low",   [] (TapeMachineDSP& d) { d.setProgLfTrim (1.0f); });
+    isALaterPart ("auto calibration",      [] (TapeMachineDSP& d) { d.setAutoCal (true); });
+    isALaterPart ("crosstalk switch",      [] (TapeMachineDSP& d) { d.setCrosstalk (false); });
+    isALaterPart ("Wow & Flutter switch",  [] (TapeMachineDSP& d) { d.setWowFlutterEnabled (true); }, noise);
+    isALaterPart ("transformer switch",    [] (TapeMachineDSP& d) { d.setTransformer (false); });
+    // Signs turned together.
+    isALaterPart ("one sign turned",       [] (TapeMachineDSP& d) { d.setReproLf (-3.0f); });
+    isALaterPart ("two signs turned together", [] (TapeMachineDSP& d) { d.setReproLf (-3.0f); d.setReproLmf (-2.0f); });
+    isALaterPart ("two other signs turned together", [] (TapeMachineDSP& d) { d.setReproHmf (-1.5f); d.setReproHf (-2.5f); });
+    isALaterPart ("four signs turned together", [] (TapeMachineDSP& d) {
+        d.setReproLf (-3.0f); d.setReproLmf (-2.0f); d.setReproHmf (-1.5f); d.setReproHf (-2.5f); });
+}
+
 // The stored Output is ignored while the link is on, inside a settling time too: two linked
 // instances, one of which is sent a new Output in the block after a machine switch.
 void checkStoredOutputInsideTheWindow()
@@ -1035,6 +1155,7 @@ int main (int argc, char** argv)
     checkSplitPreset (true, 48000.0, 64);
     checkSplitPreset (false, 48000.0, 64);
     checkSplitWithEverythingLater();
+    checkEverySettingIsALaterPart();
     checkSettling();
     checkStoredOutputInsideTheWindow();
     checkAfterANonFiniteSample (std::numeric_limits<float>::quiet_NaN(), "a NaN sample, then a calibration switch");

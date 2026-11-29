@@ -6,6 +6,7 @@
 #include "TapeMachineDSP.hpp"
 
 #include <cstring>
+#include <iterator>
 
 namespace duskaudio
 {
@@ -517,35 +518,50 @@ int TapeMachineSettings::effectiveSpeedIndex (int machine, int speed) noexcept
                                                                              : speed;
 }
 
-// Everything a preset sets in the audio path, as one number: has anything moved since the
+// Everything a preset sets in the audio path, value by value: has anything moved since the
 // last block? Gain Link and Output are left out: they act after the tape, and a linked and
 // an unlinked instance must go through the same clean starts.
+// The values themselves are kept, to the bit, and not a sum of them: in the 32-bit sum this
+// used to be, two settings whose signs turn in the same block (a reproduce EQ of +3 and
+// +2 dB set to -3 and -2) left the same number behind, and that part of a preset was not seen.
 // Machine, speed, calibration, signal path and Input come from the block's own reading, not
 // from a second load: the block runs on that reading, and a print that had already seen an
 // Input set a moment later would find nothing new in the next block, when that Input takes
 // effect. Everything else here is loaded for the processing only after this print.
-uint32_t TapeMachineDSP::settingsPrint (const BlockSettings& now) const noexcept
+TapeMachineDSP::SettingsPrint TapeMachineDSP::settingsPrint (const BlockSettings& now) const noexcept
 {
-    uint32_t h = 2166136261u;
-    const auto mix = [&h] (uint32_t v) noexcept { h = (h ^ v) * 16777619u; };
-    const auto mixFloat = [&mix] (float v) noexcept
+    // Every word is written from one of these lists, and their lengths are the record's.
+    const int blockChoices[] = { now.machine, now.speed, now.calibration, now.signalPath };
+    const float blockValues[] = { now.inputGainDb };
+    const std::atomic<int>* const choices[] = { &pType, &pEqStandard, &pHeadWidth };
+    const std::atomic<float>* const values[] = { &pBias, &pHighpassHz, &pLowpassHz, &pLpQ, &pNoiseAmount, &pWow,
+                                                 &pFlutter, &pReproLf, &pReproLmf, &pReproHmf, &pReproHf, &pReproSubBell,
+                                                 &pLevelHmfTrim, &pLevelHfTrim, &pProgHmfTrim, &pProgHfTrim, &pProgLfTrim };
+    const std::atomic<bool>* const switches[] = { &pAutoCal, &pCrosstalk, &pWowFlutterOn, &pTransformer };
+    static_assert (std::size (blockChoices) + std::size (blockValues) + std::size (choices) + std::size (values)
+                       + std::size (switches) == kSettingsPrintWords,
+                   "a setting added to the print needs its word in SettingsPrint");
+
+    SettingsPrint print {};
+    size_t at = 0;
+    const auto put = [&print, &at] (uint32_t v) noexcept { print[at++] = v; };
+    const auto putFloat = [&put] (float v) noexcept
     {
         uint32_t bits;
         std::memcpy (&bits, &v, sizeof (bits));
-        mix (bits);
+        put (bits);
     };
-    for (const int v : { now.machine, now.speed, now.calibration, now.signalPath })
-        mix (static_cast<uint32_t> (v));
-    mixFloat (now.inputGainDb);
-    for (const std::atomic<int>* a : { &pType, &pEqStandard, &pHeadWidth })
-        mix (static_cast<uint32_t> (a->load (std::memory_order_relaxed)));
-    for (const std::atomic<float>* a : { &pBias, &pHighpassHz, &pLowpassHz, &pLpQ, &pNoiseAmount, &pWow,
-                                         &pFlutter, &pReproLf, &pReproLmf, &pReproHmf, &pReproHf, &pReproSubBell,
-                                         &pLevelHmfTrim, &pLevelHfTrim, &pProgHmfTrim, &pProgHfTrim, &pProgLfTrim })
-        mixFloat (a->load (std::memory_order_relaxed));
-    for (const std::atomic<bool>* a : { &pAutoCal, &pCrosstalk, &pWowFlutterOn, &pTransformer })
-        mix (a->load (std::memory_order_relaxed) ? 1u : 0u);
-    return h;
+    for (const int v : blockChoices)
+        put (static_cast<uint32_t> (v));
+    for (const float v : blockValues)
+        putFloat (v);
+    for (const std::atomic<int>* a : choices)
+        put (static_cast<uint32_t> (a->load (std::memory_order_relaxed)));
+    for (const std::atomic<float>* a : values)
+        putFloat (a->load (std::memory_order_relaxed));
+    for (const std::atomic<bool>* a : switches)
+        put (a->load (std::memory_order_relaxed) ? 1u : 0u);
+    return print;
 }
 
 //==============================================================================
@@ -633,7 +649,7 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // delivered in two parts.)
     const float inputGainDb = now.inputGainDb;
     const uint32_t topologyKey = now.topologyKey();
-    const uint32_t print = settingsPrint (now);
+    const SettingsPrint print = settingsPrint (now);
     const bool topologyChanged = topologyKey != lastTopologyKey;
     const bool inputDropped = lastInputGainDb - inputGainDb > kCleanChangeGainDb
                               && sinceCleanStart >= cleanGainHoldSamples;
