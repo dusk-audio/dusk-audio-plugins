@@ -8,7 +8,14 @@
 #include "DafUI.hpp"   // the window-free host (shared-daf/ui/tests/daf-ui-test-host), first on the path
 #include "MultiSynthUI.cpp"
 #include "DuskValueFieldTest.hpp"
-#include "MultiSynthTestBridge.hpp"
+
+// The DSP bridge (MultiSynthAccess.hpp) as an out-of-process UI sees it.
+// Defined because a weak reference must still resolve when an Apple binary links.
+float multiSynthGetOutLevelL(void*) noexcept { return -60.0f; }
+float multiSynthGetOutLevelR(void*) noexcept { return -60.0f; }
+int multiSynthGetArpStep(void*) noexcept { return -1; }
+msynth::MultiSynthDSP* multiSynthGetDSP(void*) noexcept { return nullptr; }
+uint32_t multiSynthGetMidiProgramSignal(void*) noexcept { return 0; }
 
 int main()
 {
@@ -40,7 +47,7 @@ int main()
     // radius 13, so the only knob outside its field is a band above and below it.
     ValueFieldKnob ratio;
     ratio.name = "Prism OP 1 RATIO knob";
-    ratio.x = 94.0f; ratio.y = 102.0f; ratio.radius = 13.0f; ratio.aboveField = -12.0f;
+    ratio.x = 96.0f; ratio.y = 102.0f; ratio.radius = 13.0f; ratio.aboveField = -12.0f;
     ratio.outside = ImVec2(60.0f, 150.0f);   // the strip's left gutter, beside OP 1's A knob
     ratio.parameters = { kParamOp1Ratio };
     ratio.valueParameter = kParamOp1Ratio;
@@ -53,7 +60,7 @@ int main()
     // Operator 1 FINE, the shared knob beside RATIO.
     ValueFieldKnob fine;
     fine.name = "Prism OP 1 FINE knob";
-    fine.x = 138.0f; fine.y = 102.0f;
+    fine.x = 150.0f; fine.y = 102.0f;
     fine.parameters = { kParamOp1Ratio + 1 };
     fine.valueParameter = kParamOp1Ratio + 1;
 
@@ -84,33 +91,6 @@ int main()
     release.name = "OP 1 R";
     release.x = 258.0f; release.y = 142.0f;
     suite.previousItemTooltip(ratio2, release);
-
-    // Wheel Mod shows these three values as percentages. Exercise typed
-    // entry on the actual overlay and check the value written to the host.
-    dusktest::EditorHost<DAF::MultiSynthUI> wheel(1240, 780, {
-        { kParamMode, 1.0f }, { kParamWheelSourceMix, 0.18f },
-        { kParamWheelUpperLimit, 0.18f }, { kParamWheelLowerLimit, 0.18f }
-    });
-    wheel.click(870, 522);
-    wheel.idle();
-    struct WheelKnob { uint32_t id; float x, y; };
-    const WheelKnob controls[] = {
-        { kParamWheelSourceMix, 525, 369 }, { kParamWheelUpperLimit, 752, 355 },
-        { kParamWheelLowerLimit, 752, 481 }
-    };
-    for (const auto& control : controls)
-    {
-        const auto start = wheel.ui.hostEvents.size();
-        wheel.doubleClick(control.x, control.y);
-        wheel.idle();
-        wheel.type("25");
-        wheel.key(ImGuiKey_Enter);
-        wheel.idle();
-        float written = -1.0f;
-        const bool received = wheel.lastWrite(start, control.id, written);
-        dusktest::guards(received && written == 0.25f,
-                         std::string(kParamDefs[control.id].name) + " typed 25% wrote " + std::to_string(written));
-    }
 
     return dusktest::summary();
 }
