@@ -2,7 +2,7 @@
 //
 // What it holds, in the order of the checks:
 //   - Nothing switched: the switcher is one TapeMachineDSP, bit for bit, whatever else is set
-//     (knobs every block, tape type, EQ standard, signal path, head width, bypass, Thru).
+//     (knobs every block, tape type, EQ standard, signal path, head width).
 //   - A switch (the machine, the speed or the calibration; with Gain Link on, a drop of Input
 //     beyond 6 dB):
 //       before the fade the output is the old path's, to the bit, the block of the wait included;
@@ -20,11 +20,17 @@
 //     no second fade), not one it did not take (a linked path kept through a rise that is taken
 //     back starts no fade), and, when the drop is itself the switch waited for, the Input before
 //     it (unlinked to linked with Input 20 dB down is one fade).
-//   - The latency reported while a path is kept on its settings is what that path does: in a
-//     fade with the Thru path and a second switch asked for.
-//   - Bypass or the Thru path switched off together with the deck: no fade, one path to the bit,
-//     the latency a single path reports. In a fade, switched on and then off together with the
-//     deck: the incoming path takes it, no second fade, the latency a single path reports.
+//   - Bypass and the Thru path are a fade, held sample by sample to the rule: the paths'
+//     output to the input delayed, over 45 ms, and back onto a path started afresh on what is
+//     asked for. The delay of the input is the path's own while the paths have a fifth of
+//     the output or more, and moves to the latency under that. To the bit wherever the paths or the
+//     delayed input are alone in the output, and within 1e-6 of the mix elsewhere. Switched
+//     the other way before it is through, the fade turns round where it stands. Asked for in
+//     a fade between two paths, it takes that fade's output with it, and a switch of the deck
+//     that arrives on the way starts no fade. The latency reported is the paths' after every
+//     block, passed through or not. The first block after prepare() and after reset() starts
+//     on what is asked for. With the input delayed as the switcher delays it, no tone from
+//     100 Hz to 16 kHz is more than 120 degrees from a path's output, on each deck at every speed.
 //   - Input, Output and the link are never held back from a path that is unlinked, so a
 //     preset whose level settings arrive blocks apart is off for as long as a single path
 //     would be, not for the length of a wait and a fade: held against a single path fed the
@@ -48,6 +54,7 @@
 #include <cstring>
 #include <functional>
 #include <new>
+#include <random>
 #include <string>
 #include <vector>
 #if defined (_WIN32)
@@ -244,12 +251,6 @@ void checkOnePath (const char* name, const Setting& setup, const std::function<v
           std::to_string (differing (ofSwitcher, ofSingle, 0, ofSingle.left.size(), channels == 2)) + " samples differ from one TapeMachineDSP (must be 0)");
     hold (name, switcher.fadesStarted() == 0, std::to_string (switcher.fadesStarted()) + " fades started (must be 0)");
     hold (name, switcher.latencySamples() == single.latencySamples() && single.latencySamples() > 0, "the reported latency is the single path's");
-    // And while the input is passed through: none, as the single path reports it.
-    switcher.setBypass (true); single.setBypass (true);
-    hold (name, switcher.latencySamples() == 0 && single.latencySamples() == 0, "no latency is reported in bypass");
-    switcher.setBypass (false); single.setBypass (false);
-    switcher.setSignalPath (3); single.setSignalPath (3);
-    hold (name, switcher.latencySamples() == 0 && single.latencySamples() == 0, "no latency is reported on the Thru path");
 }
 
 // --- a switch -----------------------------------------------------------------------------
@@ -500,132 +501,543 @@ void checkLinkedRiseTakenBack()
           std::to_string (differing (out, ofSingle, 0, total)) + " samples differ from a path that was never touched (must be 0)");
 }
 
-// --- the latency that is reported while a path is kept on its settings ------------------------
-// The Thru path asked for ten blocks into a fade. Alone, it reaches the incoming path in that
-// block and no latency is reported from then on, as a single path does. Together with a
-// second switch the incoming path keeps what it has, and the output stays the two processing
-// paths', delayed, until the fade is over: the latency reported must be a path's until then.
-void checkLatencyInAFade (bool withSecondSwitch)
+
+// --- the passthrough ----------------------------------------------------------------------
+// One TapeMachineDSP's output over blocks [first, last) into `wet`: set up, prepared, and
+// given `events` before each block.
+void pathInto (Render& wet, int block, std::size_t first, std::size_t last, const Setting& setup,
+               const std::function<void (TapeMachineSettings&, std::size_t)>& events = {}, int channels = 2)
 {
-    const int block = 64;
-    const std::size_t n = 64, at = kSwitchBlockAt, second = at + 10, blocks = at + 300, total = blocks * n;
-    const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
-    const std::size_t firstOver = ((at + 1) * n + fadeLen + n - 1) / n;     // the first block after the fade
-    const std::string what = std::string ("the Thru path asked for in a fade, ") + (withSecondSwitch ? "with a second switch" : "alone");
-    TapeMachineSwitcher switcher;
-    swissDeck (switcher);
-    switcher.prepare (kRate, block);
-    Render out (total), dry (total);
-    for (std::size_t i = 0; i < total; ++i) programme (i, dry.left[i], dry.right[i]);
-    int before = -1, inTheFade = -1, atItsEnd = -1, after = -1;
-    bool fadingThen = false, fadingAtItsEnd = false, fadingAfter = true;
-    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
-        if (b == at) switcher.setCalibration (3);
-        if (b == second) { before = switcher.latencySamples(); switcher.setSignalPath (3); if (withSecondSwitch) switcher.setTapeSpeed (2); }
-        if (b == second + 1) { inTheFade = switcher.latencySamples(); fadingThen = switcher.isFading(); }
-        if (b == firstOver - 1) { atItsEnd = switcher.latencySamples(); fadingAtItsEnd = switcher.isFading(); }
-        if (b == firstOver + 1) { after = switcher.latencySamples(); fadingAfter = switcher.isFading(); }
-    });
-    hold (what, before > 0 && fadingThen && fadingAtItsEnd && ! fadingAfter,
-          "a latency of " + std::to_string (before) + " samples before (must be more than 0); a fade is running in the block after and in its last block, none two blocks later");
-    hold (what, inTheFade == (withSecondSwitch ? before : 0) && atItsEnd == (withSecondSwitch ? before : 0),
-          "latency reported in the fade: " + std::to_string (inTheFade) + " after the block that asked, " + std::to_string (atItsEnd) + " in its last block (must be "
-          + (withSecondSwitch ? "the path's, " + std::to_string (before) + ": the output is still delayed)" : "0: the incoming path passes the input through)"));
-    hold (what, after == 0, "latency reported once the fade is over: " + std::to_string (after) + " (must be 0)");
-    hold (what, differing (out, dry, firstOver * n, total) == 0,
-          std::to_string (differing (out, dry, firstOver * n, total)) + " samples after the fade differ from the input (must be 0)");
-    if (withSecondSwitch)
-        hold (what, differing (out, dry, (second + 1) * n, (second + 2) * n) == n,
-              std::to_string (differing (out, dry, (second + 1) * n, (second + 2) * n)) + " of " + std::to_string (n) + " samples differ from the input in the block after it was asked for (must be all: nothing is passed through yet)");
+    TapeMachineDSP path;
+    setup (path);
+    path.prepare (kRate, block);
+    run (path, wet, block, first, last, [&] (std::size_t b) { if (events) events (path, b); }, channels);
 }
 
-// Bypass or the Thru path switched off in the same block as a switch of the deck (a preset
-// loaded on the Thru path sets the path and the deck together): nothing to morph. The path
-// takes it all and starts clean on its way back, as a single path does: the output is that
-// of one TapeMachineDSP given the same events, to the bit, with no fade, and the latency
-// reported after every block is that path's. (Kept for a fade instead, the running path would
-// go on passing the input through, and the fade would be from the dry input to the new path,
-// 62 samples later: a comb, about -20 dB at 1 kHz.)
-void checkPassthroughEndsWithASwitch (bool thru, int block)
+// A run of the switcher through bypass and Thru, held sample by sample to the rule, which is
+// worked out here on its own: one position for the paths' share of the output (0 to 45 ms),
+// each sample taking it one step towards what is asked for, along a raised cosine; the rest
+// of the output is the input delayed by the path's delay while that share is 0.2 or more,
+// and by the latency plus share / 0.2 of what the path's delay has over it under that, read
+// between two samples.
+// `wet` is what the paths put out wherever they are in the mix; the caller makes it from
+// paths of its own. Where the paths or the delayed input are alone it must be there to the bit.
+struct ThroughCase
 {
-    const std::size_t n = static_cast<std::size_t> (block), at = 19200 / n, blocks = at + 24000 / n, total = blocks * n;
-    const std::string what = std::string (thru ? "the Thru path switched off together with the machine and the speed"
-                                               : "bypass switched off together with the calibration") + ", block " + std::to_string (block);
-    const auto events = [thru, at] (TapeMachineSettings& d, std::size_t b) {
-        if (b != at) return;
-        if (thru) { d.setSignalPath (0); d.setTapeMachine (1); d.setTapeSpeed (2); }
-        else      { d.setBypass (false); d.setCalibration (3); }
-    };
-    const auto before = [thru] (TapeMachineSettings& d) { swissDeck (d); if (thru) d.setSignalPath (3); else d.setBypass (true); };
+    std::string name;
+    Setting setup;
+    std::function<void (TapeMachineSettings&, std::size_t)> events;
+    std::size_t blocks = 0;
+    int block = 64;
+    int prepared = 0;           // the block size prepared for, when smaller than `block`
+    int channels = 2;
+    bool inPlace = false;       // the host hands over the same memory for input and output
+    int fades = 0;              // fades between paths expected
+    bool mixed = true;          // whether a fade through the passthrough is expected at all
+    Setting newestAtStart = {}; // the settings of the newest path when the fade begins, if not those asked for then
+    std::size_t resetAt = 0;    // reset() is called before this block's events (0: never)
+};
+void checkThrough (const ThroughCase& c, const Render& wet)
+{
+    const std::size_t n = static_cast<std::size_t> (c.block);
+    const int wetLen = static_cast<int> (TapeMachineSwitcher::kThroughFadeSec * static_cast<float> (kRate));
+    const auto gain = [] (int pos, int len) { return pos <= 0 ? 0.0 : pos >= len ? 1.0 : 0.5 - 0.5 * std::cos (3.141592653589793 * pos / len); };
     TapeMachineSwitcher switcher;
-    TapeMachineDSP single;
-    before (switcher); before (single);
-    switcher.prepare (kRate, block);
-    single.prepare (kRate, block);
-    Render ofSwitcher (total), ofSingle (total);
-    std::vector<int> latSwitcher, latSingle;
-    run (switcher, ofSwitcher, block, 0, blocks, [&] (std::size_t b) { latSwitcher.push_back (switcher.latencySamples()); events (switcher, b); });
-    run (single, ofSingle, block, 0, blocks, [&] (std::size_t b) { latSingle.push_back (single.latencySamples()); events (single, b); });
-    latSwitcher.push_back (switcher.latencySamples()); latSingle.push_back (single.latencySamples());
-    std::size_t latencyOff = 0;
-    for (std::size_t b = 0; b < latSingle.size(); ++b) latencyOff += latSwitcher[b] != latSingle[b];
-    hold (what, peakDb (ofSingle, at * n, total) > -60.0 && latSingle.front() == 0 && latSingle.back() > 0,
-          "the single path is passed through before, processes after, and is not silent");
-    hold (what, switcher.fadesStarted() == 0, std::to_string (switcher.fadesStarted()) + " fades started (must be 0)");
-    hold (what, differing (ofSwitcher, ofSingle, 0, total) == 0,
-          std::to_string (differing (ofSwitcher, ofSingle, 0, total)) + " samples differ from one TapeMachineDSP given the same events (must be 0)");
-    hold (what, latencyOff == 0, std::to_string (latencyOff) + " blocks after which the latency reported is not the single path's (must be 0)");
+    TapeMachineSettings shadow;         // the same events, to know what is asked for
+    c.setup (switcher); c.setup (shadow);
+    switcher.prepare (kRate, c.prepared > 0 ? c.prepared : c.block);
+    int latency = 0;
+    {
+        TapeMachineDSP path;
+        swissDeck (path);
+        path.prepare (kRate, c.block);
+        latency = path.latencySamples();
+    }
+    // After reset() nothing of the input before it is left.
+    std::size_t inputFrom = 0;
+    const auto dryAt = [] (std::size_t pos, int ch) { float l, r; programme (pos, l, r); return ch == 0 ? l : r; };
+    const auto lateAt = [&] (std::size_t pos, std::size_t by, int ch) { return pos >= inputFrom + by ? dryAt (pos - by, ch) : 0.0f; };
+    // What the path's delay has over the latency, for the settings of the newest path when the fade began.
+    int excess = 0;
+    bool wasMixing = false;
+
+    std::vector<float> bufL (n), bufR (n), outL (n), outR (n);
+    int wetPos = 0;
+    std::size_t notWet = 0, notLate = 0, inAMix = 0, latencyOff = 0, notFinite = 0, pureWet = 0, pureLate = 0, fadingThrough = 0;
+    double worst = 0.0;
+    for (std::size_t b = 0; b < c.blocks; ++b)
+    {
+        const bool isReset = c.resetAt > 0 && b == c.resetAt;
+        if (isReset) switcher.reset();
+        if (c.events) { c.events (switcher, b); c.events (shadow, b); }
+        const bool through = shadow.isPassthrough();
+        // The first block, and the first after reset(), starts on what is asked for.
+        if (b == 0 || isReset) { wetPos = through ? 0 : wetLen; wasMixing = false; }
+        if (isReset) inputFrom = b * n;
+        const auto isMixing = [&] { return wetPos != (through ? 0 : wetLen); };
+        if (isMixing() && ! wasMixing)
+        {
+            TapeMachineSettings kept;
+            if (c.newestAtStart) c.newestAtStart (kept);
+            excess = switcher.pathDelaySamples (c.newestAtStart ? kept : shadow) - latency;
+        }
+        const bool passedThrough = through && wetPos == 0;      // for the whole of this block
+        for (std::size_t i = 0; i < n; ++i) programme (b * n + i, bufL[i], bufR[i]);
+        const float* ins[2] = { bufL.data(), bufR.data() };
+        float* outs[2] = { c.inPlace ? bufL.data() : outL.data(), c.inPlace ? bufR.data() : outR.data() };
+        switcher.processBlock (ins, outs, c.channels, c.block);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const std::size_t pos = b * n + i;
+            const double w = gain (wetPos, wetLen);
+            const double more = excess * std::min (1.0, w / static_cast<double> (TapeMachineSwitcher::kSlideBelow));
+            const std::size_t whole = static_cast<std::size_t> (more), by = static_cast<std::size_t> (latency) + whole;
+            const double part = more - static_cast<double> (whole);
+            for (int ch = 0; ch < c.channels; ++ch)
+            {
+                const float got = outs[ch][i], late = lateAt (pos, static_cast<std::size_t> (latency), ch);
+                const float ofPaths = ch == 0 ? wet.left[pos] : wet.right[pos];
+                notFinite += ! std::isfinite (got);
+                if (w >= 1.0)      { ++pureWet;  notWet  += std::memcmp (&got, &ofPaths, sizeof (float)) != 0; }
+                else if (w <= 0.0) { ++pureLate; notLate += std::memcmp (&got, &late, sizeof (float)) != 0; }
+                else
+                {
+                    ++inAMix;
+                    const double side = static_cast<double> (lateAt (pos, by, ch)) + part * (static_cast<double> (lateAt (pos, by + 1, ch)) - lateAt (pos, by, ch));
+                    worst = std::max (worst, std::abs (static_cast<double> (got) - (side + w * (static_cast<double> (ofPaths) - side))));
+                }
+            }
+            if (through) { if (wetPos > 0) --wetPos; }
+            else         { if (wetPos < wetLen) ++wetPos; }
+        }
+        wasMixing = isMixing();     // as the block leaves it: a fade that ended in it is over
+        // The latency is the paths', passed through or not.
+        latencyOff += switcher.latencySamples() != latency;
+        // Passed through for a whole block, no two paths are being faded any more.
+        fadingThrough += passedThrough && switcher.isFading();
+    }
+    hold (c.name, latency > 0 && peakDb (wet, 0, wet.left.size()) > -60.0, "the paths have a latency and their render is not silent");
+    hold (c.name, notFinite == 0, std::to_string (notFinite) + " samples that are not finite numbers (must be 0)");
+    hold (c.name, notWet == 0, std::to_string (notWet) + " of " + std::to_string (pureWet) + " samples of the paths alone differ from them (must be 0)");
+    hold (c.name, notLate == 0, std::to_string (notLate) + " of " + std::to_string (pureLate) + " samples of the delayed input alone differ from it (must be 0)");
+    holdAtMost (c.name, "largest difference from the mix the rule gives, linear", worst, 1.0e-6);
+    hold (c.name, (inAMix > 0) == c.mixed, std::to_string (inAMix) + " samples in a mix (" + (c.mixed ? "must be more than 0)" : "must be 0)"));
+    hold (c.name, latencyOff == 0, std::to_string (latencyOff) + " blocks after which the latency reported is not the paths' (must be 0)");
+    hold (c.name, switcher.fadesStarted() == c.fades, std::to_string (switcher.fadesStarted()) + " fades between paths (must be " + std::to_string (c.fades) + ")");
+    hold (c.name, fadingThrough == 0, std::to_string (fadingThrough) + " blocks passed through with a fade between two paths still running (must be 0)");
+    hold (c.name, ! switcher.isFadingThrough() && ! switcher.isFading(), "nothing is fading at the end");
 }
 
-// The same in a fade: bypass or the Thru path switched on ten blocks into a fade to another
-// calibration (it reaches the incoming path), and off again five blocks later together with
-// another speed or machine. The incoming path is passing the input through then, and takes
-// that switch as a single path would; nothing is kept for a second fade. One fade; after it
-// the output is that of a path started at the fade's first block and given the same events,
-// to the bit; the latency reported after every block is that of a single path given them.
-// (Kept instead, the incoming path would go on passing the input through for the rest of
-// the fade, against the delayed outgoing path, with no latency reported.)
-void checkPassthroughEndsInAFade (bool thru)
+void checkThroughOnAndOff()
+{
+    // The length of the fade: the 45 ms the reference decks take for power and bypass.
+    hold ("the length of the fade through the passthrough", TapeMachineSwitcher::kThroughFadeSec == 0.045f && TapeMachineSwitcher::kSlideBelow == 0.2f,
+          "45 ms, and the delay moves while the paths' gain is under 0.2");
+    const auto bypassOn  = [] (std::size_t at) { return [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (true); }; };
+    const auto bypassed  = [] (TapeMachineSettings& d) { swissDeck (d); d.setBypass (true); };
+    // On: the running path to the delayed input. In stereo and mono, with host
+    // blocks of 64, 37 and 512, with the same memory for input and output, and with a host
+    // block larger than the one prepared for.
+    struct Shape { int block, prepared, channels; bool inPlace; };
+    for (const Shape& sh : { Shape { 64, 0, 2, false }, Shape { 37, 0, 2, false }, Shape { 512, 0, 2, false }, Shape { 64, 0, 1, false },
+                             Shape { 64, 0, 2, true }, Shape { 1024, 256, 2, false }, Shape { 1024, 256, 2, true } })
+    {
+        const int pathBlock = sh.prepared > 0 ? sh.prepared : sh.block;
+        const std::size_t n = static_cast<std::size_t> (sh.block), per = n / static_cast<std::size_t> (pathBlock);
+        const std::size_t at = 24000 / n, blocks = at + 24000 / n;
+        const std::string shape = ", block " + std::to_string (sh.block) + (sh.prepared > 0 ? " prepared for " + std::to_string (sh.prepared) : "")
+                                  + (sh.channels == 1 ? ", mono" : "") + (sh.inPlace ? ", input and output in the same memory" : "");
+        {
+            Render wet (blocks * n);
+            pathInto (wet, pathBlock, 0, blocks * per, swissDeck, {}, sh.channels);
+            checkThrough ({ "bypass on" + shape, swissDeck, bypassOn (at), blocks, sh.block, sh.prepared, sh.channels, sh.inPlace }, wet);
+        }
+        {   // Off: the delayed input to a path started afresh when the way back begins.
+            Render wet (blocks * n);
+            pathInto (wet, pathBlock, at * per, blocks * per, swissDeck, {}, sh.channels);
+            checkThrough ({ "bypass off" + shape, bypassed, [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (false); },
+                            blocks, sh.block, sh.prepared, sh.channels, sh.inPlace }, wet);
+        }
+    }
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 400;
+    {   // The Thru path, asked for on the Input path: the path goes on as it was, on the Input path.
+        const Setting onInput = [] (TapeMachineSettings& d) { americanDeck (d); d.setSignalPath (2); };
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, onInput);
+        checkThrough ({ "the Thru path on, from the Input path", onInput, [] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (3); }, blocks }, wet);
+        Render back (blocks * n);
+        pathInto (back, block, at, blocks, onInput);
+        checkThrough ({ "the Thru path off, to the Input path", [] (TapeMachineSettings& d) { americanDeck (d); d.setSignalPath (3); },
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (2); }, blocks }, back);
+    }
+    {   // Off together with a switch of the deck (a preset loaded on the Thru path sets the path
+        // and the deck together), and with the deck switched while passed through: the path that
+        // comes in is started on all of it, and there is no fade between paths.
+        const Setting newDeck = [] (TapeMachineSettings& d) { swissDeck (d); d.setTapeMachine (1); d.setTapeSpeed (2); d.setCalibration (3); };
+        Render wet (blocks * n);
+        pathInto (wet, block, at, blocks, newDeck);
+        checkThrough ({ "the Thru path off together with the machine, the speed and the calibration",
+                        [] (TapeMachineSettings& d) { swissDeck (d); d.setSignalPath (3); },
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setSignalPath (0); d.setTapeMachine (1); d.setTapeSpeed (2); d.setCalibration (3); } },
+                        blocks }, wet);
+        Render both (blocks * n);
+        pathInto (both, block, 0, blocks, swissDeck);
+        pathInto (both, block, at + 200, blocks, newDeck);
+        checkThrough ({ "bypass on, the deck switched while passed through, bypass off", swissDeck,
+                        [] (TapeMachineSettings& d, std::size_t b) {
+                            if (b == at) d.setBypass (true);
+                            if (b == at + 100) { d.setTapeMachine (1); d.setTapeSpeed (2); d.setCalibration (3); }
+                            if (b == at + 200) d.setBypass (false);
+                        }, blocks }, both);
+    }
+    {   // Into the passthrough together with a switch of the deck: no fade between paths is
+        // started for it, the path goes out as it was.
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, swissDeck);
+        checkThrough ({ "bypass on together with the calibration", swissDeck,
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setBypass (true); d.setCalibration (3); } }, blocks }, wet);
+        // With the American deck at 3.75 IPS, the one deck and speed with a delay of its own:
+        // the delayed input stays in step with the path that is going out, the Swiss one.
+        checkThrough ({ "bypass on together with the machine and the speed", swissDeck,
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setBypass (true); d.setTapeMachine (1); d.setTapeSpeed (3); } },
+                        blocks, 64, 0, 2, false, 0, true, swissDeck }, wet);
+    }
+    {   // With the lowpass engaged the delayed input is later by the filter's own delay, and
+        // with the lowpass moved in the block that asks for bypass, by that of the new
+        // setting: a path that is going out takes everything but a switch of the deck.
+        const Setting dull = [] (TapeMachineSettings& d) { americanDeck (d); d.setLowpassHz (8000.0f); };
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, dull);
+        checkThrough ({ "bypass on, the American deck with the lowpass at 8 kHz", dull,
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == kSwitchBlockAt) d.setBypass (true); }, blocks }, wet);
+        const auto duller = [] (TapeMachineSettings& d, std::size_t b) { if (b == kSwitchBlockAt) d.setLowpassHz (5000.0f); };
+        Render moved (blocks * n);
+        pathInto (moved, block, 0, blocks, dull, duller);
+        checkThrough ({ "bypass on together with the lowpass from 8 to 5 kHz", dull,
+                        [duller] (TapeMachineSettings& d, std::size_t b) { duller (d, b); if (b == kSwitchBlockAt) d.setBypass (true); }, blocks }, moved);
+    }
+    {   // Gain Link off, and both levels moved in the block that asks for bypass together with
+        // a switch of the deck: the path that goes out is kept from the switch but not from
+        // the levels, as an unlinked path never is.
+        const Setting unlinked = [] (TapeMachineSettings& d) { swissDeck (d); d.setAutoComp (false); d.setInputGainDb (3.0f); d.setOutputGainDb (-3.0f); };
+        const auto levels = [] (TapeMachineSettings& d, std::size_t b) { if (b == kSwitchBlockAt) { d.setInputGainDb (-1.0f); d.setOutputGainDb (1.0f); } };
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, unlinked, levels);
+        checkThrough ({ "Gain Link off: bypass on together with the calibration and both levels", unlinked,
+                        [levels] (TapeMachineSettings& d, std::size_t b) { levels (d, b); if (b == kSwitchBlockAt) { d.setBypass (true); d.setCalibration (3); } },
+                        blocks }, wet);
+    }
+    // Bypass off together with the calibration, and the Thru path off together with the
+    // machine and the speed, at host blocks of 64 and 512.
+    for (const int size : { 64, 512 })
+        for (const bool thru : { false, true })
+        {
+            const std::size_t m = static_cast<std::size_t> (size), from = 24000 / m, count = from + 24000 / m;
+            const Setting through = [thru] (TapeMachineSettings& d) { swissDeck (d); if (thru) d.setSignalPath (3); else d.setBypass (true); };
+            const Setting after = [thru] (TapeMachineSettings& d) {
+                swissDeck (d);
+                if (thru) { d.setTapeMachine (1); d.setTapeSpeed (2); } else d.setCalibration (3);
+            };
+            Render wet (count * m);
+            pathInto (wet, size, from, count, after);
+            checkThrough ({ std::string (thru ? "the Thru path off together with the machine and the speed" : "bypass off together with the calibration")
+                            + ", block " + std::to_string (size), through,
+                            [thru, from] (TapeMachineSettings& d, std::size_t b) {
+                                if (b != from) return;
+                                if (thru) { d.setSignalPath (0); d.setTapeMachine (1); d.setTapeSpeed (2); } else { d.setBypass (false); d.setCalibration (3); }
+                            }, count, size }, wet);
+        }
+}
+
+// Asked for in a fade between two paths (plugins issue 394: it used to reach the incoming path
+// at once, and the rest of the fade was the delayed outgoing path against the input, a comb):
+// the fade goes on, and its output is what goes to the delayed input. Held against a second
+// switcher that is given the switch of the deck alone. A second switch of the deck that
+// arrives with the passthrough changes nothing in that.
+void checkThroughInAFade (bool withSecondSwitch)
 {
     const int block = 64;
-    const std::size_t n = 64, at = kSwitchBlockAt, on = at + 10, off = at + 15, blocks = at + 300, total = blocks * n;
-    const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
-    const std::string what = std::string (thru ? "the Thru path on in a fade, off five blocks later with the machine"
-                                               : "bypass on in a fade, off five blocks later with the speed");
-    const auto events = [=] (TapeMachineSettings& d, std::size_t b) {
-        if (b == on)  { if (thru) d.setSignalPath (3); else d.setBypass (true); }
-        if (b == off) { if (thru) { d.setSignalPath (0); d.setTapeMachine (1); } else { d.setBypass (false); d.setTapeSpeed (2); } }
+    const std::size_t n = 64, at = kSwitchBlockAt, on = at + 10, blocks = at + 400;
+    Render wet (blocks * n);
+    {
+        TapeMachineSwitcher twin;
+        swissDeck (twin);
+        twin.prepare (kRate, block);
+        run (twin, wet, block, 0, blocks, [&] (std::size_t b) { if (b == at) twin.setCalibration (3); });
+    }
+    checkThrough ({ std::string ("bypass on ten blocks into a fade") + (withSecondSwitch ? ", with a second switch of the deck" : ""), swissDeck,
+                    [=] (TapeMachineSettings& d, std::size_t b) {
+                        if (b == at) d.setCalibration (3);
+                        if (b == on) { d.setBypass (true); if (withSecondSwitch) d.setTapeSpeed (2); }
+                    }, blocks, block, 0, 2, false, 1 }, wet);
+}
+
+// Bypass on ten blocks into a fade and off again five blocks later, together with another
+// speed: the fade between the two paths went on underneath, the speed is a second switch that
+// waits for its end, and what comes back is what a switcher does that was never bypassed.
+void checkThroughAndBackInAFade()
+{
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 400;
+    Render wet (blocks * n);
+    {
+        TapeMachineSwitcher twin;
+        swissDeck (twin);
+        twin.prepare (kRate, block);
+        run (twin, wet, block, 0, blocks, [&] (std::size_t b) { if (b == at) twin.setCalibration (3); if (b == at + 15) twin.setTapeSpeed (2); });
+    }
+    checkThrough ({ "bypass on ten blocks into a fade, off five blocks later together with the speed", swissDeck,
+                    [] (TapeMachineSettings& d, std::size_t b) {
+                        if (b == kSwitchBlockAt) d.setCalibration (3);
+                        if (b == kSwitchBlockAt + 10) d.setBypass (true);
+                        if (b == kSwitchBlockAt + 15) { d.setBypass (false); d.setTapeSpeed (2); }
+                    }, blocks, block, 0, 2, false, 2 }, wet);
+}
+
+// The delay of the input that is in step with a path is taken when a fade begins and kept for
+// that fade. At host blocks of 512: back from bypass on the Swiss deck (its delay), the deck
+// switched to the American one at 3.75 IPS in the next block (the fade between the two paths
+// starts while the way back is still running, and the delay stays the Swiss one), the way
+// back over inside a block, and bypass on again in the block after that: a new fade, with
+// the delay of the American deck at that speed.
+// Held against a switcher prepared in the block the way back begins and given the same deck.
+void checkThroughDelayIsTakenPerFade()
+{
+    const int block = 512;
+    const std::size_t n = 512, at = 40, blocks = at + 60;
+    Render wet (blocks * n);
+    {
+        TapeMachineSwitcher twin;
+        swissDeck (twin);
+        twin.prepare (kRate, block);
+        run (twin, wet, block, at, blocks, [&] (std::size_t b) { if (b == at + 1) { twin.setTapeMachine (1); twin.setTapeSpeed (3); } });
+    }
+    checkThrough ({ "back from bypass, the deck switched a block later, bypass on again four blocks after that",
+                    [] (TapeMachineSettings& d) { swissDeck (d); d.setBypass (true); },
+                    [=] (TapeMachineSettings& d, std::size_t b) {
+                        if (b == at) d.setBypass (false);
+                        if (b == at + 1) { d.setTapeMachine (1); d.setTapeSpeed (3); }
+                        if (b == at + 5) d.setBypass (true);
+                    }, blocks, block, 0, 2, false, 1 }, wet);
+}
+
+// Switched the other way before the fade is through: it turns round where it stands.
+void checkThroughTurnsRound()
+{
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 400;
+    const auto bypassed = [] (TapeMachineSettings& d) { swissDeck (d); d.setBypass (true); };
+    const auto toggled = [] (bool first, std::size_t later) {
+        return [=] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (first); if (b == at + later) d.setBypass (! first); };
     };
-    TapeMachineSwitcher switcher;
-    swissDeck (switcher);
-    switcher.prepare (kRate, block);
-    TapeMachineDSP single;      // for the latency: the same events, one path
-    swissDeck (single);
-    single.prepare (kRate, block);
-    Render out (total), ofSingle (total), ofNew (total);
-    std::vector<int> latSwitcher, latSingle;
-    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
-        latSwitcher.push_back (switcher.latencySamples());
-        if (b == at) switcher.setCalibration (3);
-        events (switcher, b);
-    });
-    run (single, ofSingle, block, 0, blocks, [&] (std::size_t b) {
-        latSingle.push_back (single.latencySamples());
-        if (b == at) single.setCalibration (3);
-        events (single, b);
-    });
-    latSwitcher.push_back (switcher.latencySamples()); latSingle.push_back (single.latencySamples());
-    TapeMachineDSP fresh;       // the fade's incoming path, as it was started, given the events
-    swissDeck (fresh); fresh.setCalibration (3);
-    fresh.prepare (kRate, block);
-    run (fresh, ofNew, block, at + 1, blocks, [&] (std::size_t b) { events (fresh, b); });
-    std::size_t latencyOff = 0;
-    for (std::size_t b = 0; b < latSingle.size(); ++b) latencyOff += latSwitcher[b] != latSingle[b];
-    const std::size_t fadeEnd = (at + 1) * n + fadeLen;
-    hold (what, switcher.fadesStarted() == 1, std::to_string (switcher.fadesStarted()) + " fades started (must be 1)");
-    hold (what, differing (out, ofNew, fadeEnd, total) == 0,
-          std::to_string (differing (out, ofNew, fadeEnd, total)) + " samples after the fade differ from the incoming path given the same events (must be 0)");
-    hold (what, latencyOff == 0, std::to_string (latencyOff) + " blocks after which the latency reported is not the single path's (must be 0)");
+    {   // On, and off again in the fade: the path was never anything but processing.
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, swissDeck);
+        checkThrough ({ "bypass on, off again ten blocks later (in the fade)", swissDeck, toggled (true, 10), blocks }, wet);
+        // The fade is 33.75 of these blocks. Off again in the block after the one it ends in: the same.
+        checkThrough ({ "bypass on, off again 34 blocks later (the fade just over)", swissDeck, toggled (true, 34), blocks }, wet);
+    }
+    {   // One block later the path has been given the passthrough: the way back is onto a
+        // path started afresh in that block.
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, swissDeck);
+        pathInto (wet, block, at + 35, blocks, swissDeck);
+        checkThrough ({ "bypass on, off again 35 blocks later (passed through for a block)", swissDeck, toggled (true, 35), blocks }, wet);
+    }
+    {   // Off, and on again, early in the fade and well into it.
+        Render wet (blocks * n);
+        pathInto (wet, block, at, blocks, swissDeck);
+        checkThrough ({ "bypass off, on again two blocks later", bypassed, toggled (false, 2), blocks }, wet);
+        checkThrough ({ "bypass off, on again ten blocks later", bypassed, toggled (false, 10), blocks }, wet);
+    }
+}
+
+// The delay of the input that is in step with a path is the path's. A fade between the two
+// takes a tone down, at its middle, to the cosine of half the phase between them, so the
+// measure is that phase, tone by tone from 100 Hz to 16 kHz, with the input delayed as the
+// switcher delays it for those settings:
+//   - on each deck, at every speed and at three sample rates, with the lowpass open, no tone
+//     is more than 120 degrees from the path's output (none is taken down by more than 6 dB),
+//     and the delay is 5 samples more than the latency at 48 kHz, 6 on the American deck at
+//     3.75 IPS;
+//   - with the lowpass at 16, 12, 8 and 5 kHz, on both decks, none is more than 140 degrees
+//     from it (9 dB), where the delay of the open lowpass would leave up to 178.
+// (The factory presets move the phase with settings this does not follow; they are measured
+// with the tools repository's tm2_path_phase.)
+void checkPathDelay()
+{
+    const double twoPi = 6.283185307179586;
+    // The largest phase, in degrees, between the path on `setup` and the input delayed by
+    // `used` samples, over 24 tones from 100 Hz to 16 kHz; `at` is the tone it is at.
+    const auto largestPhase = [twoPi] (double rate, const Setting& setup, int used, double& at, int& reported) {
+        const int block = 64, tones = 24;
+        const std::size_t settle = static_cast<std::size_t> (0.15 * rate) / 64 * 64, total = settle + static_cast<std::size_t> (0.1 * rate) / 64 * 64;
+        double worst = 0.0;
+        for (int k = 0; k < tones; ++k)
+        {
+            const double f = 100.0 * std::pow (160.0, static_cast<double> (k) / (tones - 1));
+            TapeMachineDSP path;
+            setup (path);
+            path.setWow (0.0f); path.setFlutter (0.0f); path.setNoiseAmount (0.0f);
+            path.prepare (rate, block);
+            reported = path.latencySamples();
+            std::vector<float> in (64), out (64), right (64);
+            double re = 0.0, im = 0.0;
+            for (std::size_t pos = 0; pos < total; pos += 64)
+            {
+                for (std::size_t i = 0; i < 64; ++i) in[i] = static_cast<float> (0.125 * std::sin (twoPi * f * static_cast<double> (pos + i) / rate));
+                const float* ins[2] = { in.data(), in.data() };
+                float* outs[2] = { out.data(), right.data() };
+                path.processBlock (ins, outs, 2, block);
+                if (pos < settle) continue;
+                for (std::size_t i = 0; i < 64; ++i)
+                {
+                    const double t = twoPi * f * static_cast<double> (pos + i) / rate;
+                    re += out[i] * std::sin (t);
+                    im += out[i] * std::cos (t);
+                }
+            }
+            const double error = std::abs (std::remainder (std::atan2 (im, re) + twoPi * f * used / rate, twoPi)) * 360.0 / twoPi;
+            if (error > worst) { worst = error; at = f; }
+        }
+        return worst;
+    };
+    for (const double rate : { 44100.0, 48000.0, 96000.0 })
+    {
+        TapeMachineSwitcher switcher;
+        switcher.prepare (rate, 64);
+        for (const int machine : { 0, 1 })
+            for (const int speed : { 0, 1, 2, 3 })
+                for (const float lowpass : { 20000.0f, 16000.0f, 12000.0f, 8000.0f, 5000.0f })
+                {
+                    const bool open = lowpass >= TapeMachineSwitcher::kLowpassOpenHz;
+                    if (! open && (rate != 48000.0 || speed != 1)) continue;        // the lowpass at 48 kHz and 15 IPS
+                    const Setting setup = [=] (TapeMachineSettings& d) { d.setTapeMachine (machine); d.setTapeSpeed (speed); d.setCalibration (1); d.setLowpassHz (lowpass); };
+                    TapeMachineSettings settings;
+                    setup (settings);
+                    const int used = switcher.pathDelaySamples (settings);
+                    double at = 0.0; int reported = 0;
+                    const double worst = largestPhase (rate, setup, used, at, reported);
+                    char what[128], reading[128];
+                    std::snprintf (what, sizeof (what), "the path's delay, %s deck, speed %d, %.0f Hz%s", machine == 0 ? "Swiss" : "American", speed, rate,
+                                   open ? "" : (", lowpass at " + std::to_string (static_cast<int> (lowpass)) + " Hz").c_str());
+                    std::snprintf (reading, sizeof (reading), "largest phase between the path and the delayed input from 100 Hz to 16 kHz (at %.0f Hz), degrees", at);
+                    hold (what, reported > 0 && used > reported, "the delay used, " + std::to_string (used) + " samples, is more than the reported latency of " + std::to_string (reported));
+                    holdAtMost (what, reading, worst, open ? 120.0 : 140.0);
+                    if (rate == 48000.0 && open)
+                    {
+                        const int more = machine == 1 && speed == 3 ? 6 : 5;
+                        hold (what, used == reported + more,
+                              "at 48 kHz the delay used is " + std::to_string (used - reported) + " samples more than the latency (must be " + std::to_string (more) + ")");
+                    }
+                    if (! open)
+                    {
+                        // The filter's own delay is what closes it: without, some tone is nearer to a null.
+                        TapeMachineSettings openOnes;
+                        setup (openOnes);
+                        openOnes.setLowpassHz (20000.0f);
+                        double atOpen = 0.0;
+                        const double without = largestPhase (rate, setup, switcher.pathDelaySamples (openOnes), atOpen, reported);
+                        hold (what, used > switcher.pathDelaySamples (openOnes) && without > worst,
+                              "the delay is longer than with the lowpass open, and with that one the largest phase is " + std::to_string (static_cast<int> (without)) + " degrees (must be more)");
+                    }
+                }
+    }
+}
+
+// The first block after prepare() and after reset() starts on what is asked for.
+void checkThroughFirstBlock()
+{
+    const int block = 64;
+    const std::size_t n = 64, blocks = 400;
+    {   // Bypass asked for between prepare() and the first block: the input from the first sample.
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, swissDeck);
+        checkThrough ({ "bypass asked for before the first block", swissDeck,
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == 0) d.setBypass (true); }, blocks, block, 0, 2, false, 0, false }, wet);
+    }
+    {   // Prepared in bypass, and bypass off before the first block: a path from the first sample.
+        const Setting bypassed = [] (TapeMachineSettings& d) { swissDeck (d); d.setBypass (true); };
+        const auto off = [] (TapeMachineSettings& d, std::size_t b) { if (b == 0) d.setBypass (false); };
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, bypassed, off);
+        checkThrough ({ "prepared in bypass, bypass off before the first block", bypassed, off, blocks, block, 0, 2, false, 0, false }, wet);
+    }
+    {   // Prepared in bypass, and bypass off together with a switch of the deck before the first
+        // block: no path is heard on bypass. The output is that of a switcher prepared without
+        // bypass and given the same switch: its fade, from the first block on.
+        const Setting bypassed = [] (TapeMachineSettings& d) { swissDeck (d); d.setBypass (true); };
+        Render wet (blocks * n);
+        {
+            TapeMachineSwitcher twin;
+            swissDeck (twin);
+            twin.prepare (kRate, block);
+            run (twin, wet, block, 0, blocks, [&] (std::size_t b) { if (b == 0) twin.setCalibration (3); });
+        }
+        checkThrough ({ "prepared in bypass, bypass off together with the calibration before the first block", bypassed,
+                        [] (TapeMachineSettings& d, std::size_t b) { if (b == 0) { d.setBypass (false); d.setCalibration (3); } },
+                        blocks, block, 0, 2, false, 1, false }, wet);
+    }
+    {   // The same after reset() in bypass: held against a switcher that was never bypassed,
+        // reset in the same block and given the same switch.
+        const std::size_t on = 50, resetAt = 200;
+        Render wet (blocks * n);
+        {
+            TapeMachineSwitcher twin;
+            swissDeck (twin);
+            twin.prepare (kRate, block);
+            run (twin, wet, block, 0, blocks, [&] (std::size_t b) { if (b == resetAt) { twin.reset(); twin.setCalibration (3); } });
+        }
+        ThroughCase c { "reset() in bypass, bypass off together with the calibration before the next block", swissDeck,
+                        [=] (TapeMachineSettings& d, std::size_t b) {
+                            if (b == on) d.setBypass (true);
+                            if (b == resetAt) { d.setBypass (false); d.setCalibration (3); }
+                        }, blocks, block, 0, 2, false, 1 };
+        c.resetAt = resetAt;
+        checkThrough (c, wet);
+    }
+    {   // reset() while passed through, and bypass off in the block after it on the other
+        // machine: nothing of the input before reset() is in the delayed input, and the delay
+        // is that of the machine that comes in.
+        const std::size_t at = 100, resetAt = at + 5, off = at + 6;
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, swissDeck);
+        pathInto (wet, block, off, blocks, [] (TapeMachineSettings& d) { swissDeck (d); d.setTapeMachine (1); d.setTapeSpeed (3); });
+        ThroughCase c { "reset() while passed through, bypass off on the American deck at 3.75 IPS in the block after", swissDeck,
+                        [=] (TapeMachineSettings& d, std::size_t b) {
+                            if (b == at) d.setBypass (true);
+                            if (b == off) { d.setBypass (false); d.setTapeMachine (1); d.setTapeSpeed (3); }
+                        }, blocks };
+        c.resetAt = resetAt;
+        checkThrough (c, wet);
+    }
+    {   // The latency is the paths' before the first block as well, whatever is asked for.
+        TapeMachineSwitcher switcher;
+        swissDeck (switcher);
+        switcher.prepare (kRate, block);
+        const int path = switcher.latencySamples();
+        switcher.setBypass (true);
+        const int bypassed = switcher.latencySamples();
+        switcher.setBypass (false);
+        switcher.setSignalPath (3);
+        const int thru = switcher.latencySamples();
+        switcher.reset();
+        const int afterReset = switcher.latencySamples();
+        hold ("the latency reported before the first block", path > 0 && bypassed == path && thru == path && afterReset == path,
+              std::to_string (path) + " samples as prepared, " + std::to_string (bypassed) + " with bypass asked for, " + std::to_string (thru)
+              + " on the Thru path, " + std::to_string (afterReset) + " after reset() (all must be the first)");
+    }
+    {   // reset() five blocks into the way to bypass: the delayed input from the next sample
+        // on, with nothing in it of the input before reset().
+        const std::size_t at = 100;
+        Render wet (blocks * n);
+        pathInto (wet, block, 0, blocks, swissDeck);
+        ThroughCase c { "reset() five blocks into the way to bypass", swissDeck,
+                        [=] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (true); }, blocks };
+        c.resetAt = at + 5;
+        checkThrough (c, wet);
+    }
 }
 
 // After a preset that used up the waits, a switch that arrives during its fade waits one
@@ -1071,6 +1483,44 @@ void checkMeters()
     holdAtLeast ("the meters through a switch", "lowest output VU reading from the switch to 20 blocks after the fade, against the reading before, dB", toDb (lowest) - toDb (before), -1.0);
     holdAtLeast ("the meters through a switch", "lowest input VU reading over the same time, against the reading before, dB", toDb (lowestIn) - toDb (beforeIn), -1.0);
     hold ("the meters through a switch", before > 1.0e-3f, "the reading before is not zero");
+
+    // And on the way back from bypass, where the path that comes in is a new one: the output
+    // peak meter (the VU meters rest while the input is passed through).
+    TapeMachineSwitcher back;
+    swissDeck (back);
+    back.setBypass (true);
+    back.prepare (kRate, block);
+    before = 0.0f; lowest = 1.0e9f;
+    for (std::size_t b = 0; b < blocks; ++b)
+    {
+        if (b == at) back.setBypass (false);
+        for (std::size_t i = 0; i < n; ++i) programme (b * n + i, inL[i], inR[i]);
+        const float* ins[2] = { inL.data(), inR.data() };
+        float* outs[2] = { out.left.data() + b * n, out.right.data() + b * n };
+        back.processBlock (ins, outs, 2, block);
+        if (b == at - 1) before = back.getOutPeakL();
+        if (b >= at && b < at + 60) lowest = std::min (lowest, back.getOutPeakL());
+    }
+    holdAtLeast ("the meters on the way back from bypass", "lowest output peak reading in the 60 blocks from the switch, against the reading before, dB", toDb (lowest) - toDb (before), -1.0);
+    hold ("the meters on the way back from bypass", before > 1.0e-3f, "the reading before is not zero");
+
+    // In bypass the running path passes the input on and does not process it: the input peak
+    // meter reads the input as it comes in, not the input after an Input gain of -12 dB.
+    TapeMachineSwitcher idle;
+    swissDeck (idle);
+    idle.setInputGainDb (-12.0f);
+    idle.prepare (kRate, block);
+    float peakIn = 0.0f;
+    for (std::size_t b = 0; b < 400; ++b)
+    {
+        if (b == 100) idle.setBypass (true);
+        for (std::size_t i = 0; i < n; ++i) { programme (b * n + i, inL[i], inR[i]); if (b >= 350) peakIn = std::max (peakIn, std::abs (inL[i])); }
+        const float* ins[2] = { inL.data(), inR.data() };
+        float* outs[2] = { out.left.data() + b * n, out.right.data() + b * n };
+        idle.processBlock (ins, outs, 2, block);
+    }
+    holdAtLeast ("the meters in bypass", "input peak reading against the peak of the input itself, dB", toDb (idle.getInPeakL()) - toDb (peakIn), -1.0);
+    holdAtMost ("the meters in bypass", "input peak reading against the peak of the input itself, dB", toDb (idle.getInPeakL()) - toDb (peakIn), 1.0);
 }
 
 // --- no allocation -----------------------------------------------------------------------------
@@ -1137,22 +1587,6 @@ int main (int argc, char** argv)
     checkOnePath ("Input down by exactly 6 dB", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
         if (b == 500) d.setInputGainDb (-3.0f);
     });
-    checkOnePath ("bypass and Thru, with the deck switched while passed through", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
-        if (b == 300) d.setBypass (true);
-        if (b == 350) { d.setTapeMachine (1); d.setCalibration (3); }
-        if (b == 500) d.setBypass (false);
-        if (b == 700) d.setSignalPath (3);
-        if (b == 750) d.setTapeSpeed (2);
-        if (b == 900) d.setSignalPath (0);
-    });
-    // Into bypass or the Thru path in the same block as a switch of the deck: the path takes it
-    // all and passes the input through, as a single path does.
-    checkOnePath ("bypass and Thru, each switched on together with the deck", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
-        if (b == 300) { d.setBypass (true); d.setCalibration (3); }
-        if (b == 500) d.setBypass (false);
-        if (b == 700) { d.setSignalPath (3); d.setTapeMachine (1); }
-        if (b == 900) d.setSignalPath (0);
-    });
     checkOnePath ("the Swiss deck switched from 15 to 3.75 IPS (the same speed there)", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
         if (b == 500) d.setTapeSpeed (3);
     });
@@ -1192,14 +1626,14 @@ int main (int argc, char** argv)
     checkSwitchTakenBack();
     checkUnlinkedToLinkedDrop();
     checkLinkedRiseTakenBack();
-    checkLatencyInAFade (false);
-    checkLatencyInAFade (true);
-    checkPassthroughEndsWithASwitch (false, 64);
-    checkPassthroughEndsWithASwitch (false, 512);
-    checkPassthroughEndsWithASwitch (true, 64);
-    checkPassthroughEndsWithASwitch (true, 512);
-    checkPassthroughEndsInAFade (false);
-    checkPassthroughEndsInAFade (true);
+    checkThroughOnAndOff();
+    checkThroughInAFade (false);
+    checkThroughInAFade (true);
+    checkThroughAndBackInAFade();
+    checkThroughDelayIsTakenPerFade();
+    checkThroughTurnsRound();
+    checkThroughFirstBlock();
+    checkPathDelay();
     checkWaitsStartOver();
     checkUnlinked();
     checkInputDropInAFade();
