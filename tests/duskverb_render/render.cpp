@@ -127,6 +127,8 @@ namespace
             << "  --self-test-resampler         Check rate conversion is band-limited, then exit\n"
             << "  --benchmark-session WAV       Time stereo callbacks using a 48 kHz session (128-frame blocks)\n"
             << "  --list-params|--list-programs Inspect the hosted plugin\n"
+            << "  --print-all-params            After the program, preset and overrides are applied, print\n"
+            << "                                every parameter as: value 'NAME' NORMALIZED 'TEXT', and exit\n"
             << "  --dump-nparams               Dump normalized parameter values\n"
             << "  --param NAME=VALUE            Set a displayed parameter value\n"
             << "  --nparam NAME=VALUE           Set a normalized parameter value\n"
@@ -138,6 +140,13 @@ namespace
             << "                                impulse,noiseburst,snare,session,piano,sine1k,sinelong,\n"
             << "                                sustained); default all. Each stimulus is rendered from a\n"
             << "                                hard reset, so the ones kept are unchanged by the filter\n"
+            << "  --compensate-latency          Align every rendered output with its input by the\n"
+            << "                                plugin's reported latency, as a DAW's delay\n"
+            << "                                compensation does (renders that many extra samples and\n"
+            << "                                drops the leading ones). Read after the pre-roll, so a\n"
+            << "                                plug-in that publishes its latency on its first render\n"
+            << "                                is covered; a later change is reported on stderr\n"
+            << "                                (audio renders only; --meter-film frames are not shifted)\n"
             << "  --wait-after-apply MS         Sleep after the preset/state apply (plugins that load\n"
             << "                                resources asynchronously after a program change)\n"
             << "  --write-stimuli DIR           Also write each built-in stimulus INPUT buffer to\n"
@@ -1057,11 +1066,22 @@ namespace
     // totalOutputChannels) channels so multi-bus plugins (the reference emulation
     // exposes 2 stereo input buses = 4 channels) don't read past the
     // buffer end and segfault.
+    // --compensate-latency: a DAW shifts a plug-in's output earlier by the latency
+    // it reports, so two plug-ins are compared as a user hears them only when
+    // that shift is applied. Without it, a reference that reports latency reads
+    // late by exactly that many samples in every timing measurement.
+    bool gCompensateLatency = false;
+
     juce::AudioBuffer<float> renderThroughPlugin (juce::AudioPluginInstance& plugin,
                                                    const juce::AudioBuffer<float>& input,
                                                    const std::vector<NormalizedParameterEvent>& events = {})
     {
         const int total      = input.getNumSamples();
+        const int latency    = gCompensateLatency
+                                 ? std::max (0, plugin.getLatencySamples()) : 0;
+        const int rendered   = total + latency;
+        bool latencyChanged  = false;
+        int  lastSeenLatency = latency;
         const int inChans    = plugin.getTotalNumInputChannels();
         const int outChans   = plugin.getTotalNumOutputChannels();
         const int blockChans = std::max (inChans, outChans);
@@ -1076,7 +1096,7 @@ namespace
 
         int pos = 0;
         size_t eventIndex = 0;
-        while (pos < total)
+        while (pos < rendered)
         {
             while (eventIndex < events.size()
                    && events[eventIndex].sampleOffset <= pos)
@@ -1086,7 +1106,7 @@ namespace
                     parameter->setValueNotifyingHost (event.normalized);
             }
 
-            int next = std::min (pos + kBlockSize, total);
+            int next = std::min (pos + kBlockSize, rendered);
             if (eventIndex < events.size())
                 next = std::min (next, events[eventIndex].sampleOffset);
             if (next <= pos)
@@ -1095,15 +1115,34 @@ namespace
             juce::AudioBuffer<float> activeBlock (
                 block.getArrayOfWritePointers(), blockChans, n);
             activeBlock.clear();
+            // Past the end of the input the compensated tail is fed silence.
+            const int fromInput = std::max (0, std::min (n, total - pos));
             for (int ch = 0; ch < copyChans; ++ch)
-                activeBlock.copyFrom (ch, 0, input, ch, pos, n);
+                if (fromInput > 0)
+                    activeBlock.copyFrom (ch, 0, input, ch, pos, fromInput);
 
             plugin.processBlock (activeBlock, midi);
+            if (gCompensateLatency && plugin.getLatencySamples() != latency)
+            {
+                latencyChanged = true;
+                lastSeenLatency = plugin.getLatencySamples();
+            }
 
-            for (int ch = 0; ch < outCopy; ++ch)
-                output.copyFrom (ch, pos, activeBlock, ch, 0, n);
+            // Output sample k (input time) is the plug-in's sample k + latency.
+            const int keepFrom = std::max (pos, latency);
+            if (next > keepFrom)
+                for (int ch = 0; ch < outCopy; ++ch)
+                    output.copyFrom (ch, keepFrom - latency, activeBlock, ch,
+                                     keepFrom - pos, next - keepFrom);
             pos = next;
         }
+        // The latency is read once, before the first block, and the shift
+        // stays fixed. A plug-in that reports a different latency after any
+        // block (even if it changes back) has left this render offset.
+        if (latencyChanged)
+            std::cerr << "  ! --compensate-latency: reported latency changed from "
+                      << latency << " to " << lastSeenLatency
+                      << " samples during the render\n";
         return output;
     }
 
@@ -1227,6 +1266,7 @@ int main (int argc, char** argv)
     float        sixAPEarlyHighpassHz = -1.0f;
     float        sixAPEarlyMixOverride = -1.0f;  // -1 = no override
     bool         listParamsOnly   = false;
+    bool         printParamsOnly  = false;  // --print-all-params: the values a program (plus overrides) leaves
     bool         listProgramsOnly = false;
     // --print-params LIST: after the authoritative preset/state apply, print the
     // host-side value and display text of the named parameters. LIST is comma
@@ -1364,6 +1404,7 @@ int main (int argc, char** argv)
         else if (a == "--disable-aux-inputs")       disableAuxInputs = true;
         else if (a == "--input-wav"  && i + 1 < argc) inputWavPaths.emplace_back (argv[++i]);
         else if (a == "--legacy-stem-name")          legacyStemName = true;
+        else if (a == "--compensate-latency")        gCompensateLatency = true;
         else if (a == "--program"   && i + 1 < argc) programArg   = argv[++i];
         else if (a == "--program-index" && i + 1 < argc)
         {
@@ -1447,6 +1488,7 @@ int main (int argc, char** argv)
         }
         else if (a == "--param-text-sweep" && i + 1 < argc) textSweepSpecs.add (argv[++i]);
         else if (a == "--list-params")              listParamsOnly   = true;
+        else if (a == "--print-all-params")         printParamsOnly  = true;
         else if (a == "--list-programs")            listProgramsOnly = true;
         else if (a == "--self-test-resampler")      selfTestResampler = true;
         else if (a == "--dump-params")              dumpParams       = true;
@@ -1564,6 +1606,15 @@ int main (int argc, char** argv)
             printUsage();
             return 2;
         }
+    }
+
+    // --print-all-params reads the parameters back right after the authoritative apply; --gate-off
+    // and --dry-passthrough-test write theirs later, so the readback would leave them out.
+    if (printParamsOnly && (forceGateOff || dryPassthroughTest))
+    {
+        std::cerr << "--print-all-params cannot be combined with --gate-off or --dry-passthrough-test "
+                     "(their overrides are applied after the readback)\n";
+        return 2;
     }
 
     // ---- Resampler regression fixture (--self-test-resampler) ----
@@ -2133,6 +2184,17 @@ int main (int argc, char** argv)
     // values are what the renderer hears.
     applyAnyPreset();
     applyParamOverrides();
+
+    if (printParamsOnly)
+    {
+        // What the selected program leaves, read back through the host as a DAW would see it.
+        std::cout.precision (9);
+        for (auto* p : plugin->getParameters())
+            std::cout << "value '" << p->getName (100) << "' " << p->getValue()
+                      << " '" << p->getCurrentValueAsText() << "'" << std::endl;
+        plugin->releaseResources();
+        return 0;
+    }
 
     // --wait-after-apply: a plugin that loads a resource on a background thread after a
     // program or state change (a sampled-IR reverb swapping its impulse) answers process()

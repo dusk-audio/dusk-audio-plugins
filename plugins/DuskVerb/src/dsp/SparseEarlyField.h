@@ -10,7 +10,7 @@
 // SparseEarlyField — front-loaded, sparse, broadband, WIDE early-reflection
 // field extending to ~200 ms. The early-dominant topology that the standard
 // parallel EarlyReflections (24 taps, 8-80 ms, inverse-distance, LP-rolled,
-// anti-phase R) cannot be: VVV front-loads 56% of energy in the first 50 ms and
+// anti-phase R) cannot be: the target front-loads 56% of energy in the first 50 ms and
 // stays SPARSE/discrete out to ~200 ms (two-burst kurtosis trajectory), where
 // every DuskVerb tank/FDN back-loads into a Gaussian wash by 60 ms.
 //
@@ -22,7 +22,7 @@
 //   - a gently-RISING onset gain ramp (peak ~onsetPeakMs) -> attack_time/onset_slope,
 //   - INDEPENDENT L/R tap times+signs (decorrelated, not anti-phase) -> wide,
 //     uniform stereo image (stereo_corr ~ 0),
-//   - broadband taps (no per-tap LP) -> spectrally full like VVV.
+//   - broadband taps (no per-tap LP) -> spectrally full.
 //
 // Deterministic (seeded) tap geometry => reproducible renders. Allocation-free
 // process; taps rebuilt off-thread on param change.
@@ -55,6 +55,30 @@ public:
                   const float* sourceSide = nullptr)
     {
         if (! prepared_) { std::fill (outL, outL+numSamples, 0.0f); std::fill (outR, outR+numSamples, 0.0f); return; }
+#if defined(DUSKVERB2_OPTIMIZED_DSP)
+        // The last tap is the longest (buildChannel visits successive time cells).
+        // Limit the write-ahead to the unused ring capacity so no pending tap is overwritten.
+        const int longest = std::max (numTapsL_ ? tapDelayL_[numTapsL_ - 1] : 0,
+                                      numTapsR_ ? tapDelayR_[numTapsR_ - 1] : 0);
+        const int capacity = mask_ + 1;
+        for (int offset = 0; offset < numSamples;)
+        {
+            const int count = std::min ({ numSamples - offset, capacity - writePos_, capacity - longest });
+            for (int i = 0; i < count; ++i)
+            {
+                const int j = offset + i;
+                const float x = 0.5f * (inL[j] + inR[j]);
+                const float side = stereoInputAmount_ > 0.0f
+                    ? (sourceSide != nullptr ? sourceSide[j] : 0.5f * (inL[j] - inR[j])) : 0.0f;
+                bufferL_[writePos_ + i] = x + stereoInputAmount_ * side;
+                bufferR_[writePos_ + i] = x - stereoInputAmount_ * side;
+            }
+            sumTaps (bufferL_, tapDelayL_, tapGainL_, numTapsL_, outL + offset, count);
+            sumTaps (bufferR_, tapDelayR_, tapGainR_, numTapsR_, outR + offset, count);
+            writePos_ = (writePos_ + count) & mask_;
+            offset += count;
+        }
+#else
         for (int i = 0; i < numSamples; ++i)
         {
             const float x = 0.5f * (inL[i] + inR[i]);
@@ -70,10 +94,11 @@ public:
             for (int t = 0; t < numTapsR_; ++t)
                 r += tapGainR_[t] * bufferR_[static_cast<size_t> ((writePos_ - tapDelayR_[t]) & mask_)];
 
-            outL[i] = l * kOutputScale;
-            outR[i] = r * kOutputScale;
+            outL[i] = l;
+            outR[i] = r;
             writePos_ = (writePos_ + 1) & mask_;
         }
+#endif
     }
 
     void clear()
@@ -86,7 +111,19 @@ public:
 private:
     static constexpr int   kMaxTaps     = 160;
     static constexpr float kMaxTimeMs   = 220.0f;
-    static constexpr float kOutputScale = 1.0f;
+    void sumTaps (const std::vector<float>& ring, const int* delays, const float* gains,
+                  int taps, float* out, int count) const noexcept
+    {
+        std::fill_n (out, count, 0.0f);
+        for (int t = 0; t < taps; ++t)
+        {
+            const int read = (writePos_ - delays[t]) & mask_;
+            const int first = std::min (count, mask_ + 1 - read);
+            for (int i = 0; i < first; ++i) out[i] += gains[t] * ring[read + i];
+            for (int i = first; i < count; ++i) out[i] += gains[t] * ring[i - first];
+        }
+    }
+
     // ~32 grain cells span 0..200ms; density envelope decides how many fire.
     static constexpr int   kCells       = 200;   // 1 ms cells
 
@@ -127,7 +164,7 @@ private:
         // their gain near-silent (gainEnv(139ms) ≈ 0.03 at decayMs 40), so a strong
         // EARLY onset cannot coexist with a loud LATE tap. This lifts the burst2 taps'
         // gain independently of the onset decay → onset stays the attack, burst2 is the
-        // prominent secondary reflection (the VVV hall/chamber tap). 0 → bit-null (every
+        // prominent secondary reflection (the hall/chamber tap). 0 → bit-null (every
         // existing composite preset: Tiled/Cathedral/Vocal Hall/Blade/Large Chamber/79VC).
         if (burst2Gain_ > 0.0f && burst2Ms_ > 0.0f)
         {
@@ -184,8 +221,8 @@ private:
     float stereoInputAmount_ = 0.0f;
 
 public:
-    // DuskVerb 2: a 4th-order Butterworth low-pass on the field's output, for a reference whose early
-    // field is darker than this broadband one. Blade Runner 224's anchor sits 14 dB under it at
+    // DuskVerb 2: a 4th-order Butterworth low-pass on the field's output, for a target whose early
+    // field is darker than this broadband one. Blade Runner 224's target sits 14 dB under it at
     // 12.5-16 kHz through its first 50 ms, where this field is the early energy (Phase C5,
     // 2026-10-27). 0 Hz: off, and applyTone() returns at once. The engine runs it on the field's
     // output after process(); process() and every member above are untouched (DenseHallReverb.h
