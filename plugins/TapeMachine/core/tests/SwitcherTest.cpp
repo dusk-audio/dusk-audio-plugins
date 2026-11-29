@@ -54,6 +54,7 @@
 #include <cstring>
 #include <functional>
 #include <new>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -861,16 +862,21 @@ void checkThroughTurnsRound()
 //     is more than 120 degrees from the path's output (none is taken down by more than 6 dB),
 //     and the delay is 5 samples more than the latency at 48 kHz, 6 on the American deck at
 //     3.75 IPS;
-//   - with the lowpass at 16, 12, 8 and 5 kHz, on both decks, none is more than 140 degrees
-//     from it (9 dB), where the delay of the open lowpass would leave up to 178.
+//   - with the lowpass at 16, 12, 8, 5 and 3 kHz, on both decks and at the three rates, no
+//     tone that the path lets through (within 6 dB of the input) is more than 130 degrees
+//     from it; and with the delay of the open lowpass in place of its own, some tone is
+//     further out;
+//   - the delay grows as the filter's Q falls, and stays inside the delay line whatever the
+//     lowpass is set to.
 // (The factory presets move the phase with settings this does not follow; they are measured
 // with the tools repository's tm2_path_phase.)
 void checkPathDelay()
 {
     const double twoPi = 6.283185307179586;
     // The largest phase, in degrees, between the path on `setup` and the input delayed by
-    // `used` samples, over 24 tones from 100 Hz to 16 kHz; `at` is the tone it is at.
-    const auto largestPhase = [twoPi] (double rate, const Setting& setup, int used, double& at, int& reported) {
+    // `used` samples, over 24 tones from 100 Hz to 16 kHz (with `passbandOnly`, over those of
+    // them that come out within 6 dB of the input); `at` is the tone it is at.
+    const auto largestPhase = [twoPi] (double rate, const Setting& setup, int used, bool passbandOnly, double& at, int& reported) {
         const int block = 64, tones = 24;
         const std::size_t settle = static_cast<std::size_t> (0.15 * rate) / 64 * 64, total = settle + static_cast<std::size_t> (0.1 * rate) / 64 * 64;
         double worst = 0.0;
@@ -898,6 +904,8 @@ void checkPathDelay()
                     im += out[i] * std::cos (t);
                 }
             }
+            const double level = 2.0 * std::sqrt (re * re + im * im) / static_cast<double> (total - settle);
+            if (passbandOnly && level < 0.125 * 0.5) continue;
             const double error = std::abs (std::remainder (std::atan2 (im, re) + twoPi * f * used / rate, twoPi)) * 360.0 / twoPi;
             if (error > worst) { worst = error; at = f; }
         }
@@ -909,41 +917,68 @@ void checkPathDelay()
         switcher.prepare (rate, 64);
         for (const int machine : { 0, 1 })
             for (const int speed : { 0, 1, 2, 3 })
-                for (const float lowpass : { 20000.0f, 16000.0f, 12000.0f, 8000.0f, 5000.0f })
+                for (const float lowpass : { 20000.0f, 16000.0f, 12000.0f, 8000.0f, 5000.0f, 3000.0f })
                 {
                     const bool open = lowpass >= TapeMachineSwitcher::kLowpassOpenHz;
-                    if (! open && (rate != 48000.0 || speed != 1)) continue;        // the lowpass at 48 kHz and 15 IPS
+                    if (! open && speed != 1) continue;         // the lowpass at 15 IPS
                     const Setting setup = [=] (TapeMachineSettings& d) { d.setTapeMachine (machine); d.setTapeSpeed (speed); d.setCalibration (1); d.setLowpassHz (lowpass); };
                     TapeMachineSettings settings;
                     setup (settings);
                     const int used = switcher.pathDelaySamples (settings);
                     double at = 0.0; int reported = 0;
-                    const double worst = largestPhase (rate, setup, used, at, reported);
-                    char what[128], reading[128];
+                    const double worst = largestPhase (rate, setup, used, ! open, at, reported);
+                    char what[128], reading[160];
                     std::snprintf (what, sizeof (what), "the path's delay, %s deck, speed %d, %.0f Hz%s", machine == 0 ? "Swiss" : "American", speed, rate,
                                    open ? "" : (", lowpass at " + std::to_string (static_cast<int> (lowpass)) + " Hz").c_str());
-                    std::snprintf (reading, sizeof (reading), "largest phase between the path and the delayed input from 100 Hz to 16 kHz (at %.0f Hz), degrees", at);
+                    std::snprintf (reading, sizeof (reading), "largest phase between the path and the delayed input from 100 Hz to 16 kHz%s (at %.0f Hz), degrees",
+                                   open ? "" : ", tones the path lets through", at);
                     hold (what, reported > 0 && used > reported, "the delay used, " + std::to_string (used) + " samples, is more than the reported latency of " + std::to_string (reported));
-                    holdAtMost (what, reading, worst, open ? 120.0 : 140.0);
+                    holdAtMost (what, reading, worst, open ? 120.0 : 130.0);
                     if (rate == 48000.0 && open)
                     {
                         const int more = machine == 1 && speed == 3 ? 6 : 5;
                         hold (what, used == reported + more,
                               "at 48 kHz the delay used is " + std::to_string (used - reported) + " samples more than the latency (must be " + std::to_string (more) + ")");
                     }
-                    if (! open)
+                    if (! open && rate == 48000.0)
                     {
                         // The filter's own delay is what closes it: without, some tone is nearer to a null.
                         TapeMachineSettings openOnes;
                         setup (openOnes);
                         openOnes.setLowpassHz (20000.0f);
                         double atOpen = 0.0;
-                        const double without = largestPhase (rate, setup, switcher.pathDelaySamples (openOnes), atOpen, reported);
+                        const double without = largestPhase (rate, setup, switcher.pathDelaySamples (openOnes), true, atOpen, reported);
                         hold (what, used > switcher.pathDelaySamples (openOnes) && without > worst,
                               "the delay is longer than with the lowpass open, and with that one the largest phase is " + std::to_string (static_cast<int> (without)) + " degrees (must be more)");
                     }
                 }
+        // Whatever the lowpass is set to, the delay stays inside the delay line.
+        const auto samplesWith = [&switcher] (float hz, float q) { TapeMachineSettings d; d.setLowpassHz (hz); d.setLpQ (q); return switcher.pathDelaySamples (d); };
+        char what[96];
+        std::snprintf (what, sizeof (what), "the path's delay with the lowpass, %.0f Hz", rate);
+        const int open = samplesWith (20000.0f, 0.5f);
+        const int most = switcher.latencySamples() + static_cast<int> (std::ceil (TapeMachineSwitcher::kPathDelayMostSec * rate));
+        bool inside = true;
+        for (const float hz : { 1.0f, 0.0f, -1.0f, 1.0e-30f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity() })
+            inside = inside && samplesWith (hz, 0.5f) >= open && samplesWith (hz, 0.5f) <= most;
+        hold (what, inside, "with the lowpass at 1 Hz, 0, negative, tiny, not a number or infinite the delay is between that of the open filter and the most the line holds");
     }
+    // The filter's delay is 1 / (Q x 2 pi x f), on top of that of the open filter, and never
+    // more than the delay line is sized for.
+    const double openSec = TapeMachineSwitcher::pathDelaySec (TapeMachineSettings());
+    bool byQ = true;
+    for (const float q : { 0.5f, 0.707f, 0.89f, 2.5f })
+    {
+        TapeMachineSettings d;
+        d.setLowpassHz (8000.0f); d.setLpQ (q);
+        byQ = byQ && std::abs (TapeMachineSwitcher::pathDelaySec (d) - openSec - 1.0 / (static_cast<double> (q) * twoPi * 8000.0)) < 1.0e-9;
+    }
+    TapeMachineSettings lowest;
+    lowest.setLowpassHz (1.0f);
+    hold ("the path's delay with the lowpass", openSec == TapeMachineSwitcher::kPathDelaySec && byQ,
+          "the open filter adds nothing, and at 8 kHz the filter adds 1 / (Q x 2 pi x 8000) seconds at a Q of 0.5, 0.707, 0.89 and 2.5");
+    hold ("the path's delay with the lowpass", TapeMachineSwitcher::pathDelaySec (lowest) == TapeMachineSwitcher::kPathDelayMostSec,
+          "with the lowpass at 1 Hz the delay is the most the line is sized for");
 }
 
 // The first block after prepare() and after reset() starts on what is asked for.

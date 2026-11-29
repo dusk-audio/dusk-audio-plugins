@@ -84,14 +84,20 @@ namespace duskaudio
 // 156 degrees out at 9.5 kHz.)
 // The lowpass filter, engaged (under 19 kHz), puts the programme later by its own delay,
 // 1 / (Q x 2 pi x its frequency) at the frequencies well under it, 1.35 samples for 8 kHz at
-// 48 kHz, and that is added: with it the largest error is 70 to 134 degrees for a lowpass
-// from 16 down to 5 kHz, where the delay of the open filter is up to 175 degrees out.
+// 48 kHz, and that is added: with it the largest error over the tones the path lets through
+// (within 6 dB of the input) is 62 to 125 degrees for every lowpass from 19 down to 3 kHz at
+// 44.1, 48 and 96 kHz and the filter's usual Q, where the delay of the open filter is up to
+// 175 degrees out. (Above the filter's frequency the error is larger, on tones the filter
+// has taken down by 15 dB and more. With the Q far above the 0.707 to 0.89 the presets use,
+// tones above the filter's frequency stay loud where its phase has already turned, and the
+// fade takes them down by 11 to 19 dB.)
 // What a path's other settings do to its phase is not followed: the reproduce EQ, the tape
-// type and the bias move it too. Of the 20 factory presets, 19 are within 70 to 123 degrees;
-// the one that has them all far from flat at 3.75 IPS is 152 degrees out near 3.3 kHz, and
-// the fade takes that band down by about 12 dB.
+// type and the bias move it too. Of the 20 factory presets, 19 are within 70 to 123 degrees
+// at 48 kHz; the one that has them all far from flat at 3.75 IPS is 153 degrees out near
+// 3.6 kHz, and the fade takes that band down by about 12 dB (166 degrees and 16 dB at
+// 44.1 kHz, where its delay rounds a sample shorter).
 // The measurement stops at 16 kHz; at 88.2 kHz and above, 18 to 20 kHz are within 35 degrees
-// of a null on the Swiss deck.
+// of a null on the Swiss deck at 15 and 30 IPS.
 // But passed through, the input has to be late by the latency exactly, or it would not
 // cancel against a copy of itself on another track. So the delay is the path's for as long
 // as the paths have a say in the output, and moves to the latency only while their gain is
@@ -141,7 +147,9 @@ public:
     // its lowest frequency and Q), for the size of the delay line.
     static constexpr double kPathDelaySec = 0.000104, kPathDelaySlowSec = 0.000125, kPathDelayMostSec = 0.00035;
     static constexpr float  kLowpassOpenHz = 19000.0f;
-    // For tests: the delay of the input that is in step with a path on these settings.
+    // By how much a path on these settings is later than the latency it reports, in seconds,
+    // and for tests the delay of the input that is in step with it, in samples.
+    static double pathDelaySec (const TapeMachineSettings& of) noexcept;
     int pathDelaySamples (const TapeMachineSettings& of) const noexcept
     {
         return latency + static_cast<int> (std::lround (pathDelaySec (of) * rate));
@@ -168,7 +176,6 @@ public:
     bool isFadingThrough() const noexcept { return ! throughSettled(); }
 
 private:
-    static double pathDelaySec (const TapeMachineSettings& of) noexcept;
     const TapeMachineDSP& metered() const noexcept { return path[running.load (std::memory_order_relaxed)]; }
     bool isInputDrop() const noexcept;
     bool isSwitch() const noexcept;
