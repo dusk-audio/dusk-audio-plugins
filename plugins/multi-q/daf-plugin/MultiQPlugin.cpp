@@ -488,7 +488,7 @@ private:
         t.midEnabled       = bl(kParamTubeEqMidEnabled);
         t.midLowFreq       = lut(mqp::kMidLowHz, 5, ci(kParamTubeEqMidLowFreq));
         t.midLowPeak       = f(kParamTubeEqMidLowPeak);
-        t.midDipFreq       = lut(mqp::kMidDipHz, 7, ci(kParamTubeEqMidDipFreq));
+        t.midDipFreq       = lut(mqp::kMidDipHz, 11, ci(kParamTubeEqMidDipFreq));
         t.midDip           = f(kParamTubeEqMidDip);
         t.midHighFreq      = lut(mqp::kMidHighHz, 5, ci(kParamTubeEqMidHighFreq));
         t.midHighPeak      = f(kParamTubeEqMidHighPeak);

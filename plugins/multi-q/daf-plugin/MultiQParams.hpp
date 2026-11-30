@@ -53,7 +53,8 @@ namespace mqp
     static constexpr const char* kHfBoostF[]   = { "3 kHz", "4 kHz", "5 kHz", "8 kHz", "10 kHz", "12 kHz", "16 kHz" };
     static constexpr const char* kHfAttenF[]   = { "5 kHz", "10 kHz", "20 kHz" };
     static constexpr const char* kMidLowF[]    = { "0.2 kHz", "0.3 kHz", "0.5 kHz", "0.7 kHz", "1.0 kHz" };
-    static constexpr const char* kMidDipF[]    = { "0.2 kHz", "0.3 kHz", "0.5 kHz", "0.7 kHz", "1.0 kHz", "1.5 kHz", "2.0 kHz" };
+    static constexpr const char* kMidDipF[]    = { "0.2 kHz", "0.3 kHz", "0.5 kHz", "0.7 kHz", "1.0 kHz", "1.5 kHz", "2.0 kHz",
+                                                   "3.0 kHz", "4.0 kHz", "5.0 kHz", "7.0 kHz" };
     static constexpr const char* kMidHighF[]   = { "1.5 kHz", "2.0 kHz", "3.0 kHz", "4.0 kHz", "5.0 kHz" };
 
     // choice-index → resolved Hz LUTs (MultiQ.cpp:784-842). Applied by the shell
@@ -62,7 +63,7 @@ namespace mqp
     static constexpr float kHfBoostHz[]  = { 3000.f, 4000.f, 5000.f, 8000.f, 10000.f, 12000.f, 16000.f };
     static constexpr float kHfAttenHz[]  = { 5000.f, 10000.f, 20000.f };
     static constexpr float kMidLowHz[]   = { 200.f, 300.f, 500.f, 700.f, 1000.f };
-    static constexpr float kMidDipHz[]   = { 200.f, 300.f, 500.f, 700.f, 1000.f, 1500.f, 2000.f };
+    static constexpr float kMidDipHz[]   = { 200.f, 300.f, 500.f, 700.f, 1000.f, 1500.f, 2000.f, 3000.f, 4000.f, 5000.f, 7000.f };
     static constexpr float kMidHighHz[]  = { 1500.f, 2000.f, 3000.f, 4000.f, 5000.f };
 }
 
@@ -321,7 +322,7 @@ static constexpr MqParam kMqParams[kParamCount] =
     { "pultec_mid_enabled", "Tube EQ Mid Section Enabled", 'b', 0.f, 1.f, 1.f, "", mqp::kOffOn, 2 },
     { "pultec_mid_low_freq", "Tube EQ Mid Low Freq", 'c', 0.f, 4.f, 2.f, "", mqp::kMidLowF, 5 },
     { "pultec_mid_low_peak", "Tube EQ Mid Low Peak", 'f', 0.f, 10.f, 0.f, "", nullptr, 0 },
-    { "pultec_mid_dip_freq", "Tube EQ Mid Dip Freq", 'c', 0.f, 6.f, 3.f, "", mqp::kMidDipF, 7 },
+    { "pultec_mid_dip_freq", "Tube EQ Mid Dip Freq", 'c', 0.f, 10.f, 3.f, "", mqp::kMidDipF, 11 },
     { "pultec_mid_dip", "Tube EQ Mid Dip", 'f', 0.f, 10.f, 0.f, "", nullptr, 0 },
     { "pultec_mid_high_freq", "Tube EQ Mid High Freq", 'c', 0.f, 4.f, 2.f, "", mqp::kMidHighF, 5 },
     { "pultec_mid_high_peak", "Tube EQ Mid High Peak", 'f', 0.f, 10.f, 0.f, "", nullptr, 0 },

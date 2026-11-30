@@ -24,6 +24,7 @@
 #include "MultiQAccess.hpp"   // same-process meter/analyzer bridge (weak accessors)
 #include "FourKEQDSP.hpp"
 #include "MultiQFilters.hpp"  // amb:: analog-matched designers + MqBiquadCoeffs (Digital curve)
+#include "MultiQTube.hpp"     // Tube curve: the audio path's own networks
 
 #include "DuskKnobRing.hpp"
 #include "DuskImGuiFont.hpp"
@@ -1351,7 +1352,7 @@ private:
                 const float midDip = values[kParamTubeEqMidDip];
                 if (std::abs(midDip) > 0.1f)
                 {
-                    const int idx = clampIdx((int)values[kParamTubeEqMidDipFreq], 7);
+                    const int idx = clampIdx((int)values[kParamTubeEqMidDipFreq], 11);
                     enable(3, true);
                     setRaw(mqidx::freq(3), mqp::kMidDipHz[idx]);
                     setRaw(mqidx::gain(3), -midDip);    // dip knob already in dB
@@ -2931,127 +2932,88 @@ private:
     //========================================================================
     // TUBE — passive tube program EQ
     //========================================================================
-    // Read-only response, ported verbatim from JUCE TubeEQCurveDisplay so the
-    // curve matches the DSP's voiced behaviour (analytic approximation; the real
-    // core adds inductor Q modulation + tube nonlinearity that no static curve
-    // can show). Frequencies resolved from the choice params via the mqp:: LUTs.
-    double tubeBiquadMag(double b0, double b1, double b2, double a1, double a2,
-                         double cosw, double sinw, double cos2w, double sin2w) const
+    // Read-only response, computed by the networks the audio path runs
+    // (MultiQTube::responseDb), so the curve is the small-signal response of the
+    // sound. Recomputed only when a Tube control changes.
+    static constexpr int kTubeCurveN = 300;
+    struct TubeCurves
     {
-        double numR = b0 + b1 * cosw + b2 * cos2w;
-        double numI = -(b1 * sinw + b2 * sin2w);
-        double denR = 1.0 + a1 * cosw + a2 * cos2w;
-        double denI = -(a1 * sinw + a2 * sin2w);
-        double nn = numR * numR + numI * numI, dd = denR * denR + denI * denI;
-        return dd > 1e-20 ? std::sqrt(nn / dd) : 1.0;
+        float key[18] = {};
+        bool valid = false;
+        float lf[kTubeCurveN], hf[kTubeCurveN], mid[kTubeCurveN], total[kTubeCurveN];
+    };
+    TubeCurves tubeCurves_;
+
+    duskaudio::MultiQTube::Parameters tubeCurveParams() const
+    {
+        duskaudio::MultiQTube::Parameters t;
+        t.lfBoostGain = values[kParamTubeEqLfBoostGain];
+        t.lfBoostFreq = mqp::kLfBoostHz[choiceIdx(kParamTubeEqLfBoostFreq)];
+        t.lfAttenGain = values[kParamTubeEqLfAttenGain];
+        t.hfBoostGain = values[kParamTubeEqHfBoostGain];
+        t.hfBoostFreq = mqp::kHfBoostHz[choiceIdx(kParamTubeEqHfBoostFreq)];
+        t.hfBoostBandwidth = values[kParamTubeEqHfBoostBandwidth];
+        t.hfAttenGain = values[kParamTubeEqHfAttenGain];
+        t.hfAttenFreq = mqp::kHfAttenHz[choiceIdx(kParamTubeEqHfAttenFreq)];
+        t.midEnabled = values[kParamTubeEqMidEnabled] > 0.5f;
+        t.midLowFreq = mqp::kMidLowHz[choiceIdx(kParamTubeEqMidLowFreq)];
+        t.midLowPeak = values[kParamTubeEqMidLowPeak];
+        t.midDipFreq = mqp::kMidDipHz[choiceIdx(kParamTubeEqMidDipFreq)];
+        t.midDip = values[kParamTubeEqMidDip];
+        t.midHighFreq = mqp::kMidHighHz[choiceIdx(kParamTubeEqMidHighFreq)];
+        t.midHighPeak = values[kParamTubeEqMidHighPeak];
+        t.inputGain = values[kParamTubeEqInputGain];
+        t.outputGain = values[kParamTubeEqOutputGain];
+        return t;
     }
 
-    float tubeLfCombinedDb(float freq, double sr) const
+    // Each section curve is that section alone, relative to the path with every Tube
+    // control at rest; the total is the whole path.
+    void refreshTubeCurves()
     {
-        const float boostGain = values[kParamTubeEqLfBoostGain];
-        const float attenGain = values[kParamTubeEqLfAttenGain];
-        if (boostGain < 0.1f && attenGain < 0.1f) return 0.f;
-        float frequency = mqp::kLfBoostHz[choiceIdx(kParamTubeEqLfBoostFreq)];
-        const float maxFreq = (float)sr * 0.45f;
-        frequency = std::max(10.f, std::min(frequency, maxFreq));
-        const float twoPi = 2.f * (float)duskaudio::kMultiQPi;
-        const double omega = 2.0 * duskaudio::kMultiQPi * freq / sr;
-        const double cosw = std::cos(omega), sinw = std::sin(omega), cos2w = std::cos(2 * omega), sin2w = std::sin(2 * omega);
-        double peakMag = 1.0, dipMag = 1.0;
-        if (boostGain > 0.01f)
+        float key[18];
+        for (int i = 0; i < 18; ++i) key[i] = values[kParamTubeEqLfBoostGain + i];
+        if (tubeCurves_.valid && std::equal(key, key + 18, tubeCurves_.key))
+            return;
+        std::copy(key, key + 18, tubeCurves_.key);
+        tubeCurves_.valid = true;
+
+        float hz[kTubeCurveN], rest[kTubeCurveN];
+        for (int i = 0; i < kTubeCurveN; ++i)
         {
-            const float peakGainDB = boostGain * 1.4f + attenGain * boostGain * 0.08f;
-            float effQ = 0.55f * (1.0f + attenGain * 0.015f); effQ = std::max(effQ, 0.2f);
-            const float A = std::pow(10.f, peakGainDB / 40.f);
-            const float w0 = twoPi * frequency / (float)sr, cw = std::cos(w0), sw = std::sin(w0), al = sw / (2.f * effQ);
-            const float pb0 = 1 + al * A, pb1 = -2 * cw, pb2 = 1 - al * A, pa0 = 1 + al / A, pa1 = -2 * cw, pa2 = 1 - al / A;
-            peakMag = tubeBiquadMag(pb0 / pa0, pb1 / pa0, pb2 / pa0, pa1 / pa0, pa2 / pa0, cosw, sinw, cos2w, sin2w);
+            const float lx = (float)i / (kTubeCurveN - 1);
+            hz[i] = std::pow(10.f, std::log10(kFMin) + lx * (std::log10(kFMax) - std::log10(kFMin)));
         }
-        if (attenGain > 0.01f)
+        using Tube = duskaudio::MultiQTube;
+        const Tube::Parameters full = tubeCurveParams();
+        Tube::Parameters flat = full;
+        flat.lfBoostGain = flat.lfAttenGain = flat.hfBoostGain = flat.hfAttenGain = 0.f;
+        flat.midLowPeak = flat.midDip = flat.midHighPeak = 0.f;
+        flat.inputGain = flat.outputGain = 0.f;
+        flat.midEnabled = false;
+        Tube::responseDb(flat, hz, kTubeCurveN, rest);
+
+        auto relative = [&](const Tube::Parameters& p, float* out)
         {
-            float dipFreq = std::max(10.f, std::min(frequency, maxFreq));
-            const float dipGainDB = -(attenGain * 1.75f + boostGain * attenGain * 0.06f);
-            const float dipQ = 0.65f + attenGain * 0.03f;
-            const float A = std::pow(10.f, dipGainDB / 40.f);
-            const float w0 = twoPi * dipFreq / (float)sr, cw = std::cos(w0), sw = std::sin(w0), al = sw / (2.f * dipQ), sqA = std::sqrt(A);
-            const float db0 = A * ((A + 1) - (A - 1) * cw + 2 * sqA * al);
-            const float db1 = 2 * A * ((A - 1) - (A + 1) * cw);
-            const float db2 = A * ((A + 1) - (A - 1) * cw - 2 * sqA * al);
-            const float da0 = (A + 1) + (A - 1) * cw + 2 * sqA * al;
-            const float da1 = -2 * ((A - 1) + (A + 1) * cw);
-            const float da2 = (A + 1) + (A - 1) * cw - 2 * sqA * al;
-            dipMag = tubeBiquadMag(db0 / da0, db1 / da0, db2 / da0, da1 / da0, da2 / da0, cosw, sinw, cos2w, sin2w);
-        }
-        return (float)(20.0 * std::log10(peakMag * dipMag + 1e-10));
-    }
-
-    float tubeHfBoostDb(float freq) const
-    {
-        const float g = values[kParamTubeEqHfBoostGain];
-        if (g < 0.1f) return 0.f;
-        const float fc = mqp::kHfBoostHz[choiceIdx(kParamTubeEqHfBoostFreq)];
-        const float gain = g * 1.8f;
-        const float q = 2.0f + (0.3f - 2.0f) * values[kParamTubeEqHfBoostBandwidth]; // jmap bw 0..1 -> Q 2..0.3
-        const float bandwidth = 1.0f / q;
-        const float logRatio = std::log(freq / fc);
-        return gain * std::exp(-0.5f * std::pow(logRatio / (bandwidth * 0.6f), 2.0f));
-    }
-
-    float tubeHfAttenDb(float freq) const
-    {
-        const float g = values[kParamTubeEqHfAttenGain];
-        if (g < 0.1f) return 0.f;
-        const float fc = mqp::kHfAttenHz[choiceIdx(kParamTubeEqHfAttenFreq)];
-        const float gain = -g * 1.6f;
-        const float logRatio = std::log10(freq / fc);
-        const float normalized = 0.5f * (1.0f + std::tanh(logRatio / 0.5f));
-        return gain * normalized;
-    }
-
-    float tubeMidDb(float freq, double sr) const
-    {
-        if (values[kParamTubeEqMidEnabled] < 0.5f) return 0.f;
-        const float lowPk = values[kParamTubeEqMidLowPeak], dip = values[kParamTubeEqMidDip], hiPk = values[kParamTubeEqMidHighPeak];
-        if (lowPk < 0.01f && dip < 0.01f && hiPk < 0.01f) return 0.f;
-        const double omega = 2.0 * duskaudio::kMultiQPi * freq / sr;
-        const double cosw = std::cos(omega), sinw = std::sin(omega), cos2w = std::cos(2 * omega), sin2w = std::sin(2 * omega);
-        auto peakMag = [&](float fc, float q, float gainDB) -> double {
-            const double tubeQ = std::max(0.01, (double)q * 0.85);
-            // Track the TUBE AUDIO path's own ceiling, not the shared-DAF one.
-            // amb::clampFreq in MultiQFilters.hpp uses kMqMaxDesignFreqRatio,
-            // which is deliberately a separate constant from
-            // duskaudio::kMaxDesignFreqRatio even though both are 0.4998 today.
-            // Naming the wrong one still draws correctly right now and silently
-            // desyncs this curve from tube audio the moment either constant
-            // moves, which is exactly the curve-vs-sound divergence #160 closed
-            // for British mode. Only the hand-copied 0.4998 literals are gone.
-            const double fcD = duskaudio::nyquistSafeDesignHzD(sr, (double)fc, duskaudio::kMqMaxDesignFreqRatio);
-            const double bw = fcD / tubeQ;
-            const double kbw = std::tan(duskaudio::kMultiQPi
-                * std::min(bw, sr * duskaudio::kMqMaxDesignFreqRatio) / sr);
-            const double A = std::pow(10.0, (double)gainDB / 40.0);
-            const double cW = std::cos(2.0 * duskaudio::kMultiQPi * fcD / sr);
-            const double b0 = (1 + kbw * A) / (1 + kbw / A), b1 = (-2 * cW) / (1 + kbw / A), b2 = (1 - kbw * A) / (1 + kbw / A);
-            const double a1 = (-2 * cW) / (1 + kbw / A), a2 = (1 - kbw / A) / (1 + kbw / A);
-            return tubeBiquadMag(b0, b1, b2, a1, a2, cosw, sinw, cos2w, sin2w);
+            Tube::responseDb(p, hz, kTubeCurveN, out);
+            for (int i = 0; i < kTubeCurveN; ++i) out[i] -= rest[i];
         };
-        double combined = 1.0;
-        if (lowPk > 0.01f) combined *= peakMag(mqp::kMidLowHz[choiceIdx(kParamTubeEqMidLowFreq)], 1.2f, lowPk * 1.2f);
-        if (dip   > 0.01f) combined *= peakMag(mqp::kMidDipHz[choiceIdx(kParamTubeEqMidDipFreq)], 0.8f, -dip * 1.0f);
-        if (hiPk  > 0.01f) combined *= peakMag(mqp::kMidHighHz[choiceIdx(kParamTubeEqMidHighFreq)], 1.4f, hiPk * 1.2f);
-        return (float)(20.0 * std::log10(combined + 1e-10));
-    }
-
-    float tubeResponseDb(float freq) const
-    {
-        const double sr = digitalSampleRate();
-        return tubeLfCombinedDb(freq, sr) + tubeHfBoostDb(freq) + tubeHfAttenDb(freq) + tubeMidDb(freq, sr);
+        Tube::Parameters p = flat;
+        p.lfBoostGain = full.lfBoostGain; p.lfAttenGain = full.lfAttenGain;
+        relative(p, tubeCurves_.lf);
+        p = flat;
+        p.hfBoostGain = full.hfBoostGain; p.hfAttenGain = full.hfAttenGain;
+        relative(p, tubeCurves_.hf);
+        p = flat;
+        p.midEnabled = full.midEnabled;
+        p.midLowPeak = full.midLowPeak; p.midDip = full.midDip; p.midHighPeak = full.midHighPeak;
+        relative(p, tubeCurves_.mid);
+        Tube::responseDb(full, hz, kTubeCurveN, tubeCurves_.total);
     }
 
     void drawTube(ImDrawList* dl)
     {
         const float s = sc();
-        const double sr = digitalSampleRate();
         // ---- response curve area ----
         // dB scale is driven by the shared display_scale param (JUCE ties the Tube
         // graph to the same scale selector); default index 1 == +/-24 dB (was a
@@ -3092,15 +3054,15 @@ private:
         // Split the tube response into its section contributions (matching JUCE
         // TubeEQCurveDisplay's per-band curves): LF boost/atten in blue, HF
         // boost/atten in light-blue, MID in amber; combined in white on top.
-        const int N = 300;
-        auto section = [&](ImU32 col, float thick, auto&& fn)
+        const int N = kTubeCurveN;
+        refreshTubeCurves();
+        auto section = [&](ImU32 col, float thick, const float* db)
         {
             std::vector<ImVec2> pts; pts.reserve(N);
             for (int i = 0; i < N; ++i)
             {
                 const float lx = (float)i / (N - 1);
-                const float freq = std::pow(10.f, std::log10(kFMin) + lx * (std::log10(kFMax) - std::log10(kFMin)));
-                pts.push_back(panel.P(DGX0 + lx * (DGX1 - DGX0), ty(fn(freq))));
+                pts.push_back(panel.P(DGX0 + lx * (DGX1 - DGX0), ty(db[i])));
             }
             dl->AddPolyline(pts.data(), (int)pts.size(), col, 0, thick * s);
         };
@@ -3110,12 +3072,12 @@ private:
         const bool  midAny = values[kParamTubeEqMidLowPeak] > 0.01f || values[kParamTubeEqMidDip] > 0.01f
                           || values[kParamTubeEqMidHighPeak] > 0.01f;
         if (lfB > 0.1f || lfA > 0.1f)
-            section(IM_COL32(96, 160, 200, 205), 1.6f, [&](float f) { return tubeLfCombinedDb(f, sr); });
+            section(IM_COL32(96, 160, 200, 205), 1.6f, tubeCurves_.lf);
         if (hfB > 0.1f || hfA > 0.1f)
-            section(IM_COL32(130, 196, 224, 205), 1.6f, [&](float f) { return tubeHfBoostDb(f) + tubeHfAttenDb(f); });
+            section(IM_COL32(130, 196, 224, 205), 1.6f, tubeCurves_.hf);
         if (midOn && midAny)
-            section(IM_COL32(216, 168, 110, 205), 1.6f, [&](float f) { return tubeMidDb(f, sr); });
-        section(IM_COL32(232, 228, 222, 255), 2.4f, [&](float f) { return tubeResponseDb(f); });
+            section(IM_COL32(216, 168, 110, 205), 1.6f, tubeCurves_.mid);
+        section(IM_COL32(232, 228, 222, 255), 2.4f, tubeCurves_.total);
 
         dl->PopClipRect();
 
