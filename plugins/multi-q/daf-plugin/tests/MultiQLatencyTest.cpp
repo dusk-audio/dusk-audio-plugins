@@ -162,11 +162,20 @@ void latencyMatchesRender(double sr, const char* name, Settings s)
     reference.limiter = false;
     const Render ref = render(sr, reference);
     const Render out = render(sr, s);
-    const double delay = delayOf(ref.left, out.left, sr);
+    // The Tube character never runs below 88.2 kHz: at 44.1 and 48 kHz its path is
+    // oversampled twice even with Oversampling off, so the reference render carries that
+    // delay itself. It is measured against the input and must be what the reference reports.
+    const bool builtInOversampling = s.eqType == Tube && sr < 80000.0;
+    const double refDelay = builtInOversampling ? delayOf(stimulus(sr), ref.left, sr) : 0.0;
+    const double delay = refDelay + delayOf(ref.left, out.left, sr);
     std::printf("  sr=%.0f %-22s latency at activation %3d, after a run %3d; rendered delay %7.3f samples\n",
                 sr, name, out.atActivation, out.afterRun, delay);
-    check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
-          ref.atActivation, 0.0);
+    if (builtInOversampling)
+        check(std::abs(ref.atActivation - refDelay) <= 0.6 && ref.afterRun == ref.atActivation,
+              "Tube with oversampling off reports the delay of its built-in 2x path", ref.atActivation, refDelay);
+    else
+        check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
+              ref.atActivation, 0.0);
     check(std::abs(out.atActivation - delay) <= 0.6, "the latency read at activation is the rendered delay",
           out.atActivation, delay);
     check(out.afterRun == out.atActivation, "processing with unchanged settings keeps the latency (no restart)",

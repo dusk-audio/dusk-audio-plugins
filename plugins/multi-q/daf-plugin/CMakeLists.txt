@@ -56,6 +56,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(MultiQSmoothingTest ../tests/test_multiq_smoothing.cpp)
     add_test(NAME MultiQSmoothing COMMAND MultiQSmoothingTest)
 
+    # Tube character against the reference units' measured responses and harmonics.
+    add_executable(MultiQTubeReferenceTest ../tests/test_multiq_tube_reference.cpp)
+    add_test(NAME MultiQTubeReference COMMAND MultiQTubeReferenceTest)
+
     add_executable(MultiQDigitalOversamplingTest
         ../tests/test_multiq_digital_oversampling.cpp
         ../core/MultiQDSP.cpp
