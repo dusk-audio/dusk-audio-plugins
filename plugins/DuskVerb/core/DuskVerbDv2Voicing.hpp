@@ -1065,8 +1065,7 @@ constexpr bool legacyPresetVoicingValid() noexcept
     for (size_t i = 0; i < std::size (kLegacyPresetVoicing); ++i)
     {
         const auto& row = kLegacyPresetVoicing[i];
-        if (row.name.empty() || ! EarlyField::valid (row.earlyField) || ! OctaveTrim::valid (row.octaveTrim)
-            || (row.enginePatch != nullptr && ! enginePatchValid (*row.enginePatch)))
+        if (row.name.empty() || ! EarlyField::valid (row.earlyField) || ! OctaveTrim::valid (row.octaveTrim))
             return false;
         for (size_t j = 0; j < i; ++j)
             if (kLegacyPresetVoicing[j].name == row.name)
@@ -1074,7 +1073,13 @@ constexpr bool legacyPresetVoicingValid() noexcept
     }
     return true;
 }
-static_assert (legacyPresetVoicingValid(), "legacy voicing requires unique preset names and valid early fields, trims and patches");
+static_assert (legacyPresetVoicingValid(), "legacy voicing requires unique preset names and valid early fields and trims");
+// The patches are checked by name. Under -fsanitize=undefined GCC does not fold
+// a null test of an inline variable's address, so a row's pointer cannot be
+// followed in a constant expression.
+static_assert (enginePatchValid (kNoEnginePatch) && enginePatchValid (kLegacyLiveRoomPatch)
+               && enginePatchValid (kLegacyVintageVocalPlatePatch),
+               "legacy voicing requires valid engine patches");
 
 // The row for preset `name` on `algorithm`, or none. Only an algorithm release 1.0.3 had can come
 // from one of its sessions: on the engines added since, a preset plays its current rows.
