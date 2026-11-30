@@ -830,9 +830,11 @@ public:
     }
 
     // Momentary/latching toggle button. Flips value between 0 and 1. Returns
-    // true if toggled this frame.
+    // true if toggled this frame. Lit, its outline and lamp are red unless the
+    // caller names their colours: red reads as a warning, which suits a
+    // switch that takes something away and not one that adds it.
     bool toggle(const char* id, uint32_t param, float x0, float y0, float x1, float y1,
-                float& value, const char* label)
+                float& value, const char* label, ImU32 onOutline = 0, ImU32 onLamp = 0)
     {
         const bool on = value > 0.5f;
         const ImVec2 b0 = P(x0, y0), b1 = P(x1, y1);
@@ -847,8 +849,9 @@ public:
         }
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(b0, b1, IM_COL32(40, 40, 43, 255), 3.0f * s);
-        dl->AddRect(b0, b1, on ? IM_COL32(200, 60, 45, 255) : IM_COL32(90, 90, 94, 255), 3.0f * s, 0, 1.4f * s);
-        if (on) dl->AddCircleFilled(P(x0 + 7.0f, 0.5f * (y0 + y1)), 2.6f * s, pal.ledOn, 12);
+        const ImU32 outline = onOutline != 0 ? onOutline : IM_COL32(200, 60, 45, 255);
+        dl->AddRect(b0, b1, on ? outline : IM_COL32(90, 90, 94, 255), 3.0f * s, 0, 1.4f * s);
+        if (on) dl->AddCircleFilled(P(x0 + 7.0f, 0.5f * (y0 + y1)), 2.6f * s, onLamp != 0 ? onLamp : pal.ledOn, 12);
         text(dl, 0.5f * (x0 + x1) + 6.0f, y0 + 0.30f * (y1 - y0), 10.0f,
              on ? pal.white : pal.whiteDim, label, 0, on);
         return toggled;
