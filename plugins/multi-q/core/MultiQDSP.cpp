@@ -605,7 +605,7 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
     }
     // Tube character: route through the framework-free MultiQTube port. It writes
     // the buffers in place, so copy input→output first, optionally M/S-encode, run
-    // the tube (which self-oversamples its nonlinear stages), then M/S-decode.
+    // the tube (which oversamples its own path), then M/S-decode.
     else if (eqType == EQType::Tube)
     {
         for (int i = 0; i < numSamples; ++i) procL[i] = inputs[0][i];
@@ -637,7 +637,7 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         tp.midHighFreq = t.midHighFreq;   tp.midHighPeak = t.midHighPeak;
         tp.inputGain = t.inputGain;       tp.outputGain = t.outputGain;
         tp.tubeDrive = t.tubeDrive;       tp.bypass = false;
-        tubeEQ.setOversampling(p.oversampling); // 2x/4x on the nonlinear stages
+        tubeEQ.setOversampling(p.oversampling); // never below 88.2 kHz; 2x/4x raise it
         tubeEQ.setParameters(tp);
         tubeEQ.process(outputs, numChannels, numSamples);
 
