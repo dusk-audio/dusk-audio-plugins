@@ -93,6 +93,7 @@ void MultiQDSP::reset()
     britishEQ.reset();
     matchProc.reset();
     tubeEQ.reset();
+    lastEqType = -1;
     limiter.requestReset();
     for (auto* set : {&satOsL, &satOsR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
         for (auto& os : *set) os.reset();
@@ -561,6 +562,11 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
     float* procR = isStereo ? outputs[1] : nullptr;
 
     const auto eqType = (EQType)p.eqType;
+    // The Tube path holds audio in flight (oversampler, network state, amplifier filters)
+    // that does not advance while another character runs: it starts afresh each time it
+    // is selected, or it would play what it held when it was left.
+    const bool tubeEntered = eqType == EQType::Tube && lastEqType != (int)EQType::Tube;
+    lastEqType = (int)eqType;
 
     // The British and Tube characters do not run the Digital bands, so their
     // solo references, input history and delta-solo delay stages fall out of
@@ -623,6 +629,9 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
                 procL[i] = (l + r) * 0.5f;  // mid
                 procR[i] = (l - r) * 0.5f;  // side
             }
+
+        if (tubeEntered)
+            tubeEQ.reset();
 
         const auto& t = p.tube;
         MultiQTube::Parameters tp;

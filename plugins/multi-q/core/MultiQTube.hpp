@@ -13,7 +13,9 @@
 // the networks, not from per-control filters.
 //
 // The path runs at 88.2 kHz or above: twice the host rate at 44.1 and 48 kHz,
-// the host rate from 88.2 kHz up; the Oversampling setting can raise it further.
+// the host rate from 88.2 kHz up, four times it below 40 kHz (88.2 kHz at a
+// 22.05 kHz host; slower hosts stay at four times). The Oversampling setting can
+// raise it further.
 // With the mid section off the midrange unit is out of the path entirely.
 
 #pragma once
@@ -169,8 +171,9 @@ public:
 
     const Parameters& getParameters() const { return params; }
 
-    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. The path never runs below 88.2 kHz,
-    // so Off and 2x are the same thing at 44.1 and 48 kHz.
+    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. The path never runs below 88.2 kHz
+    // (hosts from 22.05 kHz up), so Off and 2x are the same thing at 44.1 and 48 kHz, and
+    // all three are 4x below 40 kHz.
     void setOversampling(int mode)
     {
         mode = std::clamp(mode, 0, 2);
@@ -324,11 +327,13 @@ private:
 
         inline double process(double x) noexcept
         {
+            // The terms are fitted up to +4 dBFS; past +12 dBFS they are held, not extrapolated.
+            // The flux follows the signal even with Drive at 0 (it then decays to rest), so
+            // what it held is gone by the time Drive comes back up.
+            const double v = std::clamp(x * drive, -kNlLimit, kNlLimit);
+            flux += fluxCoeff * (v - flux);
             if (drive > 0.0)
             {
-                // The terms are fitted up to +4 dBFS; past +12 dBFS they are held, not extrapolated.
-                const double v = std::clamp(x * drive, -kNlLimit, kNlLimit);
-                flux += fluxCoeff * (v - flux);
                 const double over = std::max(v - tp, 0.0), under = std::max(-v - tn, 0.0);
                 x += (v * (k2 * flux + k3 * flux * flux) + a2 * v * v + a3 * v * v * v
                       - cp * over * over + cn * under * under) * invDrive;
@@ -371,7 +376,8 @@ private:
     int factorForMode(int mode) const noexcept
     {
         const int user = mode == 2 ? 4 : mode == 1 ? 2 : 1;
-        return std::max(user, baseSampleRate < 80000.0 ? 2 : 1);
+        const int minimum = baseSampleRate >= 80000.0 ? 1 : baseSampleRate >= 40000.0 ? 2 : 4;
+        return std::max(user, minimum);
     }
 
     void configureRate() noexcept

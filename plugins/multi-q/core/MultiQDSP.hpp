@@ -260,6 +260,7 @@ private:
     FourKEQDSP britishEQ;              // British character (upgraded 4K parallel-summing core)
     MultiQMatch matchProc;            // Match character (learn + correction-FIR convolution)
     MultiQTube tubeEQ;                 // Tube character (passive networks + amplifiers)
+    int lastEqType = -1;               // character of the previous block; -1 after prepare/reset
     MultiQLimiter limiter;            // master-bus brickwall (all characters)
 
     // Digital per-band saturation oversampling: one L/R polyphase oversampler per
