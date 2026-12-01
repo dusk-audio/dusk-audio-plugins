@@ -12,8 +12,10 @@
 // for them at the host rate. That matters: at 44.1 and 48 kHz a wide bell at a high
 // centre does not come out of the designer as the bell its Q names, and a cut under a
 // boost cannot be read off either curve alone. A handful of bells and shelves cannot
-// carry everything (least of all the resonance of high boost against high cut), so
-// this stays an approximation.
+// carry everything (least of all the resonance of high boost against high cut, and a
+// control at 10 can leave a few dB at the top of the band at 44.1 and 48 kHz), so this
+// stays an approximation. The dip that low boost and low cut leave together needs a
+// band of its own and takes a mid band that is free; with all three in use it has none.
 //
 // Not for the audio thread (it solves the networks per frequency).
 
@@ -57,6 +59,7 @@ struct Result
 {
     Band lowShelf;    // low boost / low cut, as a shelf from the bottom of the band
     Band lowDip;      // the dip (or bump) the two low controls leave above the shelf when both are up
+    int lowDipSlot = 0;   // the mid band it goes to: 1 low-mid's, 2 the dip's, 3 high-mid's; 0 when off
     Band highPeak;    // high boost
     Band highShelf;   // high cut, and what a bell near Nyquist leaves of the boost's skirt
     Band midLow, midDip, midHigh;
@@ -264,14 +267,41 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
     Result r;
     MultiQTube::Parameters p = flat;
 
+    // The mid section first: the low pair's second band needs to know which mid bands are free.
+    if (full.midEnabled)
+    {
+        MultiQTube::Parameters mid = flat;
+        mid.midEnabled = true;
+        float midRest[kPoints];
+        MultiQTube::responseDb(mid, hz, kPoints, midRest);
+        auto midSection = [&](const MultiQTube::Parameters& q) noexcept
+        {
+            MultiQTube::responseDb(q, hz, kPoints, curve);
+            for (int i = 0; i < kPoints; ++i) curve[i] -= midRest[i];
+        };
+        p = mid; p.midLowPeak = full.midLowPeak;   midSection(p); r.midLow = detail::bell(curve);
+        p = mid; p.midDip = full.midDip;           midSection(p); r.midDip = detail::bell(curve);
+        p = mid; p.midHighPeak = full.midHighPeak; midSection(p); r.midHigh = detail::bell(curve);
+        detail::settleBell(r.midLow, sampleRate);
+        detail::settleBell(r.midDip, sampleRate);
+        detail::settleBell(r.midHigh, sampleRate);
+        // The three load each other (a dip is shallower under a peak): fit them together.
+        p = mid; p.midLowPeak = full.midLowPeak; p.midDip = full.midDip; p.midHighPeak = full.midHighPeak;
+        midSection(p);
+        const detail::Slot slots[3] = { { &r.midLow, Kind::bell }, { &r.midDip, Kind::bell }, { &r.midHigh, Kind::bell } };
+        detail::polish(slots, 3, curve, sampleRate);
+    }
+
     // Low controls: a shelf from the bottom of the band. With both up they also leave a dip
     // (or a bump) above it, which gets a bell of its own, read off what the shelf leaves.
     // The two are then fitted together to the curve.
-    p.lfBoostGain = full.lfBoostGain; p.lfAttenGain = full.lfAttenGain;
+    p = flat; p.lfBoostGain = full.lfBoostGain; p.lfAttenGain = full.lfAttenGain;
     section(p);
     r.lowShelf = detail::shelf(curve, true);
     detail::settleShelf(r.lowShelf, true, sampleRate);
-    if (full.lfBoostGain >= kBothUp && full.lfAttenGain >= kBothUp)
+    // The dip takes the first mid band that is free; with none free the shelf is fitted alone.
+    r.lowDipSlot = ! r.midLow.on ? 1 : ! r.midDip.on ? 2 : ! r.midHigh.on ? 3 : 0;
+    if (r.lowDipSlot != 0 && full.lfBoostGain >= kBothUp && full.lfAttenGain >= kBothUp)
     {
         remainder(r.lowShelf, Kind::lowShelf);
         r.lowDip = detail::bell(left);
@@ -279,6 +309,8 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
             r.lowDip.on = false;
         detail::settleBell(r.lowDip, sampleRate);
     }
+    if (! r.lowDip.on)
+        r.lowDipSlot = 0;
     {
         const detail::Slot slots[2] = { { &r.lowShelf, Kind::lowShelf }, { &r.lowDip, Kind::bell } };
         detail::polish(slots, 2, curve, sampleRate);
@@ -340,30 +372,6 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
         }
     }
 
-    if (full.midEnabled)
-    {
-        MultiQTube::Parameters mid = flat;
-        mid.midEnabled = true;
-        float midRest[kPoints];
-        MultiQTube::responseDb(mid, hz, kPoints, midRest);
-        auto midSection = [&](const MultiQTube::Parameters& q) noexcept
-        {
-            MultiQTube::responseDb(q, hz, kPoints, curve);
-            for (int i = 0; i < kPoints; ++i) curve[i] -= midRest[i];
-        };
-        p = mid; p.midLowPeak = full.midLowPeak;   midSection(p); r.midLow = detail::bell(curve);
-        p = mid; p.midDip = full.midDip;           midSection(p); r.midDip = detail::bell(curve);
-        p = mid; p.midHighPeak = full.midHighPeak; midSection(p); r.midHigh = detail::bell(curve);
-        detail::settleBell(r.midLow, sampleRate);
-        detail::settleBell(r.midDip, sampleRate);
-        detail::settleBell(r.midHigh, sampleRate);
-        // The three load each other (a dip is shallower under a peak): fit them together.
-        p = mid; p.midLowPeak = full.midLowPeak; p.midDip = full.midDip; p.midHighPeak = full.midHighPeak;
-        midSection(p);
-        const detail::Slot slots[3] = { { &r.midLow, Kind::bell }, { &r.midDip, Kind::bell }, { &r.midHigh, Kind::bell } };
-        detail::polish(slots, 3, curve, sampleRate);
-    }
-
     // Level of the path at rest (the amplifiers' makeup is not exactly unity) plus the trims.
     MultiQTube::Parameters level = flat;
     level.midEnabled = full.midEnabled;
@@ -375,16 +383,13 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
     return r;
 }
 
-// What the whole transferred band set plays at hz, in dB, master gain apart. The low dip is
-// counted only when it has a band to go to (the low-mid peak takes Band 3 first).
+// What the whole transferred band set plays at hz, in dB, master gain apart.
 inline float realisedDb(const Result& r, float hz, double sampleRate) noexcept
 {
-    float db = realisedDb(r.lowShelf, Kind::lowShelf, hz, sampleRate) + realisedDb(r.highPeak, Kind::bell, hz, sampleRate)
-             + realisedDb(r.highShelf, Kind::highShelf, hz, sampleRate) + realisedDb(r.midLow, Kind::bell, hz, sampleRate)
-             + realisedDb(r.midDip, Kind::bell, hz, sampleRate) + realisedDb(r.midHigh, Kind::bell, hz, sampleRate);
-    if (! r.midLow.on)
-        db += realisedDb(r.lowDip, Kind::bell, hz, sampleRate);
-    return db;
+    return realisedDb(r.lowShelf, Kind::lowShelf, hz, sampleRate) + realisedDb(r.lowDip, Kind::bell, hz, sampleRate)
+         + realisedDb(r.highPeak, Kind::bell, hz, sampleRate) + realisedDb(r.highShelf, Kind::highShelf, hz, sampleRate)
+         + realisedDb(r.midLow, Kind::bell, hz, sampleRate) + realisedDb(r.midDip, Kind::bell, hz, sampleRate)
+         + realisedDb(r.midHigh, Kind::bell, hz, sampleRate);
 }
 
 } // namespace tubetransfer

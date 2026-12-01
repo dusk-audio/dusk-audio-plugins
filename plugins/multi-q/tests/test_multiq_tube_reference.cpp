@@ -45,9 +45,12 @@ constexpr double kSwitchTurnCurvatureRatio = 2.0;
 // Digital designer realises, a default high boost was 13.5 dB off at 48 kHz; with the high
 // pair read off the two controls together but not fitted, 160 of 945 pairs were over 2 dB.
 // High boost at 10 and sharp against the high cut at 10 is what bells and shelves cannot
-// carry: 5.7 dB as built, 18.7 dB when the two were read apart and summed.
+// carry: 5.7 dB as built on the 8 kHz / 5 kHz pair, 18.7 dB when the two were read apart and summed.
 constexpr double kTransferBoundDb = 2.0;
 constexpr double kTransferResonanceBoundDb = 7.0;
+// The same corner on every pair of the two high switches: up to 7.7 dB (boost and cut both
+// on 5 kHz).
+constexpr double kTransferCornerSweepBoundDb = 8.0;
 constexpr double kDriveJumpCurvatureRatio = 2.0;
 
 void check(bool ok, const char* what)
@@ -501,6 +504,34 @@ void transferSweeps()
                         p.midLowFreq = 1000.0f; p.midHighFreq = 1500.0f;   // the two peaks on neighbouring frequencies
                         add(mid, p);
                     }
+        // The low pair with the low-mid peak up: the dip has to move to another mid band.
+        Tally lowWithMid, corner;
+        for (float lf : MultiQTube::kLfHz)
+            for (float boost : { 3.0f, 5.5f, 7.0f })
+                for (float cut : { 3.0f, 5.4f, 7.0f })
+                    for (float lowPeak : { 1.5f, 5.0f })
+                    {
+                        MultiQTube::Parameters p;
+                        p.lfBoostFreq = lf; p.lfBoostGain = boost; p.lfAttenGain = cut;
+                        p.midLowPeak = lowPeak; p.midLowFreq = 1000.0f;
+                        add(lowWithMid, p);
+                    }
+        // The resonance corner on every switch pair, against its own bound.
+        for (float bf : MultiQTube::kHfBoostHz)
+            for (float cf : MultiQTube::kHfAttenHz)
+            {
+                MultiQTube::Parameters p;
+                p.midEnabled = false;
+                p.hfBoostGain = 10.0f; p.hfBoostBandwidth = 0.0f; p.hfBoostFreq = bf; p.hfAttenGain = 10.0f; p.hfAttenFreq = cf;
+                const double e = transferError(p, rate);
+                ++corner.count;
+                corner.worst = std::max(corner.worst, e);
+                if (e > kTransferCornerSweepBoundDb) ++corner.over;
+            }
+        report("low pair + low-mid", rate, lowWithMid, kTransferBoundDb);
+        report("resonance corner", rate, corner, kTransferCornerSweepBoundDb);
+        check(lowWithMid.over == 0, "transfer sweep: low pair with the low-mid peak up");
+        check(corner.over == 0, "transfer sweep: resonance corner on every switch pair");
         report("high boost with cut", rate, high, kTransferBoundDb);
         report("low boost with cut", rate, low, kTransferBoundDb);
         report("mid knobs together", rate, mid, kTransferBoundDb);
