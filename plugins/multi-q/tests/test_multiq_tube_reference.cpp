@@ -7,18 +7,21 @@
 // the same settings through MultiQTube (the whole path: oversampler, both networks, both
 // amplifiers) and holds it to:
 //
-//   response   every point within 0.5 dB of the reference, at 48 and 96 kHz, and at
-//              44.1 kHz below 15 kHz (the reference itself rolls off differently there)
+//   response   every point within 0.5 dB of the reference, at 44.1, 48 and 96 kHz
 //   harmonics  second and third within 3 dB of the reference wherever the reference is
-//              above -100 dBc
+//              above -100 dBc, at 48 kHz and at 192 kHz with 4x oversampling (the
+//              highest internal rate, where an unconstrained input FIR once boosted
+//              the oversampler's images into the amplifier)
 //
 // It also checks what the model promises on its own: Drive 0 is a linear path, a knob
-// sweep leaves no step in the audio, and the mid section leaves the path when it is off.
+// jump is glided, a frequency switch on a sharp resonance does not burst, and the mid
+// section leaves the path when it is off.
 
 #include "../core/MultiQTube.hpp"
 #include "MultiQTubeReferenceFixtures.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 
@@ -27,6 +30,11 @@ using duskaudio::MultiQTube;
 namespace
 {
 int failures = 0;
+
+// Bound on the curvature of the output during a knob jump, as a multiple of the curvature
+// of the tone it ends on. A glided jump stays at that tone's own curvature (measured 1.00);
+// with the knob glide removed it is 7.6 times, with the coefficient ramp removed 25 times.
+constexpr double kKnobJumpCurvatureRatio = 2.0;
 
 void check(bool ok, const char* what)
 {
@@ -144,14 +152,14 @@ std::vector<float> tone(double hz, double levelDb, double rate, double seconds)
     return x;
 }
 
-void harmonicRows()
+void harmonicRows(double rate, int oversampling)
 {
-    const double rate = 48000.0;
     double worst = 0.0;
     for (const auto& r : tubefixture::kTubeHarmonics)
     {
         MultiQTube tube;
         tube.prepare(rate, 256, 2);
+        tube.setOversampling(oversampling);
         MultiQTube::Parameters p;
         p.lfBoostFreq = MultiQTube::kLfHz[r.lfFreq];
         p.lfBoostGain = static_cast<float>(r.lfBoost);
@@ -161,12 +169,12 @@ void harmonicRows()
         const auto y = render(tube, tone(r.toneHz, r.levelDb, rate, 3.0));
         const Tone t = harmonics(y, r.toneHz, rate);
         const double h2 = t.h2 - t.h1, h3 = t.h3 - t.h1;
-        std::printf("harmonics %5.0f Hz %+4.0f dBFS boost %g mid %d:  H2 %7.2f (ref %7.2f)  H3 %7.2f (ref %7.2f)\n",
-                    r.toneHz, r.levelDb, r.lfBoost, r.mid, h2, r.h2Dbc, h3, r.h3Dbc);
+        std::printf("harmonics %6.0f/%d %5.0f Hz %+4.0f dBFS boost %g mid %d:  H2 %7.2f (ref %7.2f)  H3 %7.2f (ref %7.2f)\n",
+                    rate, oversampling, r.toneHz, r.levelDb, r.lfBoost, r.mid, h2, r.h2Dbc, h3, r.h3Dbc);
         if (r.h2Dbc > -100.0) worst = std::max(worst, std::abs(h2 - r.h2Dbc));
         if (r.h3Dbc > -100.0) worst = std::max(worst, std::abs(h3 - r.h3Dbc));
     }
-    std::printf("harmonics: worst %.2f dB\n", worst);
+    std::printf("harmonics at %.0f Hz, oversampling %d: worst %.2f dB\n", rate, oversampling, worst);
     check(worst <= 3.0, "harmonics within 3 dB of the reference");
 }
 
@@ -193,35 +201,87 @@ void driveZeroIsLinear()
     check(worst < 2e-5, "Drive 0 is a linear path");
 }
 
-void knobSweepHasNoStep()
+// Largest second difference of x over [from, to): a step in the audio or in its slope
+// shows here long before it shows in the level.
+double curvature(const std::vector<float>& x, int from, int to)
 {
-    // A 1 kHz tone while the low boost jumps from 0 to 10: the audio may change level, but
-    // no single sample step may exceed what the loudest steady tone itself steps by.
+    double worst = 0.0;
+    for (int i = from + 1; i < to - 1; ++i)
+        worst = std::max(worst, std::abs(static_cast<double>(x[static_cast<size_t>(i + 1)]) - 2.0 * static_cast<double>(x[static_cast<size_t>(i)])
+                                         + static_cast<double>(x[static_cast<size_t>(i - 1)])));
+    return worst;
+}
+
+void knobJumpIsGlided()
+{
+    // A 100 Hz tone while the low boost jumps from 0 to 10 (a 16 dB rise at 100 Hz). The
+    // knob glides over tens of milliseconds and the coefficients ramp between control
+    // updates, so the curvature of the output stays at that of the boosted tone itself.
+    // Without the glide the rise takes one control interval; without the ramp each
+    // update is a step.
     const double rate = 48000.0;
     MultiQTube tube;
     tube.prepare(rate, 256, 2);
     MultiQTube::Parameters p;
     p.lfBoostFreq = 100.0f;
+    p.tubeDrive = 0.0f;
     tube.setParameters(p);
-    auto x = tone(1000.0, -12.0, rate, 1.0);
-    std::vector<float> y(x.size());
-    float* ch[2] = { x.data(), y.data() };
-    std::vector<float> scratch(x);
-    ch[1] = scratch.data();
-    const int n = static_cast<int>(x.size());
+    std::vector<float> l = tone(100.0, -12.0, rate, 1.5), r = l;
+    const int n = static_cast<int>(l.size());
+    const int jump = n / 3;
     for (int pos = 0; pos < n; pos += 64)
     {
-        if (pos >= n / 2) { p.lfBoostGain = 10.0f; p.hfBoostGain = 10.0f; tube.setParameters(p); }
-        float* blk[2] = { ch[0] + pos, ch[1] + pos };
+        if (pos >= jump) { p.lfBoostGain = 10.0f; tube.setParameters(p); }
+        float* blk[2] = { l.data() + pos, r.data() + pos };
         tube.process(blk, 2, std::min(64, n - pos));
     }
-    double steady = 0.0, moving = 0.0;
-    for (int i = n / 4; i < n / 2 - 1; ++i) steady = std::max(steady, std::abs(static_cast<double>(x[static_cast<size_t>(i + 1)] - x[static_cast<size_t>(i)])));
-    double after = 0.0;
-    for (int i = n - n / 8; i < n - 1; ++i) after = std::max(after, std::abs(static_cast<double>(x[static_cast<size_t>(i + 1)] - x[static_cast<size_t>(i)])));
-    for (int i = n / 2 - 2; i < n - n / 8; ++i) moving = std::max(moving, std::abs(static_cast<double>(x[static_cast<size_t>(i + 1)] - x[static_cast<size_t>(i)])));
-    std::printf("knob jump: largest step while moving %.5f, steady before %.5f, steady after %.5f\n", moving, steady, after);
-    check(moving <= 1.25 * std::max(steady, after), "a knob jump leaves no step in the audio");
+    const double moving = curvature(l, jump - 64, n - n / 6);
+    const double after = curvature(l, n - n / 6, n);
+    std::printf("knob jump: curvature while moving %.3e, of the boosted tone %.3e (ratio %.2f)\n", moving, after, moving / after);
+    check(moving <= kKnobJumpCurvatureRatio * after, "a knob jump is glided, not stepped");
+}
+
+void switchOnSharpResonanceDoesNotBurst()
+{
+    // High boost 10 at its sharpest with the high cut at 10: the network's most resonant
+    // corner. Turning the boost frequency switch there must not blow up; ramping the state
+    // matrix between the two designs did (a burst more than 200 times the steady peak).
+    const double rate = 44100.0;
+    MultiQTube tube;
+    tube.prepare(rate, 256, 2);
+    MultiQTube::Parameters p;
+    p.midEnabled = false;
+    p.hfBoostGain = 10.0f; p.hfBoostBandwidth = 0.0f; p.hfBoostFreq = 16000.0f;
+    p.hfAttenGain = 10.0f; p.hfAttenFreq = 5000.0f;
+    tube.setParameters(p);
+    const int n = static_cast<int>(rate * 1.5);
+    std::vector<float> l(static_cast<size_t>(n)), r;
+    uint32_t state = 12345u;
+    for (auto& v : l)
+    {
+        state = state * 1664525u + 1013904223u;
+        v = static_cast<float>(static_cast<double>(state >> 8) / 16777216.0 - 0.5);
+    }
+    r = l;
+    const int flip = n / 3, back = 2 * n / 3;
+    for (int pos = 0; pos < n; pos += 64)
+    {
+        p.hfBoostFreq = (pos >= flip && pos < back) ? 10000.0f : 16000.0f;
+        tube.setParameters(p);
+        float* blk[2] = { l.data() + pos, r.data() + pos };
+        tube.process(blk, 2, std::min(64, n - pos));
+    }
+    auto peak = [&](int from, int to)
+    {
+        double m = 0.0;
+        for (int i = from; i < to; ++i) m = std::max(m, std::abs(static_cast<double>(l[static_cast<size_t>(i)])));
+        return m;
+    };
+    const int settle = static_cast<int>(0.1 * rate);
+    const double steady = std::max(peak(settle, flip), peak(flip + settle, back));
+    const double turning = std::max(peak(flip, flip + settle), peak(back, back + settle));
+    std::printf("switch on a sharp resonance: peak while turning %.3f, steady %.3f (ratio %.2f)\n", turning, steady, turning / steady);
+    check(turning <= 2.0 * steady, "a frequency switch on a sharp resonance does not burst");
 }
 
 void midOffLeavesThePath()
@@ -249,10 +309,12 @@ int main()
 {
     responseRows(48000.0, 21000.0);
     responseRows(96000.0, 21000.0);
-    responseRows(44100.0, 15000.0);
-    harmonicRows();
+    responseRows(44100.0, 21000.0);
+    harmonicRows(48000.0, 0);
+    harmonicRows(192000.0, 2);
     driveZeroIsLinear();
-    knobSweepHasNoStep();
+    knobJumpIsGlided();
+    switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);
     return failures == 0 ? 0 : 1;
