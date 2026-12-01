@@ -666,7 +666,8 @@ void checkThroughOnAndOff()
         const Setting onInput = [] (TapeMachineSettings& d) { americanDeck (d); d.setSignalPath (2); };
         Render wet (blocks * n);
         pathInto (wet, block, 0, blocks, onInput);
-        checkThrough ({ "the Thru path on, from the Input path", onInput, [] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (3); }, blocks }, wet);
+        checkThrough ({ "the Thru path on, from the Input path", onInput, [] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (3); },
+                        blocks, block, 0, 2, false, 0, true, onInput }, wet);
         Render back (blocks * n);
         pathInto (back, block, at, blocks, onInput);
         checkThrough ({ "the Thru path off, to the Input path", [] (TapeMachineSettings& d) { americanDeck (d); d.setSignalPath (3); },
@@ -836,16 +837,23 @@ void checkThroughTurnsRound()
         Render wet (blocks * n);
         pathInto (wet, block, 0, blocks, swissDeck);
         checkThrough ({ "bypass on, off again ten blocks later (in the fade)", swissDeck, toggled (true, 10), blocks }, wet);
-        // The fade is 33.75 of these blocks. Off again in the block after the one it ends in: the same.
-        checkThrough ({ "bypass on, off again 34 blocks later (the fade just over)", swissDeck, toggled (true, 34), blocks }, wet);
     }
-    {   // One block later the path has been given the passthrough: the way back is onto a
-        // path started afresh in that block.
-        Render wet (blocks * n);
-        pathInto (wet, block, 0, blocks, swissDeck);
-        pathInto (wet, block, at + 35, blocks, swissDeck);
-        checkThrough ({ "bypass on, off again 35 blocks later (passed through for a block)", swissDeck, toggled (true, 35), blocks }, wet);
-    }
+    // The fade is 33.75 of these blocks. Off again in the block after the one it ends in, or a
+    // block later: the way back is onto a path started afresh in that block. The same with the
+    // blocks worked through in pieces of 16, one of which begins where the fade ends: where the
+    // host's blocks fall does not decide whether the path is started afresh.
+    for (const std::size_t later : { std::size_t { 34 }, std::size_t { 35 } })
+        for (const int prepared : { 0, 16 })
+        {
+            const int pathBlock = prepared > 0 ? prepared : block;
+            const std::size_t per = n / static_cast<std::size_t> (pathBlock);
+            Render wet (blocks * n);
+            pathInto (wet, pathBlock, 0, blocks * per, swissDeck);
+            pathInto (wet, pathBlock, (at + later) * per, blocks * per, swissDeck);
+            checkThrough ({ "bypass on, off again " + std::to_string (later) + " blocks later (the fade over)"
+                                + (prepared > 0 ? ", prepared for 16" : ""),
+                            swissDeck, toggled (true, later), blocks, block, prepared }, wet);
+        }
     {   // Off, and on again, early in the fade and well into it.
         Render wet (blocks * n);
         pathInto (wet, block, at, blocks, swissDeck);
@@ -866,6 +874,9 @@ void checkThroughTurnsRound()
 //     tone that the path lets through (within 6 dB of the input) is more than 130 degrees
 //     from it; and with the delay of the open lowpass in place of its own, some tone is
 //     further out;
+//   - on the Input path, which leaves the tape out, the same within 125 degrees with the
+//     lowpass open and 150 with it engaged (the American deck at 44.1 and 48 kHz, 3 to 5 kHz):
+//     the delay is 4 samples more than the latency at 48 kHz, on both decks and at every speed;
 //   - the delay grows as the filter's Q falls, and stays inside the delay line whatever the
 //     lowpass is set to.
 // (The factory presets move the phase with settings this does not follow; they are measured
@@ -904,6 +915,7 @@ void checkPathDelay()
                     im += out[i] * std::cos (t);
                 }
             }
+            if (! std::isfinite (re) || ! std::isfinite (im)) { at = f; return std::numeric_limits<double>::infinity(); }
             const double level = 2.0 * std::sqrt (re * re + im * im) / static_cast<double> (total - settle);
             if (passbandOnly && level < 0.125 * 0.5) continue;
             const double error = std::abs (std::remainder (std::atan2 (im, re) + twoPi * f * used / rate, twoPi)) * 360.0 / twoPi;
@@ -915,28 +927,33 @@ void checkPathDelay()
     {
         TapeMachineSwitcher switcher;
         switcher.prepare (rate, 64);
+        for (const int signalPath : { 0, 2 })                  // Repro, Input
         for (const int machine : { 0, 1 })
             for (const int speed : { 0, 1, 2, 3 })
                 for (const float lowpass : { 20000.0f, 16000.0f, 12000.0f, 8000.0f, 5000.0f, 3000.0f })
                 {
                     const bool open = lowpass >= TapeMachineSwitcher::kLowpassOpenHz;
+                    const bool input = signalPath == 2;
                     if (! open && speed != 1) continue;         // the lowpass at 15 IPS
-                    const Setting setup = [=] (TapeMachineSettings& d) { d.setTapeMachine (machine); d.setTapeSpeed (speed); d.setCalibration (1); d.setLowpassHz (lowpass); };
+                    const Setting setup = [=] (TapeMachineSettings& d) {
+                        d.setTapeMachine (machine); d.setTapeSpeed (speed); d.setCalibration (1); d.setLowpassHz (lowpass); d.setSignalPath (signalPath);
+                    };
                     TapeMachineSettings settings;
                     setup (settings);
                     const int used = switcher.pathDelaySamples (settings);
                     double at = 0.0; int reported = 0;
                     const double worst = largestPhase (rate, setup, used, ! open, at, reported);
-                    char what[128], reading[160];
-                    std::snprintf (what, sizeof (what), "the path's delay, %s deck, speed %d, %.0f Hz%s", machine == 0 ? "Swiss" : "American", speed, rate,
+                    char what[160], reading[160];
+                    std::snprintf (what, sizeof (what), "the path's delay, %s%s deck, speed %d, %.0f Hz%s", input ? "Input path, " : "",
+                                   machine == 0 ? "Swiss" : "American", speed, rate,
                                    open ? "" : (", lowpass at " + std::to_string (static_cast<int> (lowpass)) + " Hz").c_str());
                     std::snprintf (reading, sizeof (reading), "largest phase between the path and the delayed input from 100 Hz to 16 kHz%s (at %.0f Hz), degrees",
                                    open ? "" : ", tones the path lets through", at);
                     hold (what, reported > 0 && used > reported, "the delay used, " + std::to_string (used) + " samples, is more than the reported latency of " + std::to_string (reported));
-                    holdAtMost (what, reading, worst, open ? 120.0 : 130.0);
+                    holdAtMost (what, reading, worst, input ? (open ? 125.0 : 150.0) : (open ? 120.0 : 130.0));
                     if (rate == 48000.0 && open)
                     {
-                        const int more = machine == 1 && speed == 3 ? 6 : 5;
+                        const int more = input ? 4 : machine == 1 && speed == 3 ? 6 : 5;
                         hold (what, used == reported + more,
                               "at 48 kHz the delay used is " + std::to_string (used - reported) + " samples more than the latency (must be " + std::to_string (more) + ")");
                     }
