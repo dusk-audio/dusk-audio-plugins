@@ -1303,27 +1303,31 @@ private:
 
             // The bands are read off the Tube networks (MultiQTubeTransfer.hpp): each
             // section's own curve gives its band's frequency, gain and Q.
-            const duskaudio::tubetransfer::Result t = duskaudio::tubetransfer::fromTube(tubeCurveParams());
-            auto place = [&](int band, const duskaudio::tubetransfer::Band& src, bool hasQ)
+            // Each Q is the one the band needs at this rate, so Q-Couple (which would scale
+            // every Q by the band's gain) goes off with the transfer.
+            const duskaudio::tubetransfer::Result t =
+                duskaudio::tubetransfer::fromTube(tubeCurveParams(), digitalSampleRate());
+            setRaw(kParamQCoupleMode, 0.f);
+            auto place = [&](int band, const duskaudio::tubetransfer::Band& src)
             {
                 if (! src.on) return;
                 enable(band, true);
                 setRaw(mqidx::freq(band), src.hz);
                 setRaw(mqidx::gain(band), src.gainDb);
-                if (hasQ) setRaw(mqidx::q(band), src.q);
+                setRaw(mqidx::q(band), src.q);
                 setRaw(mqidx::shape(band), 0.f);
             };
-            place(1, t.lowShelf, false);    // Band 2: low shelf
-            place(4, t.highPeak, true);     // Band 5: high boost
-            place(6, t.highShelf, false);   // Band 7: high shelf
-            place(2, t.midLow, true);       // Bands 3 / 4 / 6: the mid section
-            place(3, t.midDip, true);
-            place(5, t.midHigh, true);
+            place(1, t.lowShelf);    // Band 2: low shelf
+            place(4, t.highPeak);    // Band 5: high boost
+            place(6, t.highShelf);   // Band 7: high shelf
+            place(2, t.midLow);      // Bands 3 / 4 / 6: the mid section
+            place(3, t.midDip);
+            place(5, t.midHigh);
             // Low boost and low cut together leave a dip above the shelf. It takes Band 3
             // when the low-mid peak is not using it.
             if (! t.midLow.on)
-                place(2, t.lowDip, true);
-            setRaw(kParamMasterGain, t.masterDb);
+                place(2, t.lowDip);
+            setRaw(kParamMasterGain, std::clamp(t.masterDb, -24.f, 24.f));
         }
         else if (mode == kMatchModeIndex)
         {
