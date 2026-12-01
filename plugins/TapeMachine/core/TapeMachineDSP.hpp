@@ -2520,6 +2520,11 @@ private:
     // own ramp goes with Input's from the one to the other. (inHeardThen moves along as the
     // output hears that stretch, up to inGainFrom.) And the Output asked for then.
     float inGainFrom = 0.0f, inHeardThen = 0.0f, lastOutTargetDb = 0.0f;
+    // For how long the Input that is asked for has stood, in base samples, up to
+    // inputStandSamples (kInputStandSec): a level of Input that has stood that long is a
+    // setting, and a move from it starts a new run (followInput).
+    int inputStoodSamples = 0, inputStandSamples = 1;
+    void followInput (float inputTarget) noexcept;
     // The rest of a landing, dB on top of outGain, and how much of it goes per sample.
     float outLandingDb = 0.0f, outLandingStep = 0.0f;
     void fillInGainHeard (float db) noexcept;

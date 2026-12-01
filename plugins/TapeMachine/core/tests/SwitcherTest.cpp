@@ -748,33 +748,39 @@ void checkLanding()
         holdAtLeast (what, "largest change of that gain from one sample to the next, dB", steepest, 0.2);
     }
     // What is taken back is what the output has heard of Input since Output was last asked
-    // to move. Input up by 10 dB and settled, then up by another 10 and Output down by 20
-    // three blocks later: the first 10 dB and 3.2 of the second (13.2 dB, the path was that
-    // loud). And through a reset(): Input up by 20 dB, reset() a block later, Output two
-    // blocks after that. reset() empties the path and leaves the gains on their ramps, so
-    // the path is as loud as without it, and as much is taken back (6.3 dB).
+    // to move, as far back as the last level Input stood at for 0.1 s. Input up by 10 dB,
+    // then up by another 10 and Output down by 20 three blocks later. With the first move
+    // 40 ms before the second it is part of the same run: the first 10 dB and 3.2 of the
+    // second are taken back (13.2 dB, the path was that loud). With the first 0.2 s before,
+    // the level it brought stood, and is a setting: the 3.2 dB of the second are taken back,
+    // and the other 10 are left to the output gain's ramp, as a single path's are.
+    // And through a reset(): Input up by 20 dB, reset() a block later, Output two blocks
+    // after that. reset() empties the path and leaves the gains on their ramps, so the path
+    // is as loud as without it, and as much is taken back (6.3 dB).
     {
-        const auto twoMoves = [&] (bool landed, bool resetToo) {
-            TapeMachineDSP d;
-            quietUnlinked (d);
-            d.prepare (kRate, block);
-            Render out (blocks * n);
-            run (d, out, block, 0, blocks, [&] (std::size_t b) {
-                if (! resetToo && b == at - 100) d.setInputGainDb (0.9f);
-                if (b == at) d.setInputGainDb (10.9f);
-                if (resetToo && b == at + 1) d.reset();
-                if (b == at + 3) { d.setOutputGainDb (-10.9f); if (landed) d.landOutput(); }
-            });
-            return out;
-        };
-        const std::size_t z = (at + 3) * n + kOutAfter;
-        for (const bool resetToo : { false, true })
+        struct Gap { const char* name; std::size_t first; bool resetToo; double least, most; };
+        for (const Gap& g : { Gap { "landing: Input up by 10 dB twice, 40 ms apart, then Output down by 20", 30, false, 6.7, 7.5 },
+                              Gap { "landing: Input up by 10 dB twice, 0.2 s apart, then Output down by 20", 150, false, 1.5, 1.9 },
+                              Gap { "landing: Input up by 20 dB, reset() a block later, then Output down", 0, true, 3.2, 3.6 } })
         {
-            const Render with = twoMoves (true, resetToo), without = twoMoves (false, resetToo);
-            const std::string what = resetToo ? "landing: Input up by 20 dB, reset() a block later, then Output down" : "landing: Input up by 10 dB twice, then Output down by 20";
+            const auto twoMoves = [&] (bool landed) {
+                TapeMachineDSP d;
+                quietUnlinked (d);
+                d.prepare (kRate, block);
+                Render out (blocks * n);
+                run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                    if (! g.resetToo && b == at - g.first) d.setInputGainDb (0.9f);
+                    if (b == at) d.setInputGainDb (10.9f);
+                    if (g.resetToo && b == at + 1) d.reset();
+                    if (b == at + 3) { d.setOutputGainDb (-10.9f); if (landed) d.landOutput(); }
+                });
+                return out;
+            };
+            const std::size_t z = (at + 3) * n + kOutAfter;
+            const Render with = twoMoves (true), without = twoMoves (false);
             const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
-            holdAtLeast (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, resetToo ? 3.2 : 6.7);
-            holdAtMost (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, resetToo ? 3.6 : 7.5);
+            holdAtLeast (g.name, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, g.least);
+            holdAtMost (g.name, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, g.most);
         }
     }
     // Output's move is set against the whole of the Input that is asked for then, what is
@@ -867,36 +873,108 @@ void checkLanding()
         hold ("landing: three landings with nothing to take, then one", differing (with, without, 0, blocks * n) == 0,
               std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that landed once (must be 0)");
     }
-    // Input moved twice before Output follows. Up by 20 dB and settled, then down by 5 (a
-    // drop of more than 6 dB would be the path's own clean start), and Output down by 15
-    // three blocks later: the output has heard 18.4 dB beyond the Input that Output answers
-    // for (all of the first move, less 1.6 of the way back), and that is what there is to
-    // take back, not the 15 dB Input ends up moved by: landed there, the two ramps that are
-    // left cancel.
-    // The other way round there is nothing to take: up by 6 dB and settled, then down by 9
-    // (3 dB under where it began), and Output up by 8. What the output has heard is still
-    // above the Input that Output answers for, and Input has been moved below it.
+    // Input moved twice before Output follows, the first move 40 ms before the second (one
+    // run). Up by 20 dB, then down by 5 (a drop of more than 6 dB would be the path's own
+    // clean start), and Output down by 15 three blocks later: the output has heard 18.4 dB
+    // beyond the Input that Output answers for (all of the first move, less 1.6 of the way
+    // back), and that is what there is to take back, not the 15 dB Input ends up moved by:
+    // landed there, the two ramps that are left cancel.
+    // The other way round there is nothing to take: up by 6 dB, then down by 9 (3 dB under
+    // where it began; in two blocks, as a drop of more than 6 dB in one is the path's own
+    // clean start), and Output up by 8. What the output has heard is still above the Input
+    // that Output answers for, and Input has been moved below it.
+    // With the first move 0.2 s before the second, the level it brought has stood, and the
+    // second move starts a new run from there. Down by 5 and Output down by 15: nothing of
+    // Input's way down is to be taken back (the path is too loud, not too quiet), and the
+    // path is the path that did not land, to the bit. Down by 9 and Output up by 8: that
+    // pair lands what the output has heard of the 9 dB down, as far as the sum asked for.
     {
-        const auto twice = [&] (float first, float second, float output, bool landed) {
+        // The second move in two equal steps, a block apart.
+        const auto twice = [&] (std::size_t gap, float first, float second, float output, bool landed) {
             TapeMachineDSP d;
             quietUnlinked (d);
             d.prepare (kRate, block);
             Render out (blocks * n);
             run (d, out, block, 0, blocks, [&] (std::size_t b) {
-                if (b == at - 100) d.setInputGainDb (first);
+                if (b == at - gap) d.setInputGainDb (first);
+                if (b == at - 1) d.setInputGainDb (0.5f * (first + second));
                 if (b == at) d.setInputGainDb (second);
                 if (b == at + 3) { d.setOutputGainDb (output); if (landed) d.landOutput(); }
             });
             return out;
         };
         const std::size_t z = (at + 3) * n + kOutAfter;
-        const Render with = twice (10.9f, 5.9f, -5.9f, true), without = twice (10.9f, 5.9f, -5.9f, false);
-        const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
-        holdAtLeast ("landing: Input up by 20 dB, then down by 5, then Output down by 15", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 9.4);
-        holdAtMost ("landing: Input up by 20 dB, then down by 5, then Output down by 15", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 10.3);
-        const Render otherWith = twice (-3.1f, -12.1f, 17.1f, true), otherWithout = twice (-3.1f, -12.1f, 17.1f, false);
-        hold ("landing: Input up by 6 dB, then down by 9, then Output up by 8", differing (otherWith, otherWithout, 0, blocks * n) == 0,
-              std::to_string (differing (otherWith, otherWithout, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+        {
+            const Render with = twice (30, 10.9f, 5.9f, -5.9f, true), without = twice (30, 10.9f, 5.9f, -5.9f, false);
+            const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+            holdAtLeast ("landing: Input up by 20 dB, 40 ms later down by 5, then Output down by 15", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 9.4);
+            holdAtMost ("landing: Input up by 20 dB, 40 ms later down by 5, then Output down by 15", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 10.3);
+            const Render otherWith = twice (30, -3.1f, -12.1f, 17.1f, true), otherWithout = twice (30, -3.1f, -12.1f, 17.1f, false);
+            hold ("landing: Input up by 6 dB, 40 ms later down by 9, then Output up by 8", differing (otherWith, otherWithout, 0, blocks * n) == 0,
+                  std::to_string (differing (otherWith, otherWithout, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+        }
+        {
+            const Render with = twice (150, 10.9f, 5.9f, -5.9f, true), without = twice (150, 10.9f, 5.9f, -5.9f, false);
+            hold ("landing: Input up by 20 dB, 0.2 s later down by 5, then Output down by 15", differing (with, without, 0, blocks * n) == 0,
+                  std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+            const Render otherWith = twice (150, -3.1f, -12.1f, 17.1f, true), otherWithout = twice (150, -3.1f, -12.1f, 17.1f, false);
+            const double over = rmsDb (otherWith, z + 2 * ms, z + 4 * ms) - rmsDb (otherWithout, z + 2 * ms, z + 4 * ms);
+            holdAtLeast ("landing: Input up by 6 dB, 0.2 s later down by 9, then Output up by 8", "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, 1.1);
+            holdAtMost ("landing: Input up by 6 dB, 0.2 s later down by 9, then Output up by 8", "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, 1.5);
+        }
+    }
+    // Input moved away from the level Output was last set against, left there, and moved
+    // back. A pair (Input up by 20 dB, Output down by 2.9) in one block; Input dragged back
+    // down in ten steps of 2 dB, a block apart; 0.5 s later Input up by 20 again, and
+    // Output down by 20 three blocks after that. The landing is the one a path prepared on
+    // the levels Input had come to rest at makes. (Found in review: counted from the Input
+    // of the pair, Input read as not moved at all, and nothing was taken back.)
+    // And the same history with Input moved back only part of the way, to +5.9, together
+    // with Output down by 5.1 in one block: the output has heard nothing of that move yet,
+    // and there is nothing to take back. (Counted from the Input of the pair, the 20 dB of
+    // the drag read as heard Input to take back, and the landing put 10 dB back at once.)
+    {
+        const auto history = [&] (TapeMachineDSP& d, std::size_t b) {
+            if (b == at - 700) { d.setInputGainDb (10.9f); d.setOutputGainDb (6.2f); }
+            if (b >= at - 500 && b < at - 490) d.setInputGainDb (8.9f - 2.0f * static_cast<float> (b - (at - 500)));
+        };
+        const auto back = [&] (bool withHistory, bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            if (! withHistory) d.setOutputGainDb (6.2f);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (withHistory) history (d, b);
+                if (b == at) d.setInputGainDb (10.9f);
+                if (b == at + 3) { d.setOutputGainDb (-13.8f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const std::size_t z = (at + 3) * n + kOutAfter;
+        const auto landingOf = [&] (bool withHistory) {
+            const Render with = back (withHistory, true), without = back (withHistory, false);
+            return rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+        };
+        const double withHistory = landingOf (true), fresh = landingOf (false);
+        const char* what = "landing: a pair, Input dragged back down and left, then Input up by 20 and Output down by 20";
+        holdAtLeast (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB (it lands)", withHistory, 3.0);
+        holdAtMost (what, "the same, distance from a path prepared on the levels Input came to rest at, dB", std::abs (withHistory - fresh), 0.05);
+
+        const auto partWay = [&] (bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                history (d, b);
+                if (b == at) { d.setInputGainDb (5.9f); d.setOutputGainDb (1.1f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const Render with = partWay (true), without = partWay (false);
+        hold ("landing: a pair, Input dragged back down and left, then Input up by 15 and Output down by 5.1 in one block", differing (with, without, 0, blocks * n) == 0,
+              std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
     }
     // A landing in every block, with something to take: Output down by 40 dB, and Input up
     // by 20 a block later. For some blocks the sum is over what is asked for (Output has
@@ -1448,6 +1526,7 @@ struct Delivery
     const char* name;
     Setting before;
     std::vector<std::pair<std::size_t, Setting>> parts;     // blocks after the first part, and what is set there
+    std::vector<std::pair<std::size_t, Setting>> history {};  // blocks BEFORE the first part, and what is set there
 };
 struct Levels { double burst = 0.0, overMs = 0.0, hole = 0.0, shortHole = 0.0; int fades = 0; };
 
@@ -1459,11 +1538,15 @@ template <class Engine>
 Levels deliver (const Delivery& d, int block, std::size_t later = 0)
 {
     const std::size_t n = static_cast<std::size_t> (block), at = static_cast<std::size_t> (0.5 * kRate) / n + later, blocks = at + static_cast<std::size_t> (1.3 * kRate) / n;
+    for (const auto& h : d.history) hold (d.name, h.first <= at, "the history fits before the delivery");
     Engine engine;
     d.before (engine);
     engine.prepare (kRate, block);
     Render out (blocks * n);
-    run (engine, out, block, 0, blocks, [&] (std::size_t b) { for (const auto& part : d.parts) if (b == at + part.first) part.second (engine); });
+    run (engine, out, block, 0, blocks, [&] (std::size_t b) {
+        for (const auto& h : d.history) if (b + h.first == at) h.second (engine);
+        for (const auto& part : d.parts) if (b == at + part.first) part.second (engine);
+    });
     const std::size_t z = at * n, ms = static_cast<std::size_t> (kRate / 1000.0);
     const double loud = std::max (peakDb (out, z - 250 * ms, z), peakDb (out, z + 1000 * ms, z + 1250 * ms));
     const double quiet = std::min (rmsDb (out, z - 250 * ms, z), rmsDb (out, z + 1000 * ms, z + 1250 * ms));
@@ -1670,6 +1753,28 @@ void checkUnlinked()
             holdAtMost (what, "largest peak over the louder of before and settled, beyond a single path's, dB", worst, 3.0);
             holdAtLeast (what, "lowest 10 ms under the quieter of before and settled, against a single path's, dB", lowest, -9.0);
         }
+
+    // The first delivery above with a history: Output up by 2.9 dB, then a pair (Input up by
+    // 20 dB, Output down by 2.9) set in one block, Input dragged back down alone in ten
+    // steps of 2 dB, a block apart, and the delivery 0.5 s later, at the 16 places in the
+    // programme the review read it at. Input has come to rest where the delivery starts, as
+    // without the history. (Found in review: the landing counted Input's move from the
+    // Input of the pair, read no move at all, and took nothing: 5.0 dB at 3 of 16 places,
+    // as with no landing.)
+    for (const bool wowAndFlutter : { false, true })
+    {
+        std::vector<std::pair<std::size_t, Setting>> history { { 650, output (12.0f) }, { 600, both (input (10.9f), output (9.1f)) } };
+        for (int k = 0; k < 10; ++k) history.push_back ({ static_cast<std::size_t> (400 - k), input (8.9f - 2.0f * static_cast<float> (k)) });
+        const Setting before = wowAndFlutter ? Setting ([] (TapeMachineSettings& d) { quietUnlinked (d); d.setWow (7.0f); d.setFlutter (3.0f); })
+                                             : Setting (quietUnlinked);
+        const Delivery d { "Input, then calibration and Output, after a pair and Input dragged back", before,
+                           { { 0, input (10.9f) }, { 3, both (calibration, output (-10.9f)) } }, history };
+        double worst = -100.0;
+        for (std::size_t later = 300; later < 316; ++later)
+            worst = std::max (worst, std::max (deliver<TapeMachineSwitcher> (d, 64, later).burst, 0.0) - std::max (deliver<TapeMachineDSP> (d, 64, later).burst, 0.0));
+        holdAtMost (std::string ("levels in parts: ") + d.name + " (blocks 0/3), block 64, at 16 places" + (wowAndFlutter ? ", wow and flutter as by default" : ""),
+                    "largest peak over the louder of before and settled, beyond a single path's, dB", worst, 3.0);
+    }
 
     // The comparisons hold something: the two engines differ, and by a lot where the levels
     // are apart for long (the single path is on a lone Output at once, the paths here go up

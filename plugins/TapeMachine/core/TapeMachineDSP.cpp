@@ -28,6 +28,9 @@ static constexpr float kCleanFadeSec      = 0.002f; // the input comes back in o
 // A landing (landOutput) goes at this rate, however much there is to take back: 12 dB in a
 // millisecond. See landOutput for where the figure comes from.
 static constexpr float kLandDbPerSec = 12000.0f;
+// A level of Input that has stood for this long is a setting (followInput). The same time as
+// the switcher takes for levels that have stood (TapeMachineSwitcher::kStandSec).
+static constexpr float kInputStandSec = 0.1f;
 static constexpr float kCleanTailSec      = 0.001f; // what was playing runs out with this tau
 
 //==============================================================================
@@ -229,6 +232,8 @@ void TapeMachineDSP::restart() noexcept
     cleanFadeSamples = std::max (1, static_cast<int> (kCleanFadeSec * static_cast<float> (baseSampleRate)));
     cleanGainHoldSamples = static_cast<int> (kCleanGainHoldSec * static_cast<float> (baseSampleRate));
     cleanSettleSamples = static_cast<int> (kCleanSettleSec * static_cast<float> (baseSampleRate));
+    inputStandSamples = std::max (1, static_cast<int> (kInputStandSec * static_cast<float> (baseSampleRate)));
+    inputStoodSamples = inputStandSamples;      // prepared, the levels are a setting
     {
         const float tau = std::max (1.0f, kCleanTailSec * static_cast<float> (baseSampleRate));
         exitTailDecay = std::exp (-1.0f / tau);
@@ -420,7 +425,8 @@ void TapeMachineDSP::startInGainHeard (float db) noexcept
 // go together over that stretch, whether the output has heard all of it yet or not; what
 // it has heard of it since is no longer part of it, so that once both have settled the
 // stretch is the Input that was asked for then, and a later move of Input back over the
-// same ground is a move like any other). What
+// same ground is a move like any other). A level Input has stood at for 0.1 s since is a
+// setting, and the stretch is that level from Input's next move on (followInput). What
 // there is to take back is what the output hears of Input OUTSIDE that stretch, on the side
 // Input has been moved to since; the step is no larger than that, against it, and never
 // past the sum that is asked for. So an
@@ -436,9 +442,32 @@ void TapeMachineDSP::startInGainHeard (float db) noexcept
 // reads 15.8, and 16.7 at 18.9 dB per ms. (The output gain's own ramp reads 5.7 there: the
 // landing is that much more of a click than no landing, and less of one than the single
 // path's.)
+// What Output has answered for, brought up to what the output hears now and to the Input
+// that is asked for now (`inputTarget`). processBlock calls it, and so does landOutput, which
+// runs before the block and so sees the Input that block will read.
+// - What the output has heard of the stretch is done with: its near end moves along to what
+//   the output hears, as far as the Input that was asked for then. Settled, the stretch is
+//   that Input and nothing else.
+// - A level of Input that has stood for kInputStandSec is a setting. Moved from there, Input
+//   starts a new run, and what Output answers for is where it stood (what the output hears
+//   of it), not the Input that Output was last set against. Counted from that Input, a level
+//   Input had been moved to and left at stayed part of the move: moved back from it to the
+//   same Input, Input read as not moved at all, and a landing took nothing of the move back;
+//   moved back only part of the way, the level it had stood at read as heard Input to take
+//   back, and a landing put it back (found in review).
+void TapeMachineDSP::followInput (float inputTarget) noexcept
+{
+    const float heard = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+    inHeardThen = inHeardThen < inGainFrom ? std::clamp (heard, inHeardThen, inGainFrom)
+                                           : std::clamp (heard, inGainFrom, inHeardThen);
+    if (inputTarget != inGain.targetValue() && inputStoodSamples >= inputStandSamples)
+        inGainFrom = inHeardThen = heard;
+}
+
 void TapeMachineDSP::landOutput() noexcept
 {
     const float inTarget = pInputGainDb.load (std::memory_order_relaxed);
+    followInput (inTarget);
     const float outTarget = pAutoComp.load (std::memory_order_relaxed) ? -inTarget : pOutputGainDb.load (std::memory_order_relaxed);
     const float heard = inGainHeard[static_cast<size_t> (inGainHeardAt)];
     const float low = std::min (inHeardThen, inGainFrom), high = std::max (inHeardThen, inGainFrom);
@@ -932,19 +961,16 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // the part of its ramp the output has still to hear included (from what the output hears
     // now to what is asked for). A later landing takes back what the output hears of Input
     // outside that stretch. (Read against what was asked for last, not against the
-    // smoother's target, which a landing moves.)
-    // What the output has heard of that stretch by now is done with: its near end moves
-    // along to what the output hears, as far as the Input that was asked for then. Settled,
-    // the stretch is that Input and nothing else.
-    const float heardNow = inGainHeard[static_cast<size_t> (inGainHeardAt)];
-    inHeardThen = inHeardThen < inGainFrom ? std::clamp (heardNow, inHeardThen, inGainFrom)
-                                           : std::clamp (heardNow, inGainFrom, inHeardThen);
+    // smoother's target, which a landing moves.) followInput keeps the stretch up to date.
+    followInput (inputGainDb);
     if (targetOutputGainDb != lastOutTargetDb)
     {
         lastOutTargetDb = targetOutputGainDb;
         inGainFrom = inputGainDb;
-        inHeardThen = heardNow;
+        inHeardThen = inGainHeard[static_cast<size_t> (inGainHeardAt)];
     }
+    if (inputGainDb != inGain.targetValue()) inputStoodSamples = 0;
+    inputStoodSamples = std::min (inputStoodSamples + nSamples, inputStandSamples);
     inGain.setTarget (inputGainDb);
     outGain.setTarget (targetOutputGainDb);
     if (cleanStart)
