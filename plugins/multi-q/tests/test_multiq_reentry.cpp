@@ -6,7 +6,8 @@
 // sits frozen. It must start from silence when the character is selected again, and when
 // processing resumes after an interruption (the shell's hard bypass, which calls
 // interrupted()); after an interruption the limiter's lookahead too. Otherwise it plays
-// what it held when it stopped: peaks of 1.3 to 2.4 on silence before this check.
+// what it held when it stopped: peaks of 0.4 to 2.4 on silence before this check.
+// Match turns every band off, so the bands freeze there too: Digital after Match.
 //
 // For each case a loud low tone runs through the character, then either another
 // character runs on silence and this one is selected again, or the DSP is interrupted;
@@ -132,6 +133,7 @@ int main()
         { "British, 2x", EQType::British, EQType::Digital, 1, false },
         { "Digital, saturated band 2x", EQType::Digital, EQType::British, 1, false },
         { "Digital after Tube", EQType::Digital, EQType::Tube, 0, false },
+        { "Digital after Match", EQType::Digital, EQType::Match, 1, false },
         { "Match, active correction", EQType::Match, EQType::Digital, 0, false },
         { "Digital with the limiter", EQType::Digital, EQType::British, 0, true },
     };

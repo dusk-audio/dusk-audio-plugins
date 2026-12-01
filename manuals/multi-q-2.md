@@ -154,7 +154,10 @@ level, and 0 is clean.
 - **A/B:** Two full parameter banks for comparison. The banks swap everything
   except EQ Type, so a compare always stays within the current personality.
   Banks live for the session; they are not saved with presets.
-- **Bypass:** Host-visible bypass, default off, click-free.
+- **Bypass:** Host-visible bypass, default off. It switches at once rather
+  than crossfading: engaged, the input passes through unchanged and without
+  latency; released, processing starts afresh, so for about the path's
+  latency (none to a few milliseconds) the output is silent.
 - **Master Gain:** -24 to +24 dB, default 0. Final output trim.
 - **Auto Gain:** Off by default. Estimates loudness compensation from the
   curve. Handy while auditioning; leave it off for prints you will match by
@@ -171,7 +174,9 @@ level, and 0 is clean.
   Multi-Q oversampled its whole Digital chain and always reported its 4x
   latency, so turning Oversampling on there also changed its band dynamics
   slightly. In Tube mode the path already runs at 88.2 kHz or above with
-  Oversampling Off; 2x and 4x raise it further.
+  Oversampling Off: at 44.1 and 48 kHz 2x is the same as Off and 4x raises
+  it, from 88.2 kHz 2x and 4x raise it, and below 40 kHz all three settings
+  run it at four times the host rate.
 - **Processing Mode:** Stereo, Left, Right, Mid, or Side; default Stereo.
   Applies the whole EQ to one channel component. Per-band Routing below is
   the finer tool.
@@ -245,8 +250,8 @@ at the right. Frequency switches are printed in CPS (Hz) and KCS (kHz).
 - **LF Boost:** 0 to 10 at 20, 30, 60, or 100 Hz. **LF Atten:** 0 to 10 at
   the same frequency; running both is the point.
 - **HF Boost:** 0 to 10 at 3, 4, 5, 8, 10, 12, or 16 kHz with a Bandwidth
-  from 0 (sharp) to 10 (broad). **HF Atten:** 0 to 10 at 5, 10, or 20 kHz
-  (ATTEN SEL).
+  from 0 (sharp) to 10 (broad), 0 to 1 in the host's parameter list.
+  **HF Atten:** 0 to 10 at 5, 10, or 20 kHz (ATTEN SEL).
 - **POWER** (mid-range EQ): on by default. Off takes the whole mid-range EQ
   out of the path, amplifier included, and saves its CPU.
 - **IN** (mid-range EQ): in by default. Out plays the mid-range network at

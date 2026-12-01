@@ -573,12 +573,11 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
     // that does not advance while it is not processed. When a character is selected
     // again, or processing resumes after the host stopped it (interrupted()), what it
     // holds is stale and starts from silence; otherwise it plays what it held when it
-    // stopped (a resonant low bell, a hot Tube or British path: peaks of 1.3 to 2.4 on
-    // silence). Digital and Match share the band path; Match also has its convolution.
-    // After an interruption the limiter's lookahead is stale too.
+    // stopped (peaks of 0.4 to 2.4 on silence: a Match correction, a resonant low bell,
+    // a hot British or Tube path). After an interruption the limiter's lookahead is
+    // stale too.
     const bool resumed = heldAudioStale;
     heldAudioStale = false;
-    auto bandPath = [](int type) { return type == (int)EQType::Digital || type == (int)EQType::Match; };
     if (resumed || (int)eqType != lastEqType)
     {
         if (eqType == EQType::Tube)
@@ -587,7 +586,10 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
             britishEQ.reset();
         else
         {
-            if (resumed || ! bandPath(lastEqType))
+            // The band path runs only in Digital (Match turns every band off, and an idle
+            // band freezes), so coming from anything else it is stale. From Digital into
+            // Match it is live: its bands fade out over 3 ms as they always have.
+            if (resumed || lastEqType != (int)EQType::Digital)
                 silenceDigitalPath();
             if (eqType == EQType::Match)
                 matchProc.silenceInFlight();
