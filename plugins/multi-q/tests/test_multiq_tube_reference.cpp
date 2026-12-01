@@ -516,6 +516,20 @@ void transferSweeps()
                         p.midLowPeak = lowPeak; p.midLowFreq = 1000.0f;
                         add(lowWithMid, p);
                     }
+        // ... and with all three mid bands in use: it moves to a high band.
+        Tally lowWithAllMid;
+        for (float lf : MultiQTube::kLfHz)
+            for (float boost : { 3.0f, 5.0f, 7.0f })
+                for (float cut : { 3.0f, 5.0f, 7.0f })
+                {
+                    MultiQTube::Parameters p;
+                    p.lfBoostFreq = lf; p.lfBoostGain = boost; p.lfAttenGain = cut;
+                    p.midLowPeak = 7.0f; p.midDip = 7.0f; p.midHighPeak = 7.0f;
+                    p.midLowFreq = 1000.0f; p.midDipFreq = 3000.0f; p.midHighFreq = 5000.0f;
+                    add(lowWithAllMid, p);
+                }
+        report("low pair + all mid", rate, lowWithAllMid, kTransferBoundDb);
+        check(lowWithAllMid.over == 0, "transfer sweep: low pair with all three mid bands in use");
         // The resonance corner on every switch pair, against its own bound.
         for (float bf : MultiQTube::kHfBoostHz)
             for (float cf : MultiQTube::kHfAttenHz)

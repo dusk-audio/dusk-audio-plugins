@@ -1308,14 +1308,14 @@ private:
             const duskaudio::tubetransfer::Result t =
                 duskaudio::tubetransfer::fromTube(tubeCurveParams(), digitalSampleRate());
             setRaw(kParamQCoupleMode, 0.f);
-            auto place = [&](int band, const duskaudio::tubetransfer::Band& src)
+            auto place = [&](int band, const duskaudio::tubetransfer::Band& src, float shape = 0.f)
             {
                 if (! src.on) return;
                 enable(band, true);
                 setRaw(mqidx::freq(band), src.hz);
                 setRaw(mqidx::gain(band), src.gainDb);
                 setRaw(mqidx::q(band), src.q);
-                setRaw(mqidx::shape(band), 0.f);
+                setRaw(mqidx::shape(band), shape);
             };
             place(1, t.lowShelf);    // Band 2: low shelf
             place(4, t.highPeak);    // Band 5: high boost
@@ -1324,10 +1324,11 @@ private:
             place(3, t.midDip);
             place(5, t.midHigh);
             // Low boost and low cut together leave a dip above the shelf. It takes the first
-            // of Bands 3 / 4 / 6 the mid section is not using (fromTube picks it).
-            static constexpr int kDipBand[4] = { -1, 2, 3, 5 };
-            if (t.lowDipSlot >= 1 && t.lowDipSlot <= 3)
-                place(kDipBand[t.lowDipSlot], t.lowDip);
+            // band the other sections are not using (fromTube picks it): Bands 3 / 4 / 6,
+            // else Band 5, else Band 7 switched to its Peaking shape.
+            static constexpr int kDipBand[6] = { -1, 2, 3, 5, 4, 6 };
+            if (t.lowDipSlot >= 1 && t.lowDipSlot <= 5)
+                place(kDipBand[t.lowDipSlot], t.lowDip, t.lowDipSlot == 5 ? 1.f : 0.f);
             setRaw(kParamMasterGain, std::clamp(t.masterDb, -24.f, 24.f));
         }
         else if (mode == kMatchModeIndex)

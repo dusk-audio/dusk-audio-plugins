@@ -15,7 +15,8 @@
 // carry everything (least of all the resonance of high boost against high cut, and a
 // control at 10 can leave a few dB at the top of the band at 44.1 and 48 kHz), so this
 // stays an approximation. The dip that low boost and low cut leave together needs a
-// band of its own and takes a mid band that is free; with all three in use it has none.
+// band of its own and takes one the other sections leave free; with all five in use it
+// has none.
 //
 // Not for the audio thread (it solves the networks per frequency).
 
@@ -59,7 +60,8 @@ struct Result
 {
     Band lowShelf;    // low boost / low cut, as a shelf from the bottom of the band
     Band lowDip;      // the dip (or bump) the two low controls leave above the shelf when both are up
-    int lowDipSlot = 0;   // the mid band it goes to: 1 low-mid's, 2 the dip's, 3 high-mid's; 0 when off
+    int lowDipSlot = 0;   // the band it goes to: 1 low-mid's, 2 the dip's, 3 high-mid's, 4 the high
+                          // boost's, 5 the high cut's (as a bell); 0 when off
     Band highPeak;    // high boost
     Band highShelf;   // high cut, and what a bell near Nyquist leaves of the boost's skirt
     Band midLow, midDip, midHigh;
@@ -267,7 +269,8 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
     Result r;
     MultiQTube::Parameters p = flat;
 
-    // The mid section first: the low pair's second band needs to know which mid bands are free.
+    // The mid section and the high pair first, the low pair last: its second band needs to
+    // know which bands the others leave free.
     if (full.midEnabled)
     {
         MultiQTube::Parameters mid = flat;
@@ -290,30 +293,6 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
         midSection(p);
         const detail::Slot slots[3] = { { &r.midLow, Kind::bell }, { &r.midDip, Kind::bell }, { &r.midHigh, Kind::bell } };
         detail::polish(slots, 3, curve, sampleRate);
-    }
-
-    // Low controls: a shelf from the bottom of the band. With both up they also leave a dip
-    // (or a bump) above it, which gets a bell of its own, read off what the shelf leaves.
-    // The two are then fitted together to the curve.
-    p = flat; p.lfBoostGain = full.lfBoostGain; p.lfAttenGain = full.lfAttenGain;
-    section(p);
-    r.lowShelf = detail::shelf(curve, true);
-    detail::settleShelf(r.lowShelf, true, sampleRate);
-    // The dip takes the first mid band that is free; with none free the shelf is fitted alone.
-    r.lowDipSlot = ! r.midLow.on ? 1 : ! r.midDip.on ? 2 : ! r.midHigh.on ? 3 : 0;
-    if (r.lowDipSlot != 0 && full.lfBoostGain >= kBothUp && full.lfAttenGain >= kBothUp)
-    {
-        remainder(r.lowShelf, Kind::lowShelf);
-        r.lowDip = detail::bell(left);
-        if (std::abs(r.lowDip.gainDb) < 1.0f)
-            r.lowDip.on = false;
-        detail::settleBell(r.lowDip, sampleRate);
-    }
-    if (! r.lowDip.on)
-        r.lowDipSlot = 0;
-    {
-        const detail::Slot slots[2] = { { &r.lowShelf, Kind::lowShelf }, { &r.lowDip, Kind::bell } };
-        detail::polish(slots, 2, curve, sampleRate);
     }
 
     // High controls. The boost resonates against the cut's capacitor and the cut pulls the
@@ -370,6 +349,32 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
                 r.highShelf = shelfB;
             }
         }
+    }
+
+    // Low controls: a shelf from the bottom of the band. With both up they also leave a dip
+    // (or a bump) above it, which gets a bell of its own, read off what the shelf leaves.
+    // The two are then fitted together to the curve.
+    p = flat; p.lfBoostGain = full.lfBoostGain; p.lfAttenGain = full.lfAttenGain;
+    section(p);
+    r.lowShelf = detail::shelf(curve, true);
+    detail::settleShelf(r.lowShelf, true, sampleRate);
+    // The dip takes the first band that is free: a mid band, else the high boost's, else the
+    // high cut's (as a bell). With all five in use the shelf is fitted alone.
+    r.lowDipSlot = ! r.midLow.on ? 1 : ! r.midDip.on ? 2 : ! r.midHigh.on ? 3
+                 : ! r.highPeak.on ? 4 : ! r.highShelf.on ? 5 : 0;
+    if (r.lowDipSlot != 0 && full.lfBoostGain >= kBothUp && full.lfAttenGain >= kBothUp)
+    {
+        remainder(r.lowShelf, Kind::lowShelf);
+        r.lowDip = detail::bell(left);
+        if (std::abs(r.lowDip.gainDb) < 1.0f)
+            r.lowDip.on = false;
+        detail::settleBell(r.lowDip, sampleRate);
+    }
+    if (! r.lowDip.on)
+        r.lowDipSlot = 0;
+    {
+        const detail::Slot slots[2] = { { &r.lowShelf, Kind::lowShelf }, { &r.lowDip, Kind::bell } };
+        detail::polish(slots, 2, curve, sampleRate);
     }
 
     // Level of the path at rest (the amplifiers' makeup is not exactly unity) plus the trims.
