@@ -37,6 +37,8 @@
 #include <cmath>
 #include <complex>
 #include <string>
+#include <cctype>
+#include <cstdlib>
 #include <vector>
 #include <algorithm>
 
@@ -217,17 +219,22 @@ namespace
         constexpr ImU32 lampOn       = IM_COL32(48, 108, 56, 255);   // IN switch, section in
         constexpr ImU32 lampOff      = IM_COL32(50, 44, 38, 255);    // IN switch, section out
     }
+    // A frequency switch's printed positions and the frequency each one is.
+    struct TubeSwitchTyping
+    {
+        const char* const* printed;
+        const float* hz;
+        int n;
+    };
     // Tube type scale (baked sizes, see kFontSizes): legends and captions, printed scales.
-    constexpr float kTubeLegendSize  = 13.f;
-    constexpr float kTubeNumeralSize = 11.f;
+    constexpr float kTubeLegendSize  = 16.f;
+    constexpr float kTubeNumeralSize = 13.f;
     // Tube control sizes (radius, design px), by importance.
     constexpr float kTubeMainR   = 28.f;   // boost, atten, peak and dip knobs
     constexpr float kTubeTrimR   = 22.f;   // input, drive, output
     constexpr float kTubeBwR     = 20.f;   // bandwidth
     constexpr float kTubeSwitchR = 18.f;   // frequency switches
     constexpr float kTubeSelR    = 16.f;   // attenuation select
-    constexpr ImU32 C_TUBE_FACE = tubeTheme::knobFace;
-    constexpr ImU32 C_TUBE_LBL  = tubeTheme::legend;
     constexpr float TGY0 = 104.f, TGY1 = 244.f;                 // tube response plot
 }
 
@@ -1247,14 +1254,18 @@ private:
             setParamNotify(idx, v < mp.min ? mp.min : (v > mp.max ? mp.max : v));
         };
         // A band the transfer turns on plays the transferred curve and nothing else: what was
-        // set on it before (gain inversion, phase, pan, routing, saturation, dynamics) goes
-        // back to its default, or an inverted band would turn a cut into a boost.
+        // set on it before (gain inversion, phase, pan, saturation, dynamics) goes back to its
+        // default, or an inverted band would turn a cut into a boost. Its routing is Stereo:
+        // the British, Tube and Match characters act on both channels in every processing
+        // mode, where a Global band would follow a Left, Right, Mid or Side mode.
+        constexpr float kRoutingStereo = 1.f;   // mqp::kRouting: Global, Stereo, Left, Right, Mid, Side
         auto enable = [&](int b, bool on)
         {
             setRaw(mqidx::enabled(b), on ? 1.f : 0.f);
             if (! on) return;
-            for (int idx : { mqidx::routing(b), mqidx::satType(b), mqidx::invert(b),
-                             mqidx::phaseInvert(b), mqidx::pan(b), mqidx::dynEnabled(b) })
+            setRaw(mqidx::routing(b), kRoutingStereo);
+            for (int idx : { mqidx::satType(b), mqidx::invert(b), mqidx::phaseInvert(b),
+                             mqidx::pan(b), mqidx::dynEnabled(b) })
                 if (idx >= 0) setRaw((uint32_t)idx, kMqParams[idx].def);
         };
 
@@ -3081,26 +3092,32 @@ private:
         static const char* const kLowPk[]   = { "200", "300", "500", "700", "1000" };
         static const char* const kDip[]     = { "200", "300", "500", "700", "1", "1.5", "2", "3", "4", "5", "7" };
         static const char* const kHighPk[]  = { "1.5", "2", "3", "4", "5" };
+        static const TubeSwitchTyping kCpsTyping   { kCps,    mqp::kLfBoostHz, 4 };
+        static const TubeSwitchTyping kKcsTyping   { kKcs,    mqp::kHfBoostHz, 7 };
+        static const TubeSwitchTyping kAttSelTyping{ kAttSel, mqp::kHfAttenHz, 3 };
+        static const TubeSwitchTyping kLowPkTyping { kLowPk,  mqp::kMidLowHz,  5 };
+        static const TubeSwitchTyping kDipTyping   { kDip,    mqp::kMidDipHz,  11 };
+        static const TubeSwitchTyping kHighPkTyping{ kHighPk, mqp::kMidHighHz, 5 };
 
         // --- program EQ: low frequency, high frequency, high attenuation ---
         {
             const float ky = 328.f, sy = 412.f;   // knob row, switch row
             tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 110.f, ky, kTubeMainR, "BOOST", kSkirt10, 11);
             tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 250.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11);
-            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 180.f, sy, kTubeSwitchR, "CPS", kCps, 4, true);
+            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 180.f, sy, kTubeSwitchR, "CPS", kCpsTyping, true);
             panel.text(dl, 180.f, 446.f, kTubeLegendSize, th::legend, "LOW FREQUENCY", 0);
 
             tubeKnob(dl, "thb", kParamTubeEqHfBoostGain, 470.f, ky, kTubeMainR, "BOOST", kSkirt10, 11);
             // Bandwidth runs 0 (sharp) to 10 (broad) on the units; the parameter is 0..1.
             tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 380.f, sy, kTubeBwR, nullptr, kSkirt10, 11, 10.f);
-            panel.text(dl, 380.f - 58.f, sy + 20.f, kTubeNumeralSize, th::numeral, "SHARP", 0);
-            panel.text(dl, 380.f + 58.f, sy + 20.f, kTubeNumeralSize, th::numeral, "BROAD", 0);
-            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 545.f, sy, kTubeSwitchR, "KCS", kKcs, 7, true);
+            panel.text(dl, 380.f - 64.f, sy + 20.f, kTubeNumeralSize, th::numeral, "SHARP", 0);
+            panel.text(dl, 380.f + 64.f, sy + 20.f, kTubeNumeralSize, th::numeral, "BROAD", 0);
+            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 545.f, sy, kTubeSwitchR, "KCS", kKcsTyping, true);
             panel.text(dl, 380.f, 446.f, kTubeLegendSize, th::legend, "BANDWIDTH", 0);
             panel.text(dl, 545.f, 446.f, kTubeLegendSize, th::legend, "HIGH FREQUENCY", 0);
 
             tubeKnob(dl, "tha", kParamTubeEqHfAttenGain, 630.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11);
-            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 742.f, ky + 8.f, kTubeSelR, "ATTEN SEL", kAttSel, 3, true);
+            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 742.f, ky + 8.f, kTubeSelR, "ATTEN SEL", kAttSelTyping, true);
         }
 
         // --- mid-range EQ: low peak, dip, high peak ---
@@ -3110,11 +3127,11 @@ private:
             panel.text(dl, 82.f, y - 38.f, kTubeLegendSize, midOn ? th::legend : th::legendDim, "MID-RANGE", 0, true);
             panelButton(dl, "tmiden", 60.f, y - 12.f, 104.f, y + 12.f, "IN",
                         midOn ? th::lampOn : th::lampOff, [this] { toggleParam(kParamTubeEqMidEnabled); });
-            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 170.f, y, kTubeSwitchR, nullptr, kLowPk, 5, midOn);
+            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 170.f, y, kTubeSwitchR, nullptr, kLowPkTyping, midOn);
             tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 268.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
-            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 402.f, y, kTubeSwitchR, nullptr, kDip, 11, midOn, 40.f);
+            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 402.f, y, kTubeSwitchR, nullptr, kDipTyping, midOn, 42.f);
             tubeKnob(dl, "tmd",  kParamTubeEqMidDip, 525.f, y, kTubeMainR, "DIP", kSkirt10, 11, 1.f, midOn);
-            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 634.f, y, kTubeSwitchR, nullptr, kHighPk, 5, midOn);
+            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 634.f, y, kTubeSwitchR, nullptr, kHighPkTyping, midOn);
             tubeKnob(dl, "tmhp", kParamTubeEqMidHighPeak, 738.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
         }
 
@@ -3150,7 +3167,7 @@ private:
         namespace th = tubeTheme;
         const MqParam& mp = kMqParams[pid];
         const float skirt = r + 14.f;
-        if (legend) panel.text(dl, cx, cy - skirt - 24.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
+        if (legend) panel.text(dl, cx, cy - skirt - 29.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
         tubeSkirt(dl, cx, cy, skirt, scale, n, active ? th::numeral : th::legendDim);
         const char* fmt = dispMul >= 100.f ? "%.0f" : "%.1f";
         const char* suffix = pid == kParamTubeEqTubeDrive ? "%" : (mp.unit[0] ? " dB" : "");
@@ -3159,20 +3176,45 @@ private:
     }
 
     // A rotary switch with its positions printed around it. The bubble shows the exact
-    // frequency of the position it is on.
+    // frequency of the position it is on, and typing a printed position or a frequency
+    // turns the switch (see parseTubeSwitch).
     void tubeSwitch(ImDrawList* dl, const char* id, uint32_t pid, float cx, float cy, float r,
-                    const char* legend, const char* const* positions, int n, bool active,
-                    float numeralRadius = 0.f)
+                    const char* legend, const TubeSwitchTyping& sw, bool active, float numeralRadius = 0.f)
     {
         namespace th = tubeTheme;
         const MqParam& mp = kMqParams[pid];
-        const float skirt = numeralRadius > 0.f ? numeralRadius : r + 13.f;
-        if (legend) panel.text(dl, cx, cy - skirt - 24.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
-        tubeSkirt(dl, cx, cy, skirt, positions, n, active ? th::numeral : th::legendDim);
+        const float skirt = numeralRadius > 0.f ? numeralRadius : r + 15.f;
+        if (legend) panel.text(dl, cx, cy - skirt - 29.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
+        tubeSkirt(dl, cx, cy, skirt, sw.printed, sw.n, active ? th::numeral : th::legendDim);
         const char* label = mp.choices ? mp.choices[choiceIdx(pid)] : "";
         panel.knob(id, pid, mp.min, mp.max, cx, cy, r, values[pid], mp.def,
                    true, false, "%.0f", "", th::selectorFace, false, false, nullptr, false, 1.f, 0.f,
-                   nullptr, false, label);
+                   nullptr, false, label, false, 0.f, 0.f, false, false, 9.5f, false, false,
+                   nullptr, nullptr, const_cast<TubeSwitchTyping*>(&sw), false, parseTubeSwitch);
+    }
+
+    // Typed entry on a frequency switch. A printed position ("7", "1.5", "200") selects
+    // that position; otherwise the text is read as a frequency in Hz, or kHz with a k
+    // ("3 kHz", "2k", "2000"), and selects the nearest position.
+    static bool parseTubeSwitch(const char* text, uint32_t, void* ctx, float& out)
+    {
+        const auto& sw = *static_cast<const TubeSwitchTyping*>(ctx);
+        std::string t;
+        for (const char* c = text; *c; ++c)
+            if (! std::isspace((unsigned char)*c)) t += (char)std::tolower((unsigned char)*c);
+        for (int i = 0; i < sw.n; ++i)
+            if (t == sw.printed[i]) { out = (float)i; return true; }
+        char* end = nullptr;
+        double hz = std::strtod(t.c_str(), &end);
+        if (end == t.c_str() || ! (hz > 0.0) || ! std::isfinite(hz)) return false;
+        const std::string unit(end);
+        if (unit == "k" || unit == "khz" || unit == "kcs") hz *= 1000.0;
+        else if (! (unit.empty() || unit == "hz" || unit == "cps")) return false;
+        int best = 0;
+        for (int i = 1; i < sw.n; ++i)
+            if (std::abs(std::log(hz / sw.hz[i])) < std::abs(std::log(hz / sw.hz[best]))) best = i;
+        out = (float)best;
+        return true;
     }
 
     template <class Fn>

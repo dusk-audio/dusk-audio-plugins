@@ -9,7 +9,8 @@
 // with unchanged settings must not move it, and after a settings change the
 // value reported while running must survive the host's restart. A saturating
 // band routed to one channel, or to Mid or Side, must delay both channels as
-// the latency says, or the channels drift apart.
+// the latency says, or the channels drift apart. Releasing the hard bypass in
+// Tube must not play audio the path held from before the bypass.
 //
 // Runs the real plugin through DAF's PluginExporter and its host parameters.
 #include "../MultiQPlugin.cpp"
@@ -75,6 +76,7 @@ public:
         }
     }
     void reactivate() { plugin->deactivate(); plugin->activate(); }
+    void set(uint32_t id, float value) { plugin->setParameterValue(id, value); }
     void process(float* left, float* right, int frames)
     {
         const float* in[] = {left, right};
@@ -277,11 +279,47 @@ void settingsChangeSurvivesRestart(double sr)
     check(afterRestart == whileRunning && afterRun == whileRunning,
           "the restarted plugin reports the same latency, so the host restarts once", afterRestart, whileRunning);
 }
+
+// The shell's bypass stops running the DSP. The Tube path holds audio in flight (its
+// oversampler and networks); when the bypass is released on silence it must not play
+// what it held when the bypass began.
+void tubeBypassReleaseIsSilent(double sr)
+{
+    constexpr int block = 256;
+    Settings t; t.eqType = Tube;
+    Plugin plugin(sr, block, t);
+    plugin.set(kParamTubeEqLfBoostGain, 8.0f);
+    plugin.set(kParamTubeEqHfBoostGain, 6.0f);
+    std::vector<float> l(block), r(block);
+    long n = 0;
+    auto run = [&](int blocks, bool tone)
+    {
+        double peak = 0.0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int i = 0; i < block; ++i, ++n)
+                l[(size_t)i] = r[(size_t)i] = tone ? 0.5f * (float)std::sin(2.0 * 3.141592653589793 * 60.0 * (double)n / sr) : 0.0f;
+            plugin.process(l.data(), r.data(), block);
+            for (int i = 0; i < block; ++i)
+                peak = std::max(peak, (double)std::max(std::abs(l[(size_t)i]), std::abs(r[(size_t)i])));
+        }
+        return peak;
+    };
+    run((int)(0.3 * sr / block), true);
+    plugin.set(kParamBypass, 1.0f);
+    run((int)(0.1 * sr / block), false);
+    plugin.set(kParamBypass, 0.0f);
+    const double peak = run((int)(0.1 * sr / block), false);
+    std::printf("  sr=%.0f Tube bypass released on silence: peak %.3g\n", sr, peak);
+    check(peak < 1e-7, "releasing the bypass in Tube plays no audio held from before it", peak, 0.0);
+}
 }
 
 int main()
 {
     std::printf("Multi-Q 2 latency\n");
+    for (double sr : {44100.0, 96000.0})
+        tubeBypassReleaseIsSilent(sr);
     // Below 40 kHz the Tube path oversamples four times even with Oversampling off.
     {
         Settings t; t.eqType = Tube;

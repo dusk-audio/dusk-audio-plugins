@@ -7,8 +7,10 @@
 //
 // A loud low tone runs through Tube, the character switches to Digital and silence
 // follows, then Tube is selected again, still on silence: from its first sample the
-// output must be silent. At 44.1 and 48 kHz (where the path oversamples even with
-// Oversampling off) and at 96 kHz, at every Oversampling setting.
+// output must be silent. The same when the host stops processing instead (the shell's
+// bypass, which calls interrupted()) and resumes on silence. At 44.1 and 48 kHz (where
+// the path oversamples even with Oversampling off) and at 96 kHz, at every Oversampling
+// setting.
 #include "../core/MultiQDSP.hpp"
 
 #include <cmath>
@@ -20,7 +22,7 @@ namespace
 {
 int checks = 0, failures = 0;
 
-double reentryPeak(double sr, int oversampling)
+double reentryPeak(double sr, int oversampling, bool byInterruption)
 {
     constexpr int block = 256;
     auto dsp = std::make_unique<duskaudio::MultiQDSP>();
@@ -52,27 +54,34 @@ double reentryPeak(double sr, int oversampling)
         return peak;
     };
     run((int) (0.3 * sr / block), true);          // Tube with a loud tone
-    p.eqType = (int) duskaudio::EQType::Digital;
-    run((int) (0.1 * sr / block), false);         // Digital on silence
-    p.eqType = (int) duskaudio::EQType::Tube;
-    return run((int) (0.1 * sr / block), false);  // Tube again, still silence
+    if (byInterruption)
+        dsp->interrupted();                       // blocks not processed (bypass)
+    else
+    {
+        p.eqType = (int) duskaudio::EQType::Digital;
+        run((int) (0.1 * sr / block), false);     // Digital on silence
+        p.eqType = (int) duskaudio::EQType::Tube;
+    }
+    return run((int) (0.1 * sr / block), false);  // Tube again, on silence
 }
 } // namespace
 
 int main()
 {
-    for (double sr : { 44100.0, 48000.0, 96000.0 })
-        for (int os : { 0, 1, 2 })
-        {
-            const double peak = reentryPeak(sr, os);
-            std::printf("Tube re-entry: sr=%.0f oversampling=%d  peak on silence %.3g\n", sr, os, peak);
-            ++checks;
-            if (! (peak < 1e-7))
+    for (bool byInterruption : { false, true })
+        for (double sr : { 44100.0, 48000.0, 96000.0 })
+            for (int os : { 0, 1, 2 })
             {
-                ++failures;
-                std::fprintf(stderr, "FAIL: Tube played old audio after being selected again (sr %.0f, oversampling %d)\n", sr, os);
+                const double peak = reentryPeak(sr, os, byInterruption);
+                const char* how = byInterruption ? "after an interruption" : "after another character";
+                std::printf("Tube re-entry %s: sr=%.0f oversampling=%d  peak on silence %.3g\n", how, sr, os, peak);
+                ++checks;
+                if (! (peak < 1e-7))
+                {
+                    ++failures;
+                    std::fprintf(stderr, "FAIL: Tube played old audio %s (sr %.0f, oversampling %d)\n", how, sr, os);
+                }
             }
-        }
     std::printf("Multi-Q Tube re-entry: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

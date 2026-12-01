@@ -376,6 +376,7 @@ protected:
             for (int c = 0; c < activeChannels; ++c)
                 if (outputs[c] != inputs[c])
                     std::memcpy(outputs[c], inputs[c], sizeof(float) * frames);
+            dsp.interrupted();   // what the DSP holds is stale when processing resumes
             return;
         }
 

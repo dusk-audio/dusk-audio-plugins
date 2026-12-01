@@ -18,6 +18,7 @@ void MultiQDSP::prepare(double sampleRate, int maxBlockSize)
     currentSampleRate = sampleRate > 0 ? sampleRate : 48000.0;
     britishEQ.prepare(currentSampleRate, maxBlockSize > 0 ? maxBlockSize : 512);
     tubeEQ.prepare(currentSampleRate, maxBlockSize > 0 ? maxBlockSize : 512, 2);
+    lastEqType = -1;
     // Per-sample coefficient ramp for the static bands (~1 ms), matching the
     // JUCE build's svfSmoothCoeff = 1 - exp(-1/(0.001*SR)).
     biquadSmoothCoeff = (float)(1.0 - std::exp(-1.0 / (0.001 * currentSampleRate)));

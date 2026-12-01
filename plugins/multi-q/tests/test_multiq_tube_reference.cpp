@@ -358,8 +358,8 @@ void fluxDecaysAtDriveZero()
     // Drive 1 on loud bass, then Drive 0 through four seconds of silence, then Drive 0.3
     // on new audio. The transformer's flux has to have decayed meanwhile: from the moment
     // the new audio starts, the output must match a path that sat at Drive 0 on silence
-    // all along. With the flux held while Drive was at 0 the difference is 7e-5 and does
-    // not shrink with longer silence; with it decaying, what is left after four seconds is
+    // all along. With the flux held while Drive was at 0 this check reads 8.8e-5, which
+    // does not shrink with longer silence; with it decaying, what is left after four seconds is
     // the amplifiers' 1 Hz coupling filters letting go of the DC the hot bass made (3e-6
     // after two seconds, 1e-7 after four: float rounding).
     const double rate = 48000.0;

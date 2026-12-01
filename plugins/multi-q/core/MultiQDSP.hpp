@@ -128,6 +128,11 @@ public:
     // do. Valid after prepare().
     int getLatencySamples(const Params& p) const noexcept;
 
+    // The host did not run process() for some blocks (the shell's bypass). Characters
+    // that hold audio in flight start afresh on the next processed block instead of
+    // playing what they held when processing stopped.
+    void interrupted() noexcept { lastEqType = -1; }
+
     // Current limiter gain reduction (dB, >=0) for the UI meter. Read-only tap.
     float getLimiterGainReduction() const noexcept { return limiter.getGainReduction(); }
 
@@ -260,7 +265,7 @@ private:
     FourKEQDSP britishEQ;              // British character (upgraded 4K parallel-summing core)
     MultiQMatch matchProc;            // Match character (learn + correction-FIR convolution)
     MultiQTube tubeEQ;                 // Tube character (passive networks + amplifiers)
-    int lastEqType = -1;               // character of the previous block; -1 after prepare/reset
+    int lastEqType = -1;               // character of the previous block; -1 after prepare, reset or interrupted()
     MultiQLimiter limiter;            // master-bus brickwall (all characters)
 
     // Digital per-band saturation oversampling: one L/R polyphase oversampler per
