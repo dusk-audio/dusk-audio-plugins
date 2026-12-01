@@ -166,8 +166,8 @@ public:
         meqFilter.reset();
         eqpAmp.reset();
         meqAmp.reset();
-        for (auto& line : programLine) line.fill(0.0);
-        for (auto& line : tailLine) line.fill(0.0);
+        programLine.fill(Pair(0.0));
+        tailLine.fill(Pair(0.0));
         programPos = tailPos = 0;
         eqpFade = meqFade = 0.0;
         driveRamp = 0;
@@ -256,59 +256,39 @@ public:
                     eqpAmp.setDrive(driveNow);
                     meqAmp.setDrive(driveNow);
                 }
-                // The networks run per channel; each amplifier runs both channels at once (a
-                // mono path leaves its second lane at rest).
-                double net[kChannels] = {};
-                for (int ch = 0; ch < chans; ++ch)
-                {
-                    const double in = static_cast<double>(phases[ch][ph]);
-                    net[ch] = eqpFilter.tick(ch, in);
-                    if (eqpFade > 0.0)
-                        net[ch] += eqpOldGain * (eqpOld.tick(ch, in) - net[ch]);   // the design before the switch, fading out
-                }
-                const tubeamp::Pair amp = eqpAmp.process(tubeamp::Pair(net[0], net[1]));
-                double v[kChannels] = { amp.lane(0), amp.lane(1) };
+                // The networks and amplifiers run both channels at once, one in each lane (a
+                // mono path leaves the second lane at rest).
+                const Pair in(static_cast<double>(phases[0][ph]), chans > 1 ? static_cast<double>(phases[1][ph]) : 0.0);
+                Pair net = eqpFilter.tick(in);
+                if (eqpFade > 0.0)
+                    net = mulAdd(Pair(eqpOldGain), eqpOld.tick(in) - net, net);   // the design before the switch, fading out
+                Pair v = eqpAmp.process(net);
                 // The midrange amplifier's 2x stage returns its signal Amp2x::kDelay samples
                 // late; the program unit's output waits as long, mid section in or out.
-                double dry[kChannels] = {};
-                for (int ch = 0; ch < chans; ++ch)
-                {
-                    auto& line = programLine[static_cast<size_t>(ch)];
-                    dry[ch] = line[static_cast<size_t>(programPos)];
-                    line[static_cast<size_t>(programPos)] = v[ch];
-                }
+                const Pair dry = programLine[static_cast<size_t>(programPos)];
+                programLine[static_cast<size_t>(programPos)] = v;
                 programPos = programPos + 1 < tubeamp::Amp2x::kDelay ? programPos + 1 : 0;
                 if (mid)
                 {
-                    double mnet[kChannels] = {};
-                    for (int ch = 0; ch < chans; ++ch)
-                    {
-                        mnet[ch] = meqFilter.tick(ch, v[ch]);
-                        if (meqFade > 0.0)
-                            mnet[ch] += meqOldGain * (meqOld.tick(ch, v[ch]) - mnet[ch]);
-                    }
-                    const tubeamp::Pair m = meqAmp.process(tubeamp::Pair(mnet[0], mnet[1]));
-                    for (int ch = 0; ch < chans; ++ch)
-                        v[ch] = dry[ch] + midMix * (m.lane(ch) - dry[ch]);
+                    Pair mnet = meqFilter.tick(v);
+                    if (meqFade > 0.0)
+                        mnet = mulAdd(Pair(meqOldGain), meqOld.tick(v) - mnet, mnet);
+                    v = mulAdd(Pair(midMix), meqAmp.process(mnet) - dry, dry);
                 }
                 else
                 {
-                    for (int ch = 0; ch < chans; ++ch)
-                        v[ch] = dry[ch];
+                    v = dry;
                 }
                 // The last few oversampled samples (see oversamplingDelay()) bring the delay to
                 // a whole number of host samples.
-                for (int ch = 0; ch < chans; ++ch)
+                if (tailLength > 0)
                 {
-                    if (tailLength > 0)
-                    {
-                        auto& line = tailLine[static_cast<size_t>(ch)];
-                        line[static_cast<size_t>(tailPos)] = v[ch];
-                        v[ch] = line[static_cast<size_t>((tailPos + kTailCap - tailLength) % kTailCap)];
-                    }
-                    phases[ch][ph] = static_cast<float>(v[ch]);
+                    tailLine[static_cast<size_t>(tailPos)] = v;
+                    v = tailLine[static_cast<size_t>((tailPos + kTailCap - tailLength) % kTailCap)];
                 }
                 tailPos = (tailPos + 1) % kTailCap;
+                for (int ch = 0; ch < chans; ++ch)
+                    phases[ch][ph] = static_cast<float>(v.lane(ch));
             }
             for (int ch = 0; ch < chans; ++ch)
             {
@@ -329,7 +309,8 @@ public:
 
 private:
     static constexpr int kChannels = 2;
-    static_assert(kChannels == 2, "each amplifier runs the two channels as one pair (tubeamp::Pair)");
+    static_assert(kChannels == 2, "the networks and amplifiers run the two channels as one pair (tubenet::Pair)");
+    using Pair = tubenet::Pair;
     // Time between control updates. While a knob moves, its network is redesigned once per
     // interval and the coefficients ramp across it. Kept in time, not samples, so the cost
     // of a moving control and the length of a ramp do not depend on the rate.
@@ -549,8 +530,8 @@ private:
     // samples that make the path's delay a whole number of host samples (see
     // oversamplingDelay()).
     static constexpr int kTailCap = 4;
-    std::array<std::array<double, tubeamp::Amp2x::kDelay>, kChannels> programLine {};
-    std::array<std::array<double, kTailCap>, kChannels> tailLine {};
+    std::array<Pair, tubeamp::Amp2x::kDelay> programLine {};
+    std::array<Pair, kTailCap> tailLine {};
     int programPos = 0, tailPos = 0, tailLength = 0;
     bool snap = true;          // next update lands on the targets without a ramp
     bool meqEntering = false;  // mid section coming back in: no ramp from stale coefficients
