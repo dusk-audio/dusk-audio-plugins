@@ -92,9 +92,13 @@ public:
     // small-signal response does not move. 0 switches the nonlinearity off. The flux and the
     // bias are held at the level the amplifier works at, so they are rescaled with it:
     // otherwise a bias charged at Drive 1 would come back 1/Drive times larger as Drive ramps
-    // down, and at 0 they are cleared (nothing the old drive left plays later).
+    // down. At 0 they are cleared (nothing the old drive left plays later); what the bias added
+    // at the output, ((1 - r) b' - b) / drive, leaves the output high-pass's state with it, so
+    // the output does not step there but settles at the high-pass's corner.
     void setDrive(double scale) noexcept
     {
+        if (scale <= 0.0 && drive > 0.0)
+            dc -= (Pair(1.0 - fit.r) * cathode - bias) * Pair(invDrive);
         const Pair k(drive > 0.0 ? scale / drive : 0.0);
         flux *= k;
         bias *= k;
@@ -105,9 +109,9 @@ public:
 
     Pair process(Pair x) noexcept
     {
-        // Fitted to +36 dBFS; past +48 dBFS the level is held, not extrapolated. The flux and
-        // the bias follow the signal even with Drive at 0 (they then decay to rest), so what
-        // they held is gone by the time Drive comes back up.
+        // Fitted to +36 dBFS; past +48 dBFS (kLimit at the level the amplifier works at) the
+        // output is held, not extrapolated. At Drive 0 that level is 0: the flux and the bias
+        // rest (setDrive cleared them) until Drive comes back up.
         const Pair v = vmin(vmax(x * Pair(drive), Pair(-kLimit)), Pair(kLimit));
         // The core's gain follows the flux as it stood before this sample, refreshed every
         // other sample: the flux (a 5 Hz low-pass of the signal) moves by a few parts in ten
@@ -143,7 +147,10 @@ public:
                 y += Pair(1.0 - f.r) * cathode;
                 bias += Pair(chargeCoeff) * conduct - Pair(leakCoeff) * bias;
             }
-            x += (y - v) * Pair(invDrive);
+            // Past the limit the input's own part is held too, so the output stays where the
+            // limit put it (below the limit the clamp passes x unchanged, to the bit).
+            const Pair held = vmin(vmax(x, Pair(-kLimit * invDrive)), Pair(kLimit * invDrive));
+            x = held + (y - v) * Pair(invDrive);
         }
         else if (grid)
         {

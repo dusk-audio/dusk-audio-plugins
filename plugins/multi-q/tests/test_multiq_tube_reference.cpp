@@ -446,6 +446,170 @@ void fluxDecaysAtDriveZero()
     check(worst < 1e-6, "the transformer flux decays while Drive is at 0");
 }
 
+// Drive turned to 0 just after the mid section was overloaded. The bias the overload charged
+// leaves the path with the Drive, and the output must not step where it leaves: clearing it in
+// one sample under the swing it was making once stepped the output by 0.75 at 48 kHz and 0.86
+// at 96 kHz. With Drive left where it is, the largest one-sample change over the same span is
+// 4.5e-4 at 48 kHz and 1.7e-4 at 96 kHz (the swing itself).
+void driveToZeroAfterOverloadDoesNotStep()
+{
+    for (const double rate : { 48000.0, 96000.0 })
+    {
+        MultiQTube tube;
+        tube.prepare(rate, 256, 2);
+        MultiQTube::Parameters p;   // Drive 0.3: the reference units' own level
+        tube.setParameters(p);
+        std::vector<float> l = tone(1000.0, 12.0, rate, 0.3);
+        l.resize(static_cast<size_t>(rate), 0.0f);
+        std::vector<float> r = l;
+        const int n = static_cast<int>(l.size());
+        const int turn = static_cast<int>(0.32 * rate);
+        bool turned = false;
+        for (int pos = 0; pos < n; pos += 64)
+        {
+            if (pos >= turn && ! turned) { p.tubeDrive = 0.0f; tube.setParameters(p); turned = true; }
+            float* blk[2] = { l.data() + pos, r.data() + pos };
+            tube.process(blk, 2, std::min(64, n - pos));
+        }
+        double worst = 0.0;
+        for (int i = turn + 1; i < n; ++i)
+            worst = worstOf(worst, std::abs(static_cast<double>(l[static_cast<size_t>(i)]) - static_cast<double>(l[static_cast<size_t>(i - 1)])));
+        std::printf("drive to 0 after an overload at %.0f Hz: largest one-sample change %.2e\n", rate, worst);
+        check(worst < 1e-3, "turning Drive to 0 after an overload does not step the output");
+    }
+}
+
+// Driven past its input limit (kLimit at the level the amplifier works at, +48 dBFS) an
+// amplifier holds its output where the limit puts it. It once let the input's own part through
+// there: with input gain +12, low boost 10 at 60 Hz and Drive 1, a 60 Hz tone at 0 dBFS came
+// out at 5.93 (+15.5 dBFS) against 1.13 at -4 dBFS.
+void limitHoldsPastTheClamp()
+{
+    const double rate = 96000.0;
+    auto peakAt = [&](double levelDb)
+    {
+        MultiQTube tube;
+        tube.prepare(rate, 256, 2);
+        MultiQTube::Parameters p;
+        p.midEnabled = false;
+        p.inputGain = 12.0f;
+        p.lfBoostFreq = 60.0f; p.lfBoostGain = 10.0f;
+        p.tubeDrive = 1.0f;
+        tube.setParameters(p);
+        const auto y = render(tube, tone(60.0, levelDb, rate, 1.0));
+        double peak = 0.0;
+        for (size_t i = y.size() / 2; i < y.size(); ++i)
+            peak = worstOf(peak, std::abs(static_cast<double>(y[i])));
+        return peak;
+    };
+    const double held = peakAt(-4.0), past = peakAt(6.0);
+    std::printf("amplifier input limit: output peak %.3f at -4 dBFS, %.3f at +6 dBFS\n", held, past);
+    check(std::isfinite(held) && past <= held * std::pow(10.0, 1.0 / 20.0), "an amplifier holds its output past its input limit");
+}
+
+// Low-passed noise for measuring a delay: its correlation peak is broad enough to interpolate.
+std::vector<float> delayNoise(double rate)
+{
+    std::vector<float> x(static_cast<size_t>(rate));
+    const double a = std::exp(-2.0 * 3.14159265358979323846 * 2000.0 / rate);
+    uint32_t state = 4242u;
+    double y1 = 0.0, y2 = 0.0;
+    for (auto& v : x)
+    {
+        state = state * 1664525u + 1013904223u;
+        y1 = a * y1 + (1.0 - a) * (static_cast<double>(state >> 8) / 16777216.0 - 0.5);
+        y2 = a * y2 + (1.0 - a) * y1;
+        v = static_cast<float>(2.0 * y2);
+    }
+    return x;
+}
+
+// Delay of y against x in samples, from the cross-correlation peak over lags 0..400 with a
+// parabola through it; infinite at a non-finite sample.
+double delayBetween(const std::vector<float>& x, const std::vector<float>& y, double rate)
+{
+    const int from = static_cast<int>(0.2 * rate), to = static_cast<int>(0.8 * rate);
+    if (x.size() < static_cast<size_t>(to) || y.size() < static_cast<size_t>(to + 401))
+        return std::numeric_limits<double>::infinity();
+    auto corr = [&](int lag)
+    {
+        double c = 0.0;
+        for (int i = from; i < to; ++i)
+            c += static_cast<double>(x[static_cast<size_t>(i)]) * static_cast<double>(y[static_cast<size_t>(i + lag)]);
+        return c;
+    };
+    int best = 0;
+    double bestC = corr(0);
+    for (int lag = 1; lag <= 400; ++lag)
+    {
+        const double c = corr(lag);
+        if (! std::isfinite(c)) return std::numeric_limits<double>::infinity();
+        if (c > bestC) { bestC = c; best = lag; }
+    }
+    if (best == 0 || best == 400) return static_cast<double>(best);
+    const double cm = corr(best - 1), cp = corr(best + 1), denom = cm - 2.0 * bestC + cp;
+    return best + (denom != 0.0 ? 0.5 * (cm - cp) / denom : 0.0);
+}
+
+// The two networks alone at `rate`: no oversampler, no amplifier, no delay.
+std::vector<float> networksOnly(const MultiQTube::Parameters& p, double rate, const std::vector<float>& x)
+{
+    namespace tn = duskaudio::tubenet;
+    tn::StateSpace ss;
+    tn::Discrete d;
+    tn::NetworkFilter eqp, meq;
+    if (! tn::buildEqp(MultiQTube::programSettings(p), ss))
+        return {};
+    tn::design(ss, rate, tn::kEqpAmpGain, tn::kEqpAmpLowPassHz, d);
+    eqp.set(d, 0);
+    const bool mid = p.midEnabled && tn::buildMeq(MultiQTube::midSettings(p), ss);
+    if (mid)
+    {
+        tn::design(ss, rate, tn::kMeqAmpGain, tn::kMeqAmpLowPassHz, d);
+        meq.set(d, 0);
+    }
+    std::vector<float> y(x.size());
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        tn::Pair v = eqp.tick(tn::Pair(static_cast<double>(x[i])));
+        if (mid)
+            v = meq.tick(v);
+        y[i] = static_cast<float>(v.lane(0));
+    }
+    return y;
+}
+
+// The delay the Tube path reports (oversamplingDelay) is its own, to the sample. Noise through
+// the path lags the same noise through its two networks alone (their own phase, which the
+// reference units have as well) by exactly that much, at every rate and Oversampling setting,
+// with the mid section in and out. Measured against the input instead, the networks' own phase
+// adds about half a sample at 96 kHz with the mid section in, and a whole one at 192 kHz.
+void reportedDelayIsThePathsOwn()
+{
+    double worst = 0.0;
+    for (const double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 })
+        for (int mode = 0; mode < 3; ++mode)
+            for (const bool mid : { false, true })
+            {
+                MultiQTube::Parameters p;
+                p.midEnabled = mid;
+                p.tubeDrive = 0.0f;   // a linear path: its delay, not its distortion
+                MultiQTube tube;
+                tube.prepare(rate, 256, 2);
+                tube.setOversampling(mode);
+                tube.setParameters(p);
+                const auto x = delayNoise(rate);
+                const double d = delayBetween(networksOnly(p, rate, x), render(tube, x), rate);
+                const double err = std::abs(d - tube.oversamplingDelay(mode));
+                worst = worstOf(worst, err);
+                if (! (err <= 0.1))
+                    std::printf("  delay at %.0f Hz, Oversampling %d, mid %s: rendered %.3f, reported %.3f\n",
+                                rate, mode, mid ? "in" : "out", d, tube.oversamplingDelay(mode));
+            }
+    std::printf("reported delay against the rendered one: worst %.3f samples\n", worst);
+    check(worst <= 0.1, "the Tube path reports its own delay, to the sample");
+}
+
 void midOffLeavesThePath()
 {
     // With the mid section off its settings must not matter.
@@ -737,6 +901,9 @@ int main()
     inSwitchesIgnoreTheKnobs();
     inSwitchTurnIsCrossfaded();
     fluxDecaysAtDriveZero();
+    driveToZeroAfterOverloadDoesNotStep();
+    limitHoldsPastTheClamp();
+    reportedDelayIsThePathsOwn();
     transferReadsTheNetworks();
     transferSweeps();
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);
