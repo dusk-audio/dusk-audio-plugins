@@ -661,7 +661,7 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         tp.midHighFreq = t.midHighFreq;   tp.midHighPeak = t.midHighPeak;
         tp.inputGain = t.inputGain;       tp.outputGain = t.outputGain;
         tp.tubeDrive = t.tubeDrive;       tp.bypass = false;
-        tubeEQ.setOversampling(p.oversampling); // 4x below 40 kHz, 2x below 80 kHz at the least; 2x/4x raise it
+        tubeEQ.setOversampling(p.oversampling); // at least 4x below 40 kHz, 2x below 80 kHz; the setting raises it where it asks for more
         tubeEQ.setParameters(tp);
         tubeEQ.process(outputs, numChannels, numSamples);
 
