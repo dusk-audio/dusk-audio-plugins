@@ -552,7 +552,8 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
 // linearly to a new design over a given number of samples. Ramp only between
 // designs that are close (a knob gliding): the blend of two stable matrices that are
 // far apart, such as two positions of a frequency switch on a sharp resonance, need
-// not be stable. Those are set without a ramp; the state carries over.
+// not be stable. For those the caller sets the new design without a ramp and crossfades
+// the outputs of the old and the new filter instead.
 class NetworkFilter
 {
 public:

@@ -176,7 +176,12 @@ void latencyMatchesRender(double sr, const char* name, Settings s)
     else
         check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
               ref.atActivation, 0.0);
-    check(std::abs(out.atActivation - delay) <= 0.6, "the latency read at activation is the rendered delay",
+    // The Tube path renders a whole number of samples (its oversampler's round trip plus
+    // one oversampled sample), so against its own 1x render it is held to a tenth of a
+    // sample. Where its reference render is measured against the input instead, the
+    // amplifiers' own phase is in the measurement too.
+    const double tolerance = (s.eqType == Tube && ! builtInOversampling) ? 0.1 : 0.6;
+    check(std::abs(out.atActivation - delay) <= tolerance, "the latency read at activation is the rendered delay",
           out.atActivation, delay);
     check(out.afterRun == out.atActivation, "processing with unchanged settings keeps the latency (no restart)",
           out.afterRun, out.atActivation);

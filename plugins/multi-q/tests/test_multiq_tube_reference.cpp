@@ -13,9 +13,9 @@
 //              highest internal rate, where an unconstrained input FIR once boosted
 //              the oversampler's images into the amplifier)
 //
-// It also checks what the model promises on its own: Drive 0 is a linear path, a knob
-// jump is glided, a frequency switch on a sharp resonance does not burst, and the mid
-// section leaves the path when it is off.
+// It also checks what the model promises on its own: Drive 0 is a linear path; a knob
+// jump, a switch turn and a Drive jump leave no step in the audio; a frequency switch on
+// a sharp resonance does not burst; the mid section leaves the path when it is off.
 
 #include "../core/MultiQTube.hpp"
 #include "MultiQTubeReferenceFixtures.hpp"
@@ -35,6 +35,10 @@ int failures = 0;
 // of the tone it ends on. A glided jump stays at that tone's own curvature (measured 1.00);
 // with the knob glide removed it is 7.6 times, with the coefficient ramp removed 25 times.
 constexpr double kKnobJumpCurvatureRatio = 2.0;
+// The same bound for a switch turn (1.07 crossfaded; 1288 with the coefficients set outright)
+// and for a Drive jump (1.10 ramped; 21.9 applied once per control interval).
+constexpr double kSwitchTurnCurvatureRatio = 2.0;
+constexpr double kDriveJumpCurvatureRatio = 2.0;
 
 void check(bool ok, const char* what)
 {
@@ -241,6 +245,54 @@ void knobJumpIsGlided()
     check(moving <= kKnobJumpCurvatureRatio * after, "a knob jump is glided, not stepped");
 }
 
+// Runs a tone through the Tube path, applies `change` to the parameters a third of the way
+// in, and returns the curvature around the change over the larger of the steady curvatures
+// before and after it.
+template <class Change>
+double curvatureAcross(double rate, double toneHz, double levelDb, MultiQTube::Parameters p, Change&& change)
+{
+    MultiQTube tube;
+    tube.prepare(rate, 256, 2);
+    tube.setParameters(p);
+    std::vector<float> l = tone(toneHz, levelDb, rate, 1.5), r = l;
+    const int n = static_cast<int>(l.size());
+    const int at = n / 3;
+    bool changed = false;
+    for (int pos = 0; pos < n; pos += 64)
+    {
+        if (pos >= at && ! changed) { change(p); tube.setParameters(p); changed = true; }
+        float* blk[2] = { l.data() + pos, r.data() + pos };
+        tube.process(blk, 2, std::min(64, n - pos));
+    }
+    const double steady = std::max(curvature(l, at / 2, at - 64), curvature(l, n - n / 6, n));
+    return curvature(l, at - 64, n - n / 6) / steady;
+}
+
+void switchTurnIsCrossfaded()
+{
+    // A 100 Hz tone through a half-way dip while the dip switch goes from 200 Hz to 7 kHz:
+    // the level at 100 Hz changes by a few dB. The old design fades out under the new one
+    // over 10 ms; set outright, the coefficients step the audio.
+    MultiQTube::Parameters p;
+    p.tubeDrive = 0.0f;
+    p.midDip = 5.0f; p.midDipFreq = 200.0f; p.midLowFreq = 1000.0f;
+    const double ratio = curvatureAcross(44100.0, 100.0, -12.0, p, [](MultiQTube::Parameters& q) { q.midDipFreq = 7000.0f; });
+    std::printf("switch turn: curvature ratio %.2f\n", ratio);
+    check(ratio <= kSwitchTurnCurvatureRatio, "a switch turn is crossfaded, not stepped");
+}
+
+void driveJumpIsRamped()
+{
+    // A 40 Hz tone at -6 dBFS with the mid section in, Drive from 0.3 to 1: the distortion
+    // products grow, the tone itself does not move. Drive ramps per sample; applied once per
+    // control interval it is a stair.
+    MultiQTube::Parameters p;
+    p.tubeDrive = 0.3f;
+    const double ratio = curvatureAcross(48000.0, 40.0, -6.0, p, [](MultiQTube::Parameters& q) { q.tubeDrive = 1.0f; });
+    std::printf("drive jump: curvature ratio %.2f\n", ratio);
+    check(ratio <= kDriveJumpCurvatureRatio, "a Drive jump is ramped, not stepped");
+}
+
 void switchOnSharpResonanceDoesNotBurst()
 {
     // High boost 10 at its sharpest with the high cut at 10: the network's most resonant
@@ -314,6 +366,8 @@ int main()
     harmonicRows(192000.0, 2);
     driveZeroIsLinear();
     knobJumpIsGlided();
+    switchTurnIsCrossfaded();
+    driveJumpIsRamped();
     switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);

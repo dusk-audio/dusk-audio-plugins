@@ -156,6 +156,8 @@ public:
         for (auto& a : eqpAmp) a.reset();
         for (auto& a : meqAmp) a.reset();
         for (double& v : alignDelay) v = 0.0;
+        eqpFade = meqFade = 0.0;
+        driveRamp = 0;
         snap = true;
         untilUpdate = 0;   // the next sample lands on the targets, not on what was playing
     }
@@ -227,12 +229,30 @@ public:
                 if (mid)
                     meqFilter.advance();
                 midMix = std::clamp(midMix + midStep, 0.0, 1.0);
+                eqpFade = std::max(0.0, eqpFade - fadeStep);
+                meqFade = std::max(0.0, meqFade - fadeStep);
+                // Smooth at both ends: a straight fade has a corner where it starts and stops.
+                const double eqpOldGain = eqpFade * eqpFade * (3.0 - 2.0 * eqpFade);
+                const double meqOldGain = meqFade * meqFade * (3.0 - 2.0 * meqFade);
+                if (driveRamp > 0)
+                {
+                    driveNow = --driveRamp == 0 ? driveGoal : driveNow + driveStep;
+                    for (auto& a : eqpAmp) a.setDrive(driveNow);
+                    for (auto& a : meqAmp) a.setDrive(driveNow);
+                }
                 for (int ch = 0; ch < chans; ++ch)
                 {
-                    double v = eqpAmp[static_cast<size_t>(ch)].process(eqpFilter.tick(ch, static_cast<double>(phases[ch][ph])));
+                    const double in = static_cast<double>(phases[ch][ph]);
+                    double net = eqpFilter.tick(ch, in);
+                    if (eqpFade > 0.0)
+                        net += eqpOldGain * (eqpOld.tick(ch, in) - net);   // the design before the switch, fading out
+                    double v = eqpAmp[static_cast<size_t>(ch)].process(net);
                     if (mid)
                     {
-                        const double m = meqAmp[static_cast<size_t>(ch)].process(meqFilter.tick(ch, v));
+                        double mnet = meqFilter.tick(ch, v);
+                        if (meqFade > 0.0)
+                            mnet += meqOldGain * (meqOld.tick(ch, v) - mnet);
+                        const double m = meqAmp[static_cast<size_t>(ch)].process(mnet);
                         v += midMix * (m - v);
                     }
                     if (osFactor > 1)
@@ -265,6 +285,7 @@ private:
     static constexpr double kUpdateSeconds = 0.0029;
     static constexpr double kKnobSmoothingSeconds = 0.020;
     static constexpr double kMidFadeSeconds = 0.010;
+    static constexpr double kSwitchFadeSeconds = 0.010;
 
     // The amplifier behind a network, per channel (its makeup gain and roll-off are part of
     // the network filter's input FIR). With v the level the amplifier works at:
@@ -358,6 +379,7 @@ private:
         internalRate = baseSampleRate * osFactor;
         updateInterval = std::max(16, static_cast<int>(std::lround(internalRate * kUpdateSeconds)));
         knobCoeff = 1.0 - std::exp(-updateInterval / (internalRate * kKnobSmoothingSeconds));
+        fadeStep = 1.0 / (internalRate * kSwitchFadeSeconds);
         for (auto& a : eqpAmp) a.configure(internalRate, tubenet::kEqpAmpHighPassHz, tubenet::kNlEqp, nullptr);
         for (auto& a : meqAmp) a.configure(internalRate, tubenet::kMeqAmpHighPassHz, tubenet::kNlMeq, tubenet::kNlMeqKnee);
         untilUpdate = 0;
@@ -381,13 +403,17 @@ private:
         const bool first = snap;
         snap = false;
 
-        // A switch moves the network to a different design outright. Its coefficients are
-        // set, not ramped (see NetworkFilter): the state carries over, as it does in the
-        // unit when the switch is turned.
-        const bool eqpSwitched = eqpNow.lfFreq != eqpTarget.lfFreq || eqpNow.hfFreq != eqpTarget.hfFreq
-                              || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq;
-        const bool meqSwitched = meqNow.lowFreq != meqTarget.lowFreq || meqNow.dipFreq != meqTarget.dipFreq
-                              || meqNow.highFreq != meqTarget.highFreq;
+        // A switch moves the network to a different design outright. Ramping coefficients
+        // between two such designs is not safe (see NetworkFilter), and setting them steps
+        // the audio. So the design before the switch keeps running on a copy of the state
+        // and fades out under the new one, which starts from that same state. A switch
+        // turned while a fade is still running waits for it to end (at most 10 ms).
+        const bool eqpSwitched = eqpFade <= 0.0
+                              && (eqpNow.lfFreq != eqpTarget.lfFreq || eqpNow.hfFreq != eqpTarget.hfFreq
+                                  || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq);
+        const bool meqSwitched = meqFade <= 0.0
+                              && (meqNow.lowFreq != meqTarget.lowFreq || meqNow.dipFreq != meqTarget.dipFreq
+                                  || meqNow.highFreq != meqTarget.highFreq);
         bool eqpMoved = first || eqpSwitched;
         bool meqMoved = first || meqSwitched;
         if (first)
@@ -396,22 +422,37 @@ private:
             meqNow = meqTarget;
             midMix = midTarget;
             midStep = 0.0;
-            driveNow = driveTarget;
+            driveNow = driveGoal = driveTarget;
+            driveRamp = 0;
+            for (auto& a : eqpAmp) a.setDrive(driveNow);
+            for (auto& a : meqAmp) a.setDrive(driveNow);
         }
         else
         {
-            glide(driveNow, driveTarget, knobCoeff);
-            eqpNow.lfFreq = eqpTarget.lfFreq;
-            eqpNow.hfFreq = eqpTarget.hfFreq;
-            eqpNow.hfAttenFreq = eqpTarget.hfAttenFreq;
+            // Drive glides like a knob and ramps per sample across the interval.
+            driveNow = driveGoal;
+            if (glide(driveGoal, driveTarget, knobCoeff))
+            {
+                driveStep = (driveGoal - driveNow) / updateInterval;
+                driveRamp = updateInterval;
+            }
+            if (eqpSwitched)
+            {
+                eqpNow.lfFreq = eqpTarget.lfFreq;
+                eqpNow.hfFreq = eqpTarget.hfFreq;
+                eqpNow.hfAttenFreq = eqpTarget.hfAttenFreq;
+            }
             eqpMoved |= glide(eqpNow.lfBoost, eqpTarget.lfBoost, knobCoeff);
             eqpMoved |= glide(eqpNow.lfAtten, eqpTarget.lfAtten, knobCoeff);
             eqpMoved |= glide(eqpNow.hfBoost, eqpTarget.hfBoost, knobCoeff);
             eqpMoved |= glide(eqpNow.hfBandwidth, eqpTarget.hfBandwidth, knobCoeff);
             eqpMoved |= glide(eqpNow.hfAtten, eqpTarget.hfAtten, knobCoeff);
-            meqNow.lowFreq = meqTarget.lowFreq;
-            meqNow.dipFreq = meqTarget.dipFreq;
-            meqNow.highFreq = meqTarget.highFreq;
+            if (meqSwitched)
+            {
+                meqNow.lowFreq = meqTarget.lowFreq;
+                meqNow.dipFreq = meqTarget.dipFreq;
+                meqNow.highFreq = meqTarget.highFreq;
+            }
             meqMoved |= glide(meqNow.lowPeak, meqTarget.lowPeak, knobCoeff);
             meqMoved |= glide(meqNow.dip, meqTarget.dip, knobCoeff);
             meqMoved |= glide(meqNow.highPeak, meqTarget.highPeak, knobCoeff);
@@ -422,6 +463,7 @@ private:
                 if (midMix <= 0.0 && midTarget > 0.0)
                 {
                     meqFilter.reset();
+                    meqFade = 0.0;
                     for (auto& a : meqAmp) a.reset();
                     meqMoved = true;
                     meqEntering = true;
@@ -434,14 +476,16 @@ private:
             }
         }
 
-        for (auto& a : eqpAmp) a.setDrive(driveNow);
-        for (auto& a : meqAmp) a.setDrive(driveNow);
-
         tubenet::StateSpace ss;
         tubenet::Discrete d;
         if (eqpMoved && tubenet::buildEqp(eqpNow, ss))
         {
             tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, d);
+            if (eqpSwitched && ! first)
+            {
+                eqpOld = eqpFilter;
+                eqpFade = 1.0;
+            }
             eqpFilter.set(d, (first || eqpSwitched) ? 0 : updateInterval);
         }
         // Out of the path the mid section is not designed; coming back in always is.
@@ -450,6 +494,11 @@ private:
             if (tubenet::buildMeq(meqNow, ss))
             {
                 tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, d);
+                if (meqSwitched && ! first && ! meqEntering)
+                {
+                    meqOld = meqFilter;
+                    meqFade = 1.0;
+                }
                 meqFilter.set(d, (first || meqSwitched || meqEntering) ? 0 : updateInterval);
             }
             meqEntering = false;
@@ -467,12 +516,15 @@ private:
     std::array<double, 3> osDelay {};
 
     tubenet::NetworkFilter eqpFilter, meqFilter;
+    tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
+    double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
     std::array<Amp, kChannels> eqpAmp, meqAmp;
 
     tubenet::EqpSettings eqpTarget, eqpNow;
     tubenet::MeqSettings meqTarget, meqNow;
     double midTarget = 1.0, midMix = 1.0, midStep = 0.0;
-    double driveTarget = 1.0, driveNow = 1.0;
+    double driveTarget = 1.0, driveGoal = 1.0, driveNow = 1.0, driveStep = 0.0;
+    int driveRamp = 0;
     double knobCoeff = 1.0;
     int updateInterval = 256;
     int untilUpdate = 0;
