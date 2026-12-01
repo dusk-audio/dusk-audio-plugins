@@ -282,6 +282,11 @@ void settingsChangeSurvivesRestart(double sr)
 int main()
 {
     std::printf("Multi-Q 2 latency\n");
+    // Below 40 kHz the Tube path oversamples four times even with Oversampling off.
+    {
+        Settings t; t.eqType = Tube;
+        t.oversampling = 1;                          latencyMatchesRender(32000.0, "Tube 2x", t);
+    }
     for (double sr : {44100.0, 48000.0, 96000.0})
     {
         Settings s;

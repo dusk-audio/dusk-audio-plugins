@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using duskaudio::MultiQTube;
@@ -129,7 +130,8 @@ void responseRows(double rate, double topHz)
             const double hz = tubefixture::kTubeFixtureHz[k];
             if (hz > topHz)
                 continue;
-            const double err = std::abs(magnitudeDb(h, hz, rate) - r.db[k]);
+            double err = std::abs(magnitudeDb(h, hz, rate) - r.db[k]);
+            if (! std::isfinite(err)) err = std::numeric_limits<double>::infinity();
             if (err > worst) { worst = err; worstRow = row; worstHz = hz; }
         }
         ++row;
@@ -188,8 +190,9 @@ void harmonicRows(double rate, int oversampling)
         const double h2 = t.h2 - t.h1, h3 = t.h3 - t.h1;
         std::printf("harmonics %6.0f/%d %5.0f Hz %+4.0f dBFS boost %g mid %d:  H2 %7.2f (ref %7.2f)  H3 %7.2f (ref %7.2f)\n",
                     rate, oversampling, r.toneHz, r.levelDb, r.lfBoost, r.mid, h2, r.h2Dbc, h3, r.h3Dbc);
-        if (r.h2Dbc > -100.0) worst = std::max(worst, std::abs(h2 - r.h2Dbc));
-        if (r.h3Dbc > -100.0) worst = std::max(worst, std::abs(h3 - r.h3Dbc));
+        const double inf = std::numeric_limits<double>::infinity();
+        if (r.h2Dbc > -100.0) worst = std::max(worst, std::isfinite(h2) ? std::abs(h2 - r.h2Dbc) : inf);
+        if (r.h3Dbc > -100.0) worst = std::max(worst, std::isfinite(h3) ? std::abs(h3 - r.h3Dbc) : inf);
     }
     std::printf("harmonics at %.0f Hz, oversampling %d: worst %.2f dB\n", rate, oversampling, worst);
     check(worst <= 3.0, "harmonics within 3 dB of the reference");
@@ -349,6 +352,53 @@ void switchOnSharpResonanceDoesNotBurst()
     check(turning <= 2.0 * steady, "a frequency switch on a sharp resonance does not burst");
 }
 
+void fluxDecaysAtDriveZero()
+{
+    // Drive 1 on loud bass, then Drive 0 through four seconds of silence, then Drive 0.3
+    // on new audio. The transformer's flux has to have decayed meanwhile: from the moment
+    // the new audio starts, the output must match a path that sat at Drive 0 on silence
+    // all along. With the flux held while Drive was at 0 the difference is 7e-5 and does
+    // not shrink with longer silence; with it decaying, what is left after four seconds is
+    // the amplifiers' 1 Hz coupling filters letting go of the DC the hot bass made (3e-6
+    // after two seconds, 1e-7 after four: float rounding).
+    const double rate = 48000.0;
+    const int block = 256;
+    auto run = [&](bool loudFirst)
+    {
+        MultiQTube tube;
+        tube.prepare(rate, block, 2);
+        MultiQTube::Parameters p;
+        p.lfBoostGain = 6.0f;
+        p.tubeDrive = loudFirst ? 1.0f : 0.0f;
+        tube.setParameters(p);
+        std::vector<float> l, r;
+        auto feed = [&](const std::vector<float>& x, bool keep)
+        {
+            std::vector<float> a(x), b(x);
+            for (size_t pos = 0; pos < a.size(); pos += block)
+            {
+                float* blk[2] = { a.data() + pos, b.data() + pos };
+                tube.process(blk, 2, (int) std::min<size_t>(block, a.size() - pos));
+            }
+            if (keep) l = a;
+        };
+        feed(loudFirst ? tone(40.0, -3.0, rate, 0.5) : std::vector<float>((size_t) (rate * 0.5), 0.0f), false);
+        p.tubeDrive = 0.0f;
+        tube.setParameters(p);
+        feed(std::vector<float>((size_t) (rate * 4.0), 0.0f), false);
+        p.tubeDrive = 0.3f;
+        tube.setParameters(p);
+        feed(tone(100.0, -6.0, rate, 0.5), true);
+        return l;
+    };
+    const auto withHistory = run(true), fresh = run(false);
+    double worst = 0.0;
+    for (size_t i = 0; i < withHistory.size(); ++i)
+        worst = std::max(worst, std::abs(static_cast<double>(withHistory[i]) - static_cast<double>(fresh[i])));
+    std::printf("flux at Drive 0: largest difference from a path without the old bass %.2e\n", worst);
+    check(worst < 1e-6, "the transformer flux decays while Drive is at 0");
+}
+
 void midOffLeavesThePath()
 {
     // With the mid section off its settings must not matter.
@@ -392,7 +442,8 @@ double transferError(const MultiQTube::Parameters& p, double rate, double* atHz 
         float a = 0.0f, b = 0.0f;
         MultiQTube::responseDb(p, &hz, 1, &a);
         MultiQTube::responseDb(rest, &hz, 1, &b);
-        const double err = std::abs(static_cast<double>(tt::realisedDb(r, hz, rate)) - static_cast<double>(a - b));
+        double err = std::abs(static_cast<double>(tt::realisedDb(r, hz, rate)) - static_cast<double>(a - b));
+        if (! std::isfinite(err)) err = std::numeric_limits<double>::infinity();
         if (err > worst) { worst = err; if (atHz) *atHz = hz; }
     }
     return worst;
@@ -562,6 +613,7 @@ int main()
     responseRows(48000.0, 21000.0);
     responseRows(96000.0, 21000.0);
     responseRows(44100.0, 21000.0);
+    responseRows(32000.0, 15000.0);   // four times the host rate: below 40 kHz the path oversamples 4x
     harmonicRows(48000.0, 0);
     harmonicRows(192000.0, 2);
     driveZeroIsLinear();
@@ -570,6 +622,7 @@ int main()
     driveJumpIsRamped();
     switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
+    fluxDecaysAtDriveZero();
     transferReadsTheNetworks();
     transferSweeps();
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);
