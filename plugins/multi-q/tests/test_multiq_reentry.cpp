@@ -116,15 +116,18 @@ double peakOnSilence(double sr, const Case& c, bool byInterruption)
         }
         return peak;
     };
+    // A tone that did not engage the case, or went non-finite, fails it (-1), and so does
+    // a non-finite render of the other character in between: a reset could hide either.
     const double loud = run((int) (0.3 * sr / block), true);
-    if (! (loud > 0.1))
-        return -1.0;                              // the case did not engage: report, do not pass
+    if (! (std::isfinite(loud) && loud > 0.1))
+        return -1.0;
     if (byInterruption)
         dsp->interrupted();                       // blocks not processed (bypass)
     else
     {
         p.eqType = (int) c.other;
-        run((int) (0.1 * sr / block), false);     // another character on silence
+        if (! std::isfinite(run((int) (0.1 * sr / block), false)))   // another character on silence
+            return -1.0;
         p.eqType = (int) c.character;
     }
     return run((int) (0.1 * sr / block), false); // back, on silence

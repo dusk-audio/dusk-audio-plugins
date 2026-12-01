@@ -319,11 +319,13 @@ void bypassReleaseIsSilent(double sr, const char* name, int eqType, bool limiter
     };
     const double loud = run((int)(0.3 * sr / block), true);
     plugin.set(kParamBypass, 1.0f);
-    run((int)(0.1 * sr / block), false);
+    const double bypassed = run((int)(0.1 * sr / block), false);
     plugin.set(kParamBypass, 0.0f);
     const double peak = run((int)(0.1 * sr / block), false);
     std::printf("  sr=%.0f %s: bypass released on silence, peak %.3g (before it %.3g)\n", sr, name, peak, loud);
-    check(loud > 0.1 && peak < 1e-7, "releasing the bypass plays no audio held from before it", peak, 0.0);
+    // A non-finite tone or bypassed stretch fails too: the release's reset could hide it.
+    check(std::isfinite(loud) && loud > 0.1 && std::isfinite(bypassed) && peak < 1e-7,
+          "releasing the bypass plays no audio held from before it", peak, 0.0);
 }
 }
 

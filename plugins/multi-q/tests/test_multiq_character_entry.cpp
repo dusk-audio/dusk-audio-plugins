@@ -54,8 +54,9 @@ double replayed(int character, int oversampling)
         return peak;
     };
     const double played = run(character, true, 40);
-    run(0, false, 20);
-    check(played > 0.1, "the character plays the tone before the switch");
+    const double between = run(0, false, 20);
+    check(std::isfinite(played) && played > 0.1, "the character plays the tone, finite, before the switch");
+    check(std::isfinite(between), "the Digital character in between plays finite audio");
     return run(character, false, 4);
 }
 } // namespace
