@@ -90,6 +90,14 @@ if(NOT CMAKE_CROSSCOMPILING)
         ../../shared-daf/dsp/FourKEQDSP.cpp)
     add_test(NAME MultiQEnableCrossfade COMMAND MultiQEnableCrossfadeTest)
 
+    # The British and Tube cores start clean when their character is entered again.
+    add_executable(MultiQCharacterEntryTest
+        ../tests/test_multiq_character_entry.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp)
+    add_test(NAME MultiQCharacterEntry COMMAND MultiQCharacterEntryTest)
+
     add_executable(MultiQMatchStateTest
         ../tests/test_multiq_match_state.cpp
         ../core/MultiQMatch.cpp)

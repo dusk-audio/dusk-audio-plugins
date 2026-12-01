@@ -313,6 +313,39 @@ void driveJumpIsRamped()
     check(ratio <= kDriveJumpCurvatureRatio, "a Drive jump is ramped, not stepped");
 }
 
+// Drive turned to 0 after loud bass, left there through silence, then turned up again on new
+// audio: the transformer's flux has run down, so the new audio plays as it does through a
+// path that never had the bass. Held at Drive 0, the flux would put the bass's level on its
+// first cycles.
+void driveZeroLetsFluxRunDown()
+{
+    const double rate = 48000.0;
+    auto run = [&](bool bass)
+    {
+        MultiQTube tube;
+        tube.prepare(rate, 256, 2);
+        MultiQTube::Parameters p;
+        p.lfBoostGain = 6.0f;
+        p.tubeDrive = 0.3f;
+        tube.setParameters(p);
+        auto first = tone(40.0, 0.0, rate, 1.0);
+        if (! bass) std::fill(first.begin(), first.end(), 0.0f);
+        render(tube, first);
+        p.tubeDrive = 0.0f;
+        tube.setParameters(p);
+        render(tube, std::vector<float>(static_cast<size_t>(3.0 * rate), 0.0f));
+        p.tubeDrive = 0.3f;
+        tube.setParameters(p);
+        return render(tube, tone(100.0, -6.0, rate, 0.25));
+    };
+    const auto withBass = run(true), without = run(false);
+    double worst = 0.0;
+    for (size_t i = 0; i < withBass.size(); ++i)
+        worst = std::max(worst, std::abs(static_cast<double>(withBass[i]) - static_cast<double>(without[i])));
+    std::printf("drive 0 after bass: worst difference on the new audio %.2e\n", worst);
+    check(worst < 1e-5, "the flux runs down at Drive 0");
+}
+
 void switchOnSharpResonanceDoesNotBurst()
 {
     // High boost 10 at its sharpest with the high cut at 10: the network's most resonant
@@ -689,6 +722,7 @@ int main()
     knobJumpIsGlided();
     switchTurnIsCrossfaded();
     driveJumpIsRamped();
+    driveZeroLetsFluxRunDown();
     switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
     inSwitchesIgnoreTheKnobs();
