@@ -44,16 +44,25 @@ struct Band
 
 enum class Kind { bell, lowShelf, highShelf };
 
-// What the Digital band plays for `b` at hz, in dB.
-inline float realisedDb(const Band& b, Kind kind, float hz, double sampleRate) noexcept
+// The coefficients the Digital designer makes for `b`.
+inline MqBiquadCoeffs designed(const Band& b, Kind kind, double sampleRate) noexcept
 {
-    if (! b.on)
-        return 0.0f;
     MqBiquadCoeffs c;
     if (kind == Kind::bell)           amb::computePeaking(c, b.hz, sampleRate, b.gainDb, b.q);
     else if (kind == Kind::lowShelf)  amb::computeLowShelf(c, b.hz, sampleRate, b.gainDb, b.q);
     else                              amb::computeHighShelf(c, b.hz, sampleRate, b.gainDb, b.q);
+    return c;
+}
+
+inline float magnitudeDb(const MqBiquadCoeffs& c, float hz, double sampleRate) noexcept
+{
     return static_cast<float>(20.0 * std::log10(std::max(c.getMagnitudeForFrequency(hz, sampleRate), 1e-9)));
+}
+
+// What the Digital band plays for `b` at hz, in dB.
+inline float realisedDb(const Band& b, Kind kind, float hz, double sampleRate) noexcept
+{
+    return b.on ? magnitudeDb(designed(b, kind, sampleRate), hz, sampleRate) : 0.0f;
 }
 
 struct Result
@@ -166,13 +175,22 @@ struct Slot
     Kind kind;
 };
 
+inline constexpr int kMaxGroup = 3;   // bands fitted together: the mid section's three
+
 inline double misfit(const Slot* slots, int count, const float* target, double sampleRate) noexcept
 {
+    count = std::min(count, kMaxGroup);
+    MqBiquadCoeffs c[kMaxGroup];   // each band is designed once per evaluation
+    for (int k = 0; k < count; ++k)
+        if (slots[k].band->on)
+            c[k] = designed(*slots[k].band, slots[k].kind, sampleRate);
     double sum = 0.0;
     for (int i = 0; i < kPoints; ++i)
     {
         float db = 0.0f;
-        for (int k = 0; k < count; ++k) db += realisedDb(*slots[k].band, slots[k].kind, gridHz(i), sampleRate);
+        for (int k = 0; k < count; ++k)
+            if (slots[k].band->on)
+                db += magnitudeDb(c[k], gridHz(i), sampleRate);
         const double e = static_cast<double>(db) - static_cast<double>(target[i]);
         sum += e * e * e * e;   // fourth power: the worst point counts for more than the average
     }
@@ -184,8 +202,9 @@ inline double misfit(const Slot* slots, int count, const float* target, double s
 // bells, Q. Deterministic and bounded: at most 60 sweeps over at most 9 values.
 inline double polish(const Slot* slots, int count, const float* target, double sampleRate) noexcept
 {
+    count = std::min(count, kMaxGroup);
     struct Var { float* value; float lo, hi, step; bool log; };
-    Var vars[9];
+    Var vars[3 * kMaxGroup];
     int n = 0;
     for (int k = 0; k < count; ++k)
     {

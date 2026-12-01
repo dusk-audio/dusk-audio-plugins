@@ -1246,7 +1246,17 @@ private:
             const MqParam& mp = kMqParams[idx];
             setParamNotify(idx, v < mp.min ? mp.min : (v > mp.max ? mp.max : v));
         };
-        auto enable = [&](int b, bool on) { setRaw(mqidx::enabled(b), on ? 1.f : 0.f); };
+        // A band the transfer turns on plays the transferred curve and nothing else: what was
+        // set on it before (gain inversion, phase, pan, routing, saturation, dynamics) goes
+        // back to its default, or an inverted band would turn a cut into a boost.
+        auto enable = [&](int b, bool on)
+        {
+            setRaw(mqidx::enabled(b), on ? 1.f : 0.f);
+            if (! on) return;
+            for (int idx : { mqidx::routing(b), mqidx::satType(b), mqidx::invert(b),
+                             mqidx::phaseInvert(b), mqidx::pan(b), mqidx::dynEnabled(b) })
+                if (idx >= 0) setRaw((uint32_t)idx, kMqParams[idx].def);
+        };
 
         if (mode == kBritishModeIndex)
         {
