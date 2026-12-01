@@ -218,6 +218,27 @@ namespace
         constexpr ImU32 selectorFace = IM_COL32(58, 46, 37, 255);    // rotary switch face
         constexpr ImU32 lampOn       = IM_COL32(48, 108, 56, 255);   // IN switch, section in
         constexpr ImU32 lampOff      = IM_COL32(50, 44, 38, 255);    // IN switch, section out
+        // response plot
+        constexpr ImU32 plotFrame    = IM_COL32(60, 52, 44, 255);
+        constexpr ImU32 plotGround   = IM_COL32(20, 16, 13, 255);
+        constexpr ImU32 plotGridFreq = IM_COL32(48, 40, 32, 255);
+        constexpr ImU32 plotGridDb   = IM_COL32(44, 37, 30, 255);
+        constexpr ImU32 plotZero     = IM_COL32(80, 68, 54, 255);
+        constexpr ImU32 plotFreqText = IM_COL32(150, 130, 104, 255);
+        constexpr ImU32 plotDbText   = IM_COL32(170, 150, 122, 255);
+        constexpr ImU32 plotNote     = IM_COL32(120, 104, 84, 255);   // READ-ONLY
+        constexpr ImU32 curveLow     = IM_COL32(96, 160, 200, 205);   // low boost / cut
+        constexpr ImU32 curveHigh    = IM_COL32(130, 196, 224, 205);  // high boost / cut
+        constexpr ImU32 curveMid     = IM_COL32(216, 168, 110, 205);  // mid-range unit
+        constexpr ImU32 curveTotal   = IM_COL32(232, 228, 222, 255);  // the whole path
+        constexpr ImU32 hudOff       = IM_COL32(48, 40, 32, 235);     // ANLZ / FREEZE off
+        constexpr ImU32 hudFrozen    = IM_COL32(40, 110, 150, 255);
+        // preset box in the header
+        constexpr ImU32 presetCaption = IM_COL32(150, 152, 156, 255);
+        constexpr ImU32 presetBox    = IM_COL32(50, 42, 34, 255);
+        constexpr ImU32 presetPopup  = IM_COL32(28, 22, 17, 255);
+        constexpr ImU32 presetPick   = IM_COL32(96, 70, 44, 255);
+        constexpr ImU32 presetText   = IM_COL32(214, 196, 168, 255);
     }
     // A frequency switch's printed positions and the frequency each one is.
     struct TubeSwitchTyping
@@ -2644,15 +2665,15 @@ private:
         const float y0 = 61.f, y1 = 83.f;
         // x 120..300: clear of the EQ TYPE label, which ends at 352 right-aligned.
         constexpr float x0 = 120.f, x1 = 300.f;
-        panel.text(dl, x0, 52.f, 9.5f, IM_COL32(150, 152, 156, 255), "PRESET", -1, true);
+        panel.text(dl, x0, 52.f, 9.5f, tubeTheme::presetCaption, "PRESET", -1, true);
         const char* cur = (tubePreset_ >= 0 && tubePreset_ < mqprog::kNumTubePrograms)
                               ? mqprog::kTubePrograms[tubePreset_].name : "Init";
         ImGui::SetCursorScreenPos(panel.P(x0, y0));
         ImGui::SetNextItemWidth((x1 - x0) * s);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(50, 42, 34, 255));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(28, 22, 17, 255));
-        ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(96, 70, 44, 255));
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(214, 196, 168, 255));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, tubeTheme::presetBox);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, tubeTheme::presetPopup);
+        ImGui::PushStyleColor(ImGuiCol_Header, tubeTheme::presetPick);
+        ImGui::PushStyleColor(ImGuiCol_Text, tubeTheme::presetText);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.f * s, 4.f * s));
         if (ImGui::BeginCombo("##tbpreset", cur))
         {
@@ -3047,8 +3068,9 @@ private:
         static const float kScaleR[5] = { 12.f, 24.f, 30.f, 60.f, 24.f };
         int scIdx = choiceIdx(kParamDisplayScaleMode);
         const float R = kScaleR[(scIdx < 0 || scIdx > 4) ? 1 : scIdx];
-        dl->AddRectFilled(panel.P(DGX0 - 3, TGY0 - 3), panel.P(DGX1 + 3, TGY1 + 3), IM_COL32(60, 52, 44, 255), 3.f * s);
-        dl->AddRectFilled(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), IM_COL32(20, 16, 13, 255));
+        namespace th = tubeTheme;
+        dl->AddRectFilled(panel.P(DGX0 - 3, TGY0 - 3), panel.P(DGX1 + 3, TGY1 + 3), th::plotFrame, 3.f * s);
+        dl->AddRectFilled(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), th::plotGround);
         dl->PushClipRect(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), true);
         auto ty = [&](float db) { float d = db < -R ? -R : (db > R ? R : db); return TGY0 + (0.5f - 0.5f * d / R) * (TGY1 - TGY0); };
 
@@ -3057,9 +3079,9 @@ private:
         for (int i = 0; i < nGrid; ++i)
         {
             const float x = DGX0 + flog((float)kGridF[i]) * (DGX1 - DGX0);
-            dl->AddLine(panel.P(x, TGY0), panel.P(x, TGY1), IM_COL32(48, 40, 32, 255), 1.f * s);
+            dl->AddLine(panel.P(x, TGY0), panel.P(x, TGY1), th::plotGridFreq, 1.f * s);
             const int align = i == 0 ? -1 : (i == nGrid - 1 ? 1 : 0);
-            panel.text(dl, x + (float)(-align) * 3.f, TGY1 - 13, 8.5f, IM_COL32(150, 130, 104, 255), kGridFL[i], align);
+            panel.text(dl, x + (float)(-align) * 3.f, TGY1 - 13, 8.5f, th::plotFreqText, kGridFL[i], align);
         }
         // horizontal dB grid — step chosen from the range (JUCE drawVintageGrid).
         const float dbStep = R <= 12.f ? 3.f : (R <= 24.f ? 6.f : (R <= 30.f ? 10.f : 20.f));
@@ -3067,11 +3089,11 @@ private:
         {
             const float y = ty(db);
             const bool zero = std::abs(db) < 0.1f;
-            dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y), zero ? IM_COL32(80, 68, 54, 255) : IM_COL32(44, 37, 30, 255), 1.f * s);
+            dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y), zero ? th::plotZero : th::plotGridDb, 1.f * s);
             if (std::abs(db) > R - 0.1f)
                 continue;   // the frame's top and bottom: a label there is cut in half
             char b[8]; std::snprintf(b, sizeof(b), "%+d", (int)std::lround(db));
-            panel.text(dl, DGX0 + 5, y - 6.f, 10.f, IM_COL32(170, 150, 122, 255), zero ? "0" : b, -1);
+            panel.text(dl, DGX0 + 5, y - 6.f, 10.f, th::plotDbText, zero ? "0" : b, -1);
         }
 
         // live FFT analyzer overlay — reuses the committed spectrum bridge +
@@ -3104,32 +3126,30 @@ private:
         const bool  midAny = values[kParamTubeEqMidLowPeak] > 0.01f || values[kParamTubeEqMidDip] > 0.01f
                           || values[kParamTubeEqMidHighPeak] > 0.01f;
         if (progIn && (lfB > 0.1f || lfA > 0.1f))
-            section(IM_COL32(96, 160, 200, 205), 1.6f, tubeCurves_.lf);
+            section(th::curveLow, 1.6f, tubeCurves_.lf);
         if (progIn && (hfB > 0.1f || hfA > 0.1f))
-            section(IM_COL32(130, 196, 224, 205), 1.6f, tubeCurves_.hf);
+            section(th::curveHigh, 1.6f, tubeCurves_.hf);
         if (midOn && midAny)
-            section(IM_COL32(216, 168, 110, 205), 1.6f, tubeCurves_.mid);
-        section(IM_COL32(232, 228, 222, 255), 2.4f, tubeCurves_.total);
+            section(th::curveMid, 1.6f, tubeCurves_.mid);
+        section(th::curveTotal, 2.4f, tubeCurves_.total);
 
         dl->PopClipRect();
 
         // small READ-ONLY note (curve is DSP-driven; not draggable). Kept small,
         // top-centre so it clears the HUD toggles and the frozen badge.
-        panel.text(dl, 0.5f * (DGX0 + DGX1), TGY0 + 4.f, 8.5f, IM_COL32(120, 104, 84, 255), "READ-ONLY", 0, true);
+        panel.text(dl, 0.5f * (DGX0 + DGX1), TGY0 + 4.f, 8.5f, th::plotNote, "READ-ONLY", 0, true);
 
         // analyzer HUD toggles (top-left interior, clear of the dB label column).
-        const ImU32 hudDim = IM_COL32(48, 40, 32, 235);
         headerButton(dl, "tbanlz", DGX0 + 34, TGY0 + 4, DGX0 + 96, TGY0 + 20, "ANLZ",
-                     tubeAnalyzer_ ? kGreenBtn : hudDim, pal().white, [&]{ tubeAnalyzer_ = !tubeAnalyzer_; });
+                     tubeAnalyzer_ ? kGreenBtn : th::hudOff, pal().white, [&]{ tubeAnalyzer_ = !tubeAnalyzer_; });
         headerButton(dl, "tbfrz", DGX0 + 100, TGY0 + 4, DGX0 + 168, TGY0 + 20, digFrozen_ ? "FROZEN" : "FREEZE",
-                     digFrozen_ ? IM_COL32(40, 110, 150, 255) : hudDim, pal().white, [&]{ toggleFreeze(); });
+                     digFrozen_ ? th::hudFrozen : th::hudOff, pal().white, [&]{ toggleFreeze(); });
 
         // ---- control panel ----
         // Two units, as the reference program EQ and mid-range EQ present them, one above
         // the other in signal order, and a column for this plug-in's own trims. Controls
         // carry their printed scales (rotary switches their positions, in CPS and KCS as on
         // the units); the exact value shows in the bubble while a control is hovered.
-        namespace th = tubeTheme;
         const float PX0 = DGX0, PX1 = DGX1, GX = 806.f;          // GX: gain column seam
         const float PY0 = 254.f, PYM = 470.f, PY1 = 664.f;       // PYM: seam between the units
         dl->AddRectFilled(panel.P(PX0, PY0), panel.P(PX1, PY1), th::chassis, 5.f * s);
