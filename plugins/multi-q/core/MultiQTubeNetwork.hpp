@@ -11,7 +11,8 @@
 //
 // From settings to audio:
 //   1. buildEqp / buildMeq   settings -> netlist -> state space  x' = A x + B u, y = C x + D u
-//                            (states: capacitor voltages and inductor currents)
+//                            (states: capacitor voltages and inductor currents); with a
+//                            unit's IN switch off, what that unit plays instead
 //   2. design                P = exp(A T): every pole lands exactly where the analog
 //                            one is, so nothing is warped toward Nyquist. The input
 //                            coupling is the exact response to a piecewise-linear
@@ -55,12 +56,13 @@ struct EqpSettings
 {
     int lfFreq = 2, hfFreq = 3, hfAttenFreq = 1;              // switch positions
     double lfBoost = 0, lfAtten = 0, hfBoost = 0, hfBandwidth = 0, hfAtten = 0; // knobs 0..10
+    bool in = true;                                           // IN switch; off plays the out path
 
     bool operator==(const EqpSettings& o) const noexcept
     {
         return lfFreq == o.lfFreq && hfFreq == o.hfFreq && hfAttenFreq == o.hfAttenFreq
             && lfBoost == o.lfBoost && lfAtten == o.lfAtten && hfBoost == o.hfBoost
-            && hfBandwidth == o.hfBandwidth && hfAtten == o.hfAtten;
+            && hfBandwidth == o.hfBandwidth && hfAtten == o.hfAtten && in == o.in;
     }
 };
 
@@ -68,11 +70,12 @@ struct MeqSettings
 {
     int lowFreq = 2, dipFreq = 3, highFreq = 2;               // switch positions
     double lowPeak = 0, dip = 0, highPeak = 0;                // knobs 0..10
+    bool in = true;                                           // IN switch; off plays the network at rest
 
     bool operator==(const MeqSettings& o) const noexcept
     {
         return lowFreq == o.lowFreq && dipFreq == o.dipFreq && highFreq == o.highFreq
-            && lowPeak == o.lowPeak && dip == o.dip && highPeak == o.highPeak;
+            && lowPeak == o.lowPeak && dip == o.dip && highPeak == o.highPeak && in == o.in;
     }
 };
 
@@ -239,6 +242,24 @@ inline bool toStateSpace(const Netlist& net, int outNode, StateSpace& ss) noexce
     return true;
 }
 
+// Program EQ out path, the IN switch off. The unit takes the network out and keeps its
+// amplifier in, so it plays one fixed curve whatever its knobs and switches say: a pad
+// with a gentle lift toward 10 kHz (with the amplifier, +1.18 dB low and +1.87 dB at
+// 10 kHz on the reference).
+//
+//   src -Rs0- IN -(Rp || Cp)- Y = out,   Y -(Rl || Cl)- ground
+inline bool buildEqpOut(StateSpace& ss) noexcept
+{
+    Netlist n;
+    const int in = n.node(), y = n.node();
+    n.r(kSource, in, kEqpRs0);
+    n.r(in, y, kEqpOutRp);
+    n.c(in, y, kEqpOutCp);
+    n.r(y, kGround, kEqpOutRl);
+    n.c(y, kGround, kEqpOutCl);
+    return toStateSpace(n, y, ss);
+}
+
 // Program EQ network:
 //
 //   src -Rs0- IN --[boost pot Rhb: IN..W..X]-- X --(Ra || Ca)-- Y = out
@@ -247,6 +268,8 @@ inline bool toStateSpace(const Netlist& net, int outNode, StateSpace& ss) noexce
 //                                               Y -R1- Z ,  Z -(Rb || Cb)- ground
 inline bool buildEqp(const EqpSettings& s, StateSpace& ss) noexcept
 {
+    if (! s.in)
+        return buildEqpOut(ss);
     const int lf = std::clamp(s.lfFreq, 0, 3), hf = std::clamp(s.hfFreq, 0, 6), ha = std::clamp(s.hfAttenFreq, 0, 2);
     const double xb = readLaw(kEqpLawXb, s.hfBoost);
     const double xa = readLaw(kEqpLawXa, s.hfAtten);
@@ -277,9 +300,11 @@ inline bool buildEqp(const EqpSettings& s, StateSpace& ss) noexcept
 inline bool buildMeq(const MeqSettings& s, StateSpace& ss) noexcept
 {
     const int i1 = std::clamp(s.lowFreq, 0, 4), i2 = std::clamp(s.highFreq, 0, 4), i3 = std::clamp(s.dipFreq, 0, 10);
-    const double x1 = readLaw(kMeqLawX1, s.lowPeak);
-    const double x2 = readLaw(kMeqLawX2, s.highPeak);
-    const double x3 = readLaw(kMeqLawX3, s.dip);
+    // With the IN switch off the unit plays this network at rest, whatever its knobs say
+    // (measured on the reference: identical to every knob at 0).
+    const double x1 = readLaw(kMeqLawX1, s.in ? s.lowPeak : 0.0);
+    const double x2 = readLaw(kMeqLawX2, s.in ? s.highPeak : 0.0);
+    const double x3 = readLaw(kMeqLawX3, s.in ? s.dip : 0.0);
     Netlist n;
     const int w1 = n.node(), n1 = n.node(), w3 = n.node(), w2 = n.node(), n2 = n.node();
     n.r(kSource, w1, x1 * kMeqP1);

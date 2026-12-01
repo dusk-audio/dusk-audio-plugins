@@ -641,7 +641,8 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         tp.hfBoostGain = t.hfBoostGain;   tp.hfBoostFreq = t.hfBoostFreq;
         tp.hfBoostBandwidth = t.hfBoostBandwidth;
         tp.hfAttenGain = t.hfAttenGain;   tp.hfAttenFreq = t.hfAttenFreq;
-        tp.midEnabled = t.midEnabled;
+        tp.programIn = t.programIn;
+        tp.midEnabled = t.midEnabled;     tp.midIn = t.midIn;
         tp.midLowFreq = t.midLowFreq;     tp.midLowPeak = t.midLowPeak;
         tp.midDipFreq = t.midDipFreq;     tp.midDip = t.midDip;
         tp.midHighFreq = t.midHighFreq;   tp.midHighPeak = t.midHighPeak;

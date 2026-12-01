@@ -260,10 +260,16 @@ inline void settleShelf(Band& b, bool low, double sampleRate) noexcept
 }
 } // namespace detail
 
-inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) noexcept
+inline Result fromTube(const MultiQTube::Parameters& settings, double sampleRate) noexcept
 {
     if (! (sampleRate > 0.0))
         sampleRate = 48000.0;
+    // A unit with its IN switch off plays the same whatever its knobs say: read it at rest.
+    MultiQTube::Parameters full = settings;
+    if (! full.programIn)
+        full.lfBoostGain = full.lfAttenGain = full.hfBoostGain = full.hfAttenGain = 0.0f;
+    if (! full.midIn)
+        full.midLowPeak = full.midDip = full.midHighPeak = 0.0f;
     float hz[kPoints], rest[kPoints], curve[kPoints], left[kPoints];
     for (int i = 0; i < kPoints; ++i) hz[i] = gridHz(i);
 

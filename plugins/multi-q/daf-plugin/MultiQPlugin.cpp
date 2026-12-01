@@ -486,7 +486,9 @@ private:
         t.hfBoostBandwidth = f(kParamTubeEqHfBoostBandwidth);
         t.hfAttenGain      = f(kParamTubeEqHfAttenGain);
         t.hfAttenFreq      = lut(mqp::kHfAttenHz, 3, ci(kParamTubeEqHfAttenFreq));
+        t.programIn        = bl(kParamTubeEqProgramIn);
         t.midEnabled       = bl(kParamTubeEqMidEnabled);
+        t.midIn            = bl(kParamTubeEqMidIn);
         t.midLowFreq       = lut(mqp::kMidLowHz, 5, ci(kParamTubeEqMidLowFreq));
         t.midLowPeak       = f(kParamTubeEqMidLowPeak);
         t.midDipFreq       = lut(mqp::kMidDipHz, 11, ci(kParamTubeEqMidDipFreq));

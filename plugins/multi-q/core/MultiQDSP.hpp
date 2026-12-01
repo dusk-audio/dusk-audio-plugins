@@ -103,7 +103,9 @@ public:
             float hfBoostGain = 0.f;   float hfBoostFreq = 8000.f;  // 3k..16k Hz
             float hfBoostBandwidth = 0.5f;
             float hfAttenGain = 0.f;   float hfAttenFreq = 10000.f; // 5k/10k/20k Hz
-            bool  midEnabled = true;
+            bool  programIn = true;    // program unit's IN switch
+            bool  midEnabled = true;   // midrange unit in the path (its power)
+            bool  midIn = true;        // midrange unit's IN switch
             float midLowFreq = 500.f;  float midLowPeak = 0.f;      // 0.2..1.0 kHz
             float midDipFreq = 700.f;  float midDip = 0.f;          // 0.2..7.0 kHz
             float midHighFreq = 3000.f; float midHighPeak = 0.f;    // 1.5..5.0 kHz

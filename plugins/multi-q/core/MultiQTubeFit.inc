@@ -1,9 +1,9 @@
 // Generated from the network fit by the Tube reference harness (emit_cpp.py, private
 // tools repository). Do not edit by hand: refit and regenerate.
 //
-// Component values of the two passive networks of the Tube character (ohms, farads,
-// henries; the response fixes impedance ratios only) and the pot laws, sampled every
-// quarter of a knob division from 0 to 10.
+// Component values of the two passive networks of the Tube character and of the
+// program unit's out path (ohms, farads, henries; the response fixes impedance ratios
+// only) and the pot laws, sampled every quarter of a knob division from 0 to 10.
 
 inline constexpr int kLawPoints = 41;
 
@@ -78,6 +78,12 @@ inline constexpr double kEqpLawXa[41] = {
     0.757095827, 0.776516817, 0.795931284, 0.815340674, 0.834742592, 0.854162294,
     0.873549719, 0.89293107, 0.912305278, 0.931673922, 0.951060663
 };
+
+// ---- program EQ out path (IN switch off): the network out, the amplifier still in
+inline constexpr double kEqpOutRp = 39.5064345;
+inline constexpr double kEqpOutCp = 1.60651384e-06;
+inline constexpr double kEqpOutRl = 4.51747723;
+inline constexpr double kEqpOutCl = 1.26038856e-05;
 
 // ---- midrange network (low-mid peak, mid dip, high-mid peak)
 inline constexpr double kMeqP1 = 10000;

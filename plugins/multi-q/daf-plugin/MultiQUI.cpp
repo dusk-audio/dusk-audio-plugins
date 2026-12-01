@@ -235,6 +235,9 @@ namespace
     constexpr float kTubeBwR     = 20.f;   // bandwidth
     constexpr float kTubeSwitchR = 18.f;   // frequency switches
     constexpr float kTubeSelR    = 16.f;   // attenuation select
+    // Centre of the column at the units' left edge (IN and POWER switches, MID-RANGE caption):
+    // the caption clears the panel edge (44) and the switches the low-peak switch's numerals.
+    constexpr float kTubeSideX   = 92.f;
     constexpr float TGY0 = 104.f, TGY1 = 244.f;                 // tube response plot
 }
 
@@ -2587,6 +2590,8 @@ private:
             editParameter(id, true); values[id] = v; setParameterValue(id, v); editParameter(id, false); };
         for (uint32_t i = kParamTubeEqLfBoostGain; i <= kParamTubeEqMidHighPeak; ++i)
             setP(i, kMqParams[i].def);                          // reset Tube group
+        for (uint32_t i : { (uint32_t)kParamTubeEqProgramIn, (uint32_t)kParamTubeEqMidIn })
+            setP(i, kMqParams[i].def);                          // and its IN switches
         setP(kParamEqType, (float)kTubeModeIndex);              // keep Tube character
         if (pi >= 0 && pi < mqprog::kNumTubePrograms)
         {
@@ -2603,11 +2608,13 @@ private:
     {
         const float s = sc();
         const float y0 = 61.f, y1 = 83.f;
-        panel.text(dl, 180.f, 52.f, 9.5f, IM_COL32(150, 152, 156, 255), "PRESET", -1, true);
+        // x 120..300: clear of the EQ TYPE label, which ends at 352 right-aligned.
+        constexpr float x0 = 120.f, x1 = 300.f;
+        panel.text(dl, x0, 52.f, 9.5f, IM_COL32(150, 152, 156, 255), "PRESET", -1, true);
         const char* cur = (tubePreset_ >= 0 && tubePreset_ < mqprog::kNumTubePrograms)
                               ? mqprog::kTubePrograms[tubePreset_].name : "Init";
-        ImGui::SetCursorScreenPos(panel.P(180.f, y0));
-        ImGui::SetNextItemWidth((348.f - 180.f) * s);
+        ImGui::SetCursorScreenPos(panel.P(x0, y0));
+        ImGui::SetNextItemWidth((x1 - x0) * s);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(50, 42, 34, 255));
         ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(28, 22, 17, 255));
         ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(96, 70, 44, 255));
@@ -2916,9 +2923,10 @@ private:
     // (MultiQTube::responseDb), so the curve is the small-signal response of the
     // sound. Recomputed only when a Tube control changes.
     static constexpr int kTubeCurveN = 300;
+    static constexpr int kTubeCurveKeys = 20;   // the 18 Tube controls and the two IN switches
     struct TubeCurves
     {
-        float key[18] = {};
+        float key[kTubeCurveKeys] = {};
         bool valid = false;
         float lf[kTubeCurveN], hf[kTubeCurveN], mid[kTubeCurveN], total[kTubeCurveN];
     };
@@ -2935,7 +2943,9 @@ private:
         t.hfBoostBandwidth = values[kParamTubeEqHfBoostBandwidth];
         t.hfAttenGain = values[kParamTubeEqHfAttenGain];
         t.hfAttenFreq = mqp::kHfAttenHz[choiceIdx(kParamTubeEqHfAttenFreq)];
+        t.programIn = values[kParamTubeEqProgramIn] > 0.5f;
         t.midEnabled = values[kParamTubeEqMidEnabled] > 0.5f;
+        t.midIn = values[kParamTubeEqMidIn] > 0.5f;
         t.midLowFreq = mqp::kMidLowHz[choiceIdx(kParamTubeEqMidLowFreq)];
         t.midLowPeak = values[kParamTubeEqMidLowPeak];
         t.midDipFreq = mqp::kMidDipHz[choiceIdx(kParamTubeEqMidDipFreq)];
@@ -2951,11 +2961,13 @@ private:
     // control at rest; the total is the whole path.
     void refreshTubeCurves()
     {
-        float key[18];
+        float key[kTubeCurveKeys];
         for (int i = 0; i < 18; ++i) key[i] = values[kParamTubeEqLfBoostGain + i];
-        if (tubeCurves_.valid && std::equal(key, key + 18, tubeCurves_.key))
+        key[18] = values[kParamTubeEqProgramIn];
+        key[19] = values[kParamTubeEqMidIn];
+        if (tubeCurves_.valid && std::equal(key, key + kTubeCurveKeys, tubeCurves_.key))
             return;
-        std::copy(key, key + 18, tubeCurves_.key);
+        std::copy(key, key + kTubeCurveKeys, tubeCurves_.key);
         tubeCurves_.valid = true;
 
         float hz[kTubeCurveN], rest[kTubeCurveN];
@@ -3006,12 +3018,14 @@ private:
         dl->PushClipRect(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), true);
         auto ty = [&](float db) { float d = db < -R ? -R : (db > R ? R : db); return TGY0 + (0.5f - 0.5f * d / R) * (TGY1 - TGY0); };
 
-        // vertical freq grid
-        for (int i = 0; i < (int)(sizeof(kGridF) / sizeof(kGridF[0])); ++i)
+        // vertical freq grid; the end labels sit inside the frame instead of half under its edge
+        const int nGrid = (int)(sizeof(kGridF) / sizeof(kGridF[0]));
+        for (int i = 0; i < nGrid; ++i)
         {
             const float x = DGX0 + flog((float)kGridF[i]) * (DGX1 - DGX0);
             dl->AddLine(panel.P(x, TGY0), panel.P(x, TGY1), IM_COL32(48, 40, 32, 255), 1.f * s);
-            panel.text(dl, x, TGY1 - 13, 8.5f, IM_COL32(150, 130, 104, 255), kGridFL[i], 0);
+            const int align = i == 0 ? -1 : (i == nGrid - 1 ? 1 : 0);
+            panel.text(dl, x + (float)(-align) * 3.f, TGY1 - 13, 8.5f, IM_COL32(150, 130, 104, 255), kGridFL[i], align);
         }
         // horizontal dB grid — step chosen from the range (JUCE drawVintageGrid).
         const float dbStep = R <= 12.f ? 3.f : (R <= 24.f ? 6.f : (R <= 30.f ? 10.f : 20.f));
@@ -3020,6 +3034,8 @@ private:
             const float y = ty(db);
             const bool zero = std::abs(db) < 0.1f;
             dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y), zero ? IM_COL32(80, 68, 54, 255) : IM_COL32(44, 37, 30, 255), 1.f * s);
+            if (std::abs(db) > R - 0.1f)
+                continue;   // the frame's top and bottom: a label there is cut in half
             char b[8]; std::snprintf(b, sizeof(b), "%+d", (int)std::lround(db));
             panel.text(dl, DGX0 + 5, y - 6.f, 10.f, IM_COL32(170, 150, 122, 255), zero ? "0" : b, -1);
         }
@@ -3048,12 +3064,14 @@ private:
         };
         const float lfB = values[kParamTubeEqLfBoostGain], lfA = values[kParamTubeEqLfAttenGain];
         const float hfB = values[kParamTubeEqHfBoostGain], hfA = values[kParamTubeEqHfAttenGain];
-        const bool  midOn = values[kParamTubeEqMidEnabled] > 0.5f;
+        // A unit with its IN switch off has no section curve: its knobs do nothing.
+        const bool  progIn = values[kParamTubeEqProgramIn] > 0.5f;
+        const bool  midOn = values[kParamTubeEqMidEnabled] > 0.5f && values[kParamTubeEqMidIn] > 0.5f;
         const bool  midAny = values[kParamTubeEqMidLowPeak] > 0.01f || values[kParamTubeEqMidDip] > 0.01f
                           || values[kParamTubeEqMidHighPeak] > 0.01f;
-        if (lfB > 0.1f || lfA > 0.1f)
+        if (progIn && (lfB > 0.1f || lfA > 0.1f))
             section(IM_COL32(96, 160, 200, 205), 1.6f, tubeCurves_.lf);
-        if (hfB > 0.1f || hfA > 0.1f)
+        if (progIn && (hfB > 0.1f || hfA > 0.1f))
             section(IM_COL32(130, 196, 224, 205), 1.6f, tubeCurves_.hf);
         if (midOn && midAny)
             section(IM_COL32(216, 168, 110, 205), 1.6f, tubeCurves_.mid);
@@ -3101,32 +3119,44 @@ private:
 
         // --- program EQ: low frequency, high frequency, high attenuation ---
         {
+            // IN, as on the unit: off takes the network out of the path and leaves the
+            // amplifier in, so the knobs and switches do nothing until it is back.
+            const bool progIn = values[kParamTubeEqProgramIn] > 0.5f;
+            const ImU32 leg = progIn ? th::legend : th::legendDim, num = progIn ? th::numeral : th::legendDim;
             const float ky = 328.f, sy = 412.f;   // knob row, switch row
-            tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 110.f, ky, kTubeMainR, "BOOST", kSkirt10, 11);
-            tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 250.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11);
-            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 180.f, sy, kTubeSwitchR, "CPS", kCpsTyping, true);
-            panel.text(dl, 180.f, 446.f, kTubeLegendSize, th::legend, "LOW FREQUENCY", 0);
+            tubeToggle(dl, "tprgin", kTubeSideX - 28.f, sy - 12.f, kTubeSideX + 28.f, sy + 12.f, "IN", progIn, true,
+                       [this] { toggleParam(kParamTubeEqProgramIn); });
+            tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 110.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
+            tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 250.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
+            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 180.f, sy, kTubeSwitchR, "CPS", kCpsTyping, progIn);
+            panel.text(dl, 180.f, 446.f, kTubeLegendSize, leg, "LOW FREQUENCY", 0);
 
-            tubeKnob(dl, "thb", kParamTubeEqHfBoostGain, 470.f, ky, kTubeMainR, "BOOST", kSkirt10, 11);
+            tubeKnob(dl, "thb", kParamTubeEqHfBoostGain, 470.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
             // Bandwidth runs 0 (sharp) to 10 (broad) on the units; the parameter is 0..1.
-            tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 380.f, sy, kTubeBwR, nullptr, kSkirt10, 11, 10.f);
-            panel.text(dl, 380.f - 64.f, sy + 20.f, kTubeNumeralSize, th::numeral, "SHARP", 0);
-            panel.text(dl, 380.f + 64.f, sy + 20.f, kTubeNumeralSize, th::numeral, "BROAD", 0);
-            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 545.f, sy, kTubeSwitchR, "KCS", kKcsTyping, true);
-            panel.text(dl, 380.f, 446.f, kTubeLegendSize, th::legend, "BANDWIDTH", 0);
-            panel.text(dl, 545.f, 446.f, kTubeLegendSize, th::legend, "HIGH FREQUENCY", 0);
+            tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 380.f, sy, kTubeBwR, nullptr, kSkirt10, 11, 10.f, progIn);
+            panel.text(dl, 380.f - 64.f, sy + 20.f, kTubeNumeralSize, num, "SHARP", 0);
+            panel.text(dl, 380.f + 64.f, sy + 20.f, kTubeNumeralSize, num, "BROAD", 0);
+            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 545.f, sy, kTubeSwitchR, "KCS", kKcsTyping, progIn);
+            panel.text(dl, 380.f, 446.f, kTubeLegendSize, leg, "BANDWIDTH", 0);
+            panel.text(dl, 545.f, 446.f, kTubeLegendSize, leg, "HIGH FREQUENCY", 0);
 
-            tubeKnob(dl, "tha", kParamTubeEqHfAttenGain, 630.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11);
-            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 742.f, ky + 8.f, kTubeSelR, "ATTEN SEL", kAttSelTyping, true);
+            tubeKnob(dl, "tha", kParamTubeEqHfAttenGain, 630.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
+            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 742.f, ky + 8.f, kTubeSelR, "ATTEN SEL", kAttSelTyping, progIn);
         }
 
         // --- mid-range EQ: low peak, dip, high peak ---
         {
-            const bool midOn = values[kParamTubeEqMidEnabled] > 0.5f;
+            // POWER puts the unit in the path or takes it out (out, it is as if it were not
+            // there). IN, as on the unit, takes its network out and leaves the amplifier in.
+            const bool midPower = values[kParamTubeEqMidEnabled] > 0.5f;
+            const bool midOn = midPower && values[kParamTubeEqMidIn] > 0.5f;   // its controls act
             const float y = 582.f;
-            panel.text(dl, 82.f, y - 38.f, kTubeLegendSize, midOn ? th::legend : th::legendDim, "MID-RANGE", 0, true);
-            panelButton(dl, "tmiden", 60.f, y - 12.f, 104.f, y + 12.f, "IN",
-                        midOn ? th::lampOn : th::lampOff, [this] { toggleParam(kParamTubeEqMidEnabled); });
+            panel.text(dl, kTubeSideX, y - 71.f, kTubeLegendSize, midPower ? th::legend : th::legendDim, "MID-RANGE", 0, true);
+            tubeToggle(dl, "tmidpw", kTubeSideX - 28.f, y - 46.f, kTubeSideX + 28.f, y - 22.f, "POWER", midPower, true,
+                       [this] { toggleParam(kParamTubeEqMidEnabled); });
+            tubeToggle(dl, "tmidin", kTubeSideX - 28.f, y - 12.f, kTubeSideX + 28.f, y + 12.f, "IN",
+                       values[kParamTubeEqMidIn] > 0.5f, midPower,
+                       [this] { toggleParam(kParamTubeEqMidIn); });
             tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 170.f, y, kTubeSwitchR, nullptr, kLowPkTyping, midOn);
             tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 268.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
             tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 402.f, y, kTubeSwitchR, nullptr, kDipTyping, midOn, 42.f);
@@ -3191,6 +3221,24 @@ private:
                    true, false, "%.0f", "", th::selectorFace, false, false, nullptr, false, 1.f, 0.f,
                    nullptr, false, label, false, 0.f, 0.f, false, false, 9.5f, false, false,
                    nullptr, nullptr, const_cast<TubeSwitchTyping*>(&sw), false, parseTubeSwitch);
+    }
+
+    // A latching switch of the Tube face (IN, POWER): lit while on. `active` false dims its
+    // legend (a switch of a unit that is out of the path); it still switches.
+    template <class Fn>
+    void tubeToggle(ImDrawList* dl, const char* id, float x0, float y0, float x1, float y1,
+                    const char* label, bool on, bool active, Fn onClick)
+    {
+        namespace th = tubeTheme;
+        const ImVec2 b0 = panel.P(x0, y0), b1 = panel.P(x1, y1);
+        ImGui::SetCursorScreenPos(b0);
+        ImGui::InvisibleButton(id, ImVec2(b1.x - b0.x, b1.y - b0.y));
+        const bool hov = ImGui::IsItemHovered();
+        if (ImGui::IsItemClicked()) onClick();
+        dl->AddRectFilled(b0, b1, on ? th::lampOn : th::lampOff, 4.f * sc());
+        dl->AddRect(b0, b1, hov ? th::legend : th::chassisEdge, 4.f * sc(), 0, 1.2f * sc());
+        panel.text(dl, 0.5f * (x0 + x1), 0.5f * (y0 + y1 - kTubeNumeralSize), kTubeNumeralSize,
+                   active ? th::legend : th::legendDim, label, 0, true);
     }
 
     // Typed entry on a frequency switch. A printed position ("7", "1.5", "200") selects

@@ -15,7 +15,8 @@
 //
 // It also checks what the model promises on its own: Drive 0 is a linear path; a knob
 // jump, a switch turn and a Drive jump leave no step in the audio; a frequency switch on
-// a sharp resonance does not burst; the mid section leaves the path when it is off.
+// a sharp resonance does not burst; the mid section leaves the path when it is off; with
+// a unit's IN switch off its knobs do nothing, and turning IN leaves no step.
 
 #include "../core/MultiQTube.hpp"
 #include "../core/MultiQTubeTransfer.hpp"
@@ -81,6 +82,8 @@ MultiQTube::Parameters paramsFor(const tubefixture::Row& r)
     p.midLowPeak = static_cast<float>(r.lowPeak);
     p.midDip = static_cast<float>(r.dip);
     p.midHighPeak = static_cast<float>(r.highPeak);
+    p.programIn = r.programIn != 0;
+    p.midIn = r.midIn != 0;
     return p;
 }
 
@@ -183,13 +186,14 @@ void harmonicRows(double rate, int oversampling)
         p.lfBoostFreq = MultiQTube::kLfHz[r.lfFreq];
         p.lfBoostGain = static_cast<float>(r.lfBoost);
         p.midEnabled = r.mid != 0;
+        p.programIn = r.programIn != 0;
         p.tubeDrive = 0.3f;   // the reference units' own level
         tube.setParameters(p);
         const auto y = render(tube, tone(r.toneHz, r.levelDb, rate, 3.0));
         const Tone t = harmonics(y, r.toneHz, rate);
         const double h2 = t.h2 - t.h1, h3 = t.h3 - t.h1;
-        std::printf("harmonics %6.0f/%d %5.0f Hz %+4.0f dBFS boost %g mid %d:  H2 %7.2f (ref %7.2f)  H3 %7.2f (ref %7.2f)\n",
-                    rate, oversampling, r.toneHz, r.levelDb, r.lfBoost, r.mid, h2, r.h2Dbc, h3, r.h3Dbc);
+        std::printf("harmonics %6.0f/%d %5.0f Hz %+4.0f dBFS boost %g mid %d in %d:  H2 %7.2f (ref %7.2f)  H3 %7.2f (ref %7.2f)\n",
+                    rate, oversampling, r.toneHz, r.levelDb, r.lfBoost, r.mid, r.programIn, h2, r.h2Dbc, h3, r.h3Dbc);
         const double inf = std::numeric_limits<double>::infinity();
         if (r.h2Dbc > -100.0) worst = std::max(worst, std::isfinite(h2) ? std::abs(h2 - r.h2Dbc) : inf);
         if (r.h3Dbc > -100.0) worst = std::max(worst, std::isfinite(h3) ? std::abs(h3 - r.h3Dbc) : inf);
@@ -419,6 +423,51 @@ void midOffLeavesThePath()
     for (size_t i = 0; i < a.size(); ++i) same = same && a[i] == b[i];
     check(same, "mid settings are inert while the mid section is off");
 }
+void inSwitchesIgnoreTheKnobs()
+{
+    // With a unit's IN switch off, its knobs must not reach the audio: the same render
+    // with every knob of that unit at 0 and at 7.
+    const double rate = 48000.0;
+    auto run = [&](bool programIn, bool midIn, float knob)
+    {
+        MultiQTube tube;
+        tube.prepare(rate, 256, 2);
+        MultiQTube::Parameters p;
+        p.programIn = programIn; p.midIn = midIn;
+        if (! programIn) p.lfBoostGain = p.lfAttenGain = p.hfBoostGain = p.hfAttenGain = knob;
+        if (! midIn) p.midLowPeak = p.midDip = p.midHighPeak = knob;
+        tube.setParameters(p);
+        return render(tube, tone(300.0, -12.0, rate, 0.5));
+    };
+    struct Case { const char* what; bool programIn, midIn; };
+    for (const Case c : { Case { "program IN off: its knobs do nothing", false, true },
+                          Case { "mid IN off: its knobs do nothing", true, false } })
+    {
+        const auto a = run(c.programIn, c.midIn, 0.0f), b = run(c.programIn, c.midIn, 7.0f);
+        bool same = a.size() == b.size();
+        for (size_t i = 0; same && i < a.size(); ++i) same = a[i] == b[i];
+        check(same, c.what);
+    }
+}
+
+void inSwitchTurnIsCrossfaded()
+{
+    // A 100 Hz tone with the low boost at 8 and the program IN switched off: the level drops
+    // by several dB. The network fades out under the out path over 10 ms, as on a frequency
+    // switch; the midrange IN off under a low-mid peak the same way.
+    MultiQTube::Parameters p;
+    p.tubeDrive = 0.0f;
+    p.lfBoostGain = 8.0f; p.lfBoostFreq = 100.0f;
+    const double program = curvatureAcross(48000.0, 100.0, -12.0, p, [](MultiQTube::Parameters& q) { q.programIn = false; });
+    MultiQTube::Parameters m;
+    m.tubeDrive = 0.0f;
+    m.midLowPeak = 8.0f; m.midLowFreq = 200.0f;
+    const double mid = curvatureAcross(48000.0, 200.0, -12.0, m, [](MultiQTube::Parameters& q) { q.midIn = false; });
+    std::printf("IN switch turn: curvature ratio %.2f (program), %.2f (mid)\n", program, mid);
+    check(program <= kSwitchTurnCurvatureRatio, "the program IN switch is crossfaded, not stepped");
+    check(mid <= kSwitchTurnCurvatureRatio, "the mid IN switch is crossfaded, not stepped");
+}
+
 float curveAtRest(const MultiQTube::Parameters& p)
 {
     const float hz = 1000.0f;
@@ -503,6 +552,25 @@ void transferReadsTheNetworks()
     check(! r.midDip.on && ! r.midHigh.on, "transfer: the mid section off gets no bands");
     p = MultiQTube::Parameters(); p.midEnabled = false; p.lfAttenGain = 10.0f;
     check(! tt::fromTube(p, rate).lowDip.on, "transfer: one low control alone leaves no second band");
+
+    // A unit with its IN switch off transfers no band, and the master carries its level.
+    p = MultiQTube::Parameters();
+    p.lfBoostGain = 8.0f; p.hfBoostGain = 6.0f; p.hfAttenGain = 4.0f; p.midDip = 7.0f; p.midLowPeak = 5.0f;
+    p.programIn = false; p.midIn = false;
+    r = tt::fromTube(p, rate);
+    check(! r.lowShelf.on && ! r.lowDip.on && ! r.highPeak.on && ! r.highShelf.on && ! r.midLow.on
+          && ! r.midDip.on && ! r.midHigh.on, "transfer: units with IN off get no band");
+    check(std::abs(r.masterDb - curveAtRest(p)) < 0.01f, "transfer: master carries the out path's level");
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        MultiQTube::Parameters q = p;
+        q.programIn = true;                      // program in, mid IN off under its knobs
+        const double e1 = transferError(q, sr);
+        q.programIn = false; q.midIn = true;     // program IN off, mid in
+        const double e2 = transferError(q, sr);
+        std::printf("transfer with one IN off %6.0f Hz: mid off %.2f dB, program off %.2f dB\n", sr, e1, e2);
+        check(e1 <= kTransferBoundDb && e2 <= kTransferBoundDb, "transfer: one unit's IN off");
+    }
 }
 
 void transferSweeps()
@@ -623,6 +691,8 @@ int main()
     driveJumpIsRamped();
     switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
+    inSwitchesIgnoreTheKnobs();
+    inSwitchTurnIsCrossfaded();
     fluxDecaysAtDriveZero();
     transferReadsTheNetworks();
     transferSweeps();

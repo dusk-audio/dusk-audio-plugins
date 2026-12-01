@@ -16,7 +16,9 @@
 // up: four times the host rate below 40 kHz, twice it from 40 kHz (44.1, 48), the
 // host rate from 80 kHz (88.2 and up). The Oversampling setting can raise it
 // further.
-// With the mid section off the midrange unit is out of the path entirely.
+// Each unit has an IN switch, as on the reference: off, the program unit plays a fixed
+// out path and the midrange unit its network at rest; both amplifiers stay in. With the
+// mid section off (its power) the midrange unit is out of the path entirely.
 
 #pragma once
 
@@ -48,8 +50,10 @@ public:
 
         float hfAttenGain = 0.0f;        // knob 0..10
         float hfAttenFreq = 10000.0f;    // 5, 10, 20 kHz
+        bool  programIn = true;          // IN switch: off takes the network out, the amplifier stays
 
-        bool  midEnabled = true;
+        bool  midEnabled = true;         // the midrange unit in the path at all (its power)
+        bool  midIn = true;              // IN switch: off plays the network at rest, the amplifier stays
         float midLowFreq = 500.0f;       // 200, 300, 500, 700, 1000 Hz
         float midLowPeak = 0.0f;         // knob 0..10
         float midDipFreq = 700.0f;       // 200 Hz .. 7 kHz, eleven positions
@@ -68,6 +72,7 @@ public:
                 && lfAttenGain == o.lfAttenGain && hfBoostGain == o.hfBoostGain
                 && hfBoostFreq == o.hfBoostFreq && hfBoostBandwidth == o.hfBoostBandwidth
                 && hfAttenGain == o.hfAttenGain && hfAttenFreq == o.hfAttenFreq
+                && programIn == o.programIn && midIn == o.midIn
                 && midEnabled == o.midEnabled && midLowFreq == o.midLowFreq
                 && midLowPeak == o.midLowPeak && midDipFreq == o.midDipFreq
                 && midDip == o.midDip && midHighFreq == o.midHighFreq
@@ -98,6 +103,7 @@ public:
         s.hfBoost = knob(p.hfBoostGain);
         s.hfBandwidth = knob(p.hfBoostBandwidth * 10.0f);
         s.hfAtten = knob(p.hfAttenGain);
+        s.in = p.programIn;
         return s;
     }
 
@@ -110,6 +116,7 @@ public:
         s.lowPeak = knob(p.midLowPeak);
         s.dip = knob(p.midDip);
         s.highPeak = knob(p.midHighPeak);
+        s.in = p.midIn;
         return s;
     }
 
@@ -409,17 +416,18 @@ private:
         const bool first = snap;
         snap = false;
 
-        // A switch moves the network to a different design outright. Ramping coefficients
+        // A switch (a frequency switch or a unit's IN switch) moves the network to a different
+        // design outright. Ramping coefficients
         // between two such designs is not safe (see NetworkFilter), and setting them steps
         // the audio. So the design before the switch keeps running on a copy of the state
         // and fades out under the new one, which starts from that same state. A switch
         // turned while a fade is still running waits for it to end (at most 10 ms).
         const bool eqpSwitched = eqpFade <= 0.0
                               && (eqpNow.lfFreq != eqpTarget.lfFreq || eqpNow.hfFreq != eqpTarget.hfFreq
-                                  || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq);
+                                  || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq || eqpNow.in != eqpTarget.in);
         const bool meqSwitched = meqFade <= 0.0
                               && (meqNow.lowFreq != meqTarget.lowFreq || meqNow.dipFreq != meqTarget.dipFreq
-                                  || meqNow.highFreq != meqTarget.highFreq);
+                                  || meqNow.highFreq != meqTarget.highFreq || meqNow.in != meqTarget.in);
         bool eqpMoved = first || eqpSwitched;
         bool meqMoved = first || meqSwitched;
         if (first)
@@ -447,6 +455,7 @@ private:
                 eqpNow.lfFreq = eqpTarget.lfFreq;
                 eqpNow.hfFreq = eqpTarget.hfFreq;
                 eqpNow.hfAttenFreq = eqpTarget.hfAttenFreq;
+                eqpNow.in = eqpTarget.in;
             }
             eqpMoved |= glide(eqpNow.lfBoost, eqpTarget.lfBoost, knobCoeff);
             eqpMoved |= glide(eqpNow.lfAtten, eqpTarget.lfAtten, knobCoeff);
@@ -458,6 +467,7 @@ private:
                 meqNow.lowFreq = meqTarget.lowFreq;
                 meqNow.dipFreq = meqTarget.dipFreq;
                 meqNow.highFreq = meqTarget.highFreq;
+                meqNow.in = meqTarget.in;
             }
             meqMoved |= glide(meqNow.lowPeak, meqTarget.lowPeak, knobCoeff);
             meqMoved |= glide(meqNow.dip, meqTarget.dip, knobCoeff);
@@ -481,6 +491,13 @@ private:
                 midStep = 0.0;
             }
         }
+
+        // With a unit's IN switch off its knobs move nothing: no redesign while they glide
+        // (they keep following, so IN comes back where they are).
+        if (! eqpNow.in && ! first && ! eqpSwitched)
+            eqpMoved = false;
+        if (! meqNow.in && ! first && ! meqSwitched && ! meqEntering)
+            meqMoved = false;
 
         tubenet::StateSpace ss;
         tubenet::Discrete d;
