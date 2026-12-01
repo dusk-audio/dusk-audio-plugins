@@ -203,10 +203,32 @@ namespace
         }
     }
 
-    // Tube (passive program EQ) column x-dividers + warm face colour.
-    constexpr ImU32 C_TUBE_FACE = IM_COL32(120, 78, 52, 255);   // bronze knob face
-    constexpr ImU32 C_TUBE_LBL  = IM_COL32(214, 196, 168, 255); // warm caption
-    constexpr float TGY0 = 104.f, TGY1 = 300.f;                 // tube response plot
+    // Tube face theme, by role. The control panel below the plot uses only these.
+    namespace tubeTheme
+    {
+        constexpr ImU32 chassis      = IM_COL32(46, 38, 31, 255);    // panel ground
+        constexpr ImU32 chassisEdge  = IM_COL32(80, 66, 52, 255);    // panel outline
+        constexpr ImU32 seam         = IM_COL32(30, 24, 19, 255);    // between the two units, and the gain column
+        constexpr ImU32 legend       = IM_COL32(214, 196, 168, 255); // control and section legends
+        constexpr ImU32 legendDim    = IM_COL32(128, 116, 100, 255); // legends of a section that is out
+        constexpr ImU32 numeral      = IM_COL32(186, 170, 146, 255); // printed scale around a control
+        constexpr ImU32 knobFace     = IM_COL32(120, 78, 52, 255);   // bronze knob face
+        constexpr ImU32 selectorFace = IM_COL32(58, 46, 37, 255);    // rotary switch face
+        constexpr ImU32 lampOn       = IM_COL32(48, 108, 56, 255);   // IN switch, section in
+        constexpr ImU32 lampOff      = IM_COL32(50, 44, 38, 255);    // IN switch, section out
+    }
+    // Tube type scale (baked sizes, see kFontSizes): legends and captions, printed scales.
+    constexpr float kTubeLegendSize  = 13.f;
+    constexpr float kTubeNumeralSize = 11.f;
+    // Tube control sizes (radius, design px), by importance.
+    constexpr float kTubeMainR   = 28.f;   // boost, atten, peak and dip knobs
+    constexpr float kTubeTrimR   = 22.f;   // input, drive, output
+    constexpr float kTubeBwR     = 20.f;   // bandwidth
+    constexpr float kTubeSwitchR = 18.f;   // frequency switches
+    constexpr float kTubeSelR    = 16.f;   // attenuation select
+    constexpr ImU32 C_TUBE_FACE = tubeTheme::knobFace;
+    constexpr ImU32 C_TUBE_LBL  = tubeTheme::legend;
+    constexpr float TGY0 = 104.f, TGY1 = 244.f;                 // tube response plot
 }
 
 class MultiQUI : public UI, public duskdaf::ParamHost
@@ -718,28 +740,6 @@ private:
         int n = kMqParams[id].numChoices; if (n < 1) n = 1;
         float nv = values[id] + 1.0f; if (nv > n - 1 + 0.5f) nv = 0.0f;
         editParameter(id, true); values[id] = nv; setParameterValue(id, nv); editParameter(id, false);
-    }
-
-    // Stepped choice box: caption above, current label inside, click cycles.
-    void stepSelector(ImDrawList* dl, const char* id, float cx, float cyTop, float w, float h,
-                      const char* caption, uint32_t pid, bool enabled = true)
-    {
-        const float s = sc();
-        if (caption) panel.text(dl, cx, cyTop - 14.f, 10.f, C_TUBE_LBL, caption, 0, true);
-        const ImVec2 b0 = panel.P(cx - 0.5f * w, cyTop), b1 = panel.P(cx + 0.5f * w, cyTop + h);
-        ImGui::SetCursorScreenPos(b0);
-        ImGui::InvisibleButton(id, ImVec2(b1.x - b0.x, b1.y - b0.y));
-        const bool hov = ImGui::IsItemHovered();
-        if (enabled && ImGui::IsItemClicked()) cycleChoice(pid);
-        dl->AddRectFilled(b0, b1, IM_COL32(30, 26, 22, 255), 3.f * s);
-        dl->AddRect(b0, b1, hov && enabled ? IM_COL32(200, 170, 130, 220) : IM_COL32(96, 84, 70, 200), 3.f * s, 0, 1.2f * s);
-        const int i = choiceIdx(pid);
-        const char* lbl = kMqParams[pid].choices ? kMqParams[pid].choices[i] : "";
-        panel.text(dl, cx - 5.f, cyTop + 0.5f * h - 6.f, 11.f,
-                   enabled ? IM_COL32(232, 224, 210, 255) : IM_COL32(120, 112, 100, 255), lbl, 0, true);
-        const ImVec2 ac = panel.P(cx + 0.5f * w - 9.f, cyTop + 0.5f * h);
-        dl->AddTriangleFilled(ImVec2(ac.x - 3.f * s, ac.y - 2.f * s), ImVec2(ac.x + 3.f * s, ac.y - 2.f * s),
-                              ImVec2(ac.x, ac.y + 2.5f * s), IM_COL32(180, 160, 130, 255));
     }
 
     //========================================================================
@@ -3061,67 +3061,118 @@ private:
         headerButton(dl, "tbfrz", DGX0 + 100, TGY0 + 4, DGX0 + 168, TGY0 + 20, digFrozen_ ? "FROZEN" : "FREEZE",
                      digFrozen_ ? IM_COL32(40, 110, 150, 255) : hudDim, pal().white, [&]{ toggleFreeze(); });
 
-        // ---- control chassis ----
-        const float PY0 = 316.f, PY1 = 662.f;
-        dl->AddRectFilled(panel.P(DGX0, PY0), panel.P(DGX1, PY1), IM_COL32(46, 38, 31, 255), 5.f * s);
-        dl->AddRect(panel.P(DGX0, PY0), panel.P(DGX1, PY1), IM_COL32(80, 66, 52, 255), 5.f * s, 0, 1.4f * s);
+        // ---- control panel ----
+        // Two units, as the reference program EQ and mid-range EQ present them, one above
+        // the other in signal order, and a column for this plug-in's own trims. Controls
+        // carry their printed scales (rotary switches their positions, in CPS and KCS as on
+        // the units); the exact value shows in the bubble while a control is hovered.
+        namespace th = tubeTheme;
+        const float PX0 = DGX0, PX1 = DGX1, GX = 806.f;          // GX: gain column seam
+        const float PY0 = 254.f, PYM = 470.f, PY1 = 664.f;       // PYM: seam between the units
+        dl->AddRectFilled(panel.P(PX0, PY0), panel.P(PX1, PY1), th::chassis, 5.f * s);
+        dl->AddRect(panel.P(PX0, PY0), panel.P(PX1, PY1), th::chassisEdge, 5.f * s, 0, 1.4f * s);
+        dl->AddLine(panel.P(PX0 + 8, PYM), panel.P(GX - 8, PYM), th::seam, 1.4f * s);
+        dl->AddLine(panel.P(GX, PY0 + 8), panel.P(GX, PY1 - 8), th::seam, 1.4f * s);
 
-        // column dividers: LF | MID | HF | I/O
-        const float CX[5] = { 44.f, 262.f, 566.f, 806.f, 916.f };
-        const char* CN[4] = { "LOW FREQUENCY", "MID", "HIGH FREQUENCY", "GAIN" };
-        for (int i = 0; i < 4; ++i)
+        static const char* const kSkirt10[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
+        static const char* const kCps[]     = { "20", "30", "60", "100" };
+        static const char* const kKcs[]     = { "3", "4", "5", "8", "10", "12", "16" };
+        static const char* const kAttSel[]  = { "5", "10", "20" };
+        static const char* const kLowPk[]   = { "200", "300", "500", "700", "1000" };
+        static const char* const kDip[]     = { "200", "300", "500", "700", "1", "1.5", "2", "3", "4", "5", "7" };
+        static const char* const kHighPk[]  = { "1.5", "2", "3", "4", "5" };
+
+        // --- program EQ: low frequency, high frequency, high attenuation ---
         {
-            const float cx = 0.5f * (CX[i] + CX[i + 1]);
-            if (i > 0) dl->AddLine(panel.P(CX[i], PY0 + 8), panel.P(CX[i], PY1 - 8), IM_COL32(30, 24, 19, 255), 1.4f * s);
-            panel.text(dl, cx, PY0 + 10, 11.f, C_TUBE_LBL, CN[i], 0, true);
+            const float ky = 328.f, sy = 412.f;   // knob row, switch row
+            tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 110.f, ky, kTubeMainR, "BOOST", kSkirt10, 11);
+            tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 250.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11);
+            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 180.f, sy, kTubeSwitchR, "CPS", kCps, 4, true);
+            panel.text(dl, 180.f, 446.f, kTubeLegendSize, th::legend, "LOW FREQUENCY", 0);
+
+            tubeKnob(dl, "thb", kParamTubeEqHfBoostGain, 470.f, ky, kTubeMainR, "BOOST", kSkirt10, 11);
+            // Bandwidth runs 0 (sharp) to 10 (broad) on the units; the parameter is 0..1.
+            tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 380.f, sy, kTubeBwR, nullptr, kSkirt10, 11, 10.f);
+            panel.text(dl, 380.f - 58.f, sy + 20.f, kTubeNumeralSize, th::numeral, "SHARP", 0);
+            panel.text(dl, 380.f + 58.f, sy + 20.f, kTubeNumeralSize, th::numeral, "BROAD", 0);
+            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 545.f, sy, kTubeSwitchR, "KCS", kKcs, 7, true);
+            panel.text(dl, 380.f, 446.f, kTubeLegendSize, th::legend, "BANDWIDTH", 0);
+            panel.text(dl, 545.f, 446.f, kTubeLegendSize, th::legend, "HIGH FREQUENCY", 0);
+
+            tubeKnob(dl, "tha", kParamTubeEqHfAttenGain, 630.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11);
+            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 742.f, ky + 8.f, kTubeSelR, "ATTEN SEL", kAttSel, 3, true);
         }
 
-        // --- LF section ---
-        {
-            const float cx = 0.5f * (CX[0] + CX[1]);
-            stepSelector(dl, "tlff", cx, PY0 + 44, 92.f, 20.f, "BOOST/ATTEN FREQ", kParamTubeEqLfBoostFreq);
-            tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 0.f, 10.f, cx - 46, PY0 + 130, 26.f, "BOOST", "%.1f", "");
-            tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 0.f, 10.f, cx + 46, PY0 + 130, 26.f, "ATTEN", "%.1f", "");
-        }
-        // --- MID section ---
+        // --- mid-range EQ: low peak, dip, high peak ---
         {
             const bool midOn = values[kParamTubeEqMidEnabled] > 0.5f;
-            const float cx = 0.5f * (CX[1] + CX[2]);
-            panelButton(dl, "tmiden", cx - 34, PY0 + 30, cx + 34, PY0 + 50, midOn ? "MID: ON" : "MID: OFF",
-                        midOn ? kGreenBtn : IM_COL32(50, 44, 38, 255), [this] { toggleParam(kParamTubeEqMidEnabled); });
-            const float col1 = CX[1] + 52, col2 = 0.5f * (CX[1] + CX[2]), col3 = CX[2] - 52;
-            stepSelector(dl, "tmlf", col1, PY0 + 78, 74.f, 18.f, "LOW PK FREQ", kParamTubeEqMidLowFreq, midOn);
-            stepSelector(dl, "tmdf", col2, PY0 + 78, 74.f, 18.f, "DIP FREQ", kParamTubeEqMidDipFreq, midOn);
-            stepSelector(dl, "tmhf", col3, PY0 + 78, 74.f, 18.f, "HIGH PK FREQ", kParamTubeEqMidHighFreq, midOn);
-            tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 0.f, 10.f, col1, PY0 + 158, 24.f, "PEAK", "%.1f", "");
-            tubeKnob(dl, "tmd",  kParamTubeEqMidDip,     0.f, 10.f, col2, PY0 + 158, 24.f, "DIP", "%.1f", "");
-            tubeKnob(dl, "tmhp", kParamTubeEqMidHighPeak,0.f, 10.f, col3, PY0 + 158, 24.f, "PEAK", "%.1f", "");
+            const float y = 582.f;
+            panel.text(dl, 82.f, y - 38.f, kTubeLegendSize, midOn ? th::legend : th::legendDim, "MID-RANGE", 0, true);
+            panelButton(dl, "tmiden", 60.f, y - 12.f, 104.f, y + 12.f, "IN",
+                        midOn ? th::lampOn : th::lampOff, [this] { toggleParam(kParamTubeEqMidEnabled); });
+            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 170.f, y, kTubeSwitchR, nullptr, kLowPk, 5, midOn);
+            tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 268.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
+            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 402.f, y, kTubeSwitchR, nullptr, kDip, 11, midOn, 40.f);
+            tubeKnob(dl, "tmd",  kParamTubeEqMidDip, 525.f, y, kTubeMainR, "DIP", kSkirt10, 11, 1.f, midOn);
+            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 634.f, y, kTubeSwitchR, nullptr, kHighPk, 5, midOn);
+            tubeKnob(dl, "tmhp", kParamTubeEqMidHighPeak, 738.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
         }
-        // --- HF section ---
+
+        // --- this plug-in's trims: input, drive, output ---
         {
-            const float cxa = CX[2] + 60, cxb = CX[3] - 60;
-            stepSelector(dl, "thbf", cxa, PY0 + 44, 82.f, 20.f, "BOOST FREQ", kParamTubeEqHfBoostFreq);
-            stepSelector(dl, "thaf", cxb, PY0 + 44, 82.f, 20.f, "ATTEN FREQ", kParamTubeEqHfAttenFreq);
-            tubeKnob(dl, "thb",  kParamTubeEqHfBoostGain, 0.f, 10.f, cxa, PY0 + 130, 26.f, "BOOST", "%.1f", "");
-            tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 0.f, 1.f, 0.5f * (cxa + cxb), PY0 + 220, 22.f, "BANDWIDTH", "%.2f", "");
-            tubeKnob(dl, "tha",  kParamTubeEqHfAttenGain, 0.f, 10.f, cxb, PY0 + 130, 26.f, "ATTEN", "%.1f", "");
-        }
-        // --- I/O + drive ---
-        {
-            const float cx = 0.5f * (CX[3] + CX[4]);
-            tubeKnob(dl, "tin",  kParamTubeEqInputGain,  -12.f, 12.f, cx, PY0 + 58,  22.f, "INPUT", "%.1f", " dB");
-            tubeKnob(dl, "tdrv", kParamTubeEqTubeDrive,   0.f,  1.f,  cx, PY0 + 150, 22.f, "DRIVE", "%.0f", "%", 100.f);
-            tubeKnob(dl, "tout", kParamTubeEqOutputGain, -12.f, 12.f, cx, PY0 + 242, 22.f, "OUTPUT", "%.1f", " dB");
+            static const char* const kTrim[] = { "-12", "0", "+12" };
+            static const char* const kDrive[] = { "0", "50", "100" };
+            const float cx = 0.5f * (GX + PX1);
+            tubeKnob(dl, "tin",  kParamTubeEqInputGain,  cx, 326.f, kTubeTrimR, "INPUT",  kTrim, 3);
+            tubeKnob(dl, "tdrv", kParamTubeEqTubeDrive,  cx, 458.f, kTubeTrimR, "DRIVE",  kDrive, 3, 100.f);
+            tubeKnob(dl, "tout", kParamTubeEqOutputGain, cx, 590.f, kTubeTrimR, "OUTPUT", kTrim, 3);
         }
     }
 
-    void tubeKnob(ImDrawList* dl, const char* id, uint32_t pid, float minV, float maxV,
-                  float cx, float cy, float r, const char* caption, const char* fmt, const char* suffix,
-                  float dispMul = 1.0f)
+    // Labels printed around a control, one per position, spread across the knob's sweep.
+    void tubeSkirt(ImDrawList* dl, float cx, float cy, float radius, const char* const* labels, int n,
+                   ImU32 col) const
     {
-        panel.text(dl, cx, cy - r - 15.f, 10.f, C_TUBE_LBL, caption, 0, true);
-        panel.knob(id, pid, minV, maxV, cx, cy, r, values[pid], mqDef(pid),
-                   false, true, fmt, suffix, C_TUBE_FACE, false, true, nullptr, false, dispMul, 0.f);
+        for (int i = 0; i < n; ++i)
+        {
+            const float t = n > 1 ? (float)i / (float)(n - 1) : 0.5f;
+            const float a = (-135.f + 270.f * t) * 3.14159265f / 180.f;
+            const float x = cx + std::sin(a) * radius, y = cy - std::cos(a) * radius;
+            panel.text(dl, x, y - 0.5f * kTubeNumeralSize, kTubeNumeralSize, col, labels[i], 0);
+        }
+    }
+
+    // A continuous control with its printed scale. dispMul scales the value the bubble and
+    // typed entry show (Bandwidth: 0..1 shown as 0..10; Drive: 0..1 shown in percent).
+    void tubeKnob(ImDrawList* dl, const char* id, uint32_t pid, float cx, float cy, float r,
+                  const char* legend, const char* const* scale, int n, float dispMul = 1.f, bool active = true)
+    {
+        namespace th = tubeTheme;
+        const MqParam& mp = kMqParams[pid];
+        const float skirt = r + 14.f;
+        if (legend) panel.text(dl, cx, cy - skirt - 24.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
+        tubeSkirt(dl, cx, cy, skirt, scale, n, active ? th::numeral : th::legendDim);
+        const char* fmt = dispMul >= 100.f ? "%.0f" : "%.1f";
+        const char* suffix = pid == kParamTubeEqTubeDrive ? "%" : (mp.unit[0] ? " dB" : "");
+        panel.knob(id, pid, mp.min, mp.max, cx, cy, r, values[pid], mp.def,
+                   false, true, fmt, suffix, th::knobFace, false, false, nullptr, false, dispMul, 0.f);
+    }
+
+    // A rotary switch with its positions printed around it. The bubble shows the exact
+    // frequency of the position it is on.
+    void tubeSwitch(ImDrawList* dl, const char* id, uint32_t pid, float cx, float cy, float r,
+                    const char* legend, const char* const* positions, int n, bool active,
+                    float numeralRadius = 0.f)
+    {
+        namespace th = tubeTheme;
+        const MqParam& mp = kMqParams[pid];
+        const float skirt = numeralRadius > 0.f ? numeralRadius : r + 13.f;
+        if (legend) panel.text(dl, cx, cy - skirt - 24.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
+        tubeSkirt(dl, cx, cy, skirt, positions, n, active ? th::numeral : th::legendDim);
+        const char* label = mp.choices ? mp.choices[choiceIdx(pid)] : "";
+        panel.knob(id, pid, mp.min, mp.max, cx, cy, r, values[pid], mp.def,
+                   true, false, "%.0f", "", th::selectorFace, false, false, nullptr, false, 1.f, 0.f,
+                   nullptr, false, label);
     }
 
     template <class Fn>
