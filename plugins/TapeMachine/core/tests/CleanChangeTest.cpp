@@ -395,7 +395,14 @@ void checkLongAfter (double rate, int block)
 // peak (at others it does show, smaller and more rarely). What one depth alone always
 // leaves is the new programme modulated for as long as the depth takes to get there. So:
 // the same change from the same deck with the depth at zero all along. After a clean start
-// the two runs differ only by what the old deck left behind, and from 50 ms on by nothing.
+// the two runs differ only by what the old deck left behind, and from 50 ms on by nothing:
+// they are the same samples (-318 dB is what the reading does with a difference of zero).
+// Before the change they differ by the modulation alone, since the line the depth works on
+// is in the path with the depth at zero too: -21.9 dB for the wow and -44.4 dB for the
+// flutter of this deck. (While the line was in the path only with a depth, the two runs
+// were 20 samples apart before the change and read +3.5 dB whatever the depth: that is
+// what the control's old bound of -10 dB was passing on. Owner's ruling of 2026-11-30:
+// the control at -50 dB, the check itself from -40 to -200 dB.)
 void checkOldDepthIsGone (const char* which, Setting deck, double rate, int block)
 {
     const size_t at = boundary (1.0, rate, block);
@@ -429,12 +436,12 @@ void checkOldDepthIsGone (const char* which, Setting deck, double rate, int bloc
         return 10.0 * std::log10 (std::max (diff, 1e-30) / std::max (ref, 1e-30));
     };
     // The depth does something on the old deck, or the comparison below would hold nothing.
-    hold (script (true).label(), "difference over the 100 ms from 250 ms before the change, dB relative to the signal", difference (-250.0), -10.0, true);
+    hold (script (true).label(), "difference over the 100 ms from 250 ms before the change, dB relative to the signal", difference (-250.0), -50.0, true);
     for (const double from : { 50.0, 150.0 })
     {
         char reading[112];
         std::snprintf (reading, sizeof (reading), "difference over the 100 ms from %.0f ms after the change, dB relative to the signal", from);
-        hold (script (true).label(), reading, difference (from), -40.0);
+        hold (script (true).label(), reading, difference (from), -200.0);
     }
 }
 
@@ -1021,6 +1028,299 @@ void checkBackFromPassthrough (bool thru, bool drop, double rate, int block, int
 // Knob gestures run on the smoothers and leave no dip: a 2 dB step, a 4 dB drop, and a
 // full sweep of Input at a large host block, up and down, at 4 dB per block. A drop of more
 // than 6 dB in one block is the one Input move that starts clean (it would overshoot).
+// The latency reported is the path's, on every signal path and with wow and flutter on or
+// off. It counts what is late by a fixed number of samples (the oversampling filters, the
+// two stages inside the core, and the wow and flutter line, which is in the path at the
+// delay it has with nothing modulating it, whether anything modulates it or not), and the
+// 0.104 ms by which the path's own filters put the programme later still. The Input path
+// leaves the tape out and is delayed to be as late as the paths that play it. So a track
+// mixed with its own input delayed by the latency (a parallel track the host compensates)
+// is as much in step as one delay can make it. Held two ways:
+//   - the figure itself at every rate from 44.1 to 192 kHz, on every signal path;
+//   - by phase, tone by tone from 100 Hz to 16 kHz at 44.1, 48, 88.2, 96 and 192 kHz, on the
+//     Repro path with wow and flutter at 0 and at the plugin's defaults and on the Input
+//     path: no tone is more than 120 degrees from the input delayed by the reported latency
+//     at 44.1, 48 and 96 kHz (6 dB down in an equal mix; the path is not a pure delay, so no
+//     delay brings that to zero), and none more than 125 at 88.2 and 192 kHz (it reads 122
+//     on the American deck's Input path at 88.2 kHz, and up to 115 elsewhere). At 44.1 and
+//     48 kHz the delay for which the largest error is least is the reported one, to the
+//     sample. Above that the two decks' own best delays are one to two samples apart and
+//     one latency serves both (at 192 kHz the Swiss deck reads 114 where its best delay
+//     would read 84);
+//   - at 44.1 and 48 kHz, by the lag at which the output correlates most with the input on
+//     white noise: the reported latency, to the sample. (Not above that: white noise is
+//     then mostly above 20 kHz, where the path is earlier, and the lag reads up to 7 samples
+//     short at 96 kHz. And it is the weaker of the two holds: on the American deck that
+//     peak is 4 % over the next one, two samples on. It catches a shift of one sample; the
+//     phase carries the claim.)
+//   - the Input path passes 100 Hz, 1 kHz and 10 kHz at one level, to 0.25 dB: what it
+//     delays is the signal the tape block is given, not another one. On the Swiss deck
+//     that is the level they come in at, to 0.5 dB; the American deck's Input path is
+//     0.9 dB under it at every tone, as it was.
+// Known delta, held as what it is: the American deck at 3.75 IPS is 1 to 3 samples later
+// than the latency (one latency for every speed): 148.6 degrees out near 5.8 kHz with wow
+// and flutter at 0, and up to 153 at the defaults, where the reading moves with the wow.
+// And switched to in running programme, the Input path has the programme at once, and so
+// has wow and flutter turned up from 0: no hole the length of what they are late by.
+struct PathPhase { int reported = 0; double atReported = 0.0; int least = 0; };
+PathPhase pathPhase (double rate, int machine, int speed, int signalPath, bool wowAndFlutter)
+{
+    const int block = 64, tones = 16;
+    const double twoPi = 6.283185307179586;
+    const size_t settle = static_cast<size_t> (0.3 * rate) / 64 * 64, total = 2 * settle;
+    std::vector<double> freq, phase;
+    PathPhase r;
+    for (int k = 0; k < tones; ++k)
+    {
+        const double f = 100.0 * std::pow (160.0, static_cast<double> (k) / (tones - 1));
+        TapeMachineDSP d;
+        d.setTapeMachine (machine); d.setSignalPath (signalPath); d.setNoiseAmount (0.0f);
+        if (speed >= 0) d.setTapeSpeed (speed);
+        if (! wowAndFlutter) { d.setWow (0.0f); d.setFlutter (0.0f); }
+        d.prepare (rate, block);
+        r.reported = d.latencySamples();
+        std::vector<float> in (64), out (64), right (64);
+        double re = 0.0, im = 0.0;
+        for (size_t pos = 0; pos < total; pos += 64)
+        {
+            for (size_t i = 0; i < 64; ++i) in[i] = static_cast<float> (0.126 * std::sin (twoPi * f * static_cast<double> (pos + i) / rate));
+            const float* ins[2] = { in.data(), in.data() };
+            float* outs[2] = { out.data(), right.data() };
+            d.processBlock (ins, outs, 2, block);
+            if (pos < settle) continue;
+            for (size_t i = 0; i < 64; ++i)
+            {
+                const double t = twoPi * f * static_cast<double> (pos + i) / rate;
+                re += out[i] * std::sin (t);
+                im += out[i] * std::cos (t);
+            }
+        }
+        freq.push_back (f);
+        phase.push_back (std::atan2 (im, re));
+    }
+    // The output lags by -phase; the input delayed by D samples lags by 2 pi f D / rate.
+    const auto largestError = [&] (int delay) {
+        double worst = 0.0;
+        for (size_t k = 0; k < freq.size(); ++k)
+            worst = std::max (worst, std::abs (std::remainder (phase[k] + twoPi * freq[k] * static_cast<double> (delay) / rate, twoPi)));
+        return worst * 360.0 / twoPi;
+    };
+    r.atReported = largestError (r.reported);
+    double least = 1.0e9;
+    for (int delay = r.reported - 20; delay <= r.reported + 20; ++delay)
+        if (largestError (delay) < least) { least = largestError (delay); r.least = delay; }
+    return r;
+}
+
+void checkLatencyIsThePaths()
+{
+    struct Row { const char* name; int signalPath; bool wowAndFlutter; };
+    const Row rows[] = { { "Repro path, wow and flutter at 0", 0, false }, { "Repro path, wow and flutter at the defaults", 0, true }, { "Input path", 2, true } };
+    {   // The figure: the samples the path is late by and 0.104 ms, to the nearest sample.
+        struct Rate { double rate; int latency; };
+        for (const Rate& r : { Rate { 44100.0, 87 }, Rate { 48000.0, 87 }, Rate { 88200.0, 91 }, Rate { 96000.0, 92 }, Rate { 176400.0, 100 }, Rate { 192000.0, 102 } })
+            for (const int machine : { 0, 1 })
+                for (const int signalPath : { 0, 1, 2 })
+                    for (const bool wowAndFlutter : { false, true })
+                    {
+                        TapeMachineDSP d;
+                        d.setTapeMachine (machine); d.setSignalPath (signalPath);
+                        if (! wowAndFlutter) { d.setWow (0.0f); d.setFlutter (0.0f); }
+                        d.prepare (r.rate, 64);
+                        char what[128];
+                        std::snprintf (what, sizeof (what), "the latency, %s deck, %.0f Hz, signal path %d, wow and flutter %s", machine == 0 ? "Swiss" : "American", r.rate, signalPath, wowAndFlutter ? "at the defaults" : "at 0");
+                        hold (what, "samples reported, from the figure for the rate", std::abs (d.latencySamples() - r.latency), 0.0);
+                    }
+    }
+    for (const double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+        for (const int machine : { 0, 1 })
+        {
+            for (const Row& row : rows)
+            {
+                const PathPhase p = pathPhase (rate, machine, -1, row.signalPath, row.wowAndFlutter);
+                char what[128];
+                std::snprintf (what, sizeof (what), "the latency, %s deck, %.0f Hz, %s", machine == 0 ? "Swiss" : "American", rate, row.name);
+                const bool measuredFor = rate == 44100.0 || rate == 48000.0 || rate == 96000.0;
+                hold (what, "largest phase error from 100 Hz to 16 kHz against the input delayed by the reported latency, degrees", p.atReported, measuredFor ? 120.0 : 125.0);
+                if (rate < 50000.0)
+                    hold (what, "the delay with the least such error, samples from the reported latency", std::abs (p.least - p.reported), 0.0);
+            }
+            if (rate > 50000.0) continue;
+            const int block = 64;
+            const size_t total = static_cast<size_t> (rate) / 64 * 64, skip = total / 4;
+            std::vector<float> in (total);
+            uint32_t seed = 20261129u;
+            for (float& v : in) { seed = seed * 1664525u + 1013904223u; v = 0.1f * (static_cast<float> (seed >> 8) / 8388608.0f - 1.0f); }
+            int reported = 0;
+            const auto lagOf = [&] (int signalPath, bool wowAndFlutter) {
+                TapeMachineDSP d;
+                d.setTapeMachine (machine); d.setSignalPath (signalPath); d.setNoiseAmount (0.0f);
+                if (! wowAndFlutter) { d.setWow (0.0f); d.setFlutter (0.0f); }
+                d.prepare (rate, block);
+                reported = d.latencySamples();
+                std::vector<float> out (total), right (64);
+                for (size_t pos = 0; pos < total; pos += 64)
+                {
+                    const float* ins[2] = { in.data() + pos, in.data() + pos };
+                    float* outs[2] = { out.data() + pos, right.data() };
+                    d.processBlock (ins, outs, 2, block);
+                }
+                int best = -1; double most = -1.0e30;
+                for (int lag = 0; lag <= 3 * reported; ++lag)
+                {
+                    double xy = 0.0;
+                    for (size_t i = skip; i < total; ++i) xy += static_cast<double> (in[i - static_cast<size_t> (lag)]) * out[i];
+                    if (xy > most) { most = xy; best = lag; }
+                }
+                return best;
+            };
+            for (const Row& row : rows)
+            {
+                const int lag = lagOf (row.signalPath, row.wowAndFlutter);
+                char what[128];
+                std::snprintf (what, sizeof (what), "the latency, %s deck, %.0f Hz, %s", machine == 0 ? "Swiss" : "American", rate, row.name);
+                hold (what, "lag of the largest correlation with the input on white noise, samples from the reported latency", std::abs (lag - reported), 0.0);
+            }
+        }
+    for (const bool wowAndFlutter : { false, true })
+    {   // The known delta.
+        const PathPhase p = pathPhase (48000.0, 1, 3, 0, wowAndFlutter);
+        const char* what = wowAndFlutter ? "the latency, American deck at 3.75 IPS, 48000 Hz, wow and flutter at the defaults" : "the latency, American deck at 3.75 IPS, 48000 Hz, wow and flutter at 0";
+        hold (what, "largest phase error against the input delayed by the reported latency, degrees", p.atReported, 155.0);
+        hold (what, "the delay with the least such error, samples over the reported latency", p.least - p.reported, 3.0);
+        hold (what, "the same, at least", p.least - p.reported, 1.0, true);
+    }
+    for (const int machine : { 0, 1 })
+    {   // The Input path's level, tone by tone.
+        const double rate = 48000.0; const int block = 64;
+        double level[3] = { 0.0, 0.0, 0.0 };
+        const double tones[3] = { 100.0, 1000.0, 10000.0 };
+        for (int k = 0; k < 3; ++k)
+        {
+            TapeMachineDSP d;
+            d.setTapeMachine (machine); d.setSignalPath (2); d.setNoiseAmount (0.0f);
+            d.prepare (rate, block);
+            std::vector<float> in (64), outL (64), outR (64);
+            double sumIn = 0.0, sumOut = 0.0;
+            for (size_t pos = 0; pos < 48000; pos += 64)
+            {
+                for (size_t i = 0; i < 64; ++i) in[i] = static_cast<float> (0.1 * std::sin (6.283185307179586 * tones[k] * static_cast<double> (pos + i) / rate));
+                const float* ins[2] = { in.data(), in.data() };
+                float* outs[2] = { outL.data(), outR.data() };
+                d.processBlock (ins, outs, 2, block);
+                if (pos < 24000) continue;
+                for (size_t i = 0; i < 64; ++i) { sumIn += static_cast<double> (in[i]) * in[i]; sumOut += static_cast<double> (outL[i]) * outL[i]; }
+            }
+            level[k] = 10.0 * std::log10 (std::max (sumOut, 1.0e-30) / std::max (sumIn, 1.0e-30));
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            char reading[96];
+            std::snprintf (reading, sizeof (reading), "level of a %.0f Hz tone out of the Input path against its level in, dB", tones[k]);
+            const char* what = machine == 0 ? "the Input path's level, Swiss deck" : "the Input path's level, American deck";
+            hold (what, reading, level[k], machine == 0 ? 0.5 : 0.0);
+            hold (what, reading, level[k], machine == 0 ? -0.5 : -1.5, true);
+            hold (what, "the same against the 1 kHz tone's, dB (the path is flat)", std::abs (level[k] - level[1]), 0.25);
+        }
+    }
+    for (const double rate : { 48000.0, 96000.0 })
+    {   // The line with nothing to modulate is a delay and nothing else, also where its
+        // buffer comes round (every 0.1 s at 48 kHz): a quiet 1 kHz tone comes out as a
+        // tone, with no jump from one sample to the next beyond what a sine of its level
+        // makes (2 pi f / rate of its peak).
+        const int block = 64;
+        TapeMachineDSP d;
+        d.setTapeMachine (0); d.setWow (0.0f); d.setFlutter (0.0f); d.setNoiseAmount (0.0f);
+        d.prepare (rate, block);
+        std::vector<float> in (64), outL (64), outR (64);
+        double sum = 0.0, jump = 0.0; float last = 0.0f; size_t counted = 0;
+        const size_t total = static_cast<size_t> (rate) / 64 * 64;
+        for (size_t pos = 0; pos < total; pos += 64)
+        {
+            for (size_t i = 0; i < 64; ++i) in[i] = static_cast<float> (0.03 * std::sin (6.283185307179586 * 1000.0 * static_cast<double> (pos + i) / rate));
+            const float* ins[2] = { in.data(), in.data() };
+            float* outs[2] = { outL.data(), outR.data() };
+            d.processBlock (ins, outs, 2, block);
+            for (size_t i = 0; i < 64; ++i)
+            {
+                if (pos >= total / 4) { sum += static_cast<double> (outL[i]) * outL[i]; jump = std::max (jump, static_cast<double> (std::abs (outL[i] - last))); ++counted; }
+                last = outL[i];
+            }
+        }
+        const double peak = std::sqrt (2.0 * sum / static_cast<double> (counted));
+        char what[96];
+        std::snprintf (what, sizeof (what), "a 1 kHz tone through the line with nothing to modulate, %.0f Hz", rate);
+        hold (what, "largest jump from one sample to the next, over a sine's of the output's level", jump / (peak * 6.283185307179586 * 1000.0 / rate), 1.1);
+        hold (what, "the output's level, dBFS (it must not be silent)", toDb (peak), -60.0, true);
+    }
+    {   // Wow and flutter turned up from 0 in a 5 kHz tone: no half millisecond of the 3 ms
+        // after it is more than 3 dB under the level of 5 ms later. (The line is 20 samples long;
+        // not written while nothing modulated it, it would be a hole of that length.)
+        const double rate = 48000.0; const int block = 64;
+        const size_t at = boundary (1.0, rate, block);
+        const Script sc { "wow and flutter turned up from 0", rate, block, 1.5,
+                          [] (TapeMachineDSP& d, bool isPlain) { d.setTapeMachine (0); d.setWow (0.0f); d.setFlutter (0.0f); setInput (d, isPlain, 0.0f); d.setAutoComp (! isPlain); },
+                          [=] (TapeMachineDSP& d, bool, size_t pos) { if (pos == at) { d.setWow (7.0f); d.setFlutter (3.0f); } },
+                          [] (size_t) { return 0.5f; }, 2, highToneProgramme };
+        const Render p = linkedIsPlain (sc);
+        double lowest = 0.0;
+        for (double ms = 0.0; ms <= 2.5; ms += 0.125)
+            lowest = std::min (lowest, p.rms (at, ms, ms + 0.5) - p.rms (at, 5.0, 5.5));
+        hold (sc.label(), "lowest half millisecond of the 3 ms after it under the level 5 ms after it, dB", lowest, -3.0, true);
+    }
+    {   // A 5 kHz tone, the path switched from Repro to Input at 1 s: no half millisecond of
+        // the 3 ms after the switch is under the level of 5 ms later by more than 3 dB. (The
+        // delay the Input path goes through is 59 samples long here; empty at the switch,
+        // it would be a hole of that length.)
+        const double rate = 48000.0; const int block = 64;
+        const size_t at = boundary (1.0, rate, block);
+        const Script sc { "signal path Repro to Input", rate, block, 1.5,
+                          [] (TapeMachineDSP& d, bool isPlain) { d.setTapeMachine (0); setInput (d, isPlain, 0.0f); d.setAutoComp (! isPlain); },
+                          [=] (TapeMachineDSP& d, bool, size_t pos) { if (pos == at) d.setSignalPath (2); },
+                          [] (size_t) { return 0.5f; }, 2, highToneProgramme };
+        const Render p = linkedIsPlain (sc);
+        double lowest = 0.0;
+        for (double ms = 0.0; ms <= 2.5; ms += 0.125)
+            lowest = std::min (lowest, p.rms (at, ms, ms + 0.5) - p.rms (at, 5.0, 5.5));
+        hold (sc.label(), "lowest half millisecond of the 3 ms after the switch under the level 5 ms after it, dB", lowest, -3.0, true);
+    }
+    {   // restart() empties that delay: an instance that played programme on the Input path
+        // and was restarted gives the bits of one that was only prepared.
+        const double rate = 48000.0; const int block = 64;
+        const auto setup = [] (TapeMachineDSP& d) { d.setTapeMachine (1); d.setSignalPath (2); d.setWow (0.0f); d.setFlutter (0.0f); d.setNoiseAmount (0.0f); };
+        TapeMachineDSP played, fresh;
+        setup (played); setup (fresh);
+        played.prepare (rate, block);
+        fresh.prepare (rate, block);
+        Chord before (rate, chordProgramme), after (rate, chordProgramme);
+        std::vector<float> inL (64), inR (64), aL (64), aR (64), bL (64), bR (64);
+        const float* ins[2] = { inL.data(), inR.data() };
+        float* outsA[2] = { aL.data(), aR.data() };
+        float* outsB[2] = { bL.data(), bR.data() };
+        for (int b = 0; b < 100; ++b)
+        {
+            for (size_t i = 0; i < 64; ++i) before.next (0.7f, inL[i], inR[i]);
+            played.processBlock (ins, outsA, 2, block);
+        }
+        played.restart();
+        size_t differing = 0;
+        float peak = 0.0f;
+        for (int b = 0; b < 20; ++b)
+        {
+            for (size_t i = 0; i < 64; ++i) after.next (0.7f, inL[i], inR[i]);
+            played.processBlock (ins, outsA, 2, block);
+            fresh.processBlock (ins, outsB, 2, block);
+            for (size_t i = 0; i < 64; ++i)
+            {
+                differing += std::memcmp (&aL[i], &bL[i], sizeof (float)) != 0 || std::memcmp (&aR[i], &bR[i], sizeof (float)) != 0;
+                peak = std::max (peak, std::abs (bL[i]));
+            }
+        }
+        hold ("the Input path after restart()", "samples that differ from an instance that was only prepared", static_cast<double> (differing), 0.0);
+        hold ("the Input path after restart()", "peak of that instance's output, dBFS (it must not be silent)", toDb (peak), -40.0, true);
+    }
+}
+
 void checkGestures()
 {
     const auto noDip = [] (const Script& sc, size_t at, int ms0, int ms1, double bound) {
@@ -1197,6 +1497,7 @@ int main (int argc, char** argv)
         checkBackFromPassthrough (false, false, 48000.0, 64, later);
 
     checkGestures();
+    checkLatencyIsThePaths();
     checkLinkOn (false);
     checkLinkOn (true);
 

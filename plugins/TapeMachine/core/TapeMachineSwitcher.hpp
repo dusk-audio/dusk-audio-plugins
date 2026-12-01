@@ -28,24 +28,41 @@ namespace duskaudio
 // running path as it always did and is smoothed there.
 //
 // Gain Link off is the exception that shapes the rest. Unlinked, Input and Output are a
-// pair, and a preset sets them one after the other, possibly blocks apart: a path that is
-// kept on the Input of one preset and the Output of another is tens of dB off for as long as
-// it is kept there. So Input, Output and the link itself are never held back from a path
-// that is unlinked: it takes all three in the block they arrive in, also while it waits to
-// be faded out, fades out, or comes in while a second switch is asked for, as a single path
-// would. (A drop of Input is then the path's own business, as it was before there were
-// two.) Once the link is on in such a path it is linked, and a path that is linked needs
-// none of this and is kept as it is: its output follows its own Input.
-// One consequence: for a preset loaded from an unlinked setting that turns the link on and
-// lowers Input by more than kInputDropDb, the morph does not avoid the cut. The kept path
-// takes that Input with the link, the drop is its clean start, and the fade to the new path
-// follows. Avoiding the cut there would take a kept path that makes no clean start of its
-// own, which is a change to the path, not to this class.
-// In short: every running path is either linked, or has the levels that are asked for now.
+// pair, and a preset sets them one after the other, possibly blocks apart: a path on the
+// Input of one preset and the Output of another is tens of dB off for as long as it is
+// there. A path that takes what is set (the running one, and the incoming one of a fade
+// while no second switch is asked for) takes each of the two as it arrives, as a single
+// path does.
+// A path that is KEPT on its settings (waiting to be faded out, fading out, or coming in
+// while a second switch is asked for) is one of two things, and which is decided once,
+// in the block it is first kept in:
+//   - On its way. Input, Output or the link was moved in that block, or less than kStandSec
+//     or kStandBlocks of the host's blocks before it: a preset may have reached the path in
+//     part, and a path kept on half of it is the mismatch above. So it goes on taking
+//     Input, Output and the link as they are set, as a single path would and as every kept
+//     path did before there was this rule. And where Output or the link is among them its
+//     Output lands (TapeMachineDSP::landOutput): what Input's ramp has put into the output
+//     by the time Output follows is gone at 12 dB per millisecond and not over the output
+//     gain's 20 ms. Once the link is on in such a path it is linked, and a path that is
+//     linked needs none of this: its output follows its own Input.
+//   - The old sound. The levels stand as they have stood for that long: the path is on a
+//     setting, not on the way to one, and what is set from the next block on is the next
+//     path's. It takes nothing more. (Given the levels as they came, it went up a lone
+//     Output's ramp under the fade until Input followed.)
+// Where this is worse than taking every level: a level moved alone, left for longer than
+// that, then the deck switched in a block of its own, and the level's partner only after
+// that. The kept path is the old sound and stays on that half for the rest of the wait
+// and the fade, about 50 ms at 20 dB off for a pair of +20 / -20 dB where taking the levels
+// reads about 13 ms and a single path 12; with a second switch of the deck in that fade
+// the incoming path was started on the same half and stays on it too, about 110 ms in all.
+// prepare() counts as standing (the paths are on what is set), so a level moved alone
+// just before prepare() and the deck after it is the same case. The running path had been
+// on that half for longer than 0.1 s already in each of them.
+// In short: a kept path is the setting it stood on, or follows the levels like a single path.
 //
 // A preset reaches a plugin as a run of single values, and a host may deliver them over more
 // than one block. So a switch is not acted on in the block it arrives in: from then on
-// nothing reaches the running path (the levels and the link of an unlinked one excepted, see
+// nothing reaches the running path (the levels of one that is on its way excepted, see
 // above), and the fade starts at the first block that finds the settings as the block before
 // left them, which is the next block if nothing else arrives, and kMaxWaits blocks after
 // that at the latest. The new path then starts on everything set by then.
@@ -72,7 +89,8 @@ namespace duskaudio
 //     then the output is the delayed one.
 //   - A path never sees a change of the deck in running programme, nor, with Gain Link on, a
 //     drop of Input beyond kInputDropDb: those are switches, and its clean start for them
-//     cannot fire. With Gain Link off a drop of Input reaches the paths and can.
+//     cannot fire. With Gain Link off a drop of Input reaches a path that takes what is
+//     set, and a kept one that is on its way, and can.
 //
 // A block larger than the one prepared for is worked through in pieces of the prepared size,
 // and the wait above counts those pieces.
@@ -88,6 +106,8 @@ public:
     static constexpr float kFadeSec     = 0.06f;    // the reference decks: 30 to 50 ms, up to 95
     static constexpr float kInputDropDb = 6.0f;     // linked, a drop of Input beyond this is a switch
     static constexpr int   kMaxWaits    = 2;        // further blocks to wait for the rest of a preset
+    static constexpr float kStandSec    = 0.1f;     // levels that stood this long, and this many
+    static constexpr int   kStandBlocks = 8;        // blocks, are a setting and not the way to one
 
     void prepare (double sampleRate, int maxBlockSize);   // may allocate; setup thread only
     void reset();
@@ -112,8 +132,11 @@ private:
     bool isInputDrop() const noexcept;
     bool isSwitch() const noexcept;
     void follow() noexcept;
-    bool giveLevels (TapeMachineDSP& kept) const noexcept;
-    void keep (TapeMachineDSP& newest) noexcept;
+    void startLevels() noexcept;
+    void readLevels() noexcept;
+    void takeAll (int which) noexcept;
+    bool giveLevels (int which) noexcept;
+    void keep (int newest) noexcept;
     void decide() noexcept;
     void startFade() noexcept;
     void processChunk (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
@@ -138,6 +161,14 @@ private:
     // input through is never kept) or takes what is asked for.
     std::atomic<int>  pathLatency { 0 };
     std::atomic<bool> newestKept { false };
+
+    // The levels last read (Input, Output, the link), for how long they have stood as they
+    // are, and whether they had stood for kStandSec and kStandBlocks before this block's
+    // reading. Per path: whether it is kept, and whether it is kept as the old sound.
+    float askedInputDb = 0.0f, askedOutputDb = 0.0f;
+    bool  askedLinked = true, levelsStood = true;
+    int   stoodSamples = 0, stoodBlocks = 0, standSamples = 1;
+    bool  kept[2] = { false, false }, oldSound[2] = { false, false };
 
     // A switch that is waiting for the rest of its preset, and the settings its last block found.
     bool pending = false;
