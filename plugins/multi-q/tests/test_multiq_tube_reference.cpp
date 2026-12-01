@@ -40,12 +40,14 @@ constexpr double kKnobJumpCurvatureRatio = 2.0;
 // and for a Drive jump (1.10 ramped; 21.9 applied once per control interval).
 constexpr double kSwitchTurnCurvatureRatio = 2.0;
 // Transfer to Digital, worst difference between what the transferred bands play and the Tube
-// curve. Ordinary settings measure up to 1.5 dB (a first-order shelf against a biquad one);
-// read without regard to what the Digital designer realises, a default high boost was 13.5 dB
-// off at 48 kHz. High boost resonating against the high cut is what bells and shelves cannot
-// carry: 7.4 dB as built, 18.7 dB when the two were read apart and summed.
+// curve, 20 Hz to 20 kHz. Ordinary settings measure up to 1.5 dB (a first-order shelf against
+// a biquad one; a bell 2 kHz under Nyquist at 44.1 kHz). Read without regard to what the
+// Digital designer realises, a default high boost was 13.5 dB off at 48 kHz; with the high
+// pair read off the two controls together but not fitted, 160 of 945 pairs were over 2 dB.
+// High boost at 10 and sharp against the high cut at 10 is what bells and shelves cannot
+// carry: 5.7 dB as built, 18.7 dB when the two were read apart and summed.
 constexpr double kTransferBoundDb = 2.0;
-constexpr double kTransferResonanceBoundDb = 9.0;
+constexpr double kTransferResonanceBoundDb = 7.0;
 constexpr double kDriveJumpCurvatureRatio = 2.0;
 
 void check(bool ok, const char* what)
@@ -448,6 +450,66 @@ void transferReadsTheNetworks()
     check(! tt::fromTube(p, rate).lowDip.on, "transfer: one low control alone leaves no second band");
 }
 
+void transferSweeps()
+{
+    // Ordinary settings in bulk, judged the same way: the two high controls together over
+    // every switch pair, the two low controls together, several mid knobs together.
+    struct Tally { int count = 0, over = 0; double worst = 0.0; };
+    auto report = [](const char* name, double rate, const Tally& t, double bound)
+    {
+        std::printf("transfer sweep %-22s %6.0f Hz: %4d settings, worst %.2f dB, over %.1f dB: %d\n",
+                    name, rate, t.count, t.worst, bound, t.over);
+    };
+    for (double rate : { 44100.0, 48000.0, 96000.0 })
+    {
+        Tally high, low, mid;
+        auto add = [&](Tally& t, const MultiQTube::Parameters& p)
+        {
+            const double e = transferError(p, rate);
+            ++t.count;
+            t.worst = std::max(t.worst, e);
+            if (e > kTransferBoundDb) ++t.over;
+        };
+        for (float boost : { 3.0f, 5.0f, 7.0f })
+            for (float bf : MultiQTube::kHfBoostHz)
+                for (float bw : { 0.0f, 0.5f, 1.0f })
+                    for (float cut : { 3.0f, 5.0f, 7.0f })
+                        for (float cf : MultiQTube::kHfAttenHz)
+                        {
+                            MultiQTube::Parameters p;
+                            p.midEnabled = false;
+                            p.hfBoostGain = boost; p.hfBoostFreq = bf; p.hfBoostBandwidth = bw;
+                            p.hfAttenGain = cut; p.hfAttenFreq = cf;
+                            add(high, p);
+                        }
+        for (float lf : MultiQTube::kLfHz)
+            for (float boost : { 0.0f, 3.0f, 5.0f, 7.0f, 10.0f })
+                for (float cut : { 0.0f, 3.0f, 5.0f, 7.0f, 10.0f })
+                {
+                    MultiQTube::Parameters p;
+                    p.midEnabled = false;
+                    p.lfBoostFreq = lf; p.lfBoostGain = boost; p.lfAttenGain = cut;
+                    add(low, p);
+                }
+        for (float lowPeak : { 0.0f, 4.0f, 7.0f })
+            for (float dip : { 0.0f, 4.0f, 7.0f })
+                for (float highPeak : { 0.0f, 4.0f, 7.0f })
+                    for (float dipHz : { 300.0f, 1000.0f, 2000.0f, 5000.0f })
+                    {
+                        MultiQTube::Parameters p;
+                        p.midLowPeak = lowPeak; p.midDip = dip; p.midHighPeak = highPeak; p.midDipFreq = dipHz;
+                        p.midLowFreq = 1000.0f; p.midHighFreq = 1500.0f;   // the two peaks on neighbouring frequencies
+                        add(mid, p);
+                    }
+        report("high boost with cut", rate, high, kTransferBoundDb);
+        report("low boost with cut", rate, low, kTransferBoundDb);
+        report("mid knobs together", rate, mid, kTransferBoundDb);
+        check(high.over == 0, "transfer sweep: high boost with cut");
+        check(low.over == 0, "transfer sweep: low boost with cut");
+        check(mid.over == 0, "transfer sweep: mid knobs together");
+    }
+}
+
 } // namespace
 
 int main()
@@ -464,6 +526,7 @@ int main()
     switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
     transferReadsTheNetworks();
+    transferSweeps();
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

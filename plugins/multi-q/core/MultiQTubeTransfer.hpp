@@ -5,13 +5,15 @@
 // "Transfer to Digital" replaces the Tube character with parametric bands that
 // approximate what it is doing. The bands are read off the Tube networks themselves:
 // each section's own curve (that section alone, relative to the path at rest) gives
-// its band's frequency and gain, and the band's Q (or a shelf's frequency) is then set so
-// that the Digital band, as its own designer realises it at the host rate, passes
-// through the curve's half-gain point. That last step matters: at 44.1 and 48 kHz a
-// wide bell at a high centre does not come out of the designer as the bell its Q
-// names. A handful of bells and shelves cannot carry the interactions between the
-// sections (least of all the resonance of high boost against high cut), so this is an
-// approximation by construction.
+// a first reading of its bands (frequency and gain of the extreme, Q from the half-gain
+// width; a shelf's gain at the band end). The bands of each group of controls that load
+// each other (the two low controls, the two high controls, the mid section) are then
+// fitted together to that group's curve, using what the Digital designer itself plays
+// for them at the host rate. That matters: at 44.1 and 48 kHz a wide bell at a high
+// centre does not come out of the designer as the bell its Q names, and a cut under a
+// boost cannot be read off either curve alone. A handful of bells and shelves cannot
+// carry everything (least of all the resonance of high boost against high cut), so
+// this stays an approximation.
 //
 // Not for the audio thread (it solves the networks per frequency).
 
@@ -64,6 +66,7 @@ struct Result
 inline constexpr int kPoints = 240;
 inline constexpr float kLowHz = 20.0f, kHighHz = 20000.0f;
 inline constexpr float kSmallestMoveDb = 0.1f;   // below this a section gets no band
+inline constexpr float kBothUp = 0.5f;           // knob divisions: both low controls count as up from here
 
 inline float gridHz(int i) noexcept
 {
@@ -151,6 +154,75 @@ inline void settle(Band& b, Kind kind, float Band::* field, float lo, float hi, 
     b.*field = std::sqrt(lo * hi);
 }
 
+// One band of a group being fitted.
+struct Slot
+{
+    Band* band;
+    Kind kind;
+};
+
+inline double misfit(const Slot* slots, int count, const float* target, double sampleRate) noexcept
+{
+    double sum = 0.0;
+    for (int i = 0; i < kPoints; ++i)
+    {
+        float db = 0.0f;
+        for (int k = 0; k < count; ++k) db += realisedDb(*slots[k].band, slots[k].kind, gridHz(i), sampleRate);
+        const double e = static_cast<double>(db) - static_cast<double>(target[i]);
+        sum += e * e * e * e;   // fourth power: the worst point counts for more than the average
+    }
+    return sum;
+}
+
+// Fit the bands that are on to `target` (least fourth powers over the grid) by pattern search
+// from where they stand: gain, frequency (within a factor 1.5 of its start) and, for
+// bells, Q. Deterministic and bounded: at most 60 sweeps over at most 9 values.
+inline double polish(const Slot* slots, int count, const float* target, double sampleRate) noexcept
+{
+    struct Var { float* value; float lo, hi, step; bool log; };
+    Var vars[9];
+    int n = 0;
+    for (int k = 0; k < count; ++k)
+    {
+        Band& b = *slots[k].band;
+        if (! b.on) continue;
+        vars[n++] = { &b.gainDb, -24.0f, 24.0f, 1.0f, false };
+        vars[n++] = { &b.hz, std::max(kLowHz, b.hz / 1.5f), std::min(kHighHz, b.hz * 1.5f), 1.1f, true };
+        if (slots[k].kind == Kind::bell)
+            vars[n++] = { &b.q, 0.1f, 10.0f, 1.25f, true };
+    }
+    double best = misfit(slots, count, target, sampleRate);
+    for (int sweep = 0; sweep < 60 && n > 0; ++sweep)
+    {
+        bool improved = false;
+        for (int v = 0; v < n; ++v)
+        {
+            Var& var = vars[v];
+            const float start = *var.value;
+            for (int dir = -1; dir <= 1; dir += 2)
+            {
+                const float trial = var.log ? start * std::pow(var.step, static_cast<float>(dir)) : start + var.step * dir;
+                *var.value = std::clamp(trial, var.lo, var.hi);
+                const double cost = misfit(slots, count, target, sampleRate);
+                if (cost < best) { best = cost; improved = true; break; }
+                *var.value = start;
+            }
+        }
+        if (! improved)
+        {
+            bool fine = true;
+            for (int v = 0; v < n; ++v)
+            {
+                Var& var = vars[v];
+                var.step = var.log ? std::sqrt(var.step) : var.step * 0.5f;
+                if (var.log ? var.step > 1.002f : var.step > 0.01f) fine = false;
+            }
+            if (fine) break;
+        }
+    }
+    return best;
+}
+
 // A wider bell (lower Q) reads more at its half-gain point.
 inline void settleBell(Band& b, double sampleRate) noexcept
 {
@@ -166,6 +238,8 @@ inline void settleShelf(Band& b, bool low, double sampleRate) noexcept
 
 inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) noexcept
 {
+    if (! (sampleRate > 0.0))
+        sampleRate = 48000.0;
     float hz[kPoints], rest[kPoints], curve[kPoints], left[kPoints];
     for (int i = 0; i < kPoints; ++i) hz[i] = gridHz(i);
 
@@ -192,11 +266,12 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
 
     // Low controls: a shelf from the bottom of the band. With both up they also leave a dip
     // (or a bump) above it, which gets a bell of its own, read off what the shelf leaves.
+    // The two are then fitted together to the curve.
     p.lfBoostGain = full.lfBoostGain; p.lfAttenGain = full.lfAttenGain;
     section(p);
     r.lowShelf = detail::shelf(curve, true);
     detail::settleShelf(r.lowShelf, true, sampleRate);
-    if (full.lfBoostGain > 0.0f && full.lfAttenGain > 0.0f)
+    if (full.lfBoostGain >= kBothUp && full.lfAttenGain >= kBothUp)
     {
         remainder(r.lowShelf, Kind::lowShelf);
         r.lowDip = detail::bell(left);
@@ -204,25 +279,66 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
             r.lowDip.on = false;
         detail::settleBell(r.lowDip, sampleRate);
     }
-
-    // High controls, read off the two together (the boost resonates against the cut's
-    // capacitor, so its peak with the cut in is not its peak alone): the boost is a bell on
-    // what rises above rest, the cut a shelf on what that bell leaves. With no cut in, a
-    // shelf is still placed when the bell leaves more than 1 dB at the top of the band:
-    // near Nyquist a Digital bell falls away faster than the network's skirt.
-    p = flat; p.hfBoostGain = full.hfBoostGain; p.hfAttenGain = full.hfAttenGain;
-    section(p);
-    if (full.hfBoostGain > 0.0f)
     {
-        for (int i = 0; i < kPoints; ++i) left[i] = std::max(0.0f, curve[i]);
-        r.highPeak = detail::bell(left);
-        detail::settleBell(r.highPeak, sampleRate);
+        const detail::Slot slots[2] = { { &r.lowShelf, Kind::lowShelf }, { &r.lowDip, Kind::bell } };
+        detail::polish(slots, 2, curve, sampleRate);
     }
-    remainder(r.highPeak, Kind::bell);
-    r.highShelf = detail::shelf(left, false);
-    if (full.hfAttenGain <= 0.0f && std::abs(r.highShelf.gainDb) < 1.0f)
-        r.highShelf.on = false;
-    detail::settleShelf(r.highShelf, false, sampleRate);
+
+    // High controls. The boost resonates against the cut's capacitor and the cut pulls the
+    // curve down under the boost, so neither can be read off its own curve when both are
+    // up. Two readings are made (each control alone; the two together, the boost as what
+    // rises above rest and the cut as what that leaves), each is fitted to the curve of
+    // the two together, and the closer one is kept. A shelf is also placed with no cut in
+    // when the bell leaves more than 1 dB at the top of the band: near Nyquist a Digital
+    // bell falls away faster than the network's skirt.
+    {
+        float joint[kPoints];
+        p = flat; p.hfBoostGain = full.hfBoostGain; p.hfAttenGain = full.hfAttenGain;
+        section(p);
+        std::copy(curve, curve + kPoints, joint);
+
+        auto finish = [&](Band& peak, Band& shelf) noexcept
+        {
+            if (full.hfAttenGain <= 0.0f && std::abs(shelf.gainDb) < 1.0f)
+                shelf.on = false;
+            detail::settleShelf(shelf, false, sampleRate);
+            const detail::Slot slots[2] = { { &peak, Kind::bell }, { &shelf, Kind::highShelf } };
+            return detail::polish(slots, 2, joint, sampleRate);
+        };
+
+        // Reading A: the two together.
+        Band peakA, shelfA;
+        if (full.hfBoostGain > 0.0f)
+        {
+            for (int i = 0; i < kPoints; ++i) left[i] = std::max(0.0f, joint[i]);
+            peakA = detail::bell(left);
+            detail::settleBell(peakA, sampleRate);
+        }
+        std::copy(joint, joint + kPoints, curve);
+        remainder(peakA, Kind::bell);
+        shelfA = detail::shelf(left, false);
+        const double costA = finish(peakA, shelfA);
+        r.highPeak = peakA;
+        r.highShelf = shelfA;
+
+        // Reading B: each control alone (only different when both are up).
+        if (full.hfBoostGain > 0.0f && full.hfAttenGain > 0.0f)
+        {
+            Band peakB, shelfB;
+            p = flat; p.hfBoostGain = full.hfBoostGain;
+            section(p);
+            peakB = detail::bell(curve);
+            detail::settleBell(peakB, sampleRate);
+            p = flat; p.hfAttenGain = full.hfAttenGain;
+            section(p);
+            shelfB = detail::shelf(curve, false);
+            if (finish(peakB, shelfB) < costA)
+            {
+                r.highPeak = peakB;
+                r.highShelf = shelfB;
+            }
+        }
+    }
 
     if (full.midEnabled)
     {
@@ -241,6 +357,11 @@ inline Result fromTube(const MultiQTube::Parameters& full, double sampleRate) no
         detail::settleBell(r.midLow, sampleRate);
         detail::settleBell(r.midDip, sampleRate);
         detail::settleBell(r.midHigh, sampleRate);
+        // The three load each other (a dip is shallower under a peak): fit them together.
+        p = mid; p.midLowPeak = full.midLowPeak; p.midDip = full.midDip; p.midHighPeak = full.midHighPeak;
+        midSection(p);
+        const detail::Slot slots[3] = { { &r.midLow, Kind::bell }, { &r.midDip, Kind::bell }, { &r.midHigh, Kind::bell } };
+        detail::polish(slots, 3, curve, sampleRate);
     }
 
     // Level of the path at rest (the amplifiers' makeup is not exactly unity) plus the trims.
