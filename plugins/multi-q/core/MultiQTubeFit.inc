@@ -148,22 +148,74 @@ inline constexpr double kMeqLawX3[41] = {
     0.999610205, 1, 1, 1, 1
 };
 
-// ---- amplifier of each unit: makeup gain, one-pole roll-off (Hz), one-pole high-pass (Hz)
+// ---- amplifier of each unit: makeup gain, one-pole roll-off (Hz)
 inline constexpr double kEqpAmpGain = 11.4259854;
 inline constexpr double kEqpAmpLowPassHz = 77339.9884;
-inline constexpr double kEqpAmpHighPassHz = 1.00185288;
 inline constexpr double kMeqAmpGain = 28.883889;
 inline constexpr double kMeqAmpLowPassHz = 44597.6425;
-inline constexpr double kMeqAmpHighPassHz = 1.01172023;
 
-// ---- amplifier nonlinearity
-inline constexpr double kNlFluxHz = 5;
-inline constexpr double kNlEqp[4] = {
-    -0.00019998422, -0.000950622955, 0.0158171959, 0.205756064
+// ---- amplifier of each unit, large signal (MultiQTube::Amp; fields as in AmpFit)
+inline constexpr AmpFit kEqpAmp {
+    5,   // fluxHz
+    0,   // phi0
+    0,   // fa
+    0,   // fb
+    0,   // fc
+    0.0158171959,   // k2
+    0.205756064,   // k3
+    4.95042229,   // k4
+    39.473481,   // k5
+    0.159854362,   // qp
+    0.130569963,   // qo
+    6.47043818,   // tp
+    6.05222471,   // wp
+    6.03412291,   // tn
+    8.10733361,   // wn
+    10,   // c1
+    1,   // s1
+    0.1,   // ws
+    -0.00019998422,   // a2
+    -0.000950622955,   // a3
+    1.43497425e-05,   // a5
+    30,   // t2p
+    1,   // w2p
+    30,   // t2n
+    1,   // w2n
+    0,   // kc
+    3,   // kd
+    1,   // r
+    0,   // cathodeHz
+    0.9,   // highPassHz
 };
-inline constexpr double kNlMeq[4] = {
-    0.00222609471, -2.51814733e-05, 0, -0.507827469
-};
-inline constexpr double kNlMeqKnee[4] = {
-    0.804318958, 1.52583994, 0.0354097103, 0.0324553271
+inline constexpr AmpFit kMeqAmp {
+    4.49796882,   // fluxHz
+    0,   // phi0
+    8.59171179,   // fa
+    9.33601003,   // fb
+    22.0959108,   // fc
+    0,   // k2
+    0,   // k3
+    0,   // k4
+    0,   // k5
+    0,   // qp
+    0,   // qo
+    4.4493441,   // tp
+    1.44509277,   // wp
+    1.74592391,   // tn
+    5.64809429,   // wn
+    0.714248406,   // c1
+    0.864229863,   // s1
+    1.94039484,   // ws
+    0.00219294206,   // a2
+    -0.000278863506,   // a3
+    0,   // a5
+    0.968694565,   // t2p
+    2.23191461,   // w2p
+    4.24300535,   // t2n
+    1.43849835,   // w2n
+    131.120277,   // kc
+    4.39687204,   // kd
+    0.797229909,   // r
+    199.99201,   // cathodeHz
+    1.15,   // highPassHz
 };

@@ -35,6 +35,20 @@ namespace duskaudio
 namespace tubenet
 {
 
+// The fitted large-signal model of one unit's amplifier; MultiQTube::Amp runs it.
+struct AmpFit
+{
+    double fluxHz;                          // transformer core: corner of the flux one-pole
+    double phi0, fa, fb, fc;                // core gain law, rational form (qp = 0)
+    double k2, k3, k4, k5, qp, qo;          // core gain law, flux polynomial form (qp > 0)
+    double tp, wp, tn, wn;                  // first stage's swing limits (knee start, half-width)
+    double c1, s1, ws;                      // next grid's conduction: threshold, slope above, half-width
+    double a2, a3, a5;                      // valve curvature
+    double t2p, w2p, t2n, w2n;              // second stage's limits
+    double kc, kd, r, cathodeHz;            // bias: charge and discharge rates (1/s), slow-gain ratio, bypass corner
+    double highPassHz;                      // output coupling
+};
+
 #include "MultiQTubeFit.inc"
 
 inline constexpr int kMaxStates = 6;

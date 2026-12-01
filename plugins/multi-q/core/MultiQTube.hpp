@@ -26,6 +26,7 @@
 #include "../../shared-daf/dsp/DuskDenormals.hpp"
 #include "../../shared-daf/dsp/DuskOversampler.hpp"
 #include "MultiQOversamplerDelay.hpp"
+#include "MultiQTubeAmp.hpp"
 #include "MultiQTubeNetwork.hpp"
 
 #include <algorithm>
@@ -162,8 +163,8 @@ public:
         for (auto& os : oversamplers) os.reset();
         eqpFilter.reset();
         meqFilter.reset();
-        for (auto& a : eqpAmp) a.reset();
-        for (auto& a : meqAmp) a.reset();
+        eqpAmp.reset();
+        meqAmp.reset();
         for (double& v : alignDelay) v = 0.0;
         eqpFade = meqFade = 0.0;
         driveRamp = 0;
@@ -247,27 +248,39 @@ public:
                 if (driveRamp > 0)
                 {
                     driveNow = --driveRamp == 0 ? driveGoal : driveNow + driveStep;
-                    for (auto& a : eqpAmp) a.setDrive(driveNow);
-                    for (auto& a : meqAmp) a.setDrive(driveNow);
+                    eqpAmp.setDrive(driveNow);
+                    meqAmp.setDrive(driveNow);
                 }
+                // The networks run per channel; each amplifier runs both channels at once (a
+                // mono path leaves its second lane at rest).
+                double net[kChannels] = {};
                 for (int ch = 0; ch < chans; ++ch)
                 {
                     const double in = static_cast<double>(phases[ch][ph]);
-                    double net = eqpFilter.tick(ch, in);
+                    net[ch] = eqpFilter.tick(ch, in);
                     if (eqpFade > 0.0)
-                        net += eqpOldGain * (eqpOld.tick(ch, in) - net);   // the design before the switch, fading out
-                    double v = eqpAmp[static_cast<size_t>(ch)].process(net);
-                    if (mid)
+                        net[ch] += eqpOldGain * (eqpOld.tick(ch, in) - net[ch]);   // the design before the switch, fading out
+                }
+                const tubeamp::Pair amp = eqpAmp.process(tubeamp::Pair(net[0], net[1]));
+                double v[kChannels] = { amp.lane(0), amp.lane(1) };
+                if (mid)
+                {
+                    double mnet[kChannels] = {};
+                    for (int ch = 0; ch < chans; ++ch)
                     {
-                        double mnet = meqFilter.tick(ch, v);
+                        mnet[ch] = meqFilter.tick(ch, v[ch]);
                         if (meqFade > 0.0)
-                            mnet += meqOldGain * (meqOld.tick(ch, v) - mnet);
-                        const double m = meqAmp[static_cast<size_t>(ch)].process(mnet);
-                        v += midMix * (m - v);
+                            mnet[ch] += meqOldGain * (meqOld.tick(ch, v[ch]) - mnet[ch]);
                     }
+                    const tubeamp::Pair m = meqAmp.process(tubeamp::Pair(mnet[0], mnet[1]));
+                    for (int ch = 0; ch < chans; ++ch)
+                        v[ch] += midMix * (m.lane(ch) - v[ch]);
+                }
+                for (int ch = 0; ch < chans; ++ch)
+                {
                     if (osFactor > 1)
-                        std::swap(v, alignDelay[static_cast<size_t>(ch)]);   // one oversampled sample: see oversamplingDelay()
-                    phases[ch][ph] = static_cast<float>(v);
+                        std::swap(v[ch], alignDelay[static_cast<size_t>(ch)]);   // one oversampled sample: see oversamplingDelay()
+                    phases[ch][ph] = static_cast<float>(v[ch]);
                 }
             }
             for (int ch = 0; ch < chans; ++ch)
@@ -289,6 +302,7 @@ public:
 
 private:
     static constexpr int kChannels = 2;
+    static_assert(kChannels == 2, "each amplifier runs the two channels as one pair (tubeamp::Pair)");
     // Time between control updates. While a knob moves, its network is redesigned once per
     // interval and the coefficients ramp across it. Kept in time, not samples, so the cost
     // of a moving control and the length of a ramp do not depend on the rate.
@@ -297,65 +311,8 @@ private:
     static constexpr double kMidFadeSeconds = 0.010;
     static constexpr double kSwitchFadeSeconds = 0.010;
 
-    // The amplifier behind a network, per channel (its makeup gain and roll-off are part of
-    // the network filter's input FIR). With v the level the amplifier works at:
-    //
-    //     p = one-pole low-pass of v at kNlFluxHz   (above the corner: v integrated, i.e. flux)
-    //     y = v + v (k2 p + k3 p^2) + a2 v^2 + a3 v^3 - cp max(v - tp, 0)^2 + cn max(-v - tn, 0)^2
-    //
-    // The polynomial is the valve stage. The p terms are the transformer: its distortion
-    // rises toward low frequencies, the second harmonic as 1/f and a quarter cycle away from
-    // the polynomial's, the third as 1/f^2. The two knees are the midrange unit's amplifier
-    // running out of swing, earlier on one side than the other (the program unit has none in
-    // the fitted range). The polynomial is third order, which at 88.2 kHz and above folds
-    // nothing back below 20 kHz. The knees and the limit are not polynomials: driven into
-    // them (the midrange amplifier past 0 dBFS, or Drive well above 0.3) some of their
-    // products do fold back, about -55 dBc for a full-scale 15 kHz tone at Drive 1.
-    // A 1 Hz high-pass follows, as in the reference.
-    struct Amp
-    {
-        void reset() noexcept { dc = 0.0; flux = 0.0; }
-
-        void configure(double rate, double highPassHz, const double* nl, const double* knee) noexcept
-        {
-            coeff = 1.0 - std::exp(-2.0 * tubenet::kPi * highPassHz / rate);
-            fluxCoeff = 1.0 - std::exp(-2.0 * tubenet::kPi * tubenet::kNlFluxHz / rate);
-            a2 = nl[0]; a3 = nl[1]; k2 = nl[2]; k3 = nl[3];
-            if (knee != nullptr) { tp = knee[0]; tn = knee[1]; cp = knee[2]; cn = knee[3]; }
-        }
-
-        // Drive scales the level the nonlinearity sees and scales its product back, so the
-        // small-signal response does not move. 0 switches the nonlinearity off.
-        void setDrive(double scale) noexcept
-        {
-            drive = scale;
-            invDrive = scale > 0.0 ? 1.0 / scale : 0.0;
-        }
-
-        inline double process(double x) noexcept
-        {
-            // The terms are fitted up to +4 dBFS; past +12 dBFS they are held, not extrapolated.
-            // The flux follows the signal even with Drive at 0 (it then decays to rest), so
-            // what it held is gone by the time Drive comes back up.
-            const double v = std::clamp(x * drive, -kNlLimit, kNlLimit);
-            flux += fluxCoeff * (v - flux);
-            if (drive > 0.0)
-            {
-                const double over = std::max(v - tp, 0.0), under = std::max(-v - tn, 0.0);
-                x += (v * (k2 * flux + k3 * flux * flux) + a2 * v * v + a3 * v * v * v
-                      - cp * over * over + cn * under * under) * invDrive;
-            }
-            dc += coeff * (x - dc);
-            return x - dc;
-        }
-
-        static constexpr double kNlLimit = 4.0;
-        double coeff = 0.0, fluxCoeff = 0.0;
-        double a2 = 0.0, a3 = 0.0, k2 = 0.0, k3 = 0.0;
-        double tp = kNlLimit, tn = kNlLimit, cp = 0.0, cn = 0.0;
-        double drive = 1.0, invDrive = 1.0;
-        double dc = 0.0, flux = 0.0;
-    };
+    // The amplifier behind each network (MultiQTubeAmp.hpp): its makeup gain and roll-off are
+    // part of the network filter's input FIR, its nonlinearity and coupling are tubeamp::Amp.
 
     // Tube Drive: 0.3 is the reference units' own level. Above it the amplifiers are driven
     // harder (+24 dB at 1), below it softer; 0 is a clean path.
@@ -393,8 +350,8 @@ private:
         updateInterval = std::max(16, static_cast<int>(std::lround(internalRate * kUpdateSeconds)));
         knobCoeff = 1.0 - std::exp(-updateInterval / (internalRate * kKnobSmoothingSeconds));
         fadeStep = 1.0 / (internalRate * kSwitchFadeSeconds);
-        for (auto& a : eqpAmp) a.configure(internalRate, tubenet::kEqpAmpHighPassHz, tubenet::kNlEqp, nullptr);
-        for (auto& a : meqAmp) a.configure(internalRate, tubenet::kMeqAmpHighPassHz, tubenet::kNlMeq, tubenet::kNlMeqKnee);
+        eqpAmp.configure(internalRate, tubenet::kEqpAmp);
+        meqAmp.configure(internalRate, tubenet::kMeqAmp);
         untilUpdate = 0;
     }
 
@@ -438,8 +395,8 @@ private:
             midStep = 0.0;
             driveNow = driveGoal = driveTarget;
             driveRamp = 0;
-            for (auto& a : eqpAmp) a.setDrive(driveNow);
-            for (auto& a : meqAmp) a.setDrive(driveNow);
+            eqpAmp.setDrive(driveNow);
+            meqAmp.setDrive(driveNow);
         }
         else
         {
@@ -480,7 +437,7 @@ private:
                 {
                     meqFilter.reset();
                     meqFade = 0.0;
-                    for (auto& a : meqAmp) a.reset();
+                    meqAmp.reset();
                     meqMoved = true;
                     meqEntering = true;
                 }
@@ -541,7 +498,7 @@ private:
     tubenet::NetworkFilter eqpFilter, meqFilter;
     tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
     double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
-    std::array<Amp, kChannels> eqpAmp, meqAmp;
+    tubeamp::Amp eqpAmp, meqAmp;
 
     tubenet::EqpSettings eqpTarget, eqpNow;
     tubenet::MeqSettings meqTarget, meqNow;
