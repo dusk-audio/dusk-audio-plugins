@@ -166,15 +166,23 @@ void latencyMatchesRender(double sr, const char* name, Settings s)
     const Render out = render(sr, s);
     // The Tube character never runs below 88.2 kHz: at 44.1 and 48 kHz its path is
     // oversampled twice even with Oversampling off, so the reference render carries that
-    // delay itself. It is measured against the input and must be what the reference reports.
+    // delay itself. At every rate its midrange amplifier also runs at twice the path's rate,
+    // and that stage's delay is in the reference render too. It is measured against the
+    // input and must be what the reference reports.
     const bool builtInOversampling = s.eqType == Tube && sr < 80000.0;
-    const double refDelay = builtInOversampling ? delayOf(stimulus(sr), ref.left, sr) : 0.0;
-    const double delay = refDelay + delayOf(ref.left, out.left, sr);
+    const bool tubeOwnDelay = s.eqType == Tube;
+    const double refDelay = tubeOwnDelay ? delayOf(stimulus(sr), ref.left, sr) : 0.0;
+    // Where the oversampling is the setting's (80 kHz and up), the render is held against the
+    // 1x render plus what the 1x render reports, so the amplifiers' phase stays out of it.
+    const double base = builtInOversampling ? refDelay : tubeOwnDelay ? static_cast<double>(ref.atActivation) : 0.0;
+    const double delay = base + delayOf(ref.left, out.left, sr);
     std::printf("  sr=%.0f %-22s latency at activation %3d, after a run %3d; rendered delay %7.3f samples\n",
                 sr, name, out.atActivation, out.afterRun, delay);
-    if (builtInOversampling)
+    if (tubeOwnDelay)
         check(std::abs(ref.atActivation - refDelay) <= 0.6 && ref.afterRun == ref.atActivation,
-              "Tube with oversampling off reports the delay of its built-in 2x path", ref.atActivation, refDelay);
+              builtInOversampling ? "Tube with oversampling off reports the delay of its built-in 2x path"
+                                  : "Tube with oversampling off reports the delay of its midrange amplifier's 2x stage",
+              ref.atActivation, refDelay);
     else
         check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
               ref.atActivation, 0.0);

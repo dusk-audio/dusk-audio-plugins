@@ -150,7 +150,8 @@ public:
         for (int mode = 0; mode < 3; ++mode)
         {
             const int f = factorForMode(mode);
-            osDelay[static_cast<size_t>(mode)] = f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0;
+            osDelay[static_cast<size_t>(mode)] = (f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0)
+                                                 + static_cast<double>(tubeamp::Amp2x::kDelay + midPad(f)) / f;
         }
         osFactor = factorForMode(osMode);
         for (auto& os : oversamplers) { os.setFactor(osFactor); os.reset(); }
@@ -165,7 +166,9 @@ public:
         meqFilter.reset();
         eqpAmp.reset();
         meqAmp.reset();
-        for (double& v : alignDelay) v = 0.0;
+        for (auto& line : programLine) line.fill(0.0);
+        for (auto& line : tailLine) line.fill(0.0);
+        programPos = tailPos = 0;
         eqpFade = meqFade = 0.0;
         driveRamp = 0;
         snap = true;
@@ -199,8 +202,10 @@ public:
 
     // Delay, in host-rate samples, the path renders at Oversampling `mode`: the oversampler's
     // round trip plus one sample at the oversampled rate, which brings it to a whole number
-    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), so the reported latency is
-    // the rendered delay and not its rounding.
+    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), plus the midrange amplifier's
+    // 2x stage (Amp2x::kDelay at the path's rate, padded to whole host samples: 5.5 + 0.5 at
+    // 2x, 2.75 + 0.25 at 4x, 11 at 1x), which the program unit's output waits out with the
+    // mid section in or out. So the reported latency is the rendered delay, not its rounding.
     double oversamplingDelay(int mode) const noexcept
     {
         return osDelay[static_cast<size_t>(std::clamp(mode, 0, 2))];
@@ -263,6 +268,16 @@ public:
                 }
                 const tubeamp::Pair amp = eqpAmp.process(tubeamp::Pair(net[0], net[1]));
                 double v[kChannels] = { amp.lane(0), amp.lane(1) };
+                // The midrange amplifier's 2x stage returns its signal Amp2x::kDelay samples
+                // late; the program unit's output waits as long, mid section in or out.
+                double dry[kChannels] = {};
+                for (int ch = 0; ch < chans; ++ch)
+                {
+                    auto& line = programLine[static_cast<size_t>(ch)];
+                    dry[ch] = line[static_cast<size_t>(programPos)];
+                    line[static_cast<size_t>(programPos)] = v[ch];
+                }
+                programPos = programPos + 1 < tubeamp::Amp2x::kDelay ? programPos + 1 : 0;
                 if (mid)
                 {
                     double mnet[kChannels] = {};
@@ -274,14 +289,26 @@ public:
                     }
                     const tubeamp::Pair m = meqAmp.process(tubeamp::Pair(mnet[0], mnet[1]));
                     for (int ch = 0; ch < chans; ++ch)
-                        v[ch] += midMix * (m.lane(ch) - v[ch]);
+                        v[ch] = dry[ch] + midMix * (m.lane(ch) - dry[ch]);
                 }
+                else
+                {
+                    for (int ch = 0; ch < chans; ++ch)
+                        v[ch] = dry[ch];
+                }
+                // The last few oversampled samples (see oversamplingDelay()) bring the delay to
+                // a whole number of host samples.
                 for (int ch = 0; ch < chans; ++ch)
                 {
-                    if (osFactor > 1)
-                        std::swap(v[ch], alignDelay[static_cast<size_t>(ch)]);   // one oversampled sample: see oversamplingDelay()
+                    if (tailLength > 0)
+                    {
+                        auto& line = tailLine[static_cast<size_t>(ch)];
+                        line[static_cast<size_t>(tailPos)] = v[ch];
+                        v[ch] = line[static_cast<size_t>((tailPos + kTailCap - tailLength) % kTailCap)];
+                    }
                     phases[ch][ph] = static_cast<float>(v[ch]);
                 }
+                tailPos = (tailPos + 1) % kTailCap;
             }
             for (int ch = 0; ch < chans; ++ch)
             {
@@ -312,7 +339,8 @@ private:
     static constexpr double kSwitchFadeSeconds = 0.010;
 
     // The amplifier behind each network (MultiQTubeAmp.hpp): its makeup gain and roll-off are
-    // part of the network filter's input FIR, its nonlinearity and coupling are tubeamp::Amp.
+    // part of the network filter's input FIR, its nonlinearity and coupling are tubeamp::Amp;
+    // the midrange unit's runs at twice the path's rate (tubeamp::Amp2x).
 
     // Tube Drive: 0.3 is the reference units' own level. Above it the amplifiers are driven
     // harder (+24 dB at 1), below it softer; 0 is a clean path.
@@ -337,6 +365,13 @@ private:
         return safeIsFinite(v) ? std::clamp(static_cast<double>(v), 0.0, 10.0) : 0.0;
     }
 
+    // Samples at the path's rate the midrange amplifier's 2x stage needs on top of its own
+    // delay to come to a whole number of host samples.
+    static int midPad(int factor) noexcept
+    {
+        return (factor - tubeamp::Amp2x::kDelay % factor) % factor;
+    }
+
     int factorForMode(int mode) const noexcept
     {
         const int user = mode == 2 ? 4 : mode == 1 ? 2 : 1;
@@ -351,7 +386,8 @@ private:
         knobCoeff = 1.0 - std::exp(-updateInterval / (internalRate * kKnobSmoothingSeconds));
         fadeStep = 1.0 / (internalRate * kSwitchFadeSeconds);
         eqpAmp.configure(internalRate, tubenet::kEqpAmp);
-        meqAmp.configure(internalRate, tubenet::kMeqAmp);
+        meqAmp.configure(internalRate, tubenet::kMeqAmp);   // runs at twice internalRate
+        tailLength = (osFactor > 1 ? 1 : 0) + midPad(osFactor);
         untilUpdate = 0;
     }
 
@@ -498,7 +534,8 @@ private:
     tubenet::NetworkFilter eqpFilter, meqFilter;
     tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
     double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
-    tubeamp::Amp eqpAmp, meqAmp;
+    tubeamp::Amp eqpAmp;
+    tubeamp::Amp2x meqAmp;
 
     tubenet::EqpSettings eqpTarget, eqpNow;
     tubenet::MeqSettings meqTarget, meqNow;
@@ -508,7 +545,13 @@ private:
     double knobCoeff = 1.0;
     int updateInterval = 256;
     int untilUpdate = 0;
-    std::array<double, kChannels> alignDelay {};
+    // The program unit's output while the midrange amplifier's 2x stage catches up, and the
+    // samples that make the path's delay a whole number of host samples (see
+    // oversamplingDelay()).
+    static constexpr int kTailCap = 4;
+    std::array<std::array<double, tubeamp::Amp2x::kDelay>, kChannels> programLine {};
+    std::array<std::array<double, kTailCap>, kChannels> tailLine {};
+    int programPos = 0, tailPos = 0, tailLength = 0;
     bool snap = true;          // next update lands on the targets without a ramp
     bool meqEntering = false;  // mid section coming back in: no ramp from stale coefficients
 };

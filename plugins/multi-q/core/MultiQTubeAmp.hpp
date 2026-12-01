@@ -238,5 +238,67 @@ private:
     int refresh = 0;
 };
 
+// ---- the amplifier at twice the path's rate
+//
+// The midrange amplifier clips hard when driven, and at the path's rate (88.2 kHz and up)
+// its harmonics fold back into the audio band well above the reference's (which falls to
+// -100 dBc only by its 14th harmonic). So it runs at twice the rate: a linear-phase halfband
+// interpolates, the amplifier runs twice, the same halfband decimates. The halfband has 23
+// taps (13 non-zero: 0.5 in the middle, six pairs either side), flat within 0.0001 dB to 0.125
+// of the doubled rate (24 kHz at 192 kHz) and at least 98.7 dB down from 0.375 (where the
+// audio band's images lie, and what would fold into it on the way down). Each filter delays 11
+// samples at the doubled rate, the pair kDelay = 11 at the path's rate; its odd phase is the
+// middle tap alone, a plain delay.
+class Amp2x
+{
+public:
+    static constexpr int kDelay = 11;   // samples at the path's rate
+
+    void reset() noexcept
+    {
+        amp.reset();
+        for (Pair& p : in) p = Pair(0.0);
+        for (Pair& p : even) p = Pair(0.0);
+        for (Pair& p : odd) p = Pair(0.0);
+        pos = 0;
+    }
+
+    void configure(double rate, const tubenet::AmpFit& f) noexcept { amp.configure(2.0 * rate, f); }
+    void setDrive(double scale) noexcept { amp.setDrive(scale); }
+
+    Pair process(Pair x) noexcept
+    {
+        // Histories run newest first: in[pos + k] is the input k samples back (k = 0..11),
+        // kept twice so a window never wraps.
+        pos = (pos + kHistory - 1) % kHistory;
+        in[pos] = in[pos + kHistory] = x;
+        // Interpolate: the even sample is the halfband's side taps over the last 12 inputs,
+        // the odd one the input 5 samples back (the middle tap: 2 x 0.5).
+        Pair a(0.0);
+        for (int j = 0; j < kSide; ++j)
+            a += Pair(2.0 * kSideTaps[j]) * (in[pos + 5 - j] + in[pos + 6 + j]);
+        const Pair b = in[pos + 5];
+        even[pos] = even[pos + kHistory] = amp.process(a);
+        odd[pos] = odd[pos + kHistory] = amp.process(b);
+        // Decimate: the middle tap on the odd phase 6 pairs back, the side taps on the even.
+        Pair y = Pair(0.5) * odd[pos + 6];
+        for (int j = 0; j < kSide; ++j)
+            y += Pair(kSideTaps[j]) * (even[pos + 5 - j] + even[pos + 6 + j]);
+        return y;
+    }
+
+private:
+    static constexpr int kSide = 6, kHistory = 12;
+    // The side taps at 1, 3, ..., 11 samples from the middle (they sum to 0.25: unity at DC).
+    // remez(23, [0, 0.125, 0.375, 0.5], [1, 0]), even offsets forced to 0, the middle to 0.5.
+    static constexpr double kSideTaps[kSide] = {
+        0.30942332575971537, -0.081984549837328072, 0.030554924308217005,
+        -0.010160475621904757, 0.0025138451588347598, -0.00034706976753433219
+    };
+    Amp amp;
+    Pair in[2 * kHistory], even[2 * kHistory], odd[2 * kHistory];
+    int pos = 0;
+};
+
 } // namespace tubeamp
 } // namespace duskaudio
