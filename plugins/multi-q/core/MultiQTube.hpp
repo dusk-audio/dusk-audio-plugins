@@ -138,7 +138,10 @@ public:
         baseSampleRate = sampleRate;
         channels = std::clamp(numChannels, 1, kChannels);
         for (int mode = 0; mode < 3; ++mode)
-            osDelay[static_cast<size_t>(mode)] = measureOversamplerDelay<OversamplerWide>(factorForMode(mode));
+        {
+            const int f = factorForMode(mode);
+            osDelay[static_cast<size_t>(mode)] = f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0;
+        }
         osFactor = factorForMode(osMode);
         for (auto& os : oversamplers) { os.setFactor(osFactor); os.reset(); }
         configureRate();
@@ -152,7 +155,9 @@ public:
         meqFilter.reset();
         for (auto& a : eqpAmp) a.reset();
         for (auto& a : meqAmp) a.reset();
+        for (double& v : alignDelay) v = 0.0;
         snap = true;
+        untilUpdate = 0;   // the next sample lands on the targets, not on what was playing
     }
 
     void setParameters(const Parameters& newParams)
@@ -174,16 +179,15 @@ public:
         if (f == osFactor)
             return;
         osFactor = f;
-        for (auto& os : oversamplers) { os.setFactor(f); os.reset(); }
+        for (auto& os : oversamplers) os.setFactor(f);
         configureRate();
-        eqpFilter.reset();
-        meqFilter.reset();
-        for (auto& a : eqpAmp) a.reset();
-        for (auto& a : meqAmp) a.reset();
-        snap = true;
+        reset();
     }
 
-    // Delay, in host-rate samples, the oversampler renders at Oversampling `mode`.
+    // Delay, in host-rate samples, the path renders at Oversampling `mode`: the oversampler's
+    // round trip plus one sample at the oversampled rate, which brings it to a whole number
+    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), so the reported latency is
+    // the rendered delay and not its rounding.
     double oversamplingDelay(int mode) const noexcept
     {
         return osDelay[static_cast<size_t>(std::clamp(mode, 0, 2))];
@@ -203,9 +207,7 @@ public:
         eqpTarget = programSettings(params);
         meqTarget = midSettings(params);
         midTarget = params.midEnabled ? 1.0 : 0.0;
-        const double drive = driveScale(params.tubeDrive);
-        for (auto& a : eqpAmp) a.setDrive(drive);
-        for (auto& a : meqAmp) a.setDrive(drive);
+        driveTarget = driveScale(params.tubeDrive);
 
         float phases[kChannels][4];
         for (int i = 0; i < numSamples; ++i)
@@ -233,6 +235,8 @@ public:
                         const double m = meqAmp[static_cast<size_t>(ch)].process(meqFilter.tick(ch, v));
                         v += midMix * (m - v);
                     }
+                    if (osFactor > 1)
+                        std::swap(v, alignDelay[static_cast<size_t>(ch)]);   // one oversampled sample: see oversamplingDelay()
                     phases[ch][ph] = static_cast<float>(v);
                 }
             }
@@ -255,9 +259,10 @@ public:
 
 private:
     static constexpr int kChannels = 2;
-    // Internal samples between control updates. While a control moves, both networks are
-    // redesigned once per interval and their coefficients ramp across it.
-    static constexpr int kUpdateInterval = 256;
+    // Time between control updates. While a knob moves, its network is redesigned once per
+    // interval and the coefficients ramp across it. Kept in time, not samples, so the cost
+    // of a moving control and the length of a ramp do not depend on the rate.
+    static constexpr double kUpdateSeconds = 0.0029;
     static constexpr double kKnobSmoothingSeconds = 0.020;
     static constexpr double kMidFadeSeconds = 0.010;
 
@@ -271,7 +276,10 @@ private:
     // rises toward low frequencies, the second harmonic as 1/f and a quarter cycle away from
     // the polynomial's, the third as 1/f^2. The two knees are the midrange unit's amplifier
     // running out of swing, earlier on one side than the other (the program unit has none in
-    // the fitted range). Third order at 88.2 kHz and above folds nothing back below 20 kHz.
+    // the fitted range). The polynomial is third order, which at 88.2 kHz and above folds
+    // nothing back below 20 kHz. The knees and the limit are not polynomials: driven into
+    // them (the midrange amplifier past 0 dBFS, or Drive well above 0.3) some of their
+    // products do fold back, about -55 dBc for a full-scale 15 kHz tone at Drive 1.
     // A 1 Hz high-pass follows, as in the reference.
     struct Amp
     {
@@ -348,7 +356,8 @@ private:
     void configureRate() noexcept
     {
         internalRate = baseSampleRate * osFactor;
-        knobCoeff = 1.0 - std::exp(-kUpdateInterval / (internalRate * kKnobSmoothingSeconds));
+        updateInterval = std::max(16, static_cast<int>(std::lround(internalRate * kUpdateSeconds)));
+        knobCoeff = 1.0 - std::exp(-updateInterval / (internalRate * kKnobSmoothingSeconds));
         for (auto& a : eqpAmp) a.configure(internalRate, tubenet::kEqpAmpHighPassHz, tubenet::kNlEqp, nullptr);
         for (auto& a : meqAmp) a.configure(internalRate, tubenet::kMeqAmpHighPassHz, tubenet::kNlMeq, tubenet::kNlMeqKnee);
         untilUpdate = 0;
@@ -368,23 +377,30 @@ private:
     // anything changed, redesign the network and ramp to it over the next interval.
     void update() noexcept
     {
-        untilUpdate = kUpdateInterval;
+        untilUpdate = updateInterval;
         const bool first = snap;
         snap = false;
 
-        bool eqpMoved = first || eqpNow.lfFreq != eqpTarget.lfFreq || eqpNow.hfFreq != eqpTarget.hfFreq
-                     || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq;
-        bool meqMoved = first || meqNow.lowFreq != meqTarget.lowFreq || meqNow.dipFreq != meqTarget.dipFreq
-                     || meqNow.highFreq != meqTarget.highFreq;
+        // A switch moves the network to a different design outright. Its coefficients are
+        // set, not ramped (see NetworkFilter): the state carries over, as it does in the
+        // unit when the switch is turned.
+        const bool eqpSwitched = eqpNow.lfFreq != eqpTarget.lfFreq || eqpNow.hfFreq != eqpTarget.hfFreq
+                              || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq;
+        const bool meqSwitched = meqNow.lowFreq != meqTarget.lowFreq || meqNow.dipFreq != meqTarget.dipFreq
+                              || meqNow.highFreq != meqTarget.highFreq;
+        bool eqpMoved = first || eqpSwitched;
+        bool meqMoved = first || meqSwitched;
         if (first)
         {
             eqpNow = eqpTarget;
             meqNow = meqTarget;
             midMix = midTarget;
             midStep = 0.0;
+            driveNow = driveTarget;
         }
         else
         {
+            glide(driveNow, driveTarget, knobCoeff);
             eqpNow.lfFreq = eqpTarget.lfFreq;
             eqpNow.hfFreq = eqpTarget.hfFreq;
             eqpNow.hfAttenFreq = eqpTarget.hfAttenFreq;
@@ -408,7 +424,7 @@ private:
                     meqFilter.reset();
                     for (auto& a : meqAmp) a.reset();
                     meqMoved = true;
-                    meqSnap = true;
+                    meqEntering = true;
                 }
                 midStep = (midTarget > midMix ? 1.0 : -1.0) / (internalRate * kMidFadeSeconds);
             }
@@ -418,26 +434,25 @@ private:
             }
         }
 
+        for (auto& a : eqpAmp) a.setDrive(driveNow);
+        for (auto& a : meqAmp) a.setDrive(driveNow);
+
         tubenet::StateSpace ss;
         tubenet::Discrete d;
         if (eqpMoved && tubenet::buildEqp(eqpNow, ss))
         {
             tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, d);
-            eqpFilter.set(d, first ? 0 : kUpdateInterval);
+            eqpFilter.set(d, (first || eqpSwitched) ? 0 : updateInterval);
         }
-        if ((meqMoved || meqStale) && (midMix > 0.0 || midTarget > 0.0 || first))
+        // Out of the path the mid section is not designed; coming back in always is.
+        if (meqMoved && (midMix > 0.0 || midTarget > 0.0 || first))
         {
             if (tubenet::buildMeq(meqNow, ss))
             {
                 tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, d);
-                meqFilter.set(d, (first || meqSnap) ? 0 : kUpdateInterval);
+                meqFilter.set(d, (first || meqSwitched || meqEntering) ? 0 : updateInterval);
             }
-            meqStale = false;
-            meqSnap = false;
-        }
-        else if (meqMoved)
-        {
-            meqStale = true;   // out of the path: design it when it comes back
+            meqEntering = false;
         }
     }
 
@@ -457,11 +472,13 @@ private:
     tubenet::EqpSettings eqpTarget, eqpNow;
     tubenet::MeqSettings meqTarget, meqNow;
     double midTarget = 1.0, midMix = 1.0, midStep = 0.0;
+    double driveTarget = 1.0, driveNow = 1.0;
     double knobCoeff = 1.0;
+    int updateInterval = 256;
     int untilUpdate = 0;
-    bool snap = true;       // next update lands on the targets without a ramp
-    bool meqStale = false;  // mid settings changed while the section was out
-    bool meqSnap = false;   // mid section re-entering: no ramp from stale coefficients
+    std::array<double, kChannels> alignDelay {};
+    bool snap = true;          // next update lands on the targets without a ramp
+    bool meqEntering = false;  // mid section coming back in: no ramp from stale coefficients
 };
 
 } // namespace duskaudio

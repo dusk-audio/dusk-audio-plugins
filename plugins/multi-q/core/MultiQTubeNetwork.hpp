@@ -18,7 +18,7 @@
 //                            input (first-order hold), and a 6-tap input FIR, fitted
 //                            by least squares, removes what the hold leaves over
 //                            the audio band and carries the amplifier's gain and
-//                            roll-off.
+//                            roll-off (and is held near the analog response above it).
 //   3. NetworkFilter         x[n+1] = P x[n] + g u[n],  y[n] = c x[n] + d u[n]
 //
 // Steps 1 and 2 run only when a setting changes, at control rate; coefficients then
@@ -40,7 +40,9 @@ inline constexpr int kMaxStates = 6;
 inline constexpr int kMaxMna = 16;    // node voltages plus capacitor currents
 inline constexpr int kMaxElements = 24;
 inline constexpr int kFirTaps = 6;
-inline constexpr int kFitPoints = 24;
+inline constexpr int kFitPoints = 24;     // in the audio band
+inline constexpr int kGuardPoints = 12;   // from 20 kHz to Nyquist
+inline constexpr int kFitRows = 2 * (kFitPoints + kGuardPoints);
 inline constexpr double kPi = 3.14159265358979323846;
 // A closed rheostat or a wiper at the end of its travel: small against every other
 // resistance in the network (its effect on the response is below 0.005 dB) and large
@@ -101,9 +103,12 @@ struct Netlist
     int nodes = 0;
 
     int node() noexcept { return nodes++; }
-    void r(int a, int b, double ohms) noexcept { el[count++] = { a, b, 'R', std::max(ohms, kMinOhms) }; }
-    void c(int a, int b, double farads) noexcept { el[count++] = { a, b, 'C', farads }; }
-    void l(int a, int b, double henries) noexcept { el[count++] = { a, b, 'L', henries }; }
+    // An element past the end is dropped and marks the netlist bad (toStateSpace refuses it).
+    void add(Element e) noexcept { if (count < kMaxElements) el[count++] = e; else overflow = true; }
+    void r(int a, int b, double ohms) noexcept { add({ a, b, 'R', std::max(ohms, kMinOhms) }); }
+    void c(int a, int b, double farads) noexcept { add({ a, b, 'C', farads }); }
+    void l(int a, int b, double henries) noexcept { add({ a, b, 'L', henries }); }
+    bool overflow = false;
     // Series R + L + C branch from a to b.
     void rlc(int a, int b, double ohms, double henries, double farads) noexcept
     {
@@ -129,15 +134,21 @@ struct StateSpace
 // inductor voltages. Returns false if the network is singular.
 inline bool toStateSpace(const Netlist& net, int outNode, StateSpace& ss) noexcept
 {
+    if (net.overflow)
+        return false;
     int caps[kMaxStates], inds[kMaxStates];
     int nc = 0, nl = 0;
     for (int i = 0; i < net.count; ++i)
     {
+        if (net.el[i].kind != 'C' && net.el[i].kind != 'L')
+            continue;
+        if (nc + nl >= kMaxStates)
+            return false;
         if (net.el[i].kind == 'C') caps[nc++] = i;
-        else if (net.el[i].kind == 'L') inds[nl++] = i;
+        else inds[nl++] = i;
     }
     const int nn = net.nodes, dim = nn + nc, n = nc + nl, cols = 1 + n;
-    if (dim > kMaxMna || n > kMaxStates)
+    if (dim > kMaxMna)
         return false;
 
     double M[kMaxMna][kMaxMna] = {};
@@ -420,7 +431,7 @@ inline void expm(double M[kAug][kAug], int m) noexcept
 }
 
 // Least squares min |R x - t| for a rows x kFirTaps real system (Householder QR, in place).
-inline void leastSquares(double R[2 * kFitPoints][kFirTaps], double t[2 * kFitPoints], int rows, double x[kFirTaps]) noexcept
+inline void leastSquares(double R[kFitRows][kFirTaps], double t[kFitRows], int rows, double x[kFirTaps]) noexcept
 {
     for (int k = 0; k < kFirTaps; ++k)
     {
@@ -457,12 +468,18 @@ inline void leastSquares(double R[2 * kFitPoints][kFirTaps], double t[2 * kFitPo
     }
 }
 
-// Frequencies the input FIR is fitted on: sparse where the hold is already exact,
-// every kilohertz where it is not.
-inline double fitHz(int i) noexcept
+// Frequencies the input FIR is fitted on. In the audio band: sparse where the hold is
+// already exact, every kilohertz where it is not. Above it, kGuardPoints more up to
+// Nyquist at a small weight: without them nothing holds the taps there, and at high
+// rates (where six taps span little of the band) they grow until the filter boosts
+// the ultrasonic range by tens of dB.
+inline constexpr double kGuardWeight = 0.02;
+inline double fitHz(int i, double rate) noexcept
 {
     static constexpr double low[6] = { 30.0, 100.0, 300.0, 700.0, 1500.0, 2200.0 };
-    return i < 6 ? low[i] : 3000.0 + 1000.0 * (i - 6);
+    if (i < 6) return low[i];
+    if (i < kFitPoints) return 3000.0 + 1000.0 * (i - 6);
+    return 20000.0 * std::pow(0.5 * rate / 20000.0, (i - kFitPoints + 1) / static_cast<double>(kGuardPoints));
 }
 } // namespace detail
 
@@ -505,16 +522,16 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
 
     // Input FIR: least squares on the relative error against the analog response times
     // the amplifier, over the audio band.
-    double R[2 * kFitPoints][kFirTaps];
-    double t[2 * kFitPoints];
-    for (int i = 0; i < kFitPoints; ++i)
+    double R[kFitRows][kFirTaps];
+    double t[kFitRows];
+    for (int i = 0; i < kFitPoints + kGuardPoints; ++i)
     {
-        const double hz = fitHz(i);
+        const double hz = fitHz(i, rate);
         const double w = 2.0 * kPi * hz * T;
         const Cx z { std::cos(w), std::sin(w) };
         const Cx held = resolvent(out.P, out.g, out.c, out.d, n, z);
         const Cx target = analogResponse(ss, hz) * ampResponse(ampGain, ampLowPassHz, hz);
-        const double weight = 1.0 / std::sqrt(std::max(norm2(target), 1e-300));
+        const double weight = (i < kFitPoints ? 1.0 : kGuardWeight) / std::sqrt(std::max(norm2(target), 1e-300));
         const Cx zinv { z.re, -z.im };
         Cx basis { held.re * weight, held.im * weight };
         for (int k = 0; k < kFirTaps; ++k)
@@ -526,13 +543,16 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
         t[2 * i] = target.re * weight;
         t[2 * i + 1] = target.im * weight;
     }
-    leastSquares(R, t, 2 * kFitPoints, out.fir);
+    leastSquares(R, t, kFitRows, out.fir);
 }
 
 // ------------------------------------------------------------------ realtime filter
 
 // One network on up to two channels that share coefficients. Coefficients ramp
-// linearly to a new design over a given number of samples.
+// linearly to a new design over a given number of samples. Ramp only between
+// designs that are close (a knob gliding): the blend of two stable matrices that are
+// far apart, such as two positions of a frequency switch on a sharp resonance, need
+// not be stable. Those are set without a ramp; the state carries over.
 class NetworkFilter
 {
 public:
