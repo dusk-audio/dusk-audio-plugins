@@ -6,9 +6,11 @@
 // DAF shell (initParameter / setParameterValue / snapshot) and the UI.
 //
 // Order, ids, names, ranges, defaults and choice-label strings mirror the JUCE
-// MultiQ::createParameterLayout() EXACTLY (MultiQ.cpp:3166), up to the Tube units' IN
-// switches, which the JUCE build does not have and which follow at the end. The first
-// 190 host-automation parameters appear in the same order the JUCE build declares them:
+// MultiQ::createParameterLayout() (MultiQ.cpp:3166) for the first 190 parameters, with
+// one exception: pultec_mid_dip_freq has eleven positions where the JUCE build has seven
+// (the added ones follow, so stored indices keep their meaning). The Tube units' IN
+// switches, which the JUCE build does not have, follow at the end. The first 190
+// host-automation parameters appear in the same order the JUCE build declares them:
 //   [0..81]   per-band ×8 (irregular: bands 1/8 lack gain/shape/sat; only 1/8
 //             carry a slope; bands 2-7 carry gain/shape/sat) — 82 params
 //   [82..87]  globals: master_gain, bypass, hq_enabled, processing_mode,

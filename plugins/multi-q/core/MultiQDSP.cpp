@@ -87,15 +87,27 @@ void MultiQDSP::reset()
     outPeakL.store(0.f, std::memory_order_relaxed); outPeakR.store(0.f, std::memory_order_relaxed);
     analyzerRing.reset();
     inputAnalyzerRing.reset();
-    for (auto& f : svfFilters) f.reset();
-    for (auto& f : svfDynGainFilters) f.reset();
-    dynamicEQ.reset();
-    dynUpdateCountdown = 0;
+    silenceDigitalPath();
     britishEQ.reset();
     matchProc.reset();
     tubeEQ.reset();
     lastEqType = -1;
+    heldAudioStale = false;
     limiter.requestReset();
+    autoGainComp.setCurrentAndTargetValue(1.0f);
+    inputRmsSum = outputRmsSum = 0.0;
+    inputPeakMax = outputPeakMax = 0.0f;
+    rmsSampleCount = 0;
+    prevBandPhaseInvertGain.fill(1.0f);
+    prevBandPanVal.fill(0.0f);
+}
+
+void MultiQDSP::silenceDigitalPath() noexcept
+{
+    for (auto& f : svfFilters) f.reset();
+    for (auto& f : svfDynGainFilters) f.reset();
+    dynamicEQ.reset();
+    dynUpdateCountdown = 0;
     for (auto* set : {&satOsL, &satOsR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
         for (auto& os : *set) os.reset();
     refRunning.fill(false);
@@ -105,13 +117,7 @@ void MultiQDSP::reset()
     bandHold.fill(0);
     bandHistoryFill.fill(0);
     deltaDelayLayout = -1;
-    autoGainComp.setCurrentAndTargetValue(1.0f);
-    inputRmsSum = outputRmsSum = 0.0;
-    inputPeakMax = outputPeakMax = 0.0f;
-    rmsSampleCount = 0;
     hpfFilter.reset(); lpfFilter.reset();
-    prevBandPhaseInvertGain.fill(1.0f);
-    prevBandPanVal.fill(0.0f);
     firstBlock = true;
 }
 
@@ -563,25 +569,33 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
     float* procR = isStereo ? outputs[1] : nullptr;
 
     const auto eqType = (EQType)p.eqType;
-    // The Tube path holds audio in flight (oversampler, network state, amplifier filters)
-    // that does not advance while another character runs: it starts afresh each time it
-    // is selected, or it would play what it held when it was left.
-    const bool tubeEntered = eqType == EQType::Tube && lastEqType != (int)EQType::Tube;
-    lastEqType = (int)eqType;
-
-    // The British and Tube characters do not run the Digital bands, so their
-    // solo references, input history and delta-solo delay stages fall out of
-    // date: they start afresh when the bands run again.
-    if (eqType == EQType::British || eqType == EQType::Tube)
+    // Every character holds audio in flight (filter and oversampler state, delay lines)
+    // that does not advance while it is not processed. When a character is selected
+    // again, or processing resumes after the host stopped it (interrupted()), what it
+    // holds is stale and starts from silence; otherwise it plays what it held when it
+    // stopped (a resonant low bell, a hot Tube or British path: peaks of 1.3 to 2.4 on
+    // silence). Digital and Match share the band path; Match also has its convolution.
+    // After an interruption the limiter's lookahead is stale too.
+    const bool resumed = heldAudioStale;
+    heldAudioStale = false;
+    auto bandPath = [](int type) { return type == (int)EQType::Digital || type == (int)EQType::Match; };
+    if (resumed || (int)eqType != lastEqType)
     {
-        refRunning.fill(false);
-        refBlend.fill(0.0f);
-        refWarm.fill(0);
-        bandRan.fill(false);
-        bandHold.fill(0);
-        bandHistoryFill.fill(0);
-        deltaDelayLayout = -1;
+        if (eqType == EQType::Tube)
+            tubeEQ.reset();
+        else if (eqType == EQType::British)
+            britishEQ.reset();
+        else
+        {
+            if (resumed || ! bandPath(lastEqType))
+                silenceDigitalPath();
+            if (eqType == EQType::Match)
+                matchProc.silenceInFlight();
+        }
     }
+    if (resumed)
+        limiter.requestReset();
+    lastEqType = (int)eqType;
 
     // British character: route through the upgraded FourKEQDSP core (its own
     // parallel-summing EQ + console saturation + oversampling + M/S). It reads
@@ -630,9 +644,6 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
                 procL[i] = (l + r) * 0.5f;  // mid
                 procR[i] = (l - r) * 0.5f;  // side
             }
-
-        if (tubeEntered)
-            tubeEQ.reset();
 
         const auto& t = p.tube;
         MultiQTube::Parameters tp;
@@ -727,9 +738,10 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         updateHPF(p);
         updateLPF(p);
 
-        // On the first block after prepare, snap coefficient ramps + enable
-        // smoothers to their targets so there is no startup transient (a settled
-        // JUCE instance is the A/B reference).
+        // On the first block after prepare, reset, a return from British or Tube, or an
+        // interruption (silenceDigitalPath), snap coefficient ramps + enable smoothers to
+        // their targets so there is no startup transient (a settled JUCE instance is the
+        // A/B reference).
         if (firstBlock)
         {
             // prepare()/reset() zeroed the envelopes but not the dynamic-gain

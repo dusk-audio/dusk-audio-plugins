@@ -38,7 +38,7 @@
 #include <complex>
 #include <string>
 #include <cctype>
-#include <cstdlib>
+#include <limits>
 #include <vector>
 #include <algorithm>
 
@@ -226,6 +226,40 @@ namespace
         const float* hz;
         int n;
     };
+    // Typed entry on a frequency switch (DuskPanel::knob's parseText; ctx is the switch's
+    // TubeSwitchTyping). A printed position ("7", "1.5", "200") selects that position.
+    // Otherwise the text is a frequency: with a unit (Hz or cps; k, kHz or kcs) as given,
+    // a bare number as Hz or as kHz, whichever lands nearer a position (so "6" on a switch
+    // printed in kHz is 6 kHz, "250" on one printed in Hz is 250 Hz). The nearest position,
+    // by ratio, wins.
+    bool parseTubeSwitch(const char* text, uint32_t, void* ctx, float& out)
+    {
+        const auto& sw = *static_cast<const TubeSwitchTyping*>(ctx);
+        std::string t;
+        for (const char* c = text; *c; ++c)
+            if (! std::isspace((unsigned char)*c)) t += (char)std::tolower((unsigned char)*c);
+        for (int i = 0; i < sw.n; ++i)
+            if (t == sw.printed[i]) { out = (float)i; return true; }
+        const char* end = nullptr;
+        float value = 0.0f;   // locale-independent: a host's decimal comma does not apply
+        if (! duskdaf::value_text::parseDecimal(t.c_str(), end, value) || ! (value > 0.0f)) return false;
+        const std::string unit(end);
+        double candidates[2] = { (double)value, (double)value * 1000.0 };
+        int count = 2;
+        if (unit == "k" || unit == "khz" || unit == "kcs") { candidates[0] = candidates[1]; count = 1; }
+        else if (unit == "hz" || unit == "cps") count = 1;
+        else if (! unit.empty()) return false;
+        int best = 0;
+        double bestDistance = std::numeric_limits<double>::infinity();
+        for (int c = 0; c < count; ++c)
+            for (int i = 0; i < sw.n; ++i)
+            {
+                const double distance = std::abs(std::log(candidates[c] / sw.hz[i]));
+                if (distance < bestDistance) { bestDistance = distance; best = i; }
+            }
+        out = (float)best;
+        return true;
+    }
     // Tube type scale (baked sizes, see kFontSizes): legends and captions, printed scales.
     constexpr float kTubeLegendSize  = 16.f;
     constexpr float kTubeNumeralSize = 13.f;
@@ -3241,29 +3275,6 @@ private:
                    active ? th::legend : th::legendDim, label, 0, true);
     }
 
-    // Typed entry on a frequency switch. A printed position ("7", "1.5", "200") selects
-    // that position; otherwise the text is read as a frequency in Hz, or kHz with a k
-    // ("3 kHz", "2k", "2000"), and selects the nearest position.
-    static bool parseTubeSwitch(const char* text, uint32_t, void* ctx, float& out)
-    {
-        const auto& sw = *static_cast<const TubeSwitchTyping*>(ctx);
-        std::string t;
-        for (const char* c = text; *c; ++c)
-            if (! std::isspace((unsigned char)*c)) t += (char)std::tolower((unsigned char)*c);
-        for (int i = 0; i < sw.n; ++i)
-            if (t == sw.printed[i]) { out = (float)i; return true; }
-        char* end = nullptr;
-        double hz = std::strtod(t.c_str(), &end);
-        if (end == t.c_str() || ! (hz > 0.0) || ! std::isfinite(hz)) return false;
-        const std::string unit(end);
-        if (unit == "k" || unit == "khz" || unit == "kcs") hz *= 1000.0;
-        else if (! (unit.empty() || unit == "hz" || unit == "cps")) return false;
-        int best = 0;
-        for (int i = 1; i < sw.n; ++i)
-            if (std::abs(std::log(hz / sw.hz[i])) < std::abs(std::log(hz / sw.hz[best]))) best = i;
-        out = (float)best;
-        return true;
-    }
 
     template <class Fn>
     void headerButton(ImDrawList* dl, const char* id, float x0, float y0, float x1, float y1,

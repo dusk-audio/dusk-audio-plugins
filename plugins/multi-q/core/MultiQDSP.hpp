@@ -130,10 +130,11 @@ public:
     // do. Valid after prepare().
     int getLatencySamples(const Params& p) const noexcept;
 
-    // The host did not run process() for some blocks (the shell's bypass). Characters
-    // that hold audio in flight start afresh on the next processed block instead of
-    // playing what they held when processing stopped.
-    void interrupted() noexcept { lastEqType = -1; }
+    // The host did not run process() for some blocks (the shell's hard bypass). On the next
+    // processed block everything that holds audio in flight (the character's filters,
+    // oversamplers and delay lines, and the limiter's lookahead) starts from silence
+    // instead of playing what it held when processing stopped. Cheap: only marks it.
+    void interrupted() noexcept { heldAudioStale = true; }
 
     // Current limiter gain reduction (dB, >=0) for the UI meter. Read-only tap.
     float getLimiterGainReduction() const noexcept { return limiter.getGainReduction(); }
@@ -267,7 +268,12 @@ private:
     FourKEQDSP britishEQ;              // British character (upgraded 4K parallel-summing core)
     MultiQMatch matchProc;            // Match character (learn + correction-FIR convolution)
     MultiQTube tubeEQ;                 // Tube character (passive networks + amplifiers)
-    int lastEqType = -1;               // character of the previous block; -1 after prepare, reset or interrupted()
+    int lastEqType = -1;               // character of the previous block; -1 after prepare or reset
+    bool heldAudioStale = false;       // set by interrupted(), consumed by the next process()
+    // The Digital path's audio in flight (band, dynamic-gain, HPF and LPF filters, dynamics
+    // envelopes, saturation oversamplers, solo references and delta-solo delay) back to
+    // silence; its coefficient ramps and band enables snap on the next block. Audio thread.
+    void silenceDigitalPath() noexcept;
     MultiQLimiter limiter;            // master-bus brickwall (all characters)
 
     // Digital per-band saturation oversampling: one L/R polyphase oversampler per

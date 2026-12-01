@@ -14,8 +14,9 @@ Multi-Q 2 is four EQs behind one switch. The EQ Type control picks between
 **Digital** (an 8-band parametric with per-band dynamics and per-band
 saturation), **Match** (learn a reference spectrum, learn your current source,
 and compute a correction curve), **British** (a four-band console EQ with Brown
-and Black voicings, shared with 4K EQ 2), and **Tube** (a passive tube-style EQ
-with the classic boost-and-cut interaction). A real-time spectrum analyzer sits
+and Black voicings, shared with 4K EQ 2), and **Tube** (a passive program EQ
+followed by a passive mid-range EQ, each modelled as the network it is, with
+the classic boost-and-cut interaction). A real-time spectrum analyzer sits
 behind the curve display in every mode.
 
 Use Digital for surgical and dynamic frequency work, Match for tonal matching
@@ -24,10 +25,13 @@ saturation, and Tube for vintage low-end weight and air. It is not a
 linear-phase mastering EQ and not a de-noiser; the built-in limiter is a safety
 ceiling, not a loudness maximizer.
 
-Multi-Q 2 is the DAF successor to the JUCE Multi-Q. All 190 host parameters
-match the original in name, order, and range, and the Digital path nulls
-against it bit-exactly at 1x, so existing ears carry over even though sessions
-from the JUCE build do not load into it.
+Multi-Q 2 is the DAF successor to the JUCE Multi-Q. Its first 190 host
+parameters match the original in name and order, and in range except the Tube
+Mid Dip, which has eleven positions where the original has seven; the two Tube
+IN switches follow them. The Digital path nulls against the original
+bit-exactly at 1x, so existing ears carry over even though sessions from the
+JUCE build do not load into it. The Tube character was modelled anew and
+sounds different from the original's.
 
 ## Quick Start
 
@@ -131,14 +135,15 @@ directly.
 - EQ Type: Tube
 - LF Boost: 6 at 60 Hz
 - LF Atten: 4
-- HF Boost: 3 at 5 kHz, Bandwidth 0.5
-- Tube Drive: 0.3
+- Drive: 30%
+- Mid-range POWER: off
 
 Boosting and attenuating the same low frequency is the classic passive-EQ
 move: the two curves interact to lift the fundamental while dipping the mud
-just above it. The "Vintage Bass Trick" program ships these settings. Tube
-Drive past 0.5 adds obvious harmonic thickening; keep it near 0.3 for warmth
-without hair.
+just above it. The "Vintage Bass Trick" program ships these settings. For
+definition on top, add HF Boost 3 at 5 kHz with Bandwidth 5. Drive above 50%
+pushes the amplifiers into obvious harmonic thickening; 30% is the units' own
+level, and 0 is clean.
 
 ## Parameter Reference
 
@@ -165,7 +170,8 @@ without hair.
   it, and soloing a band never changes it. The original
   Multi-Q oversampled its whole Digital chain and always reported its 4x
   latency, so turning Oversampling on there also changed its band dynamics
-  slightly.
+  slightly. In Tube mode the path already runs at 88.2 kHz or above with
+  Oversampling Off; 2x and 4x raise it further.
 - **Processing Mode:** Stereo, Left, Right, Mid, or Side; default Stereo.
   Applies the whole EQ to one channel component. Per-band Routing below is
   the finer tool.
@@ -229,13 +235,32 @@ through 7 are the shaping bands. Every band has:
 
 ### Tube mode
 
+Two units in series, laid out like the passive units they model: the program
+EQ above, the mid-range EQ below, and a column of this plugin's own controls
+at the right. Frequency switches are printed in CPS (Hz) and KCS (kHz).
+
+- **IN** (program EQ): in by default. Out takes the program EQ's network out
+  of the signal and leaves its amplifier in, so its knobs and switches do
+  nothing while it is out and the amplifier still colors the sound.
 - **LF Boost:** 0 to 10 at 20, 30, 60, or 100 Hz. **LF Atten:** 0 to 10 at
   the same frequency; running both is the point.
-- **HF Boost:** 0 to 10 at 3, 4, 5, 8, 10, 12, or 16 kHz with a 0 to 1
-  Bandwidth. **HF Atten:** 0 to 10 at 5, 10, or 20 kHz.
-- **Mid section:** Low Peak (0.2 to 1 kHz), Dip (0.2 to 2 kHz), and High
-  Peak (1.5 to 5 kHz), each 0 to 10.
-- **Tube Drive:** 0 to 1, default 0.3. **Input/Output:** +/-12 dB.
+- **HF Boost:** 0 to 10 at 3, 4, 5, 8, 10, 12, or 16 kHz with a Bandwidth
+  from 0 (sharp) to 10 (broad). **HF Atten:** 0 to 10 at 5, 10, or 20 kHz
+  (ATTEN SEL).
+- **POWER** (mid-range EQ): on by default. Off takes the whole mid-range EQ
+  out of the path, amplifier included, and saves its CPU.
+- **IN** (mid-range EQ): in by default. Out plays the mid-range network at
+  rest, as with every knob at 0; its amplifier stays in.
+- **Mid-range:** Low Peak (0.2 to 1 kHz), Dip (0.2 to 7 kHz, eleven
+  positions), and High Peak (1.5 to 5 kHz), each 0 to 10.
+- **Drive:** 0 to 100%, default 30% (0 to 1 in the host's parameter list).
+  30% is the units' own level, higher drives the amplifiers harder, 0 is a
+  clean path. **Input/Output:** +/-12 dB.
+- A frequency switch accepts typed values: a printed position, or a frequency
+  in Hz or kHz, which turns it to the nearest position.
+- **Latency:** the Tube path runs at 88.2 kHz or above, so at 44.1 and 48 kHz
+  it adds 63 samples (66 below 40 kHz) even with Oversampling Off. Multi-Q 2
+  reports it, so your host compensates it.
 
 ### Analyzer and display
 

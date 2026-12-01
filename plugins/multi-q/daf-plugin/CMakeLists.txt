@@ -74,13 +74,14 @@ if(NOT CMAKE_CROSSCOMPILING)
         ../../shared-daf/dsp/FourKEQDSP.cpp)
     add_test(NAME MultiQAutoGain COMMAND MultiQAutoGainTest)
 
-    # The Tube character starts afresh each time it is selected.
-    add_executable(MultiQTubeReentryTest
-        ../tests/test_multiq_tube_reentry.cpp
+    # Every character starts from silence when it is selected again and after an
+    # interruption (the shell's hard bypass); the limiter's lookahead too.
+    add_executable(MultiQReentryTest
+        ../tests/test_multiq_reentry.cpp
         ../core/MultiQDSP.cpp
         ../core/MultiQMatch.cpp
         ../../shared-daf/dsp/FourKEQDSP.cpp)
-    add_test(NAME MultiQTubeReentry COMMAND MultiQTubeReentryTest)
+    add_test(NAME MultiQReentry COMMAND MultiQReentryTest)
 
     add_executable(MultiQEnableCrossfadeTest
         ../tests/test_multiq_enable_crossfade.cpp

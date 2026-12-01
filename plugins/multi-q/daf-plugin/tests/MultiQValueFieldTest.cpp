@@ -38,9 +38,42 @@ void multiQMatchGetReferenceDb(void*, float*, int) noexcept {}
 void multiQMatchGetCorrectionDb(void*, float*, int) noexcept {}
 std::string multiQGetUiPresets(void*) noexcept { return {}; }
 
+// Typed entry on the Tube face's frequency switches (parseTubeSwitch): a printed
+// position, a frequency with its unit, and a bare number read as Hz or kHz, whichever
+// lands nearer a position.
+void tubeSwitchTyping()
+{
+    static const char* const kKcs[] = { "3", "4", "5", "8", "10", "12", "16" };
+    static const char* const kAttSel[] = { "5", "10", "20" };
+    static const char* const kLowPk[] = { "200", "300", "500", "700", "1000" };
+    static const char* const kCps[] = { "20", "30", "60", "100" };
+    static const char* const kDip[] = { "200", "300", "500", "700", "1", "1.5", "2", "3", "4", "5", "7" };
+    using DAF::TubeSwitchTyping;
+    TubeSwitchTyping kcs { kKcs, mqp::kHfBoostHz, 7 }, attSel { kAttSel, mqp::kHfAttenHz, 3 },
+                     lowPk { kLowPk, mqp::kMidLowHz, 5 }, cps { kCps, mqp::kLfBoostHz, 4 },
+                     dip { kDip, mqp::kMidDipHz, 11 };
+    struct Entry { TubeSwitchTyping* sw; const char* typed; int position; };   // -1: refused
+    const Entry entries[] = {
+        { &kcs, "8", 3 }, { &kcs, "6", 2 }, { &kcs, "12k", 5 }, { &kcs, "3 kHz", 0 }, { &kcs, "9500", 4 },
+        { &kcs, "15 KCS", 6 }, { &attSel, "15", 2 }, { &attSel, "20", 2 }, { &lowPk, "0.7", 3 },
+        { &lowPk, "1", 4 }, { &lowPk, "450 Hz", 2 }, { &cps, "100", 3 }, { &cps, "45", 2 },
+        { &dip, "1.5", 5 }, { &dip, "250", 1 }, { &dip, "6k", 10 }, { &dip, "0.25 khz", 1 },
+        { &kcs, "abc", -1 }, { &kcs, "-5", -1 }, { &kcs, "0", -1 }, { &kcs, "5 volts", -1 }, { &kcs, "", -1 },
+    };
+    for (const Entry& e : entries)
+    {
+        float out = -1.0f;
+        const bool ok = DAF::parseTubeSwitch(e.typed, 0, e.sw, out);
+        const bool pass = e.position < 0 ? ! ok : (ok && (int) out == e.position);
+        dusktest::guards(pass, std::string("Tube switch typing \"") + e.typed + "\" -> "
+                         + (e.position < 0 ? std::string("refused") : std::to_string(e.position)));
+    }
+}
+
 int main()
 {
     dusktest::isolateHome(MULTIQ_UI_TEST_HOME);
+    tubeSwitchTyping();
     using dusktest::ValueFieldKnob;
 
     // Digital (the default character): the detail panel of the selected band

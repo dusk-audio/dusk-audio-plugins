@@ -4,7 +4,7 @@
 //
 // MultiQPlugin.cpp — DAF shell around the framework-free MultiQDSP core.
 //
-// The shell owns the 190 host-automation parameters (MultiQParams.hpp), caches
+// The shell owns the 192 host-automation parameters (MultiQParams.hpp), caches
 // them as relaxed atomics, and snapshots them into a MultiQDSP::Params struct
 // once per block before calling MultiQDSP::process(). The DSP core is unchanged.
 

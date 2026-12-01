@@ -9,8 +9,8 @@
 // with unchanged settings must not move it, and after a settings change the
 // value reported while running must survive the host's restart. A saturating
 // band routed to one channel, or to Mid or Side, must delay both channels as
-// the latency says, or the channels drift apart. Releasing the hard bypass in
-// Tube must not play audio the path held from before the bypass.
+// the latency says, or the channels drift apart. Releasing the hard bypass must
+// not play audio any character, or the limiter, held from before the bypass.
 //
 // Runs the real plugin through DAF's PluginExporter and its host parameters.
 #include "../MultiQPlugin.cpp"
@@ -280,16 +280,26 @@ void settingsChangeSurvivesRestart(double sr)
           "the restarted plugin reports the same latency, so the host restarts once", afterRestart, whileRunning);
 }
 
-// The shell's bypass stops running the DSP. The Tube path holds audio in flight (its
-// oversampler and networks); when the bypass is released on silence it must not play
-// what it held when the bypass began.
-void tubeBypassReleaseIsSilent(double sr)
+// The shell's bypass stops running the DSP. Every character holds audio in flight
+// (filters, oversamplers, delay lines) and the limiter its lookahead; when the bypass
+// is released on silence none of it may play what it held when the bypass began.
+void bypassReleaseIsSilent(double sr, const char* name, int eqType, bool limiter)
 {
     constexpr int block = 256;
-    Settings t; t.eqType = Tube;
-    Plugin plugin(sr, block, t);
-    plugin.set(kParamTubeEqLfBoostGain, 8.0f);
+    Settings s;
+    s.eqType = eqType;
+    s.oversampling = 1;
+    s.saturatingBands = eqType == Digital ? 1 : 0;   // band 3, Tape
+    s.limiter = limiter;
+    Plugin plugin(sr, block, s);
+    plugin.set(kParamTubeEqLfBoostGain, 8.0f);       // Tube: long-ringing networks
     plugin.set(kParamTubeEqHfBoostGain, 6.0f);
+    plugin.set(kParamBritishLfGain, 12.0f);          // British: a big low shelf, saturated
+    plugin.set(kParamBritishLfFreq, 60.0f);
+    plugin.set(kParamBritishSaturation, 50.0f);
+    plugin.set(mqidx::gain(2), 12.0f);               // Digital: a resonant low bell on band 3
+    plugin.set(mqidx::freq(2), 60.0f);
+    plugin.set(mqidx::q(2), 8.0f);
     std::vector<float> l(block), r(block);
     long n = 0;
     auto run = [&](int blocks, bool tone)
@@ -305,13 +315,13 @@ void tubeBypassReleaseIsSilent(double sr)
         }
         return peak;
     };
-    run((int)(0.3 * sr / block), true);
+    const double loud = run((int)(0.3 * sr / block), true);
     plugin.set(kParamBypass, 1.0f);
     run((int)(0.1 * sr / block), false);
     plugin.set(kParamBypass, 0.0f);
     const double peak = run((int)(0.1 * sr / block), false);
-    std::printf("  sr=%.0f Tube bypass released on silence: peak %.3g\n", sr, peak);
-    check(peak < 1e-7, "releasing the bypass in Tube plays no audio held from before it", peak, 0.0);
+    std::printf("  sr=%.0f %s: bypass released on silence, peak %.3g (before it %.3g)\n", sr, name, peak, loud);
+    check(loud > 0.1 && peak < 1e-7, "releasing the bypass plays no audio held from before it", peak, 0.0);
 }
 }
 
@@ -319,7 +329,12 @@ int main()
 {
     std::printf("Multi-Q 2 latency\n");
     for (double sr : {44100.0, 96000.0})
-        tubeBypassReleaseIsSilent(sr);
+    {
+        bypassReleaseIsSilent(sr, "Tube", Tube, false);
+        bypassReleaseIsSilent(sr, "British", British, false);
+        bypassReleaseIsSilent(sr, "Digital, saturated band", Digital, false);
+        bypassReleaseIsSilent(sr, "Digital with the limiter", Digital, true);
+    }
     // Below 40 kHz the Tube path oversamples four times even with Oversampling off.
     {
         Settings t; t.eqType = Tube;

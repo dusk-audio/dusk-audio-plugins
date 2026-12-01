@@ -234,6 +234,10 @@ public:
     // Apply the correction FIR to a stereo (or mono) block in place. No-op (leaves
     // the buffer untouched, zero latency) when no correction is active.
     void process(float* left, float* right, bool isStereo, int numSamples);
+    // The convolution's audio in flight (input window, frequency-domain delay line, dry
+    // delay, output FIFO) back to silence, keeping the correction, its state and the
+    // latency it renders. Audio thread, after a stretch it did not process.
+    void silenceInFlight() noexcept;
     // Latency in samples of the correction the audio thread has adopted (0 when
     // inactive).
     int getLatencySamples() const noexcept;
@@ -343,6 +347,7 @@ private:
     LearnedSpectrum currentForReaders() const;   // caller holds updateLock
     LearnedSpectrum referenceForReaders() const; // caller holds updateLock
     void processHop(ChannelConv& c, const IRSpectra* H); // one 128-sample conv hop
+    void restartConvolution() noexcept; // both convolvers from silence, CONV_HOP latency seeded
     void doClearNow();   // audio-thread immediate clear of spectra/state
     // Convolver latency of a correction FIR (minimum phase carries ~0 delay of its
     // own; linear phase is centred on FIR_LENGTH / 2).
