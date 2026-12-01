@@ -91,6 +91,12 @@ namespace duskaudio
 // has taken down by 15 dB and more. With the Q far above the 0.707 to 0.89 the presets use,
 // tones above the filter's frequency stay loud where its phase has already turned, and the
 // fade takes them down by 11 to 19 dB.)
+// The Input path leaves the tape out, and its programme is earlier: the latency plus
+// 0.080 ms on both decks and at every speed, with a largest error of 81 to 123 degrees from
+// 44.1 to 96 kHz and up to 127 at 192 kHz. No one delay does better on the American deck at
+// both 48 and 96 kHz, where the path is in step with 0.104 ms and 0.083 ms. (The delay of
+// the other paths would put it 160 degrees out at 44.1 kHz.) With the lowpass engaged, the
+// American deck's Input path is up to 146 degrees out at 3 to 5 kHz at 44.1 and 48 kHz.
 // What a path's other settings do to its phase is not followed: the reproduce EQ, the tape
 // type and the bias move it too. Of the 20 factory presets, 19 are within 70 to 123 degrees
 // at 48 kHz; the one that has them all far from flat at 3.75 IPS is 153 degrees out near
@@ -142,10 +148,11 @@ public:
     static constexpr float kThroughFadeSec = 0.045f;    // the paths' output <-> the delayed input
     static constexpr float kSlideBelow     = 0.2f;      // the delay moves while the paths' gain is under this
     // The path's delay beyond its reported latency, in seconds (see above): on both decks,
-    // and on the American deck at 3.75 IPS; the lowpass filter adds its own under
-    // kLowpassOpenHz. kPathDelayMostSec is more than the three can come to (the lowpass at
-    // its lowest frequency and Q), for the size of the delay line.
-    static constexpr double kPathDelaySec = 0.000104, kPathDelaySlowSec = 0.000125, kPathDelayMostSec = 0.00035;
+    // on the American deck at 3.75 IPS, and on the Input path; the lowpass filter adds its own
+    // under kLowpassOpenHz. kPathDelayMostSec is more than any of them can come to (the
+    // lowpass at its lowest frequency and Q), for the size of the delay line.
+    static constexpr double kPathDelaySec = 0.000104, kPathDelaySlowSec = 0.000125, kPathDelayInputSec = 0.00008;
+    static constexpr double kPathDelayMostSec = 0.00035;
     static constexpr float  kLowpassOpenHz = 19000.0f;
     // By how much a path on these settings is later than the latency it reports, in seconds,
     // and for tests the delay of the input that is in step with it, in samples.

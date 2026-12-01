@@ -106,7 +106,8 @@ int TapeMachineSwitcher::latencySamples() const noexcept
 double TapeMachineSwitcher::pathDelaySec (const TapeMachineSettings& of) noexcept
 {
     const bool slowAmerican = of.tapeMachine() == TapeCore::American && of.tapeSpeed() == TapeCore::Speed_3_75_IPS;
-    double sec = slowAmerican ? kPathDelaySlowSec : kPathDelaySec;
+    double sec = of.signalPath() == TapeCore::Input ? kPathDelayInputSec
+               : slowAmerican ? kPathDelaySlowSec : kPathDelaySec;
     const float hz = of.lowpassHz(), q = of.lowpassQ();
     if (hz < kLowpassOpenHz && hz > 0.0f && q > 0.0f)
         sec += 1.0 / (static_cast<double> (q) * 6.283185307179586 * static_cast<double> (hz));
@@ -201,13 +202,6 @@ void TapeMachineSwitcher::decide() noexcept
     wetAsked = ! through;
     const int runs = running.load (std::memory_order_relaxed);
 
-    if (wet && through && wetPos == 0)
-    {
-        // Nothing of the paths is heard any more. A fade between two of them is over with
-        // that; the running one is the one that passes the input through from here on.
-        fading = false;
-        wet = false;
-    }
     if (! wet)
     {
         // The running path passes the input through and takes what is set. On the way back
@@ -341,6 +335,16 @@ void TapeMachineSwitcher::processChunk (const float* const* inputs, float* const
                 out[i] = w <= 0.0f ? through[ch][i] : through[ch][i] + w * (out[i] - through[ch][i]);
             }
         }
+    }
+
+    // The fade to the passed-through input ended in this block: nothing of the paths is heard
+    // any more. The way there is over here, whatever the next block asks for, so a way back
+    // from it restarts the idle path wherever the host's blocks fall. A fade between two paths
+    // is over with it; the running one passes the input through from here on.
+    if (wet && ! wetAsked && wetPos == 0)
+    {
+        fading = false;
+        wet = false;
     }
 }
 
