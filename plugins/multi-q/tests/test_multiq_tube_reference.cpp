@@ -313,7 +313,8 @@ void switchOnSharpResonanceDoesNotBurst()
 {
     // High boost 10 at its sharpest with the high cut at 10: the network's most resonant
     // corner. Turning the boost frequency switch there must not blow up; ramping the state
-    // matrix between the two designs did (a burst more than 200 times the steady peak).
+    // matrix between the two designs did (against that version this check reads 121 times
+    // the steady peak).
     const double rate = 44100.0;
     MultiQTube tube;
     tube.prepare(rate, 256, 2);

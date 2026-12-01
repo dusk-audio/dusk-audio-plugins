@@ -12,10 +12,10 @@
 // where a peak lowers the impedance that feeds it: all of that comes from solving
 // the networks, not from per-control filters.
 //
-// The path runs at 88.2 kHz or above: twice the host rate at 44.1 and 48 kHz,
-// the host rate from 88.2 kHz up, four times it below 40 kHz (88.2 kHz at a
-// 22.05 kHz host; slower hosts stay at four times). The Oversampling setting can
-// raise it further.
+// The path runs at 88.2 kHz or above at every standard host rate from 22.05 kHz
+// up: four times the host rate below 40 kHz, twice it from 40 kHz (44.1, 48), the
+// host rate from 80 kHz (88.2 and up). The Oversampling setting can raise it
+// further.
 // With the mid section off the midrange unit is out of the path entirely.
 
 #pragma once
@@ -171,9 +171,9 @@ public:
 
     const Parameters& getParameters() const { return params; }
 
-    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. The path never runs below 88.2 kHz
-    // (hosts from 22.05 kHz up), so Off and 2x are the same thing at 44.1 and 48 kHz, and
-    // all three are 4x below 40 kHz.
+    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. The path keeps to 88.2 kHz or above
+    // at every standard host rate (see the file comment), so Off and 2x are the same thing
+    // at 44.1 and 48 kHz, and all three are 4x below 40 kHz.
     void setOversampling(int mode)
     {
         mode = std::clamp(mode, 0, 2);
