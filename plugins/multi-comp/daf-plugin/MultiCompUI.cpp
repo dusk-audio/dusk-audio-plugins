@@ -691,6 +691,8 @@ constexpr ImU32 kText = IM_COL32(232, 234, 238, 255);
 constexpr ImU32 kDim = IM_COL32(162, 168, 180, 255);
 constexpr ImU32 kHeaderGreen = IM_COL32(76, 103, 48, 255);
 constexpr ImU32 kHeaderGreenDark = IM_COL32(39, 57, 24, 255);
+constexpr ImU32 kTabLitOutline = IM_COL32(103, 132, 75, 255);
+constexpr ImU32 kEngagedLamp = IM_COL32(96, 208, 96, 255);
 constexpr ImU32 kOptoInk = IM_COL32(31, 32, 31, 255);
 constexpr ImU32 kOptoRed = IM_COL32(151, 25, 31, 255);
 constexpr ImU32 kVcaInk = IM_COL32(228, 229, 224, 255);
@@ -1603,7 +1605,9 @@ private:
         }
         // Five factory presets engage Auto Makeup, which bypasses each face's
         // manual makeup / output control; it needs a switch the user can see.
-        modeRowToggle(dl, "mc_auto_makeup", P_AUTO_MAKEUP, Row::autoMakeupX0, Row::autoMakeupX1, "AUTO MAKEUP");
+        // Lit green, as the mode tab is: it is engaged. BYPASS lit takes the compressor out, and stays red.
+        modeRowToggle(dl, "mc_auto_makeup", P_AUTO_MAKEUP, Row::autoMakeupX0, Row::autoMakeupX1, "AUTO MAKEUP",
+                      kTabLitOutline, kEngagedLamp);
         modeRowToggle(dl, "mc_bypass", P_BYPASS, Row::bypassX0, Row::bypassX1, "BYPASS");
         if (!kEmbedded && rowTab(dl, "##mc_settings", Row::settingsX0, Row::settingsX1, "SETTINGS", showSettings))
             showSettings = !showSettings;
@@ -1627,7 +1631,7 @@ private:
         const bool clicked = ImGui::InvisibleButton(id, ImVec2(b1.x - b0.x, b1.y - b0.y));
         const bool hovered = ImGui::IsItemHovered();
         const ImU32 fill = active ? kHeaderGreenDark : hovered ? kPanelRaised : IM_COL32(24, 25, 29, 255);
-        const ImU32 outline = active ? IM_COL32(103, 132, 75, 255) : kLine;
+        const ImU32 outline = active ? kTabLitOutline : kLine;
         dl->AddRectFilled(b0, b1, fill, 2.0f * panel.scale());
         dl->AddRect(b0, b1, outline, 2.0f * panel.scale(), 0, panel.scale());
         if (active)
@@ -1640,9 +1644,9 @@ private:
     // widget sets its text right of centre and high to clear the LED, which
     // these wide buttons do not need.
     void modeRowToggle(ImDrawList* dl, const char* id, uint32_t p, float x0, float x1,
-                       const char* label)
+                       const char* label, ImU32 onOutline = 0, ImU32 onLamp = 0)
     {
-        panel.toggle(id, p, x0, kModeRowY0, x1, kModeRowY1, values[p], "");
+        panel.toggle(id, p, x0, kModeRowY0, x1, kModeRowY1, values[p], "", onOutline, onLamp);
         const bool on = values[p] > 0.5f;
         const duskdaf::Palette palette{};
         textCentred(dl, 0.5f * (x0 + x1) + 5.0f, 0.5f * (kModeRowY0 + kModeRowY1), 16.0f,
