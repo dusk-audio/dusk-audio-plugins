@@ -1046,13 +1046,17 @@ void checkLanding()
         }
     }
     // What Output has answered for is over once it has been heard. A pair set in one block
-    // (Input up by 20 dB, Output down by 20) and settled for half a second; then Input down
-    // by 5.9 and Output up by 5.9 six blocks later, or Input up by 5 from a pair that went
-    // the other way: the landing is the one a path prepared on those levels makes, though
-    // Input is moving back over ground the first pair's ramps went over. (Found in review:
-    // kept for good, that ground was never landed on again.)
+    // (Input up by 20 dB, Output down by 20) and settled for half a second, or heard in full
+    // but not yet standing for 0.1 s (60 ms on); then Input down by 5.9 and Output up by 5.9
+    // six blocks later, or Input up by 5 from a pair that went the other way: the landing is
+    // the one a path prepared on those levels makes, though Input is moving back over ground
+    // the first pair's ramps went over. (Found in review: kept for good, that ground was never
+    // landed on again. After 0.1 s the new run that starts from a level that has stood has
+    // it covered too; at 60 ms only the stretch's following what is heard does.)
     {
         struct History { const char* name; float input, output, thenInput, thenOutput; };
+        struct Gap { const char* name; std::size_t blocks; };
+        for (const Gap& gap : { Gap { "", 400 }, Gap { " 60 ms later", 45 } })
         for (const History& h : { History { "Input up by 20 dB and Output down by 20 in one block, settled, then Input down by 5.9 and Output up by 5.9", 10.9f, -10.9f, 5.0f, -5.0f },
                                   History { "Input down by 5 dB and Output up by 5 in one block, settled, then Input up by 5 and Output down by 5", -14.1f, 14.1f, -9.1f, 9.1f } })
         {
@@ -1063,7 +1067,7 @@ void checkLanding()
                 d.prepare (kRate, block);
                 Render out (blocks * n);
                 run (d, out, block, 0, blocks, [&] (std::size_t b) {
-                    if (history && b == at - 400) { d.setInputGainDb (h.input); d.setOutputGainDb (h.output); }
+                    if (history && b == at - gap.blocks) { d.setInputGainDb (h.input); d.setOutputGainDb (h.output); }
                     if (b == at) d.setInputGainDb (h.thenInput);
                     if (b == at + 6) { d.setOutputGainDb (h.thenOutput); if (landed) d.landOutput(); }
                 });
@@ -1075,8 +1079,8 @@ void checkLanding()
                 return rmsDb (with, z + 2 * ms, z + 4 * ms) - rmsDb (without, z + 2 * ms, z + 4 * ms);
             };
             const double withHistory = landingOf (true), fresh = landingOf (false);
-            holdAtLeast (std::string ("landing: ") + h.name, "level 2 to 4 ms on, the path that landed against the one that did not, dB (it lands)", std::abs (withHistory), 1.0);
-            holdAtMost (std::string ("landing: ") + h.name, "the same, distance from a path prepared on the pair's levels, dB", std::abs (withHistory - fresh), 0.1);
+            holdAtLeast (std::string ("landing: ") + h.name + gap.name, "level 2 to 4 ms on, the path that landed against the one that did not, dB (it lands)", std::abs (withHistory), 1.0);
+            holdAtMost (std::string ("landing: ") + h.name + gap.name, "the same, distance from a path prepared on the pair's levels, dB", std::abs (withHistory - fresh), 0.1);
         }
     }
     // With the link on, the output gain is minus Input, and it lands on minus the Input the
