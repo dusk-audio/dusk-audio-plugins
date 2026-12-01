@@ -261,6 +261,9 @@ private:
     MultiQMatch matchProc;            // Match character (learn + correction-FIR convolution)
     MultiQTube tubeEQ;                 // Tube character (passive networks + amplifiers)
     MultiQLimiter limiter;            // master-bus brickwall (all characters)
+    // The character the last block ran (an EQType), -1 when none has run since prepare() or
+    // reset(): the British and Tube cores start clean when their character is entered.
+    int characterRan = -1;
 
     // Digital per-band saturation oversampling: one L/R polyphase oversampler per
     // middle band (2-7). Engaged only when hq_enabled>0 AND the band saturates; at

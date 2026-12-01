@@ -1314,6 +1314,7 @@ private:
                 enable(band, true);
                 setRaw(mqidx::freq(band), src.hz);
                 setRaw(mqidx::gain(band), src.gainDb);
+                setRaw(mqidx::invert(band), 0.f);    // a band reused with INV on would play the gain inverted
                 setRaw(mqidx::q(band), src.q);
                 setRaw(mqidx::shape(band), shape);
             };

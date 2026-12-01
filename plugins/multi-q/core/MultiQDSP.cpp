@@ -18,6 +18,7 @@ void MultiQDSP::prepare(double sampleRate, int maxBlockSize)
     currentSampleRate = sampleRate > 0 ? sampleRate : 48000.0;
     britishEQ.prepare(currentSampleRate, maxBlockSize > 0 ? maxBlockSize : 512);
     tubeEQ.prepare(currentSampleRate, maxBlockSize > 0 ? maxBlockSize : 512, 2);
+    characterRan = -1;
     // Per-sample coefficient ramp for the static bands (~1 ms), matching the
     // JUCE build's svfSmoothCoeff = 1 - exp(-1/(0.001*SR)).
     biquadSmoothCoeff = (float)(1.0 - std::exp(-1.0 / (0.001 * currentSampleRate)));
@@ -103,6 +104,7 @@ void MultiQDSP::reset()
     bandHold.fill(0);
     bandHistoryFill.fill(0);
     deltaDelayLayout = -1;
+    characterRan = -1;
     autoGainComp.setCurrentAndTargetValue(1.0f);
     inputRmsSum = outputRmsSum = 0.0;
     inputPeakMax = outputPeakMax = 0.0f;
@@ -562,6 +564,15 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
 
     const auto eqType = (EQType)p.eqType;
 
+    // While another character runs, the British and Tube cores keep in their oversamplers
+    // and delay lines what they last played: entered again, they start clean instead.
+    if ((int)eqType != characterRan)
+    {
+        if (eqType == EQType::British) britishEQ.reset();
+        else if (eqType == EQType::Tube) tubeEQ.reset();
+        characterRan = (int)eqType;
+    }
+
     // The British and Tube characters do not run the Digital bands, so their
     // solo references, input history and delta-solo delay stages fall out of
     // date: they start afresh when the bands run again.
@@ -637,7 +648,7 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         tp.midHighFreq = t.midHighFreq;   tp.midHighPeak = t.midHighPeak;
         tp.inputGain = t.inputGain;       tp.outputGain = t.outputGain;
         tp.tubeDrive = t.tubeDrive;       tp.bypass = false;
-        tubeEQ.setOversampling(p.oversampling); // never below 88.2 kHz; 2x/4x raise it
+        tubeEQ.setOversampling(p.oversampling); // at least twice the host rate below 80 kHz; 2x/4x raise it
         tubeEQ.setParameters(tp);
         tubeEQ.process(outputs, numChannels, numSamples);
 

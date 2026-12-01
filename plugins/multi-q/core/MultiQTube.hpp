@@ -12,8 +12,9 @@
 // where a peak lowers the impedance that feeds it: all of that comes from solving
 // the networks, not from per-control filters.
 //
-// The path runs at 88.2 kHz or above: twice the host rate at 44.1 and 48 kHz,
-// the host rate from 88.2 kHz up; the Oversampling setting can raise it further.
+// The path runs at twice the host rate below 80 kHz and at the host rate from
+// there up, so at 88.2 kHz or more from a 44.1 kHz host; the Oversampling setting
+// can raise it further.
 // With the mid section off the midrange unit is out of the path entirely.
 
 #pragma once
@@ -169,8 +170,8 @@ public:
 
     const Parameters& getParameters() const { return params; }
 
-    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. The path never runs below 88.2 kHz,
-    // so Off and 2x are the same thing at 44.1 and 48 kHz.
+    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. Below 80 kHz the path runs at twice
+    // the host rate at the least, so Off and 2x are the same thing at 44.1 and 48 kHz.
     void setOversampling(int mode)
     {
         mode = std::clamp(mode, 0, 2);
@@ -332,6 +333,12 @@ private:
                 const double over = std::max(v - tp, 0.0), under = std::max(-v - tn, 0.0);
                 x += (v * (k2 * flux + k3 * flux * flux) + a2 * v * v + a3 * v * v * v
                       - cp * over * over + cn * under * under) * invDrive;
+            }
+            else
+            {
+                // Off, the level the transformer sees is 0 and its flux runs down, so Drive
+                // turned up again does not start on the flux of what played before.
+                flux -= fluxCoeff * flux;
             }
             dc += coeff * (x - dc);
             return x - dc;
