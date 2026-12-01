@@ -18,6 +18,7 @@
 // a sharp resonance does not burst; the mid section leaves the path when it is off.
 
 #include "../core/MultiQTube.hpp"
+#include "../core/MultiQTubeTransfer.hpp"
 #include "MultiQTubeReferenceFixtures.hpp"
 
 #include <cmath>
@@ -355,6 +356,82 @@ void midOffLeavesThePath()
     for (size_t i = 0; i < a.size(); ++i) same = same && a[i] == b[i];
     check(same, "mid settings are inert while the mid section is off");
 }
+float curveAtRest(const MultiQTube::Parameters& p)
+{
+    const float hz = 1000.0f;
+    float db = 0.0f;
+    MultiQTube::responseDb(p, &hz, 1, &db);
+    return db;
+}
+
+void transferReadsTheNetworks()
+{
+    // Each transferred band sits where its section's curve has its extreme and carries
+    // that extreme's size; a section at rest gets no band.
+    namespace tt = duskaudio::tubetransfer;
+    auto curveAt = [](MultiQTube::Parameters p, float hz)
+    {
+        MultiQTube::Parameters rest = p;
+        rest.lfBoostGain = rest.lfAttenGain = rest.hfBoostGain = rest.hfAttenGain = 0.0f;
+        rest.midLowPeak = rest.midDip = rest.midHighPeak = 0.0f;
+        float a = 0.0f, b = 0.0f;
+        MultiQTube::responseDb(p, &hz, 1, &a);
+        MultiQTube::responseDb(rest, &hz, 1, &b);
+        return a - b;
+    };
+
+    MultiQTube::Parameters p;
+    p.midEnabled = false;
+    tt::Result r = tt::fromTube(p);
+    check(! r.lowShelf.on && ! r.lowDip.on && ! r.highPeak.on && ! r.highShelf.on && ! r.midLow.on
+          && ! r.midDip.on && ! r.midHigh.on, "transfer: a path at rest gets no band");
+    check(std::abs(r.masterDb - curveAtRest(p)) < 0.01f, "transfer: master carries the level of the path at rest");
+
+    p.hfBoostGain = 10.0f; p.hfBoostFreq = 8000.0f; p.hfBoostBandwidth = 0.0f;
+    r = tt::fromTube(p);
+    std::printf("transfer high boost: %.0f Hz %+.2f dB Q %.2f (curve there %+.2f dB)\n",
+                r.highPeak.hz, r.highPeak.gainDb, r.highPeak.q, curveAt(p, r.highPeak.hz));
+    check(r.highPeak.on && std::abs(r.highPeak.hz - 8000.0f) < 400.0f, "transfer: high boost band on the switch frequency");
+    check(std::abs(r.highPeak.gainDb - curveAt(p, r.highPeak.hz)) < 0.05f && r.highPeak.gainDb > 15.0f,
+          "transfer: high boost band has the curve's peak gain");
+    // The passive resonance has wide skirts (half gain at about 4.4 and 14 kHz when sharp),
+    // so its band is not narrow in absolute terms; the bandwidth control must still widen it.
+    const float sharpQ = r.highPeak.q;
+    p.hfBoostBandwidth = 1.0f;
+    r = tt::fromTube(p);
+    std::printf("transfer high boost, broad: %.0f Hz %+.2f dB Q %.2f\n", r.highPeak.hz, r.highPeak.gainDb, r.highPeak.q);
+    check(r.highPeak.on && r.highPeak.q < sharpQ, "transfer: the bandwidth control widens the high boost band");
+
+    p = MultiQTube::Parameters(); p.midEnabled = false;
+    p.lfAttenGain = 10.0f; p.lfBoostFreq = 60.0f;
+    r = tt::fromTube(p);
+    std::printf("transfer low cut: shelf %.0f Hz %+.2f dB\n", r.lowShelf.hz, r.lowShelf.gainDb);
+    check(r.lowShelf.on && std::abs(r.lowShelf.gainDb - curveAt(p, 20.0f)) < 0.05f && r.lowShelf.gainDb < -15.0f,
+          "transfer: low cut is a shelf with the curve's gain at 20 Hz");
+    check(! r.lowDip.on, "transfer: one low control alone leaves no second band");
+
+    p.lfBoostGain = 10.0f;   // both: a boost at the bottom and a dip above it
+    r = tt::fromTube(p);
+    std::printf("transfer low boost + cut: shelf %.0f Hz %+.2f dB, dip %.0f Hz %+.2f dB Q %.2f\n",
+                r.lowShelf.hz, r.lowShelf.gainDb, r.lowDip.hz, r.lowDip.gainDb, r.lowDip.q);
+    check(r.lowShelf.on && r.lowShelf.gainDb > 10.0f, "transfer: boost and cut together keep the boost at the bottom");
+    check(r.lowDip.on && r.lowDip.gainDb < -3.0f && r.lowDip.hz > 100.0f && r.lowDip.hz < 2000.0f
+          && std::abs(r.lowDip.gainDb - curveAt(p, r.lowDip.hz)) < 0.05f,
+          "transfer: boost and cut together leave a dip band where the curve dips");
+
+    p = MultiQTube::Parameters();
+    p.midEnabled = true; p.midDip = 10.0f; p.midDipFreq = 1000.0f; p.midHighPeak = 6.0f; p.midHighFreq = 3000.0f;
+    r = tt::fromTube(p);
+    std::printf("transfer mid: dip %.0f Hz %+.2f dB Q %.2f, high %.0f Hz %+.2f dB Q %.2f\n",
+                r.midDip.hz, r.midDip.gainDb, r.midDip.q, r.midHigh.hz, r.midHigh.gainDb, r.midHigh.q);
+    check(r.midDip.on && std::abs(r.midDip.hz - 1000.0f) < 60.0f && r.midDip.gainDb < -9.0f, "transfer: mid dip band");
+    check(r.midHigh.on && std::abs(r.midHigh.hz - 3000.0f) < 180.0f && r.midHigh.gainDb > 3.0f, "transfer: high-mid band");
+    check(! r.midLow.on, "transfer: a mid knob at rest gets no band");
+    p.midEnabled = false;
+    r = tt::fromTube(p);
+    check(! r.midDip.on && ! r.midHigh.on, "transfer: the mid section off gets no bands");
+}
+
 } // namespace
 
 int main()
@@ -370,6 +447,7 @@ int main()
     driveJumpIsRamped();
     switchOnSharpResonanceDoesNotBurst();
     midOffLeavesThePath();
+    transferReadsTheNetworks();
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

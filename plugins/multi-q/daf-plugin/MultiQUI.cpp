@@ -25,6 +25,7 @@
 #include "FourKEQDSP.hpp"
 #include "MultiQFilters.hpp"  // amb:: analog-matched designers + MqBiquadCoeffs (Digital curve)
 #include "MultiQTube.hpp"     // Tube curve: the audio path's own networks
+#include "MultiQTubeTransfer.hpp"   // Tube -> Digital bands
 
 #include "DuskKnobRing.hpp"
 #include "DuskImGuiFont.hpp"
@@ -1300,77 +1301,29 @@ private:
         {
             for (int b = 0; b < 8; ++b) enable(b, false);
 
-            // Band 2 (mqidx 1): Low Shelf <- Tube LF (boost*1.4 - atten*1.75).
-            const float lfBoost = values[kParamTubeEqLfBoostGain];
-            const float lfAtten = values[kParamTubeEqLfAttenGain];
-            if (std::abs(lfBoost) > 0.1f || std::abs(lfAtten) > 0.1f)
+            // The bands are read off the Tube networks (MultiQTubeTransfer.hpp): each
+            // section's own curve gives its band's frequency, gain and Q.
+            const duskaudio::tubetransfer::Result t = duskaudio::tubetransfer::fromTube(tubeCurveParams());
+            auto place = [&](int band, const duskaudio::tubetransfer::Band& src, bool hasQ)
             {
-                const int idx = clampIdx((int)values[kParamTubeEqLfBoostFreq], 4);
-                enable(1, true);
-                setRaw(mqidx::freq(1), mqp::kLfBoostHz[idx]);
-                setRaw(mqidx::gain(1), lfBoost * 1.4f - lfAtten * 1.75f);
-                setRaw(mqidx::shape(1), 0.f);   // Low Shelf
-            }
-
-            // Band 5 (mqidx 4): Parametric <- Tube HF Boost (gain*1.8, Q=2-bw*1.7).
-            const float hfBoost = values[kParamTubeEqHfBoostGain];
-            if (std::abs(hfBoost) > 0.1f)
-            {
-                const int idx = clampIdx((int)values[kParamTubeEqHfBoostFreq], 7);
-                const float bw = values[kParamTubeEqHfBoostBandwidth];
-                enable(4, true);
-                setRaw(mqidx::freq(4), mqp::kHfBoostHz[idx]);
-                setRaw(mqidx::gain(4), hfBoost * 1.8f);
-                setRaw(mqidx::q(4), 2.0f - bw * 1.7f);
-                setRaw(mqidx::shape(4), 0.f);   // Peaking
-            }
-
-            // Band 7 (mqidx 6): High Shelf cut <- Tube HF Atten (-gain*1.6).
-            const float hfAtten = values[kParamTubeEqHfAttenGain];
-            if (std::abs(hfAtten) > 0.1f)
-            {
-                const int idx = clampIdx((int)values[kParamTubeEqHfAttenFreq], 3);
-                enable(6, true);
-                setRaw(mqidx::freq(6), mqp::kHfAttenHz[idx]);
-                setRaw(mqidx::gain(6), -hfAtten * 1.6f);
-                setRaw(mqidx::shape(6), 0.f);   // High Shelf
-            }
-
-            // Mid section -> Bands 3/4/6 (mqidx 2/3/5), if enabled.
-            if (values[kParamTubeEqMidEnabled] > 0.5f)
-            {
-                const float midLowPeak = values[kParamTubeEqMidLowPeak];
-                if (std::abs(midLowPeak) > 0.1f)
-                {
-                    const int idx = clampIdx((int)values[kParamTubeEqMidLowFreq], 5);
-                    enable(2, true);
-                    setRaw(mqidx::freq(2), mqp::kMidLowHz[idx]);
-                    setRaw(mqidx::gain(2), midLowPeak * 1.2f);
-                    setRaw(mqidx::q(2), 1.2f);
-                    setRaw(mqidx::shape(2), 0.f);
-                }
-                const float midDip = values[kParamTubeEqMidDip];
-                if (std::abs(midDip) > 0.1f)
-                {
-                    const int idx = clampIdx((int)values[kParamTubeEqMidDipFreq], 11);
-                    enable(3, true);
-                    setRaw(mqidx::freq(3), mqp::kMidDipHz[idx]);
-                    setRaw(mqidx::gain(3), -midDip);    // dip knob already in dB
-                    setRaw(mqidx::q(3), 0.8f);
-                    setRaw(mqidx::shape(3), 0.f);
-                }
-                const float midHighPeak = values[kParamTubeEqMidHighPeak];
-                if (std::abs(midHighPeak) > 0.1f)
-                {
-                    const int idx = clampIdx((int)values[kParamTubeEqMidHighFreq], 5);
-                    enable(5, true);
-                    setRaw(mqidx::freq(5), mqp::kMidHighHz[idx]);
-                    setRaw(mqidx::gain(5), midHighPeak * 1.2f);
-                    setRaw(mqidx::q(5), 1.4f);
-                    setRaw(mqidx::shape(5), 0.f);
-                }
-            }
-            setRaw(kParamMasterGain, values[kParamTubeEqOutputGain]);
+                if (! src.on) return;
+                enable(band, true);
+                setRaw(mqidx::freq(band), src.hz);
+                setRaw(mqidx::gain(band), src.gainDb);
+                if (hasQ) setRaw(mqidx::q(band), src.q);
+                setRaw(mqidx::shape(band), 0.f);
+            };
+            place(1, t.lowShelf, false);    // Band 2: low shelf
+            place(4, t.highPeak, true);     // Band 5: high boost
+            place(6, t.highShelf, false);   // Band 7: high shelf
+            place(2, t.midLow, true);       // Bands 3 / 4 / 6: the mid section
+            place(3, t.midDip, true);
+            place(5, t.midHigh, true);
+            // Low boost and low cut together leave a dip above the shelf. It takes Band 3
+            // when the low-mid peak is not using it.
+            if (! t.midLow.on)
+                place(2, t.lowDip, true);
+            setRaw(kParamMasterGain, t.masterDb);
         }
         else if (mode == kMatchModeIndex)
         {
