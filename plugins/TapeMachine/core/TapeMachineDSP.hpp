@@ -2517,7 +2517,8 @@ private:
     int inGainHeardAt = 0, inToOutSamples = 1;
     // For landOutput(): what Output has answered for. When Output was last asked to move,
     // the output was hearing inHeardThen of Input, and inGainFrom was asked for: Output's
-    // own ramp goes with Input's from the one to the other. And the Output asked for then.
+    // own ramp goes with Input's from the one to the other. (inHeardThen moves along as the
+    // output hears that stretch, up to inGainFrom.) And the Output asked for then.
     float inGainFrom = 0.0f, inHeardThen = 0.0f, lastOutTargetDb = 0.0f;
     // The rest of a landing, dB on top of outGain, and how much of it goes per sample.
     float outLandingDb = 0.0f, outLandingStep = 0.0f;

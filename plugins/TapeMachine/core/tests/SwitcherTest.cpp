@@ -674,7 +674,11 @@ void checkLanding()
     // late by (the latency reported counts 5 more at 48 kHz, for the path's filters). The
     // output gain is near the end of the path, so what it does shows about 13 samples after
     // the block's start: "2 to 4 ms on" is 3.4 to 5.4 ms after a landing begins to show.
-    const std::size_t kOutAfter = [] { TapeMachineDSP d; d.prepare (kRate, 64); return static_cast<std::size_t> (d.latencySamples() - 5); }();
+    const std::size_t kOutAfter = [] {
+        TapeMachineDSP d;
+        d.prepare (kRate, 64);
+        return static_cast<std::size_t> (d.latencySamples() - std::lround (static_cast<double> (duskaudio::TapeCore::kPathDelaySec) * kRate));
+    }();
     struct Pair { const char* name; float input, output; std::size_t gap; };
     const auto render = [&] (const Pair& p, bool landed) {
         TapeMachineDSP d;
@@ -961,6 +965,40 @@ void checkLanding()
                                              : "landing: Input up and Output down, settled, then Input down by 4, then Output up by 4";
             holdAtLeast (what, "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, fromHot ? -1.9 : 0.5);
             holdAtMost (what, "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, fromHot ? -1.5 : 0.9);
+        }
+    }
+    // What Output has answered for is over once it has been heard. A pair set in one block
+    // (Input up by 20 dB, Output down by 20) and settled for half a second; then Input down
+    // by 5.9 and Output up by 5.9 six blocks later, or Input up by 5 from a pair that went
+    // the other way: the landing is the one a path prepared on those levels makes, though
+    // Input is moving back over ground the first pair's ramps went over. (Found in review:
+    // kept for good, that ground was never landed on again.)
+    {
+        struct History { const char* name; float input, output, thenInput, thenOutput; };
+        for (const History& h : { History { "Input up by 20 dB and Output down by 20 in one block, settled, then Input down by 5.9 and Output up by 5.9", 10.9f, -10.9f, 5.0f, -5.0f },
+                                  History { "Input down by 5 dB and Output up by 5 in one block, settled, then Input up by 5 and Output down by 5", -14.1f, 14.1f, -9.1f, 9.1f } })
+        {
+            const auto after = [&] (bool history, bool landed) {
+                TapeMachineDSP d;
+                quietUnlinked (d);
+                if (! history) { d.setInputGainDb (h.input); d.setOutputGainDb (h.output); }
+                d.prepare (kRate, block);
+                Render out (blocks * n);
+                run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                    if (history && b == at - 400) { d.setInputGainDb (h.input); d.setOutputGainDb (h.output); }
+                    if (b == at) d.setInputGainDb (h.thenInput);
+                    if (b == at + 6) { d.setOutputGainDb (h.thenOutput); if (landed) d.landOutput(); }
+                });
+                return out;
+            };
+            const std::size_t z = (at + 6) * n + kOutAfter;
+            const auto landingOf = [&] (bool history) {
+                const Render with = after (history, true), without = after (history, false);
+                return rmsDb (with, z + 2 * ms, z + 4 * ms) - rmsDb (without, z + 2 * ms, z + 4 * ms);
+            };
+            const double withHistory = landingOf (true), fresh = landingOf (false);
+            holdAtLeast (std::string ("landing: ") + h.name, "level 2 to 4 ms on, the path that landed against the one that did not, dB (it lands)", std::abs (withHistory), 1.0);
+            holdAtMost (std::string ("landing: ") + h.name, "the same, distance from a path prepared on the pair's levels, dB", std::abs (withHistory - fresh), 0.1);
         }
     }
     // With the link on, the output gain is minus Input, and it lands on minus the Input the
@@ -1350,7 +1388,8 @@ void checkKeptPath()
     // the landing's largest jump over the 16 stays under the largest a single path makes
     // with its clean start. That is the worst place against the worst place, and no more
     // than that: at 2 to 5 of the 16 places the landing's jump is the larger one, by up to
-    // 4 dB, and the output gain's own ramp (no landing) reads 8 dB under it. Known delta.
+    // 4 dB, and the output gain's own ramp (no landing) reads 6 to 8 dB under the landing's
+    // (5.7 against 13.3 for the 6.3 dB, 19.7 against 25.7 for the 19.5). Known delta.
     lowTone = true;
     for (const long gap : { 3L, 20L, 300L })
     {
@@ -1393,7 +1432,7 @@ void checkKeptPath()
 // Where it is, within the bounds below: when a later part switches the deck, a single path
 // ends what is left of a mismatch at once, by its clean start. A kept path here whose
 // levels were moved just before takes the levels as they are set and lands its Output; one
-// whose levels had stood takes nothing. That costs up to 1.1 dB of peak in the deliveries
+// whose levels had stood takes nothing. That costs up to 1.9 dB of peak in the deliveries
 // below at their one place in the programme, and 2.7 dB at the worst of 16 places (Input,
 // then the deck and Output three blocks apart); from a hot setting to a quiet one the level stays low for some
 // milliseconds longer: up to 7.6 dB under the single path's lowest 10 ms. The bounds are

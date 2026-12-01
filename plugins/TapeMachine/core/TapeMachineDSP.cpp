@@ -417,7 +417,10 @@ void TapeMachineDSP::startInGainHeard (float db) noexcept
 //
 // A landing takes back and never adds. Output's last move answered for a stretch of Input:
 // from what the output was hearing then to what was asked for then (its ramp and Input's
-// go together over that stretch, whether the output has heard all of it yet or not). What
+// go together over that stretch, whether the output has heard all of it yet or not; what
+// it has heard of it since is no longer part of it, so that once both have settled the
+// stretch is the Input that was asked for then, and a later move of Input back over the
+// same ground is a move like any other). What
 // there is to take back is what the output hears of Input OUTSIDE that stretch, on the side
 // Input has been moved to since; the step is no larger than that, against it, and never
 // past the sum that is asked for. So an
@@ -930,11 +933,17 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // now to what is asked for). A later landing takes back what the output hears of Input
     // outside that stretch. (Read against what was asked for last, not against the
     // smoother's target, which a landing moves.)
+    // What the output has heard of that stretch by now is done with: its near end moves
+    // along to what the output hears, as far as the Input that was asked for then. Settled,
+    // the stretch is that Input and nothing else.
+    const float heardNow = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+    inHeardThen = inHeardThen < inGainFrom ? std::clamp (heardNow, inHeardThen, inGainFrom)
+                                           : std::clamp (heardNow, inGainFrom, inHeardThen);
     if (targetOutputGainDb != lastOutTargetDb)
     {
         lastOutTargetDb = targetOutputGainDb;
         inGainFrom = inputGainDb;
-        inHeardThen = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+        inHeardThen = heardNow;
     }
     inGain.setTarget (inputGainDb);
     outGain.setTarget (targetOutputGainDb);

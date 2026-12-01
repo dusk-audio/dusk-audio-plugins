@@ -1046,7 +1046,8 @@ void checkBackFromPassthrough (bool thru, bool drop, double rate, int block, int
 //     48 kHz the delay for which the largest error is least is the reported one, to the
 //     sample. Above that the two decks' own best delays are one to two samples apart and
 //     one latency serves both (at 192 kHz the Swiss deck reads 114 where its best delay
-//     would read 84);
+//     would read 84). With wow and flutter at the defaults the reading moves with the wow:
+//     112 here at 192 kHz on the Swiss deck, 118 over a second;
 //   - at 44.1 and 48 kHz, by the lag at which the output correlates most with the input on
 //     white noise: the reported latency, to the sample. (Not above that: white noise is
 //     then mostly above 20 kHz, where the path is earlier, and the lag reads up to 7 samples
