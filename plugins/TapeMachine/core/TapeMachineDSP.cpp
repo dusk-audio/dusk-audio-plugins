@@ -408,40 +408,6 @@ void TapeMachineDSP::startInGainHeard (float db) noexcept
     inGainFrom = inHeardThen = db;
 }
 
-// A path is kept on its settings by the switcher while Input, Output and the link reach it
-// as they are set (TapeMachineSwitcher::giveLevels). Unlinked, Input and Output are a pair,
-// and a host may set them blocks apart: Input first, and the path is louder by the part of
-// Input's ramp the output has heard by the time Output follows. Left to the output gain's
-// own ramp that error would take as long as the ramp to go (20 ms; +6.3 dB at first for a
-// pair of +20 / -20 dB set 4 ms apart), under the fade to the next path.
-// So Output lands: the output gain is put where it and the Input the output hears add up
-// to what is asked for (with the link on, where it is minus that Input). Both ramps are
-// one-poles in dB with the same time constant, so from there on their sum stays there,
-// whatever is left of Input's ramp. The step this takes is not made at once (a click): it
-// is carried by outLandingDb and goes at kLandDbPerSec.
-//
-// A landing takes back and never adds. Output's last move answered for a stretch of Input:
-// from what the output was hearing then to what was asked for then (its ramp and Input's
-// go together over that stretch, whether the output has heard all of it yet or not; what
-// it has heard of it since is no longer part of it, so that once both have settled the
-// stretch is the Input that was asked for then, and a later move of Input back over the
-// same ground is a move like any other). A level Input has stood at for 0.1 s since is a
-// setting, and the stretch is that level from Input's next move on (followInput). What
-// there is to take back is what the output hears of Input OUTSIDE that stretch, on the side
-// Input has been moved to since; the step is no larger than that, against it, and never
-// past the sum that is asked for. So an
-// Output that arrives with no move of Input to take back (Output first, Input to follow)
-// stays on its ramp, and so does a rise of Input that Output has answered for and the
-// output has yet to hear, whatever is asked of Input next.
-//
-// The rate. Slower, the error is heard for longer: at 9.5 dB per ms a kept path reads
-// 3.2 dB over a single path (Input, then the deck and Output three blocks later, the worst
-// of 16 places in the programme), at 12 it reads 2.7. Faster, the move is a click on low
-// programme: on an 80 Hz tone the largest jump from one sample to the next reads 13.4 dB
-// over the tone's own at 12 dB per ms, where a single path's clean start in the same place
-// reads 15.8, and 16.7 at 18.9 dB per ms. (The output gain's own ramp reads 5.7 there: the
-// landing is that much more of a click than no landing, and less of one than the single
-// path's.)
 // What Output has answered for, brought up to what the output hears now and to the Input
 // that is asked for now (`inputTarget`). processBlock calls it, and so does landOutput, which
 // runs before the block and so sees the Input that block will read.
@@ -464,6 +430,40 @@ void TapeMachineDSP::followInput (float inputTarget) noexcept
         inGainFrom = inHeardThen = heard;
 }
 
+// A path is kept on its settings by the switcher while Input, Output and the link reach it
+// as they are set (TapeMachineSwitcher::giveLevels). Unlinked, Input and Output are a pair,
+// and a host may set them blocks apart: Input first, and the path is louder by the part of
+// Input's ramp the output has heard by the time Output follows. Left to the output gain's
+// own ramp that error would take as long as the ramp to go (20 ms; +6.3 dB at first for a
+// pair of +20 / -20 dB set 4 ms apart), under the fade to the next path.
+// So Output lands: the output gain is put where it and the Input the output hears add up
+// to what is asked for (with the link on, where it is minus that Input). Both ramps are
+// one-poles in dB with the same time constant, so from there on their sum stays there,
+// whatever is left of Input's ramp. The step this takes is not made at once (a click): it
+// is carried by outLandingDb and goes at kLandDbPerSec.
+//
+// A landing takes back and never adds. Output's last move answered for a stretch of Input:
+// from what the output was hearing then to what was asked for then (its ramp and Input's
+// go together over that stretch, whether the output has heard all of it yet or not; what
+// it has heard of it since is no longer part of it, so that once both have settled the
+// stretch is the Input that was asked for then, and a later move of Input back over the
+// same ground is a move like any other). A level Input has stood at for 0.1 s since is a
+// setting, and the stretch is that level from Input's next move on (followInput). What
+// there is to take back is what the output hears of Input OUTSIDE that stretch, on the side
+// Input has been moved to since; the step is no larger than that, against it, and never
+// past the sum that is asked for. So an Output that arrives with no move of Input to take
+// back (Output first, Input to follow) stays on its ramp, and so does a rise of Input that
+// Output has answered for and the output has yet to hear, whatever is asked of Input next.
+//
+// The rate. Slower, the error is heard for longer: at 9.5 dB per ms a kept path reads
+// 3.2 dB over a single path (Input, then the deck and Output three blocks later, the worst
+// of 16 places in the programme), at 12 it reads 2.7. Faster, the move is a click on low
+// programme: on an 80 Hz tone the largest jump from one sample to the next, the worst of
+// 16 places, reads 13.3 dB over the tone's own at 12 dB per ms and 16.7 at 18.9, where a
+// single path's clean start reads 15.8 at its worst place. (The output gain's own ramp
+// reads 5.7 there. Place by place the landing's jump is the larger of the two at 2 to 5
+// of the 16, by up to 4 dB: worse than no landing everywhere, and than the single path
+// at some places.)
 void TapeMachineDSP::landOutput() noexcept
 {
     const float inTarget = pInputGainDb.load (std::memory_order_relaxed);
