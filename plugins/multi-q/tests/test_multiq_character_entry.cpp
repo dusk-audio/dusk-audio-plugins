@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -46,7 +47,9 @@ double replayed(int character, int oversampling)
                 inL[i] = inR[i] = tone ? (float)(0.5 * std::sin(2.0 * 3.14159265358979 * 1000.0 * (double)n / sr)) : 0.0f;
             dsp->process(ins, outs, 2, block, p);
             for (int i = 0; i < block; ++i)
-                peak = std::max(peak, (double)std::max(std::abs(outL[i]), std::abs(outR[i])));
+                peak = std::isfinite(outL[i]) && std::isfinite(outR[i])   // a non-finite sample fails for good
+                     ? std::max(peak, (double)std::max(std::abs(outL[i]), std::abs(outR[i])))
+                     : std::numeric_limits<double>::infinity();
         }
         return peak;
     };

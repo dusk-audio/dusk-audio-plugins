@@ -64,6 +64,13 @@ void check(bool ok, const char* what)
     }
 }
 
+// The larger of `worst` and `value`. A non-finite value makes it infinite and keeps it
+// there: std::max drops a NaN, so a broken render would otherwise read as a small error.
+double worstOf(double worst, double value)
+{
+    return std::isfinite(value) ? std::max(worst, value) : std::numeric_limits<double>::infinity();
+}
+
 MultiQTube::Parameters paramsFor(const tubefixture::Row& r)
 {
     MultiQTube::Parameters p;
@@ -220,7 +227,7 @@ void driveZeroIsLinear()
     const auto a = run(1.0f), b = run(0.25f);
     double worst = 0.0;
     for (size_t i = 0; i < a.size(); ++i)
-        worst = std::max(worst, std::abs(static_cast<double>(a[i]) - 4.0 * static_cast<double>(b[i])));
+        worst = worstOf(worst, std::abs(static_cast<double>(a[i]) - 4.0 * static_cast<double>(b[i])));
     std::printf("drive 0 linearity: worst deviation %.2e\n", worst);
     check(worst < 2e-5, "Drive 0 is a linear path");
 }
@@ -231,7 +238,7 @@ double curvature(const std::vector<float>& x, int from, int to)
 {
     double worst = 0.0;
     for (int i = from + 1; i < to - 1; ++i)
-        worst = std::max(worst, std::abs(static_cast<double>(x[static_cast<size_t>(i + 1)]) - 2.0 * static_cast<double>(x[static_cast<size_t>(i)])
+        worst = worstOf(worst, std::abs(static_cast<double>(x[static_cast<size_t>(i + 1)]) - 2.0 * static_cast<double>(x[static_cast<size_t>(i)])
                                          + static_cast<double>(x[static_cast<size_t>(i - 1)])));
     return worst;
 }
@@ -262,7 +269,7 @@ void knobJumpIsGlided()
     const double moving = curvature(l, jump - 64, n - n / 6);
     const double after = curvature(l, n - n / 6, n);
     std::printf("knob jump: curvature while moving %.3e, of the boosted tone %.3e (ratio %.2f)\n", moving, after, moving / after);
-    check(moving <= kKnobJumpCurvatureRatio * after, "a knob jump is glided, not stepped");
+    check(std::isfinite(after) && moving <= kKnobJumpCurvatureRatio * after, "a knob jump is glided, not stepped");
 }
 
 // Runs a tone through the Tube path, applies `change` to the parameters a third of the way
@@ -285,7 +292,9 @@ double curvatureAcross(double rate, double toneHz, double levelDb, MultiQTube::P
         tube.process(blk, 2, std::min(64, n - pos));
     }
     const double steady = std::max(curvature(l, at / 2, at - 64), curvature(l, n - n / 6, n));
-    return curvature(l, at - 64, n - n / 6) / steady;
+    const double around = curvature(l, at - 64, n - n / 6);
+    return std::isfinite(steady) && std::isfinite(around) && steady > 0.0
+        ? around / steady : std::numeric_limits<double>::infinity();
 }
 
 void switchTurnIsCrossfaded()
@@ -341,7 +350,7 @@ void driveZeroLetsFluxRunDown()
     const auto withBass = run(true), without = run(false);
     double worst = 0.0;
     for (size_t i = 0; i < withBass.size(); ++i)
-        worst = std::max(worst, std::abs(static_cast<double>(withBass[i]) - static_cast<double>(without[i])));
+        worst = worstOf(worst, std::abs(static_cast<double>(withBass[i]) - static_cast<double>(without[i])));
     std::printf("drive 0 after bass: worst difference on the new audio %.2e\n", worst);
     check(worst < 1e-5, "the flux runs down at Drive 0");
 }
@@ -380,14 +389,14 @@ void switchOnSharpResonanceDoesNotBurst()
     auto peak = [&](int from, int to)
     {
         double m = 0.0;
-        for (int i = from; i < to; ++i) m = std::max(m, std::abs(static_cast<double>(l[static_cast<size_t>(i)])));
+        for (int i = from; i < to; ++i) m = worstOf(m, std::abs(static_cast<double>(l[static_cast<size_t>(i)])));
         return m;
     };
     const int settle = static_cast<int>(0.1 * rate);
     const double steady = std::max(peak(settle, flip), peak(flip + settle, back));
     const double turning = std::max(peak(flip, flip + settle), peak(back, back + settle));
     std::printf("switch on a sharp resonance: peak while turning %.3f, steady %.3f (ratio %.2f)\n", turning, steady, turning / steady);
-    check(turning <= 2.0 * steady, "a frequency switch on a sharp resonance does not burst");
+    check(std::isfinite(steady) && turning <= 2.0 * steady, "a frequency switch on a sharp resonance does not burst");
 }
 
 void fluxDecaysAtDriveZero()
@@ -432,7 +441,7 @@ void fluxDecaysAtDriveZero()
     const auto withHistory = run(true), fresh = run(false);
     double worst = 0.0;
     for (size_t i = 0; i < withHistory.size(); ++i)
-        worst = std::max(worst, std::abs(static_cast<double>(withHistory[i]) - static_cast<double>(fresh[i])));
+        worst = worstOf(worst, std::abs(static_cast<double>(withHistory[i]) - static_cast<double>(fresh[i])));
     std::printf("flux at Drive 0: largest difference from a path without the old bass %.2e\n", worst);
     check(worst < 1e-6, "the transformer flux decays while Drive is at 0");
 }

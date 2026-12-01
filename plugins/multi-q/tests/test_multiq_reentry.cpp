@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -105,7 +106,13 @@ double peakOnSilence(double sr, const Case& c, bool byInterruption)
                     tone ? 0.5f * (float) std::sin(2.0 * 3.141592653589793 * 60.0 * (double) n / sr) : 0.0f;
             dsp->process(in, out, 2, block, p);
             for (int i = 0; i < block; ++i)
-                peak = std::max(peak, (double) std::max(std::abs(outL[(size_t) i]), std::abs(outR[(size_t) i])));
+            {
+                // A non-finite sample fails the case for good (std::max would drop it).
+                const float l = outL[(size_t) i], r = outR[(size_t) i];
+                peak = std::isfinite(l) && std::isfinite(r)
+                     ? std::max(peak, (double) std::max(std::abs(l), std::abs(r)))
+                     : std::numeric_limits<double>::infinity();
+            }
         }
         return peak;
     };

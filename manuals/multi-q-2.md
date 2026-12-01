@@ -173,10 +173,10 @@ level, and 0 is clean.
   it, and soloing a band never changes it. The original
   Multi-Q oversampled its whole Digital chain and always reported its 4x
   latency, so turning Oversampling on there also changed its band dynamics
-  slightly. In Tube mode the path already runs at 88.2 kHz or above with
-  Oversampling Off: at 44.1 and 48 kHz 2x is the same as Off and 4x raises
-  it, from 88.2 kHz 2x and 4x raise it, and below 40 kHz all three settings
-  run it at four times the host rate.
+  slightly. In Tube mode the path already runs at 88.2 kHz or above at
+  every standard host rate with Oversampling Off: at 44.1 and 48 kHz 2x is
+  the same as Off and 4x raises it, from 80 kHz 2x and 4x raise it, and
+  below 40 kHz all three settings run it at four times the host rate.
 - **Processing Mode:** Stereo, Left, Right, Mid, or Side; default Stereo.
   Applies the whole EQ to one channel component. Per-band Routing below is
   the finer tool.
@@ -263,8 +263,9 @@ at the right. Frequency switches are printed in CPS (Hz) and KCS (kHz).
   clean path. **Input/Output:** +/-12 dB.
 - A frequency switch accepts typed values: a printed position, or a frequency
   in Hz or kHz, which turns it to the nearest position.
-- **Latency:** the Tube path runs at 88.2 kHz or above, so at 44.1 and 48 kHz
-  it adds 63 samples (66 below 40 kHz) even with Oversampling Off. Multi-Q 2
+- **Latency:** the Tube path runs at 88.2 kHz or above at every standard
+  host rate, so at 44.1 and 48 kHz it adds 63 samples (66 below 40 kHz) even
+  with Oversampling Off. Multi-Q 2
   reports it, so your host compensates it.
 
 ### Analyzer and display

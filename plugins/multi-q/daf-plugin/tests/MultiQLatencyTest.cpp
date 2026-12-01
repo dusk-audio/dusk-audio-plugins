@@ -311,7 +311,9 @@ void bypassReleaseIsSilent(double sr, const char* name, int eqType, bool limiter
                 l[(size_t)i] = r[(size_t)i] = tone ? 0.5f * (float)std::sin(2.0 * 3.141592653589793 * 60.0 * (double)n / sr) : 0.0f;
             plugin.process(l.data(), r.data(), block);
             for (int i = 0; i < block; ++i)
-                peak = std::max(peak, (double)std::max(std::abs(l[(size_t)i]), std::abs(r[(size_t)i])));
+                peak = std::isfinite(l[(size_t)i]) && std::isfinite(r[(size_t)i])   // non-finite fails for good
+                     ? std::max(peak, (double)std::max(std::abs(l[(size_t)i]), std::abs(r[(size_t)i])))
+                     : kInfinite;
         }
         return peak;
     };
