@@ -1098,6 +1098,14 @@ PathPhase pathPhase (double rate, int machine, int speed, int signalPath, bool w
         }
         freq.push_back (f);
         phase.push_back (std::atan2 (im, re));
+        // A path that puts out something other than numbers has no phase: that is the worst
+        // reading there is, and must not pass as none (std::max lets a NaN through).
+        if (! std::isfinite (re) || ! std::isfinite (im))
+        {
+            r.atReported = 360.0;
+            r.least = r.reported + 1000;
+            return r;
+        }
     }
     // The output lags by -phase; the input delayed by D samples lags by 2 pi f D / rate.
     const auto largestError = [&] (int delay) {
