@@ -79,6 +79,8 @@ JUCE_SHARED_CORES = ("plugins/chord-analyzer/core/", "plugins/spectrum-analyzer/
 SHARED_HEADER_TARGETS = {
     "plugins/shared-daf/dsp/DuskSeqLock.hpp": PLUGIN_DIRS["plugins/chord-analyzer/"],
     "plugins/shared-daf/dsp/DuskFft.hpp": PLUGIN_DIRS["plugins/spectrum-analyzer/"],
+    # Multi-Comp 2's input guard, which the JUCE Multi-Comp includes too (#426).
+    "plugins/multi-comp/core/MultiCompInput.hpp": PLUGIN_DIRS["plugins/multi-comp/"],
 }
 
 
