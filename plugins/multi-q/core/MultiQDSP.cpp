@@ -18,6 +18,7 @@ void MultiQDSP::prepare(double sampleRate, int maxBlockSize)
     currentSampleRate = sampleRate > 0 ? sampleRate : 48000.0;
     britishEQ.prepare(currentSampleRate, maxBlockSize > 0 ? maxBlockSize : 512);
     tubeEQ.prepare(currentSampleRate, maxBlockSize > 0 ? maxBlockSize : 512, 2);
+    lastEqType = -1;
     // Per-sample coefficient ramp for the static bands (~1 ms), matching the
     // JUCE build's svfSmoothCoeff = 1 - exp(-1/(0.001*SR)).
     biquadSmoothCoeff = (float)(1.0 - std::exp(-1.0 / (0.001 * currentSampleRate)));
@@ -86,14 +87,27 @@ void MultiQDSP::reset()
     outPeakL.store(0.f, std::memory_order_relaxed); outPeakR.store(0.f, std::memory_order_relaxed);
     analyzerRing.reset();
     inputAnalyzerRing.reset();
+    silenceDigitalPath();
+    britishEQ.reset();
+    matchProc.reset();
+    tubeEQ.reset();
+    lastEqType = -1;
+    heldAudioStale = false;
+    limiter.requestReset();
+    autoGainComp.setCurrentAndTargetValue(1.0f);
+    inputRmsSum = outputRmsSum = 0.0;
+    inputPeakMax = outputPeakMax = 0.0f;
+    rmsSampleCount = 0;
+    prevBandPhaseInvertGain.fill(1.0f);
+    prevBandPanVal.fill(0.0f);
+}
+
+void MultiQDSP::silenceDigitalPath() noexcept
+{
     for (auto& f : svfFilters) f.reset();
     for (auto& f : svfDynGainFilters) f.reset();
     dynamicEQ.reset();
     dynUpdateCountdown = 0;
-    britishEQ.reset();
-    matchProc.reset();
-    tubeEQ.reset();
-    limiter.requestReset();
     for (auto* set : {&satOsL, &satOsR, &satRefL, &satRefR, &deltaDelayL, &deltaDelayR})
         for (auto& os : *set) os.reset();
     refRunning.fill(false);
@@ -103,13 +117,7 @@ void MultiQDSP::reset()
     bandHold.fill(0);
     bandHistoryFill.fill(0);
     deltaDelayLayout = -1;
-    autoGainComp.setCurrentAndTargetValue(1.0f);
-    inputRmsSum = outputRmsSum = 0.0;
-    inputPeakMax = outputPeakMax = 0.0f;
-    rmsSampleCount = 0;
     hpfFilter.reset(); lpfFilter.reset();
-    prevBandPhaseInvertGain.fill(1.0f);
-    prevBandPanVal.fill(0.0f);
     firstBlock = true;
 }
 
@@ -561,20 +569,35 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
     float* procR = isStereo ? outputs[1] : nullptr;
 
     const auto eqType = (EQType)p.eqType;
-
-    // The British and Tube characters do not run the Digital bands, so their
-    // solo references, input history and delta-solo delay stages fall out of
-    // date: they start afresh when the bands run again.
-    if (eqType == EQType::British || eqType == EQType::Tube)
+    // Every character holds audio in flight (filter and oversampler state, delay lines)
+    // that does not advance while it is not processed. When a character is selected
+    // again, or processing resumes after the host stopped it (interrupted()), what it
+    // holds is stale and starts from silence; otherwise it plays what it held when it
+    // stopped (peaks of 0.4 to 2.4 on silence: a Match correction, a resonant low bell,
+    // a hot British or Tube path). After an interruption the limiter's lookahead is
+    // stale too.
+    const bool resumed = heldAudioStale;
+    heldAudioStale = false;
+    if (resumed || (int)eqType != lastEqType)
     {
-        refRunning.fill(false);
-        refBlend.fill(0.0f);
-        refWarm.fill(0);
-        bandRan.fill(false);
-        bandHold.fill(0);
-        bandHistoryFill.fill(0);
-        deltaDelayLayout = -1;
+        if (eqType == EQType::Tube)
+            tubeEQ.reset();
+        else if (eqType == EQType::British)
+            britishEQ.reset();
+        else
+        {
+            // The band path runs only in Digital (Match turns every band off, and an idle
+            // band freezes), so coming from anything else it is stale. From Digital into
+            // Match it is live: its bands fade out over 3 ms as they always have.
+            if (resumed || lastEqType != (int)EQType::Digital)
+                silenceDigitalPath();
+            if (eqType == EQType::Match)
+                matchProc.silenceInFlight();
+        }
     }
+    if (resumed)
+        limiter.requestReset();
+    lastEqType = (int)eqType;
 
     // British character: route through the upgraded FourKEQDSP core (its own
     // parallel-summing EQ + console saturation + oversampling + M/S). It reads
@@ -605,7 +628,7 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
     }
     // Tube character: route through the framework-free MultiQTube port. It writes
     // the buffers in place, so copy input→output first, optionally M/S-encode, run
-    // the tube (which self-oversamples its nonlinear stages), then M/S-decode.
+    // the tube (which oversamples its own path), then M/S-decode.
     else if (eqType == EQType::Tube)
     {
         for (int i = 0; i < numSamples; ++i) procL[i] = inputs[0][i];
@@ -631,13 +654,14 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         tp.hfBoostGain = t.hfBoostGain;   tp.hfBoostFreq = t.hfBoostFreq;
         tp.hfBoostBandwidth = t.hfBoostBandwidth;
         tp.hfAttenGain = t.hfAttenGain;   tp.hfAttenFreq = t.hfAttenFreq;
-        tp.midEnabled = t.midEnabled;
+        tp.programIn = t.programIn;
+        tp.midEnabled = t.midEnabled;     tp.midIn = t.midIn;
         tp.midLowFreq = t.midLowFreq;     tp.midLowPeak = t.midLowPeak;
         tp.midDipFreq = t.midDipFreq;     tp.midDip = t.midDip;
         tp.midHighFreq = t.midHighFreq;   tp.midHighPeak = t.midHighPeak;
         tp.inputGain = t.inputGain;       tp.outputGain = t.outputGain;
         tp.tubeDrive = t.tubeDrive;       tp.bypass = false;
-        tubeEQ.setOversampling(p.oversampling); // 2x/4x on the nonlinear stages
+        tubeEQ.setOversampling(p.oversampling); // at least 4x below 40 kHz, 2x below 80 kHz; the setting raises it where it asks for more
         tubeEQ.setParameters(tp);
         tubeEQ.process(outputs, numChannels, numSamples);
 
@@ -716,9 +740,10 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
         updateHPF(p);
         updateLPF(p);
 
-        // On the first block after prepare, snap coefficient ramps + enable
-        // smoothers to their targets so there is no startup transient (a settled
-        // JUCE instance is the A/B reference).
+        // On the first block after prepare, reset, a return from British or Tube, or an
+        // interruption (silenceDigitalPath), snap coefficient ramps + enable smoothers to
+        // their targets so there is no startup transient (a settled JUCE instance is the
+        // A/B reference).
         if (firstBlock)
         {
             // prepare()/reset() zeroed the envelopes but not the dynamic-gain

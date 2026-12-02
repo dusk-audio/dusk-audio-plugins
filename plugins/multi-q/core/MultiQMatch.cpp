@@ -37,6 +37,23 @@ static double besselI0(double x)
 //==============================================================================
 // MultiQMatch — lifecycle
 //==============================================================================
+// Both channels' convolvers from silence, with CONV_HOP samples of latency seeded into
+// each output FIFO (the hop the convolution needs before its first output).
+void MultiQMatch::restartConvolution() noexcept
+{
+    convL.reset(); convR.reset(); hopFill = 0;
+    convL.outWrite = convR.outWrite = CONV_HOP;
+    convL.outCount = convR.outCount = CONV_HOP;
+}
+
+void MultiQMatch::silenceInFlight() noexcept
+{
+    // Inactive, the convolver is not in the path (and is restarted when a correction
+    // arrives); otherwise it restarts from silence at the latency it renders.
+    if (convState.load(std::memory_order_relaxed) != ConvState::Inactive)
+        restartConvolution();
+}
+
 void MultiQMatch::ChannelConv::reset()
 {
     window.fill(0.f);
@@ -210,14 +227,7 @@ void MultiQMatch::syncUpdate(const IRUpdate* update)
         activeLatency.store(latencyFor(update->minimumPhase), std::memory_order_release);
         if (convState.load(std::memory_order_relaxed) == ConvState::Inactive)
         {
-            convL.reset(); convR.reset(); hopFill = 0;
-            // seed CONV_HOP samples of latency into each channel's output FIFO
-            for (int j = 0; j < CONV_HOP; ++j)
-            {
-                convL.outRing[(size_t)j] = 0.f; convR.outRing[(size_t)j] = 0.f;
-            }
-            convL.outWrite = convR.outWrite = CONV_HOP;
-            convL.outCount = convR.outCount = CONV_HOP;
+            restartConvolution();
             wetGain.setCurrentAndTargetValue(0.0f);
         }
         convState.store(ConvState::Active, std::memory_order_release);

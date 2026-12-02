@@ -4,7 +4,7 @@
 //
 // MultiQPlugin.cpp — DAF shell around the framework-free MultiQDSP core.
 //
-// The shell owns the 190 host-automation parameters (MultiQParams.hpp), caches
+// The shell owns the 192 host-automation parameters (MultiQParams.hpp), caches
 // them as relaxed atomics, and snapshots them into a MultiQDSP::Params struct
 // once per block before calling MultiQDSP::process(). The DSP core is unchanged.
 
@@ -376,6 +376,7 @@ protected:
             for (int c = 0; c < activeChannels; ++c)
                 if (outputs[c] != inputs[c])
                     std::memcpy(outputs[c], inputs[c], sizeof(float) * frames);
+            dsp.interrupted();   // what the DSP holds is stale when processing resumes
             return;
         }
 
@@ -485,10 +486,12 @@ private:
         t.hfBoostBandwidth = f(kParamTubeEqHfBoostBandwidth);
         t.hfAttenGain      = f(kParamTubeEqHfAttenGain);
         t.hfAttenFreq      = lut(mqp::kHfAttenHz, 3, ci(kParamTubeEqHfAttenFreq));
+        t.programIn        = bl(kParamTubeEqProgramIn);
         t.midEnabled       = bl(kParamTubeEqMidEnabled);
+        t.midIn            = bl(kParamTubeEqMidIn);
         t.midLowFreq       = lut(mqp::kMidLowHz, 5, ci(kParamTubeEqMidLowFreq));
         t.midLowPeak       = f(kParamTubeEqMidLowPeak);
-        t.midDipFreq       = lut(mqp::kMidDipHz, 7, ci(kParamTubeEqMidDipFreq));
+        t.midDipFreq       = lut(mqp::kMidDipHz, 11, ci(kParamTubeEqMidDipFreq));
         t.midDip           = f(kParamTubeEqMidDip);
         t.midHighFreq      = lut(mqp::kMidHighHz, 5, ci(kParamTubeEqMidHighFreq));
         t.midHighPeak      = f(kParamTubeEqMidHighPeak);

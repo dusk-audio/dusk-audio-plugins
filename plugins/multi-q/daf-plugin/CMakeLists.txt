@@ -56,6 +56,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(MultiQSmoothingTest ../tests/test_multiq_smoothing.cpp)
     add_test(NAME MultiQSmoothing COMMAND MultiQSmoothingTest)
 
+    # Tube character against the reference units' measured responses and harmonics.
+    add_executable(MultiQTubeReferenceTest ../tests/test_multiq_tube_reference.cpp)
+    add_test(NAME MultiQTubeReference COMMAND MultiQTubeReferenceTest)
+
     add_executable(MultiQDigitalOversamplingTest
         ../tests/test_multiq_digital_oversampling.cpp
         ../core/MultiQDSP.cpp
@@ -70,12 +74,29 @@ if(NOT CMAKE_CROSSCOMPILING)
         ../../shared-daf/dsp/FourKEQDSP.cpp)
     add_test(NAME MultiQAutoGain COMMAND MultiQAutoGainTest)
 
+    # Every character starts from silence when it is selected again and after an
+    # interruption (the shell's hard bypass); the limiter's lookahead too.
+    add_executable(MultiQReentryTest
+        ../tests/test_multiq_reentry.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp)
+    add_test(NAME MultiQReentry COMMAND MultiQReentryTest)
+
     add_executable(MultiQEnableCrossfadeTest
         ../tests/test_multiq_enable_crossfade.cpp
         ../core/MultiQDSP.cpp
         ../core/MultiQMatch.cpp
         ../../shared-daf/dsp/FourKEQDSP.cpp)
     add_test(NAME MultiQEnableCrossfade COMMAND MultiQEnableCrossfadeTest)
+
+    # The British and Tube cores start clean when their character is entered again.
+    add_executable(MultiQCharacterEntryTest
+        ../tests/test_multiq_character_entry.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp)
+    add_test(NAME MultiQCharacterEntry COMMAND MultiQCharacterEntryTest)
 
     add_executable(MultiQMatchStateTest
         ../tests/test_multiq_match_state.cpp

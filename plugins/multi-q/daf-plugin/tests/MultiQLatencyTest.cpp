@@ -9,7 +9,8 @@
 // with unchanged settings must not move it, and after a settings change the
 // value reported while running must survive the host's restart. A saturating
 // band routed to one channel, or to Mid or Side, must delay both channels as
-// the latency says, or the channels drift apart.
+// the latency says, or the channels drift apart. Releasing the hard bypass must
+// not play audio any character, or the limiter, held from before the bypass.
 //
 // Runs the real plugin through DAF's PluginExporter and its host parameters.
 #include "../MultiQPlugin.cpp"
@@ -75,6 +76,7 @@ public:
         }
     }
     void reactivate() { plugin->deactivate(); plugin->activate(); }
+    void set(uint32_t id, float value) { plugin->setParameterValue(id, value); }
     void process(float* left, float* right, int frames)
     {
         const float* in[] = {left, right};
@@ -162,12 +164,26 @@ void latencyMatchesRender(double sr, const char* name, Settings s)
     reference.limiter = false;
     const Render ref = render(sr, reference);
     const Render out = render(sr, s);
-    const double delay = delayOf(ref.left, out.left, sr);
+    // The Tube character never runs below 88.2 kHz: at 44.1 and 48 kHz its path is
+    // oversampled twice even with Oversampling off, so the reference render carries that
+    // delay itself. It is measured against the input and must be what the reference reports.
+    const bool builtInOversampling = s.eqType == Tube && sr < 80000.0;
+    const double refDelay = builtInOversampling ? delayOf(stimulus(sr), ref.left, sr) : 0.0;
+    const double delay = refDelay + delayOf(ref.left, out.left, sr);
     std::printf("  sr=%.0f %-22s latency at activation %3d, after a run %3d; rendered delay %7.3f samples\n",
                 sr, name, out.atActivation, out.afterRun, delay);
-    check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
-          ref.atActivation, 0.0);
-    check(std::abs(out.atActivation - delay) <= 0.6, "the latency read at activation is the rendered delay",
+    if (builtInOversampling)
+        check(std::abs(ref.atActivation - refDelay) <= 0.6 && ref.afterRun == ref.atActivation,
+              "Tube with oversampling off reports the delay of its built-in 2x path", ref.atActivation, refDelay);
+    else
+        check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
+              ref.atActivation, 0.0);
+    // The Tube path renders a whole number of samples (its oversampler's round trip plus
+    // one oversampled sample), so against its own 1x render it is held to a tenth of a
+    // sample. Where its reference render is measured against the input instead, the
+    // amplifiers' own phase is in the measurement too.
+    const double tolerance = (s.eqType == Tube && ! builtInOversampling) ? 0.1 : 0.6;
+    check(std::abs(out.atActivation - delay) <= tolerance, "the latency read at activation is the rendered delay",
           out.atActivation, delay);
     check(out.afterRun == out.atActivation, "processing with unchanged settings keeps the latency (no restart)",
           out.afterRun, out.atActivation);
@@ -263,11 +279,71 @@ void settingsChangeSurvivesRestart(double sr)
     check(afterRestart == whileRunning && afterRun == whileRunning,
           "the restarted plugin reports the same latency, so the host restarts once", afterRestart, whileRunning);
 }
+
+// The shell's bypass stops running the DSP. Every character holds audio in flight
+// (filters, oversamplers, delay lines) and the limiter its lookahead; when the bypass
+// is released on silence none of it may play what it held when the bypass began.
+void bypassReleaseIsSilent(double sr, const char* name, int eqType, bool limiter)
+{
+    constexpr int block = 256;
+    Settings s;
+    s.eqType = eqType;
+    s.oversampling = 1;
+    s.saturatingBands = eqType == Digital ? 1 : 0;   // band 3, Tape
+    s.limiter = limiter;
+    Plugin plugin(sr, block, s);
+    plugin.set(kParamTubeEqLfBoostGain, 8.0f);       // Tube: long-ringing networks
+    plugin.set(kParamTubeEqHfBoostGain, 6.0f);
+    plugin.set(kParamBritishLfGain, 12.0f);          // British: a big low shelf, saturated
+    plugin.set(kParamBritishLfFreq, 60.0f);
+    plugin.set(kParamBritishSaturation, 50.0f);
+    plugin.set(mqidx::gain(2), 12.0f);               // Digital: a resonant low bell on band 3
+    plugin.set(mqidx::freq(2), 60.0f);
+    plugin.set(mqidx::q(2), 8.0f);
+    std::vector<float> l(block), r(block);
+    long n = 0;
+    auto run = [&](int blocks, bool tone)
+    {
+        double peak = 0.0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            for (int i = 0; i < block; ++i, ++n)
+                l[(size_t)i] = r[(size_t)i] = tone ? 0.5f * (float)std::sin(2.0 * 3.141592653589793 * 60.0 * (double)n / sr) : 0.0f;
+            plugin.process(l.data(), r.data(), block);
+            for (int i = 0; i < block; ++i)
+                peak = std::isfinite(l[(size_t)i]) && std::isfinite(r[(size_t)i])   // non-finite fails for good
+                     ? std::max(peak, (double)std::max(std::abs(l[(size_t)i]), std::abs(r[(size_t)i])))
+                     : kInfinite;
+        }
+        return peak;
+    };
+    const double loud = run((int)(0.3 * sr / block), true);
+    plugin.set(kParamBypass, 1.0f);
+    const double bypassed = run((int)(0.1 * sr / block), false);
+    plugin.set(kParamBypass, 0.0f);
+    const double peak = run((int)(0.1 * sr / block), false);
+    std::printf("  sr=%.0f %s: bypass released on silence, peak %.3g (before it %.3g)\n", sr, name, peak, loud);
+    // A non-finite tone or bypassed stretch fails too: the release's reset could hide it.
+    check(std::isfinite(loud) && loud > 0.1 && std::isfinite(bypassed) && peak < 1e-7,
+          "releasing the bypass plays no audio held from before it", peak, 0.0);
+}
 }
 
 int main()
 {
     std::printf("Multi-Q 2 latency\n");
+    for (double sr : {44100.0, 96000.0})
+    {
+        bypassReleaseIsSilent(sr, "Tube", Tube, false);
+        bypassReleaseIsSilent(sr, "British", British, false);
+        bypassReleaseIsSilent(sr, "Digital, saturated band", Digital, false);
+        bypassReleaseIsSilent(sr, "Digital with the limiter", Digital, true);
+    }
+    // Below 40 kHz the Tube path oversamples four times even with Oversampling off.
+    {
+        Settings t; t.eqType = Tube;
+        t.oversampling = 1;                          latencyMatchesRender(32000.0, "Tube 2x", t);
+    }
     for (double sr : {44100.0, 48000.0, 96000.0})
     {
         Settings s;
