@@ -26,6 +26,9 @@ static constexpr float kCleanSettleSec    = 0.05f;  // what arrives this soon af
 static constexpr int   kCleanSettleRestarts = 2;    // ...at most this many times (a preset over three blocks)
 static constexpr float kCleanFadeSec      = 0.002f; // the input comes back in over this long
 static constexpr float kCleanTailSec      = 0.001f; // what was playing runs out with this tau
+// A landing (landOutput) goes at this rate, however much there is to take back: 12 dB in a
+// millisecond. See landOutput for where the figure comes from.
+static constexpr float kLandDbPerSec = 12000.0f;
 
 //==============================================================================
 // Signal-level FR compensation (Phase B). The tape core's FR drifts with record
@@ -180,6 +183,7 @@ void TapeMachineDSP::restart() noexcept
     const BlockSettings now = readBlockSettings();
     const float inGainDb = now.inputGainDb;
     inGain.snap  (inGainDb);
+    startInGainHeard (inGainDb);
     lastInputGainDb = inGainDb;
     lastTopologyKey = now.topologyKey();
     lastSettingsPrint = settingsPrint (now);
@@ -193,6 +197,12 @@ void TapeMachineDSP::restart() noexcept
         outGain.snap (pAutoComp.load (std::memory_order_relaxed)
                           ? -inGainDb  // gain link = exact inverse; stored Output is unlinked-only
                           : pOutputGainDb.load (std::memory_order_relaxed));
+        // Output is where it is asked to be, and that is no move of it: the first block reads
+        // a move only when Output (or the link) moves after this. Left at the last block's (or
+        // at 0 after the first prepare()), a first block with Output anywhere else read as a
+        // move, and an Input move in that block as one Output had answered for, so a later
+        // Output landed none of it (found by the automated review).
+        lastOutTargetDb = outGain.value();
     }
     const float initSat = std::clamp (((inGainDb + 12.0f) / 24.0f) * 100.0f, 0.0f, 100.0f);
     smSat.snap     (initSat);
@@ -225,6 +235,8 @@ void TapeMachineDSP::restart() noexcept
     cleanFadeSamples = std::max (1, static_cast<int> (kCleanFadeSec * static_cast<float> (baseSampleRate)));
     cleanGainHoldSamples = static_cast<int> (kCleanGainHoldSec * static_cast<float> (baseSampleRate));
     cleanSettleSamples = static_cast<int> (kCleanSettleSec * static_cast<float> (baseSampleRate));
+    inputStandSamples = std::max (1, static_cast<int> (kStandSec * static_cast<float> (baseSampleRate)));
+    inputStoodSamples = inputStandSamples;      // prepared, the levels are a setting
     {
         const float tau = std::max (1.0f, kCleanTailSec * static_cast<float> (baseSampleRate));
         exitTailDecay = std::exp (-1.0f / tau);
@@ -366,27 +378,164 @@ int TapeMachineDSP::activeLatencySamples() const noexcept
     // core at the OS rate: each contributes LocalAAStage::latency() surrounding-rate
     // samples, so 2*that / factor in base-rate samples. Both always run (shaper no longer
     // gated), so the reported latency is constant — no drive-dependent PDC drift.
+    // And the wow and flutter line, which is in the path at its base delay whether anything
+    // modulates it or not: the same on every path, since the Input path is delayed by as much.
+    // And kPathDelaySec, by which the path's own filters put the programme later still.
     const float localAaBase = 2.0f * duskaudio::LocalAAStage::latency()
                             / static_cast<float> (currentFactor > 0 ? currentFactor : 1);
-    return static_cast<int> (std::lround (osL.latency() + localAaBase));
+    return static_cast<int> (std::lround (osL.latency() + localAaBase)) + WowFlutterProcessor::kBaseDelay
+         + static_cast<int> (std::lround (static_cast<double> (TapeCore::kPathDelaySec) * baseSampleRate));
+}
+
+// The history of inGain is `db` throughout, and no landing is under way. Its length is the
+// delay from the input gain to the output gain in base samples: half the oversampler's round
+// trip (its two filters are the same), the two stages inside the core, and the wow and
+// flutter line. The ramp of Input that Output answered for goes on from the same history.
+void TapeMachineDSP::fillInGainHeard (float db) noexcept
+{
+    const float localAaBase = 2.0f * duskaudio::LocalAAStage::latency()
+                            / static_cast<float> (currentFactor > 0 ? currentFactor : 1);
+    inToOutSamples = std::clamp (static_cast<int> (std::lround (0.5f * osL.latency() + localAaBase))
+                                     + WowFlutterProcessor::kBaseDelay, 1, kInGainHeardMost);
+    inGainHeard.fill (db);
+    inGainHeardAt = 0;
+    outLandingDb = 0.0f;
+    outLandingStep = kLandDbPerSec / static_cast<float> (currentOsRate);
+    answerInput (inAnswered.targetValue());
+}
+
+// And the smoothers were set to their targets (restart(), a clean start): Input is `db`,
+// and there is nothing to take back.
+void TapeMachineDSP::startInGainHeard (float db) noexcept
+{
+    fillInGainHeard (db);
+    inGainFrom = inHeardThen = db;
+    answerInput (db);
+}
+
+// Output answers for Input from here: for the ramp inGain is on now, aimed at `inputTarget`.
+// inAnswered goes on as inGain would had Input stayed at that target, bit for bit (a copy of
+// it, run on the same arithmetic), and moves once the output hears it: what is in front of
+// the output gain now (inGainHeard) is what inGain was before, and goes through first.
+void TapeMachineDSP::answerInput (float inputTarget) noexcept
+{
+    inAnswered = inGain;
+    inAnswered.setTarget (inputTarget);
+    inAnsweredWait = inToOutSamples - 1;
+}
+
+// What the output would hear of Input now, had Input not moved since Output answered for it.
+float TapeMachineDSP::inAnsweredHeard() const noexcept
+{
+    return inAnsweredWait > 0 ? inGainHeard[static_cast<size_t> (inGainHeardAt)] : inAnswered.value();
+}
+
+// What Output has answered for, brought up to what the output hears now and to the Input
+// that is asked for now (`inputTarget`). processBlock calls it, and so does landOutput, which
+// runs before the block and so sees the Input that block will read.
+// - What the output has heard of the stretch is done with: its near end moves along to what
+//   the output hears, as far as the Input that was asked for then. Settled, the stretch is
+//   that Input and nothing else.
+// - A level of Input that has stood for kStandSec is a setting. Moved from there, Input
+//   starts a new run, and what Output answers for is Input staying where it stood, not the
+//   Input that Output was last set against. Counted from that Input, a level Input had been
+//   moved to and left at stayed part of the move: moved back from it to the same Input, Input
+//   read as not moved at all, and a landing took nothing of the move back; moved back only
+//   part of the way, the level it had stood at read as heard Input to take back, and a
+//   landing put it back (found in review). As at Output's move, the run starts from the
+//   Input that was asked for, and the stretch from what the output hears. (Counted from what
+//   the output heard, which the ramp stops short of on the side it came from, a return to
+//   the level Input had stood at read as a move of that much, and whether a landing took
+//   Input's way out back hung on which side that was: found in review.)
+void TapeMachineDSP::followInput (float inputTarget) noexcept
+{
+    const float heard = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+    inHeardThen = inHeardThen < inGainFrom ? std::clamp (heard, inHeardThen, inGainFrom)
+                                           : std::clamp (heard, inGainFrom, inHeardThen);
+    if (inputTarget != inGain.targetValue() && inputStoodSamples >= inputStandSamples)
+    {
+        inGainFrom = inGain.targetValue();
+        inHeardThen = heard;
+        answerInput (inGain.targetValue());
+    }
+}
+
+// A path is kept on its settings by the switcher while Input, Output and the link reach it
+// as they are set (TapeMachineSwitcher::giveLevels). Unlinked, Input and Output are a pair,
+// and a host may set them blocks apart: Input first, and the path is louder by the part of
+// Input's ramp the output has heard by the time Output follows. Left to the output gain's
+// own ramp that error would take as long as the ramp to go (20 ms; +6.3 dB at first for a
+// pair of +20 / -20 dB set 4 ms apart), under the fade to the next path.
+// So Output lands: the output gain is put where it and the Input the output hears add up
+// to what is asked for (with the link on, where it is minus that Input). Both ramps are
+// one-poles in dB with the same time constant, so from there on their sum stays there,
+// whatever is left of Input's ramp. The step this takes is not made at once (a click): it
+// is carried by outLandingDb and goes at kLandDbPerSec.
+//
+// A landing takes back and never adds. Output's last move answered for a stretch of Input:
+// from what the output was hearing then to what was asked for then (inGainFrom). Its ramp
+// and Input's go together over that stretch, whether the output has heard all of it yet or
+// not. What the output has heard of it since is done with (followInput), so that once both
+// have settled the stretch is the Input that was asked for then, and a later move of Input
+// back over the same ground is a move like any other. And the stretch always holds the ramp
+// of Input that Output answered for, where the output hears it now (inAnswered). Without
+// it, Input moved on past that ramp and back read as heard Input to take back while the
+// output was still on the side that had been answered for, and a landing stepped the way
+// Input had moved, by up to 0.9 dB; and what was still in front of the output gain when
+// Output moved was left out of what it answered for, and a landing took up to 1.3 dB of it
+// back (both found in review). What there is to take back is what the output hears of
+// Input OUTSIDE that stretch, on the side Input has been moved to since; the step is no
+// larger than that, against it, and never past the sum that is asked for. Since the stretch
+// holds the ramp answered for, a step is against Input's moves since Output's and never
+// larger than how far they have taken what the output hears from that ramp. A level Input
+// has stood at for kStandSec since is a setting, and the stretch is that level from Input's
+// next move on (followInput). So an Output that arrives with no move of Input to take back
+// (Output first, Input to follow) stays on its ramp, and so does a rise of Input that
+// Output has answered for and the output has yet to hear, whatever is asked of Input next.
+//
+// The rate. Slower, the error is heard for longer: at 9.5 dB per ms a kept path reads
+// 3.2 dB over a single path (Input, then the deck and Output three blocks later, the worst
+// of 16 places in the programme), at 12 it reads 2.7. Faster, the move is a click on low
+// programme: on an 80 Hz tone the largest jump from one sample to the next, the worst of
+// 16 places, reads 13.3 dB over the tone's own at 12 dB per ms and 16.7 at 18.9, where a
+// single path's clean start reads 15.8 at its worst place. (The output gain's own ramp
+// reads 5.7 there. Place by place the landing's jump is the larger of the two at 2 to 5
+// of the 16, by up to 4 dB: worse than no landing everywhere, and than the single path
+// at some places.)
+void TapeMachineDSP::landOutput() noexcept
+{
+    const float inTarget = pInputGainDb.load (std::memory_order_relaxed);
+    followInput (inTarget);
+    const float outTarget = pAutoComp.load (std::memory_order_relaxed) ? -inTarget : pOutputGainDb.load (std::memory_order_relaxed);
+    const float heard = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+    const float answered = inAnsweredHeard();
+    const float low  = std::min ({ inHeardThen, answered, inGainFrom });
+    const float high = std::max ({ inHeardThen, answered, inGainFrom });
+    const float outside = heard > high ? heard - high : heard < low ? heard - low : 0.0f;    // of what Output answered for
+    const float moved = inTarget - inGainFrom;       // Input's moves since Output was last asked to move
+    const float whole = outTarget + (inTarget - heard) - outGain.value();
+    if (! std::isfinite (outside) || ! std::isfinite (moved) || ! std::isfinite (whole)) return;
+    const float toTake = (outside > 0.0f && moved > 0.0f) || (outside < 0.0f && moved < 0.0f) ? -outside : 0.0f;
+    const float step = toTake < 0.0f ? std::clamp (whole, toTake, 0.0f) : std::clamp (whole, 0.0f, toTake);
+    outLandingDb -= step;
+    outGain.snap (outGain.value() + step);
 }
 
 int TapeMachineDSP::latencySamples() const noexcept
 {
-    // Bypass is a true zero-delay passthrough (processBlock copies input->output with no
-    // oversampling round trip), so it must report ZERO latency. Reporting the active-path
-    // latency while bypassed would make the host's PDC shift the (undelayed) bypassed track
-    // by ~60 samples relative to the rest of the mix. The DAF shell re-queries this on every
-    // block and only calls setLatency() when the value actually changes, so the host re-runs
-    // PDC exactly once on each bypass toggle. Latency is cleared on bypass and restored on
-    // un-bypass.
+    // A single path's bypass is a true zero-delay passthrough (processBlock copies
+    // input->output with no oversampling round trip), so it reports ZERO latency: reporting
+    // the active-path latency while bypassed would make a host's PDC shift the (undelayed)
+    // bypassed track by the latency relative to the rest of the mix. (The plugin runs
+    // TapeMachineSwitcher, whose bypass and Thru path are the input delayed by the latency,
+    // as on the reference decks, and which reports processingLatencySamples() in every state.)
     if (pBypass.load (std::memory_order_relaxed))
         return 0;
 
     // Thru is the same true zero-delay passthrough: its branch in processBlock copies
     // input->output and returns before the oversampler ever runs. Reporting the active-path
-    // latency here made the host compensate for a delay that is not present, placing a
-    // Thru'd track ~60 samples EARLY against the rest of the mix.
+    // latency here would make the host compensate for a delay that is not present, placing a
+    // Thru'd track early by the latency against the rest of the mix.
     if (static_cast<TapeCore::SignalPath> (
             clampI (pSignalPath.load (std::memory_order_relaxed), 0, 3)) == TapeCore::Thru)
         return 0;
@@ -587,6 +736,7 @@ void TapeMachineDSP::applyFactor (int newFactor)
     lpR.prepare (currentOsRate, lpFreq, lpQ);   lpR.setType (DuskSVF::Type::lowpass);
 
     outGain.prepare (currentOsRate, kGainTau);   // re-config OS-rate ramp coeff
+    fillInGainHeard (inGain.value());            // its length and the landing's rate follow the factor
 
     lastHpFreq = -1.0f;   // force SVF cutoff refresh below
     lastLpFreq = -1.0f;
@@ -846,12 +996,29 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // The paired ramps therefore cannot create their own gain bulge. After a clean start
     // there is nothing in the path for a ramp to carry over, and a ramp from the old gain
     // into the empty path would be a gain error for its length: both start at their targets.
+    // Output is asked to move: it is set against the Input that is asked for now, all of it,
+    // the part of its ramp the output has still to hear included (from what the output hears
+    // now to what is asked for, and the ramp of Input that goes there: answerInput). A later
+    // landing takes back what the output hears of Input outside that stretch. (Read against
+    // what was asked for last, not against the smoother's target, which a landing moves.)
+    // followInput keeps the stretch up to date.
+    followInput (inputGainDb);
+    if (targetOutputGainDb != lastOutTargetDb)
+    {
+        lastOutTargetDb = targetOutputGainDb;
+        inGainFrom = inputGainDb;
+        inHeardThen = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+        answerInput (inputGainDb);
+    }
+    if (inputGainDb != inGain.targetValue()) inputStoodSamples = 0;
+    inputStoodSamples = std::min (inputStoodSamples + nSamples, inputStandSamples);
     inGain.setTarget (inputGainDb);
     outGain.setTarget (targetOutputGainDb);
     if (cleanStart)
     {
         inGain.snap (inputGainDb);
         outGain.snap (targetOutputGainDb);
+        startInGainHeard (inputGainDb);
     }
 
     const float saturationAmount = std::clamp (((inputGainDb + 12.0f) / 24.0f) * 100.0f, 0.0f, 100.0f);
@@ -1167,7 +1334,16 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const int osN = nSamples * factor;
 
     for (int n = 0; n < nSamples; ++n)
-        inGainArr[static_cast<size_t> (n)] = dbToGain (inGain.next());   // dB-domain ramp (see smoothing note above)
+    {
+        const float db = inGain.next();   // dB-domain ramp (see smoothing note above)
+        inGainHeard[static_cast<size_t> (inGainHeardAt)] = db;
+        if (++inGainHeardAt >= inToOutSamples) inGainHeardAt = 0;
+        inGainArr[static_cast<size_t> (n)] = dbToGain (db);
+    }
+    // The ramp Output answered for moves with inGain, once the output hears it (answerInput).
+    for (int n = std::min (inAnsweredWait, nSamples); n < nSamples; ++n)
+        inAnswered.next();
+    inAnsweredWait = std::max (0, inAnsweredWait - nSamples);
 
     for (int i = 0; i < osN; ++i)
     {
@@ -1188,6 +1364,14 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
         noiseArr[si]     = nv * 100.0f;
         sharedModArr[si] = sm;
         outGainArr[si]   = dbToGain (outGain.next());   // dB-domain ramp (see smoothing note above)
+    }
+
+    // The rest of a landing (landOutput), on top of the output gain until it is gone.
+    for (int i = 0; i < osN && outLandingDb != 0.0f; ++i)
+    {
+        outGainArr[static_cast<size_t> (i)] *= dbToGain (outLandingDb);
+        outLandingDb = outLandingDb > 0.0f ? std::max (0.0f, outLandingDb - outLandingStep)
+                                           : std::min (0.0f, outLandingDb + outLandingStep);
     }
 
     // After a clean start the input comes back in over kCleanFadeSec, not in mid-wave.

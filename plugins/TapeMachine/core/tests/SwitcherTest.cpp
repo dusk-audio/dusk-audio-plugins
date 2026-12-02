@@ -23,14 +23,18 @@
 //   - Bypass and the Thru path are a fade, held sample by sample to the rule: the paths'
 //     output to the input delayed, over 45 ms, and back onto a path started afresh on what is
 //     asked for. The delay of the input is the path's own while the paths have a fifth of
-//     the output or more, and moves to the latency under that. To the bit wherever the paths or the
-//     delayed input are alone in the output, and within 1e-6 of the mix elsewhere. Switched
-//     the other way before it is through, the fade turns round where it stands. Asked for in
-//     a fade between two paths, it takes that fade's output with it, and a switch of the deck
-//     that arrives on the way starts no fade. The latency reported is the paths' after every
-//     block, passed through or not. The first block after prepare() and after reset() starts
-//     on what is asked for. With the input delayed as the switcher delays it, no tone from
-//     100 Hz to 16 kHz is more than 120 degrees from a path's output, on each deck at every speed.
+//     the output or more, and moves to the latency under that; with the lowpass open it is
+//     the latency throughout (0.021 ms more on the American deck's tape at 3.75 IPS: a
+//     sample at 44.1 and 48 kHz, two at 88.2 and 96 kHz, four at 176.4 and 192 kHz). To
+//     the bit wherever the paths or the delayed input are alone in the output, and within
+//     1e-6 of the mix elsewhere, with wow and flutter at 0 and as the plugin has them.
+//     Switched the other way before it is through, the fade turns round where it stands.
+//     Asked for in a fade between two paths, it takes that fade's output with it, and a
+//     switch of the deck that arrives on the way starts no fade. The latency reported is the
+//     paths' after every block, passed through or not. The first block after prepare() and
+//     after reset() starts on what is asked for. With the input delayed as the switcher
+//     delays it, no tone from 100 Hz to 16 kHz is more than 120 degrees from a path's output
+//     (130 with the lowpass engaged), on each deck at every speed, on the Repro and the Input path.
 //   - Input, Output and the link are never held back from a path that is unlinked, so a
 //     preset whose level settings arrive blocks apart is off for as long as a single path
 //     would be, not for the length of a wait and a fade: held against a single path fed the
@@ -143,8 +147,14 @@ const double kRate = 48000.0;
 
 // The programme by sample position: a four-sine chord, the right channel lower and without
 // the top partial.
+bool lowTone = false;       // an 80 Hz tone in place of the chord: a fast move of gain is a click on it
 void programme (std::size_t pos, float& left, float& right)
 {
+    if (lowTone)
+    {
+        left = right = static_cast<float> (0.25 * std::sin (6.283185307179586 * 80.0 * static_cast<double> (pos) / kRate));
+        return;
+    }
     static constexpr double freqs[4] = { 110.0, 440.0, 1200.0, 3300.0 };
     const double t = static_cast<double> (pos) / kRate;
     double all = 0.0, noTop = 0.0;
@@ -328,7 +338,7 @@ Switched checkSwitch (const char* name, const Setting& before, const std::vector
     if (readings)
     {
         // Against the two settings held from the start: `ofOld` and `ofNewFromTheStart`.
-        const std::size_t latency = 62, zero = s.fadeFirst + latency, ms = static_cast<std::size_t> (kRate / 1000.0);
+        const std::size_t latency = static_cast<std::size_t> (switcher.latencySamples()), zero = s.fadeFirst + latency, ms = static_cast<std::size_t> (kRate / 1000.0);
         double dip = 0.0, bump = 0.0;
         for (std::size_t m = 0; m < 300; ++m)
         {
@@ -660,18 +670,58 @@ void checkThroughOnAndOff()
                             blocks, sh.block, sh.prepared, sh.channels, sh.inPlace }, wet);
         }
     }
+    {   // With the plugin's wow and flutter (Wow 7, Flutter 3; the other settings as in the
+        // rows above, so calibration +6 and Input +3, not the plugin's): the line they work on
+        // is in the path and counted in the latency, so the delayed input is in step with it
+        // as with them at 0. (Every measurement of this fade was first taken with them at 0,
+        // where a line left out of the latency did not show: 20 samples, a comb in the fade.)
+        const std::size_t n = 64, at = 24000 / n, blocks = at + 24000 / n;
+        for (const int machine : { 0, 1 })
+        {
+            const Setting defaults = [machine] (TapeMachineSettings& d) {
+                d.setTapeMachine (machine); d.setTapeSpeed (1); d.setTapeType (0); d.setCalibration (1); d.setInputGainDb (3.0f);
+            };
+            const Setting bypassedDefaults = [defaults] (TapeMachineSettings& d) { defaults (d); d.setBypass (true); };
+            const std::string deck = machine == 0 ? "Swiss" : "American";
+            Render on (blocks * n), off (blocks * n);
+            pathInto (on, 64, 0, blocks, defaults);
+            pathInto (off, 64, at, blocks, defaults);
+            checkThrough ({ "bypass on, " + deck + " deck, wow and flutter as by default", defaults,
+                            [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (true); }, blocks }, on);
+            checkThrough ({ "bypass off, " + deck + " deck, wow and flutter as by default", bypassedDefaults,
+                            [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (false); }, blocks }, off);
+        }
+    }
+    {   // Off in the first block after the fade on has reached its end: the passthrough was
+        // committed in the block the fade ended in, and the way back is onto the idle path
+        // restarted, whatever the host's blocks are (the fade ends inside a block of 64 and
+        // of 37, and at a block's end with blocks of 45). (Found in review: committed only at
+        // the start of a block that still asked for the passthrough, in that block the same
+        // path came back, with its state.)
+        const std::size_t len = static_cast<std::size_t> (std::max (1, static_cast<int> (TapeMachineSwitcher::kThroughFadeSec * static_cast<float> (kRate))));
+        for (const int b : { 64, 37, 45 })
+        {
+            const std::size_t bn = static_cast<std::size_t> (b), on = 24000 / bn, off = on + (len + bn - 1) / bn, total = off + 24000 / bn;
+            Render wet (total * bn);
+            pathInto (wet, b, 0, off, swissDeck);
+            pathInto (wet, b, off, total, swissDeck);
+            checkThrough ({ "bypass on, and off in the first block after its fade, block " + std::to_string (b), swissDeck,
+                            [on, off] (TapeMachineSettings& d, std::size_t k) { if (k == on) d.setBypass (true); if (k == off) d.setBypass (false); }, total, b }, wet);
+        }
+    }
     const int block = 64;
     const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 400;
-    {   // The Thru path, asked for on the Input path: the path goes on as it was, on the Input path.
+    {   // The Thru path, asked for on the Input path: the path goes on as it was, on the Input
+        // path, and the delay of the input is that path's.
         const Setting onInput = [] (TapeMachineSettings& d) { americanDeck (d); d.setSignalPath (2); };
         Render wet (blocks * n);
         pathInto (wet, block, 0, blocks, onInput);
-        checkThrough ({ "the Thru path on, from the Input path", onInput, [] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (3); },
+        checkThrough ({ "the Thru path on, from the Input path", onInput, [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (3); },
                         blocks, block, 0, 2, false, 0, true, onInput }, wet);
         Render back (blocks * n);
         pathInto (back, block, at, blocks, onInput);
         checkThrough ({ "the Thru path off, to the Input path", [] (TapeMachineSettings& d) { americanDeck (d); d.setSignalPath (3); },
-                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (2); }, blocks }, back);
+                        [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setSignalPath (2); }, blocks }, back);
     }
     {   // Off together with a switch of the deck (a preset loaded on the Thru path sets the path
         // and the deck together), and with the deck switched while passed through: the path that
@@ -681,13 +731,13 @@ void checkThroughOnAndOff()
         pathInto (wet, block, at, blocks, newDeck);
         checkThrough ({ "the Thru path off together with the machine, the speed and the calibration",
                         [] (TapeMachineSettings& d) { swissDeck (d); d.setSignalPath (3); },
-                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setSignalPath (0); d.setTapeMachine (1); d.setTapeSpeed (2); d.setCalibration (3); } },
+                        [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setSignalPath (0); d.setTapeMachine (1); d.setTapeSpeed (2); d.setCalibration (3); } },
                         blocks }, wet);
         Render both (blocks * n);
         pathInto (both, block, 0, blocks, swissDeck);
         pathInto (both, block, at + 200, blocks, newDeck);
         checkThrough ({ "bypass on, the deck switched while passed through, bypass off", swissDeck,
-                        [] (TapeMachineSettings& d, std::size_t b) {
+                        [at] (TapeMachineSettings& d, std::size_t b) {
                             if (b == at) d.setBypass (true);
                             if (b == at + 100) { d.setTapeMachine (1); d.setTapeSpeed (2); d.setCalibration (3); }
                             if (b == at + 200) d.setBypass (false);
@@ -698,11 +748,11 @@ void checkThroughOnAndOff()
         Render wet (blocks * n);
         pathInto (wet, block, 0, blocks, swissDeck);
         checkThrough ({ "bypass on together with the calibration", swissDeck,
-                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setBypass (true); d.setCalibration (3); } }, blocks }, wet);
+                        [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setBypass (true); d.setCalibration (3); } }, blocks }, wet);
         // With the American deck at 3.75 IPS, the one deck and speed with a delay of its own:
         // the delayed input stays in step with the path that is going out, the Swiss one.
         checkThrough ({ "bypass on together with the machine and the speed", swissDeck,
-                        [] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setBypass (true); d.setTapeMachine (1); d.setTapeSpeed (3); } },
+                        [at] (TapeMachineSettings& d, std::size_t b) { if (b == at) { d.setBypass (true); d.setTapeMachine (1); d.setTapeSpeed (3); } },
                         blocks, 64, 0, 2, false, 0, true, swissDeck }, wet);
     }
     {   // With the lowpass engaged the delayed input is later by the filter's own delay, and
@@ -830,7 +880,7 @@ void checkThroughTurnsRound()
     const int block = 64;
     const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 400;
     const auto bypassed = [] (TapeMachineSettings& d) { swissDeck (d); d.setBypass (true); };
-    const auto toggled = [] (bool first, std::size_t later) {
+    const auto toggled = [at] (bool first, std::size_t later) {
         return [=] (TapeMachineSettings& d, std::size_t b) { if (b == at) d.setBypass (first); if (b == at + later) d.setBypass (! first); };
     };
     {   // On, and off again in the fade: the path was never anything but processing.
@@ -838,10 +888,11 @@ void checkThroughTurnsRound()
         pathInto (wet, block, 0, blocks, swissDeck);
         checkThrough ({ "bypass on, off again ten blocks later (in the fade)", swissDeck, toggled (true, 10), blocks }, wet);
     }
-    // The fade is 33.75 of these blocks. Off again in the block after the one it ends in, or a
-    // block later: the way back is onto a path started afresh in that block. The same with the
-    // blocks worked through in pieces of 16, one of which begins where the fade ends: where the
-    // host's blocks fall does not decide whether the path is started afresh.
+    // The fade is 33.75 of these blocks. Off again in the block after the one it ends in, or
+    // a block later: the passthrough was committed where the fade ended, and the way back is
+    // onto a path started afresh in that block. The same with the host's blocks worked through
+    // in pieces of 16, one of which begins where the fade ends: where the pieces fall does not
+    // decide whether the path is started afresh.
     for (const std::size_t later : { std::size_t { 34 }, std::size_t { 35 } })
         for (const int prepared : { 0, 16 })
         {
@@ -850,7 +901,7 @@ void checkThroughTurnsRound()
             Render wet (blocks * n);
             pathInto (wet, pathBlock, 0, blocks * per, swissDeck);
             pathInto (wet, pathBlock, (at + later) * per, blocks * per, swissDeck);
-            checkThrough ({ "bypass on, off again " + std::to_string (later) + " blocks later (the fade over)"
+            checkThrough ({ "bypass on, off again " + std::to_string (later) + " blocks later (" + (later == 34 ? "the fade just over" : "passed through for a block") + ")"
                                 + (prepared > 0 ? ", prepared for 16" : ""),
                             swissDeck, toggled (true, later), blocks, block, prepared }, wet);
         }
@@ -865,18 +916,21 @@ void checkThroughTurnsRound()
 // The delay of the input that is in step with a path is the path's. A fade between the two
 // takes a tone down, at its middle, to the cosine of half the phase between them, so the
 // measure is that phase, tone by tone from 100 Hz to 16 kHz, with the input delayed as the
-// switcher delays it for those settings:
+// switcher delays it for those settings, with wow and flutter at 0 and as the plugin has
+// them (Wow 7, Flutter 3), on the Repro path and on the Input path, which leaves the tape out
+// (and with it the speed and the wow and flutter: its line is a fixed delay):
 //   - on each deck, at every speed and at three sample rates, with the lowpass open, no tone
 //     is more than 120 degrees from the path's output (none is taken down by more than 6 dB),
-//     and the delay is 5 samples more than the latency at 48 kHz, 6 on the American deck at
-//     3.75 IPS;
+//     and the delay is the latency, one sample more at 48 kHz on the American deck's tape at
+//     3.75 IPS (not on its Input path);
 //   - with the lowpass at 16, 12, 8, 5 and 3 kHz, on both decks and at the three rates, no
 //     tone that the path lets through (within 6 dB of the input) is more than 130 degrees
-//     from it; and with the delay of the open lowpass in place of its own, some tone is
-//     further out;
-//   - on the Input path, which leaves the tape out, the same within 125 degrees with the
-//     lowpass open and 150 with it engaged (the American deck at 44.1 and 48 kHz, 3 to 5 kHz):
-//     the delay is 4 samples more than the latency at 48 kHz, on both decks and at every speed;
+//     from it; and on the Repro path, with the delay of the open lowpass in place of its
+//     own, some tone is further out. (On the Input path the filter's delay brings the two
+//     closer in nine of those ten at 48 kHz; with the lowpass at 16 kHz on the Swiss deck,
+//     where it is 0.68 of a sample, the delay with it reads 104 degrees and the one without
+//     93: both within the bound.)
+//   - what lies beyond the latency is rounded together with the 0.104 ms the latency counts;
 //   - the delay grows as the filter's Q falls, and stays inside the delay line whatever the
 //     lowpass is set to.
 // (The factory presets move the phase with settings this does not follow; they are measured
@@ -887,7 +941,7 @@ void checkPathDelay()
     // The largest phase, in degrees, between the path on `setup` and the input delayed by
     // `used` samples, over 24 tones from 100 Hz to 16 kHz (with `passbandOnly`, over those of
     // them that come out within 6 dB of the input); `at` is the tone it is at.
-    const auto largestPhase = [twoPi] (double rate, const Setting& setup, int used, bool passbandOnly, double& at, int& reported) {
+    const auto largestPhase = [twoPi] (double rate, const Setting& setup, int used, bool passbandOnly, bool wowAndFlutter, double& at, int& reported) {
         const int block = 64, tones = 24;
         const std::size_t settle = static_cast<std::size_t> (0.15 * rate) / 64 * 64, total = settle + static_cast<std::size_t> (0.1 * rate) / 64 * 64;
         double worst = 0.0;
@@ -896,7 +950,8 @@ void checkPathDelay()
             const double f = 100.0 * std::pow (160.0, static_cast<double> (k) / (tones - 1));
             TapeMachineDSP path;
             setup (path);
-            path.setWow (0.0f); path.setFlutter (0.0f); path.setNoiseAmount (0.0f);
+            if (! wowAndFlutter) { path.setWow (0.0f); path.setFlutter (0.0f); }
+            path.setNoiseAmount (0.0f);
             path.prepare (rate, block);
             reported = path.latencySamples();
             std::vector<float> in (64), out (64), right (64);
@@ -915,9 +970,15 @@ void checkPathDelay()
                     im += out[i] * std::cos (t);
                 }
             }
-            if (! std::isfinite (re) || ! std::isfinite (im)) { at = f; return std::numeric_limits<double>::infinity(); }
+            // A path that puts out something other than numbers has no phase: no reading
+            // is the worst reading.
+            if (! std::isfinite (re) || ! std::isfinite (im)) { at = f; return 360.0; }
             const double level = 2.0 * std::sqrt (re * re + im * im) / static_cast<double> (total - settle);
             if (passbandOnly && level < 0.125 * 0.5) continue;
+            // Nor has a tone the path does not put out at all (atan2 (0, 0) reads 0): under
+            // -120 dB of the tone put in, where every tone must come through, it is the worst
+            // reading too (found by the automated review).
+            if (! passbandOnly && level < 0.125 * 1.0e-6) { at = f; return 360.0; }
             const double error = std::abs (std::remainder (std::atan2 (im, re) + twoPi * f * used / rate, twoPi)) * 360.0 / twoPi;
             if (error > worst) { worst = error; at = f; }
         }
@@ -927,14 +988,21 @@ void checkPathDelay()
     {
         TapeMachineSwitcher switcher;
         switcher.prepare (rate, 64);
-        for (const int signalPath : { 0, 2 })                  // Repro, Input
+        for (const int signalPath : { 0, 2 })                  // Repro; Input, which leaves the tape out
         for (const int machine : { 0, 1 })
             for (const int speed : { 0, 1, 2, 3 })
                 for (const float lowpass : { 20000.0f, 16000.0f, 12000.0f, 8000.0f, 5000.0f, 3000.0f })
+                    for (const bool wowAndFlutter : { false, true })
                 {
-                    const bool open = lowpass >= TapeMachineSwitcher::kLowpassOpenHz;
-                    const bool input = signalPath == 2;
+                    const bool open = lowpass >= TapeMachineSwitcher::kLowpassOpenHz, input = signalPath == 2;
                     if (! open && speed != 1) continue;         // the lowpass at 15 IPS
+                    // The Input path leaves the tape out, and with it the wow and flutter (its line
+                    // is a fixed delay: the same samples with them at 0 as by default). The speed
+                    // changes what it puts out a little but not when: its phase reads the same at
+                    // every speed to within 0.1 degree, and the delay that suits it best is the
+                    // latency at each (independent review). Its rows: at 15 IPS and at 3.75 IPS,
+                    // the speed at which the tape paths are later, as the plugin has wow and flutter.
+                    if (input && (! wowAndFlutter || (speed != 1 && speed != 3))) continue;
                     const Setting setup = [=] (TapeMachineSettings& d) {
                         d.setTapeMachine (machine); d.setTapeSpeed (speed); d.setCalibration (1); d.setLowpassHz (lowpass); d.setSignalPath (signalPath);
                     };
@@ -942,29 +1010,46 @@ void checkPathDelay()
                     setup (settings);
                     const int used = switcher.pathDelaySamples (settings);
                     double at = 0.0; int reported = 0;
-                    const double worst = largestPhase (rate, setup, used, ! open, at, reported);
-                    char what[160], reading[160];
-                    std::snprintf (what, sizeof (what), "the path's delay, %s%s deck, speed %d, %.0f Hz%s", input ? "Input path, " : "",
+                    const double worst = largestPhase (rate, setup, used, ! open, wowAndFlutter, at, reported);
+                    char what[192], reading[160];
+                    std::snprintf (what, sizeof (what), "the path's delay, %s%s deck, speed %d, %.0f Hz%s%s", input ? "Input path, " : "",
                                    machine == 0 ? "Swiss" : "American", speed, rate,
-                                   open ? "" : (", lowpass at " + std::to_string (static_cast<int> (lowpass)) + " Hz").c_str());
+                                   open ? "" : (", lowpass at " + std::to_string (static_cast<int> (lowpass)) + " Hz").c_str(),
+                                   wowAndFlutter ? ", wow and flutter at the defaults" : ", wow and flutter at 0");
                     std::snprintf (reading, sizeof (reading), "largest phase between the path and the delayed input from 100 Hz to 16 kHz%s (at %.0f Hz), degrees",
                                    open ? "" : ", tones the path lets through", at);
-                    hold (what, reported > 0 && used > reported, "the delay used, " + std::to_string (used) + " samples, is more than the reported latency of " + std::to_string (reported));
-                    holdAtMost (what, reading, worst, input ? (open ? 125.0 : 150.0) : (open ? 120.0 : 130.0));
+                    // The latency is the path's delay with the lowpass open, one sample short of
+                    // it on the American deck's tape at 3.75 IPS; the lowpass adds its own. What
+                    // lies beyond the latency is added to the 0.104 ms the latency counts before
+                    // it is rounded to whole samples (worked out here on its own).
+                    const bool slowAmerican = ! input && machine == 1 && speed == 3;
+                    const double beyond = (slowAmerican ? TapeMachineSwitcher::kSlowAmericanSec : 0.0)
+                                        + (open ? 0.0 : 1.0 / (static_cast<double> (settings.lowpassQ()) * twoPi * static_cast<double> (lowpass)));
+                    const double counted = static_cast<double> (duskaudio::TapeCore::kPathDelaySec) * rate;
+                    const int expected = reported + static_cast<int> (std::lround (counted + beyond * rate) - std::lround (counted));
+                    hold (what, reported > 0 && used == expected && used >= reported,
+                          "the delay used, " + std::to_string (used) + " samples, against the reported latency of " + std::to_string (reported)
+                          + " (must be " + std::to_string (expected) + ")");
+                    holdAtMost (what, reading, worst, open ? 120.0 : 130.0);
                     if (rate == 48000.0 && open)
                     {
-                        const int more = input ? 4 : machine == 1 && speed == 3 ? 6 : 5;
+                        const int more = slowAmerican ? 1 : 0;
                         hold (what, used == reported + more,
                               "at 48 kHz the delay used is " + std::to_string (used - reported) + " samples more than the latency (must be " + std::to_string (more) + ")");
                     }
-                    if (! open && rate == 48000.0)
+                    // On the Input path too (its rows run with the plugin's wow and flutter, which
+                    // that path leaves out: the same samples as at 0), save the one row the owner
+                    // ruled on (2026-12-01): the Swiss deck with the lowpass at 16 kHz, where the
+                    // filter's delay is more than that path needs (104 degrees, 93 without it).
+                    const bool ruledRow = input && machine == 0 && lowpass == 16000.0f;
+                    if (! open && rate == 48000.0 && (input || ! wowAndFlutter) && ! ruledRow)
                     {
                         // The filter's own delay is what closes it: without, some tone is nearer to a null.
                         TapeMachineSettings openOnes;
                         setup (openOnes);
                         openOnes.setLowpassHz (20000.0f);
                         double atOpen = 0.0;
-                        const double without = largestPhase (rate, setup, switcher.pathDelaySamples (openOnes), true, atOpen, reported);
+                        const double without = largestPhase (rate, setup, switcher.pathDelaySamples (openOnes), true, false, atOpen, reported);
                         hold (what, used > switcher.pathDelaySamples (openOnes) && without > worst,
                               "the delay is longer than with the lowpass open, and with that one the largest phase is " + std::to_string (static_cast<int> (without)) + " degrees (must be more)");
                     }
@@ -992,10 +1077,36 @@ void checkPathDelay()
     }
     TapeMachineSettings lowest;
     lowest.setLowpassHz (1.0f);
-    hold ("the path's delay with the lowpass", openSec == TapeMachineSwitcher::kPathDelaySec && byQ,
-          "the open filter adds nothing, and at 8 kHz the filter adds 1 / (Q x 2 pi x 8000) seconds at a Q of 0.5, 0.707, 0.89 and 2.5");
+    hold ("the path's delay with the lowpass", openSec == 0.0 && byQ,
+          "the open filter adds nothing to the latency, and at 8 kHz the filter adds 1 / (Q x 2 pi x 8000) seconds at a Q of 0.5, 0.707, 0.89 and 2.5");
+    // The Sync path runs the tape as the Repro path does (its phase is the Repro path's, tone
+    // for tone: tools repository, tm2_path_phase with SIGNAL_PATH 1); the Input path leaves it out.
+    bool bySignalPath = true;
+    for (const int signalPath : { 0, 1, 2 })
+    {
+        TapeMachineSettings slowAmerican;
+        slowAmerican.setTapeMachine (1); slowAmerican.setTapeSpeed (3); slowAmerican.setSignalPath (signalPath);
+        bySignalPath = bySignalPath && TapeMachineSwitcher::pathDelaySec (slowAmerican) == (signalPath == 2 ? 0.0 : TapeMachineSwitcher::kSlowAmericanSec);
+    }
+    hold ("the path's delay on the American deck at 3.75 IPS", bySignalPath,
+          "the American deck at 3.75 IPS adds kSlowAmericanSec to the latency on the Repro and the Sync path, which run the tape, and nothing on the Input path");
     hold ("the path's delay with the lowpass", TapeMachineSwitcher::pathDelaySec (lowest) == TapeMachineSwitcher::kPathDelayMostSec,
           "with the lowpass at 1 Hz the delay is the most the line is sized for");
+    // pathDelaySec itself, not only the samples taken from it (which are kept inside the
+    // line however it reads): whatever the lowpass's frequency and Q are set to. (The Q's
+    // setter clamps it to 0.5 to 2.5, all but a value that is not a number.)
+    bool bounded = true;
+    const float notANumber = std::numeric_limits<float>::quiet_NaN(), infinite = std::numeric_limits<float>::infinity();
+    for (const float hz : { 8000.0f, 1.0f, 0.0f, -1.0f, 1.0e-30f, notANumber, infinite, -infinite })
+        for (const float q : { 0.707f, 0.0f, -1.0f, 1.0e-30f, notANumber, infinite })
+        {
+            TapeMachineSettings d;
+            d.setLowpassHz (hz); d.setLpQ (q);
+            const double sec = TapeMachineSwitcher::pathDelaySec (d);
+            bounded = bounded && sec >= 0.0 && sec <= TapeMachineSwitcher::kPathDelayMostSec;
+        }
+    hold ("the path's delay with the lowpass", bounded,
+          "with the lowpass's frequency or Q at 0, negative, tiny, not a number or infinite, the delay beyond the latency is between 0 and kPathDelayMostSec");
 }
 
 // The first block after prepare() and after reset() starts on what is asked for.
@@ -1121,6 +1232,1027 @@ void checkWaitsStartOver()
           std::to_string (differing (out, ofLast, secondFadeBlock * n + fadeLen, total)) + " samples after the second fade differ from a path started afresh one block after the first fade's end (must be 0)");
 }
 
+// --- a landing (TapeMachineDSP::landOutput) ---------------------------------------------------
+// On one path, Gain Link off, against the same path given the same levels without the
+// landing. Output follows Input by 4 ms (three blocks of 64), where nothing else is said.
+void checkLanding()
+{
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 150, ms = static_cast<std::size_t> (kRate / 1000.0);
+    // Where the readings below count from: the block's start and the samples the path is
+    // late by (the latency reported counts 5 more at 48 kHz, for the path's filters). The
+    // output gain is near the end of the path, so what it does shows about 13 samples after
+    // the block's start: "2 to 4 ms on" is 3.4 to 5.4 ms after a landing begins to show.
+    const std::size_t kOutAfter = [] {
+        TapeMachineDSP d;
+        d.prepare (kRate, 64);
+        return static_cast<std::size_t> (d.latencySamples() - std::lround (static_cast<double> (duskaudio::TapeCore::kPathDelaySec) * kRate));
+    }();
+    struct Pair { const char* name; float input, output; std::size_t gap; };
+    const auto render = [&] (const Pair& p, bool landed) {
+        TapeMachineDSP d;
+        quietUnlinked (d);
+        d.prepare (kRate, block);
+        Render out (blocks * n);
+        run (d, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at && p.input != -9.1f) d.setInputGainDb (p.input);
+            if (b == at + p.gap) { d.setOutputGainDb (p.output); if (landed) d.landOutput(); }
+        });
+        return out;
+    };
+    // Nothing of Input to take back: Output alone, and Output the same way as Input.
+    for (const Pair& p : { Pair { "Output alone", -9.1f, -10.9f, 3 }, Pair { "Output alone, up", -9.1f, 19.1f, 3 },
+                           Pair { "Input up, then Output up", 10.9f, 19.1f, 3 }, Pair { "Input down by 4 dB, then Output down", -13.1f, -0.9f, 3 } })
+    {
+        const Render with = render (p, true), without = render (p, false);
+        hold (std::string ("landing: ") + p.name, differing (with, without, 0, blocks * n) == 0,
+              std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+    }
+    // Input up by 20 dB, then Output down: what the output has heard of Input's ramp by then
+    // is taken back, 6.3 dB after three blocks (the ramp has been running for 192 samples and
+    // the output is 70 behind it). The path that does not land is still 3.7 dB over it two to
+    // four milliseconds on. With Output down by 30 dB no more than that is taken back: the
+    // other 10 dB are Output's own move and stay on its ramp.
+    for (const Pair& p : { Pair { "Input up by 20 dB, then Output down by 20", 10.9f, -10.9f, 3 }, Pair { "Input up by 20 dB, then Output down by 30", 10.9f, -20.9f, 3 } })
+    {
+        const Render with = render (p, true), without = render (p, false);
+        const std::size_t z = (at + p.gap) * n + kOutAfter;
+        const std::string what = std::string ("landing: ") + p.name;
+        const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+        holdAtLeast (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 3.2);
+        holdAtMost (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 3.6);
+        holdAtMost (what, "level 60 to 80 ms on, distance from the path that did not land, dB",
+                    std::abs (rmsDb (with, z + 60 * ms, z + 80 * ms) - rmsDb (without, z + 60 * ms, z + 80 * ms)), 0.01);
+    }
+    // The landing's shape. A landing changes the output gain and nothing else, so the path
+    // that landed is the path that did not, times a gain: read sample by sample where the
+    // wave is not near zero. That gain goes down by most of what is taken back and no
+    // further (in the time the landing takes, the path that did not land has come down a
+    // little on its own ramp; a landing that overshot would go lower first), and at 12 dB
+    // per millisecond, a quarter of a dB from one sample to the next, however much there is
+    // to take back: three and six blocks after Input, 6.3 and 12.4 dB.
+    for (const std::size_t gap : { std::size_t { 3 }, std::size_t { 6 } })
+    {
+        const Pair p { "", 10.9f, -10.9f, gap };
+        const Render with = render (p, true), without = render (p, false);
+        const std::size_t from = (at + gap) * n, to = from + 6 * ms;
+        float floorOfWave = 0.0f;
+        for (std::size_t i = from; i < to; ++i) floorOfWave = std::max (floorOfWave, std::abs (without.left[i]));
+        floorOfWave *= 0.25f;
+        double deepest = 0.0, steepest = 0.0, last = 0.0;
+        bool lastUsable = false;
+        for (std::size_t i = from; i < to; ++i)
+        {
+            const bool usable = std::abs (without.left[i]) > floorOfWave;
+            const double gainDb = usable ? toDb (std::abs (static_cast<double> (with.left[i]) / without.left[i])) : 0.0;
+            if (usable) deepest = std::min (deepest, gainDb);
+            if (usable && lastUsable) steepest = std::max (steepest, std::abs (gainDb - last));
+            last = gainDb; lastUsable = usable;
+        }
+        const std::string what = "landing: Input up by 20 dB, then Output down by 20, " + std::to_string (gap) + " blocks apart";
+        const double takenBack = gap == 3 ? 6.3 : 12.4;
+        holdAtMost (what, "the gain of the landing at its lowest, as a part of what is taken back", deepest / takenBack, -0.8);
+        holdAtLeast (what, "the gain of the landing at its lowest, as a part of what is taken back", deepest / takenBack, -0.97);
+        holdAtMost (what, "largest change of that gain from one sample to the next, dB", steepest, 0.3);
+        holdAtLeast (what, "largest change of that gain from one sample to the next, dB", steepest, 0.2);
+    }
+    // What is taken back is what the output has heard of Input since Output was last asked
+    // to move, as far back as the last level Input stood at for 0.1 s. Input up by 10 dB,
+    // then up by another 10 and Output down by 20 three blocks later. With the first move
+    // 40 ms before the second it is part of the same run: the first 10 dB and 3.2 of the
+    // second are taken back (13.2 dB, the path was that loud). With the first 0.2 s before,
+    // the level it brought stood, and is a setting: the 3.2 dB of the second are taken back,
+    // and the other 10 are left to the output gain's ramp, as a single path's are.
+    // And through a reset(): Input up by 20 dB, reset() a block later, Output two blocks
+    // after that. reset() empties the path and leaves the gains on their ramps, so the path
+    // is as loud as without it, and as much is taken back (6.3 dB).
+    {
+        struct Gap { const char* name; std::size_t first; bool resetToo; double least, most; };
+        for (const Gap& g : { Gap { "landing: Input up by 10 dB twice, 40 ms apart, then Output down by 20", 30, false, 6.7, 7.5 },
+                              Gap { "landing: Input up by 10 dB twice, 0.2 s apart, then Output down by 20", 150, false, 1.5, 1.9 },
+                              Gap { "landing: Input up by 20 dB, reset() a block later, then Output down", 0, true, 3.2, 3.6 } })
+        {
+            const auto twoMoves = [&] (bool landed) {
+                TapeMachineDSP d;
+                quietUnlinked (d);
+                d.prepare (kRate, block);
+                Render out (blocks * n);
+                run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                    if (! g.resetToo && b == at - g.first) d.setInputGainDb (0.9f);
+                    if (b == at) d.setInputGainDb (10.9f);
+                    if (g.resetToo && b == at + 1) d.reset();
+                    if (b == at + 3) { d.setOutputGainDb (-10.9f); if (landed) d.landOutput(); }
+                });
+                return out;
+            };
+            const std::size_t z = (at + 3) * n + kOutAfter;
+            const Render with = twoMoves (true), without = twoMoves (false);
+            const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+            holdAtLeast (g.name, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, g.least);
+            holdAtMost (g.name, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, g.most);
+        }
+    }
+    // The first block after prepare() is no move of Output: Output is where it was asked to be,
+    // and an Input move in that block is one Output has yet to answer for, as anywhere else.
+    // Input up by 20 dB in the first block, Output down by 20 three blocks later: as much is
+    // taken back as anywhere else (6.3 dB, held as for reset() above). (Found by the automated
+    // review: with Output at anything but 0, the first block read Output as moved, and the rise
+    // as answered for, and nothing was taken back.)
+    {
+        const auto fromPrepare = [&] (bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == 0) d.setInputGainDb (10.9f);
+                if (b == 3) { d.setOutputGainDb (-10.9f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const std::size_t z = 3 * n + kOutAfter;
+        const Render with = fromPrepare (true), without = fromPrepare (false);
+        const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+        const char* what = "landing: Input up by 20 dB in the first block after prepare(), Output down by 20 three blocks later";
+        holdAtLeast (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 3.2);
+        holdAtMost (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 3.6);
+    }
+    // Output's move is set against the whole of the Input that is asked for then, what is
+    // still on its way to the output included. Input up by 20 dB, Output down by 20 two
+    // blocks later (on its own ramp), and, all settled, Output down by another 10: that
+    // one has nothing of Input to take back. (Counted from what the output had HEARD when
+    // Output first moved, the 16.7 dB it heard later would be taken back here.)
+    // And a landing in every block, more than the switcher gives a path (it lands one only where
+    // Output or the link is asked), takes back and never adds.
+    // With Output still, or moved in the same block as Input, there is nothing to take, and
+    // the path is the path that never landed, to the bit: Input down by 4.4 dB and a block
+    // of 16 later up by 21.7; Input and Output both up by 12 dB in one block; Input up by
+    // 20 dB with the link on, and the link off two blocks later.
+    {
+        struct Case { const char* name; int block; std::function<void (TapeMachineDSP&, std::size_t)> events; bool linked; };
+        const std::size_t first = 3000;
+        const std::vector<Case> cases {
+            { "Input down, then up, Output still", 16,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first) d.setInputGainDb (-13.5f); if (b == first + 1) d.setInputGainDb (8.2f); }, false },
+            { "Input and Output up in one block", 64,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first / 4) { d.setInputGainDb (2.9f); d.setOutputGainDb (21.1f); } }, false },
+            { "Input up with the link on, then the link off", 64,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first / 4) d.setInputGainDb (10.9f); if (b == first / 4 + 2) d.setAutoComp (false); }, true },
+            // A rise of Input that Output has answered for and the output has yet to hear,
+            // and Input then asked lower: the rest of the rise is not there to take back.
+            // (Found in review: it was, and the landing added 3 to 6 dB in the first three.)
+            { "Input up by 10 dB, Output down by 1 a block later, Input down by 4 two blocks after that", 16,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first) d.setInputGainDb (0.9f); if (b == first + 1) d.setOutputGainDb (8.1f); if (b == first + 3) d.setInputGainDb (-3.1f); }, false },
+            { "Input up by 10 dB with the link on, the link off a block later, Input down by 4 two blocks after that", 16,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first) d.setInputGainDb (0.9f); if (b == first + 1) d.setAutoComp (false); if (b == first + 3) d.setInputGainDb (-3.1f); }, true },
+            { "Input up by 20 dB and Output down by 20 in one block, Input down by half a dB a block later", 64,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first / 4) { d.setInputGainDb (10.9f); d.setOutputGainDb (-10.9f); } if (b == first / 4 + 1) d.setInputGainDb (10.4f); }, false },
+            { "Input up by 20 dB, Output down by 20 a block later, Input down by 4 a block after that", 64,
+              [=] (TapeMachineDSP& d, std::size_t b) { if (b == first / 4) d.setInputGainDb (10.9f); if (b == first / 4 + 1) d.setOutputGainDb (-10.9f); if (b == first / 4 + 2) d.setInputGainDb (6.9f); }, false },
+        };
+        for (const Case& c : cases)
+        {
+            const std::size_t size = static_cast<std::size_t> (c.block), count = 62400 / size;
+            const auto everyBlock = [&] (bool landed) {
+                TapeMachineDSP d;
+                quietUnlinked (d); d.setAutoComp (c.linked);
+                d.prepare (kRate, c.block);
+                Render out (count * size);
+                run (d, out, c.block, 0, count, [&] (std::size_t b) { c.events (d, b); if (landed) d.landOutput(); });
+                return out;
+            };
+            const Render with = everyBlock (true), without = everyBlock (false);
+            hold (std::string ("landing in every block: ") + c.name, differing (with, without, 0, count * size) == 0,
+                  std::to_string (differing (with, without, 0, count * size)) + " samples differ from the path that never landed (must be 0)");
+            hold (std::string ("landing in every block: ") + c.name, peakDb (without, 0, count * size) > -60.0, "the render is not silent");
+        }
+    }
+    // Landed where Output is asked, as the switcher lands a path, with nothing to take: what
+    // the output hears of Input is inside what Output answered for, and the path is the path
+    // that never landed, to the bit. (Drops of Input are 5.9 dB a block at most: no clean
+    // start.)
+    // - Input moved on past the ramp Output answered for and back, twice. Found in review:
+    //   the stretch's near end had followed what the output heard past that ramp, and the
+    //   landings took 0.78 and 0.91 dB.
+    // - Output asked while Input's ramp still had some of its way in front of the output
+    //   gain, then Input and Output two blocks later. Found in review: what was in front of
+    //   the output gain had been left out of what Output answered for, and the landing took
+    //   1.24 dB.
+    // - Input down; Output asked with Input up past where it had been, while the output still
+    //   hears Input under there; Input down again, and Output again. What Output answers for
+    //   starts at what the output hears when it is asked, not where the stretch before it
+    //   ended.
+    // - Input dragged down, then up; Output asked while the bottom of Input's way down is
+    //   still in front of the output gain; Input down a block later, and Output again while
+    //   the output hears that bottom. Read as where Input's ramp was when Output was asked,
+    //   not as what the output hears, the bottom would be taken back (0.61 dB).
+    // - Input to a level, from below and from above; after it has stood there, Input on up, and
+    //   two or six blocks later back to that level, with Output. Input has not moved since it
+    //   stood. Found in review: counted from what the output heard of that level, which the
+    //   ramp stops short of on the side it came from (by 8e-5 dB at -5 dB), the return read
+    //   as a move of that much, and from below a landing took Input's way out back (0.96 and
+    //   3.45 dB), from above nothing.
+    {
+        struct Event { std::size_t block; char what; float db; };
+        struct Case { const char* name; int block; float input, output; std::vector<Event> events; };
+        const std::vector<Case> cases {
+            { "Input on past Output's ramp and back, Output asked with it", 64, 5.4f, -3.1f,
+              { { 2, 'i', 1.33f }, { 2, 'o', 9.4f }, { 4, 'o', -4.1f }, { 5, 'i', -2.6f }, { 7, 'i', 6.6f }, { 8, 'i', 3.5f },
+                { 9, 'o', -6.9f }, { 10, 'i', -1.28f } } },
+            { "Input up past Output's ramp and down in steps, Output asked after", 64, -12.0f, 12.0f,
+              { { 2, 'i', -2.0f }, { 2, 'o', 2.0f }, { 3, 'i', 12.0f }, { 4, 'i', 6.1f }, { 5, 'i', 0.2f }, { 6, 'i', -5.7f },
+                { 7, 'i', -11.6f }, { 9, 'o', 12.0f } } },
+            { "Output asked with Input's ramp in front of the output gain, then both again", 16, -3.0f, 3.0f,
+              { { 0, 'i', 12.0f }, { 5, 'i', 6.1f }, { 6, 'i', 0.2f }, { 7, 'i', -4.0f }, { 7, 'o', 7.0f }, { 9, 'i', 2.0f },
+                { 9, 'o', -2.0f } } },
+            { "Input down, Output asked with Input up past where it was, Input down, Output again", 64, -9.1f, 9.1f,
+              { { 0, 'i', -15.0f }, { 6, 'i', -3.1f }, { 6, 'o', 3.1f }, { 8, 'i', -9.0f }, { 10, 'o', 9.1f } } },
+            { "Output asked with the bottom of Input's way down in front of the output gain, Input down, Output again", 16, 10.9f, -10.9f,
+              { { 0, 'i', 5.0f }, { 1, 'i', -0.9f }, { 2, 'i', -6.8f }, { 3, 'i', -12.7f }, { 6, 'i', 12.0f }, { 9, 'o', -5.0f },
+                { 10, 'i', 6.1f }, { 11, 'o', 3.0f } } },
+            { "Input up to a level, on up after it has stood, back to it with Output two blocks later", 64, -6.3f, -1.0f,
+              { { 0, 'i', -5.0f }, { 160, 'i', 0.8f }, { 162, 'i', -5.0f }, { 162, 'o', -4.4f } } },
+            { "Input up to a level, on up after it has stood, back to it with Output six blocks later", 64, -6.3f, -1.0f,
+              { { 0, 'i', -5.0f }, { 160, 'i', 0.8f }, { 166, 'i', -5.0f }, { 166, 'o', -4.4f } } },
+            { "Input down to a level, on up after it has stood, back to it with Output two blocks later", 64, -3.7f, -1.0f,
+              { { 0, 'i', -5.0f }, { 160, 'i', 0.8f }, { 162, 'i', -5.0f }, { 162, 'o', -4.4f } } },
+        };
+        for (const Case& c : cases)
+        {
+            const std::size_t size = static_cast<std::size_t> (c.block), first = 9600 / size, count = first + 24000 / size;
+            const auto asked = [&] (bool landed) {
+                TapeMachineDSP d;
+                swissDeck (d); d.setAutoComp (false); d.setInputGainDb (c.input); d.setOutputGainDb (c.output);
+                d.prepare (kRate, c.block);
+                Render out (count * size);
+                run (d, out, c.block, 0, count, [&] (std::size_t b) {
+                    bool outputAsked = false;
+                    for (const Event& e : c.events)
+                        if (b == first + e.block)
+                        {
+                            if (e.what == 'i') d.setInputGainDb (e.db);
+                            else { d.setOutputGainDb (e.db); outputAsked = true; }
+                        }
+                    if (landed && outputAsked) d.landOutput();
+                });
+                return out;
+            };
+            const Render with = asked (true), without = asked (false);
+            hold (std::string ("landing where Output is asked: ") + c.name, differing (with, without, 0, count * size) == 0,
+                  std::to_string (differing (with, without, 0, count * size)) + " samples differ from the path that never landed (must be 0)");
+            hold (std::string ("landing where Output is asked: ") + c.name, peakDb (without, 0, count * size) > -60.0, "the render is not silent");
+        }
+    }
+    // The side a landing takes from is the sign of Input's move as asked, not its size: Input
+    // back a float step off the level its run started at has moved, and a landing takes all the
+    // output hears of Input's way out on that side, as for any move that way; a float step the
+    // other way, nothing (owner's ruling of 2026-12-01: the full take stays, and so does this
+    // edge). Input to -5 dB, on up to +0.8 after it has stood, back two blocks later with Output.
+    {
+        const int size = 64;
+        const std::size_t n = size, first = 9600 / n, count = first + 24000 / n, backAt = first + 162;
+        const auto backTo = [&] (float back, bool landed) {
+            TapeMachineDSP d;
+            swissDeck (d); d.setAutoComp (false); d.setInputGainDb (-6.3f); d.setOutputGainDb (-1.0f);
+            d.prepare (kRate, size);
+            Render out (count * n);
+            run (d, out, size, 0, count, [&] (std::size_t b) {
+                if (b == first) d.setInputGainDb (-5.0f);
+                if (b == first + 160) d.setInputGainDb (0.8f);
+                if (b == backAt) { d.setInputGainDb (back); d.setOutputGainDb (-4.4f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const float above = std::nextafter (-5.0f, 0.0f), below = std::nextafter (-5.0f, -10.0f);
+        const Render aboveWith = backTo (above, true), aboveWithout = backTo (above, false);
+        const Render belowWith = backTo (below, true), belowWithout = backTo (below, false);
+        const std::size_t z = backAt * n;
+        const char* what = "landing: Input back a float step off the level its run started at, with Output";
+        holdAtLeast (what, "a float step above: the path that did not land over the one that did, 0 to 2 ms on, dB (it takes the way out)",
+                     rmsDb (aboveWithout, z, z + 2 * ms) - rmsDb (aboveWith, z, z + 2 * ms), 0.25);
+        hold (what, differing (belowWith, belowWithout, 0, count * n) == 0,
+              std::to_string (differing (belowWith, belowWithout, 0, count * n)) + " samples differ a float step below from the path that never landed (must be 0)");
+    }
+    // Of what the output hears of Input past the ramp Output answered for, a landing takes all
+    // and no more: half Input's move, half the landing. Input dragged down in four blocks of
+    // 16, and five blocks later up by 24.7 dB with Output; a block later Input down by 5.9
+    // dB, or by half that; and Output up by 10 six blocks on, where the ramp Output answered
+    // for is still under what the output heard when Output was asked, and the output hears
+    // Input's move down under that ramp. The landing's gain, read sample by sample against
+    // the path that never landed, is twice as deep for the whole move as for half of it.
+    // (With that ramp read a sample late or early, the whole move's landing was 2.10 and
+    // 1.92 times the half's.)
+    {
+        const int size = 16;
+        const std::size_t n = static_cast<std::size_t> (size), first = 9600 / n, count = first + 24000 / n, landsAt = first + 15;
+        const auto halfOrWhole = [&] (float down, bool landed) {
+            TapeMachineDSP d;
+            hotUnlinked (d);
+            d.prepare (kRate, size);
+            Render out (count * n);
+            run (d, out, size, 0, count, [&] (std::size_t b) {
+                const float dragged[4] = { 5.0f, -0.9f, -6.8f, -12.7f };
+                if (b >= first && b < first + 4) d.setInputGainDb (dragged[b - first]);
+                if (b == first + 8) { d.setInputGainDb (12.0f); d.setOutputGainDb (-5.0f); if (landed) d.landOutput(); }
+                if (b == first + 9) d.setInputGainDb (12.0f - down);
+                if (b == landsAt) { d.setOutputGainDb (5.0f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const Render wholeWith = halfOrWhole (5.9f, true), wholeWithout = halfOrWhole (5.9f, false);
+        const Render halfWith = halfOrWhole (2.95f, true), halfWithout = halfOrWhole (2.95f, false);
+        const std::size_t from = landsAt * n + kOutAfter + ms, to = from + 2 * ms;
+        float floorOfWave = 0.0f;
+        for (std::size_t i = from; i < to; ++i) floorOfWave = std::max ({ floorOfWave, std::abs (wholeWithout.left[i]), std::abs (halfWithout.left[i]) });
+        floorOfWave *= 0.25f;
+        double furthest = 0.0, halfDeepest = 0.0;
+        for (std::size_t i = from; i < to; ++i)
+        {
+            if (std::abs (wholeWithout.left[i]) <= floorOfWave || std::abs (halfWithout.left[i]) <= floorOfWave) continue;
+            const double whole = toDb (std::abs (static_cast<double> (wholeWith.left[i]) / wholeWithout.left[i]));
+            const double half = toDb (std::abs (static_cast<double> (halfWith.left[i]) / halfWithout.left[i]));
+            halfDeepest = std::max (halfDeepest, half);
+            furthest = std::max (furthest, half > 0.0 ? std::abs (whole / half - 2.0) : 2.0);
+        }
+        const char* what = "landing: Input up past the ramp Output answered for, down by 5.9 dB or by half that, then Output";
+        holdAtLeast (what, "the gain of the half move's landing at its largest, 1 to 3 ms on, dB (it lands)", halfDeepest, 0.1);
+        holdAtMost (what, "largest distance of the whole move's landing over the half's from 2, 1 to 3 ms on", furthest, 0.005);
+    }
+    {
+        const auto settled = [&] (bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at - 200) d.setInputGainDb (10.9f);
+                if (b == at - 198) d.setOutputGainDb (-10.9f);
+                if (b == at) { d.setOutputGainDb (-20.9f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const Render with = settled (true), without = settled (false);
+        hold ("landing: a pair two blocks apart, settled, then Output down again", differing (with, without, 0, blocks * n) == 0,
+              std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+    }
+    // A landing that has nothing to take changes nothing, also while the output gain is on
+    // a ramp of its own. Output down by 5 dB, Input up a block later and up again a block
+    // after that; then landOutput() in each of three blocks (a kept path waiting for its
+    // Output), and Output down by 20 with a landing. The three change nothing: the same
+    // path without them is the same to the bit, and the last landing is all there.
+    {
+        const auto waiting = [&] (bool everyBlock) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) d.setOutputGainDb (4.1f);
+                if (b == at + 1) d.setInputGainDb (0.9f);
+                if (b == at + 2) d.setInputGainDb (10.9f);
+                if (everyBlock && b >= at + 3 && b < at + 6) d.landOutput();
+                if (b == at + 6) { d.setOutputGainDb (-15.9f); d.landOutput(); }
+            });
+            return out;
+        };
+        const Render with = waiting (true), without = waiting (false);
+        hold ("landing: three landings with nothing to take, then one", differing (with, without, 0, blocks * n) == 0,
+              std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that landed once (must be 0)");
+    }
+    // Input moved twice before Output follows, the first move 40 ms before the second (one
+    // run). Up by 20 dB, then down by 5 (a drop of more than 6 dB would be the path's own
+    // clean start), and Output down by 15 three blocks later: the output has heard 18.4 dB
+    // beyond the Input that Output answers for (all of the first move, less 1.6 of the way
+    // back), and that is what there is to take back, not the 15 dB Input ends up moved by:
+    // landed there, the two ramps that are left cancel.
+    // The other way round there is nothing to take: up by 6 dB, then down by 9 (3 dB under
+    // where it began; in two blocks, as a drop of more than 6 dB in one is the path's own
+    // clean start), and Output up by 8. What the output has heard is still above the Input
+    // that Output answers for, and Input has been moved below it.
+    // With the first move 0.2 s before the second, the level it brought has stood, and the
+    // second move starts a new run from there. Down by 5 and Output down by 15: nothing of
+    // Input's way down is to be taken back (the path is too loud, not too quiet), and the
+    // path is the path that did not land, to the bit. Down by 9 and Output up by 8: that
+    // pair lands what the output has heard of the 9 dB down, as far as the sum asked for.
+    {
+        // The second move in two equal steps, a block apart.
+        const auto twice = [&] (std::size_t gap, float first, float second, float output, bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at - gap) d.setInputGainDb (first);
+                if (b == at - 1) d.setInputGainDb (0.5f * (first + second));
+                if (b == at) d.setInputGainDb (second);
+                if (b == at + 3) { d.setOutputGainDb (output); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const std::size_t z = (at + 3) * n + kOutAfter;
+        {
+            const Render with = twice (30, 10.9f, 5.9f, -5.9f, true), without = twice (30, 10.9f, 5.9f, -5.9f, false);
+            const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+            holdAtLeast ("landing: Input up by 20 dB, 40 ms later down by 5, then Output down by 15", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 9.4);
+            holdAtMost ("landing: Input up by 20 dB, 40 ms later down by 5, then Output down by 15", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 10.3);
+            const Render otherWith = twice (30, -3.1f, -12.1f, 17.1f, true), otherWithout = twice (30, -3.1f, -12.1f, 17.1f, false);
+            hold ("landing: Input up by 6 dB, 40 ms later down by 9, then Output up by 8", differing (otherWith, otherWithout, 0, blocks * n) == 0,
+                  std::to_string (differing (otherWith, otherWithout, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+        }
+        {
+            const Render with = twice (150, 10.9f, 5.9f, -5.9f, true), without = twice (150, 10.9f, 5.9f, -5.9f, false);
+            hold ("landing: Input up by 20 dB, 0.2 s later down by 5, then Output down by 15", differing (with, without, 0, blocks * n) == 0,
+                  std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+            const Render otherWith = twice (150, -3.1f, -12.1f, 17.1f, true), otherWithout = twice (150, -3.1f, -12.1f, 17.1f, false);
+            const double over = rmsDb (otherWith, z + 2 * ms, z + 4 * ms) - rmsDb (otherWithout, z + 2 * ms, z + 4 * ms);
+            holdAtLeast ("landing: Input up by 6 dB, 0.2 s later down by 9, then Output up by 8", "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, 1.1);
+            holdAtMost ("landing: Input up by 6 dB, 0.2 s later down by 9, then Output up by 8", "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, 1.5);
+        }
+    }
+    // Input moved away from the level Output was last set against, left there, and moved
+    // back. A pair (Input up by 20 dB, Output down by 2.9) in one block; Input dragged back
+    // down in ten steps of 2 dB, a block apart; 0.5 s later Input up by 20 again, and
+    // Output down by 20 three blocks after that. The landing is the one a path prepared on
+    // the levels Input had come to rest at makes. (Found in review: counted from the Input
+    // of the pair, Input read as not moved at all, and nothing was taken back.)
+    // And the same history with Input moved back only part of the way, to +5.9, together
+    // with Output down by 5.1 in one block: the output has heard nothing of that move yet,
+    // and there is nothing to take back. (Counted from the Input of the pair, the 20 dB of
+    // the drag read as heard Input to take back, and the landing put 10 dB back at once.)
+    {
+        const auto history = [&] (TapeMachineDSP& d, std::size_t b) {
+            if (b == at - 700) { d.setInputGainDb (10.9f); d.setOutputGainDb (6.2f); }
+            if (b >= at - 500 && b < at - 490) d.setInputGainDb (8.9f - 2.0f * static_cast<float> (b - (at - 500)));
+        };
+        const auto back = [&] (bool withHistory, bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            if (! withHistory) d.setOutputGainDb (6.2f);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (withHistory) history (d, b);
+                if (b == at) d.setInputGainDb (10.9f);
+                if (b == at + 3) { d.setOutputGainDb (-13.8f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const std::size_t z = (at + 3) * n + kOutAfter;
+        const auto landingOf = [&] (bool withHistory) {
+            const Render with = back (withHistory, true), without = back (withHistory, false);
+            return rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+        };
+        const double withHistory = landingOf (true), fresh = landingOf (false);
+        const char* what = "landing: a pair, Input dragged back down and left, then Input up by 20 and Output down by 20";
+        holdAtLeast (what, "level 2 to 4 ms on, the path that did not land over the one that did, dB (it lands)", withHistory, 3.0);
+        holdAtMost (what, "the same, distance from a path prepared on the levels Input came to rest at, dB", std::abs (withHistory - fresh), 0.05);
+
+        const auto partWay = [&] (bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                history (d, b);
+                if (b == at) { d.setInputGainDb (5.9f); d.setOutputGainDb (1.1f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const Render with = partWay (true), without = partWay (false);
+        hold ("landing: a pair, Input dragged back down and left, then Input up by 15 and Output down by 5.1 in one block", differing (with, without, 0, blocks * n) == 0,
+              std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+    }
+    // A landing in every block, with something to take: Output down by 40 dB, and Input up
+    // by 20 a block later. For some blocks the sum is over what is asked for (Output has
+    // further to go than Input), and the landings take what the output has heard of Input,
+    // never past the sum that is asked for: the path is at most 3.7 dB under the one that
+    // never landed, and on its level again 60 ms on.
+    {
+        const auto ahead = [&] (bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) d.setOutputGainDb (-30.9f);
+                if (b == at + 1) d.setInputGainDb (10.9f);
+                if (landed && b > at && b <= at + 40) d.landOutput();
+            });
+            return out;
+        };
+        const Render with = ahead (true), without = ahead (false);
+        const std::size_t z = at * n + kOutAfter;
+        double lowest = 0.0;
+        for (std::size_t m = 0; m + 2 <= 60; ++m)
+            lowest = std::min (lowest, rmsDb (with, z + m * ms, z + (m + 2) * ms) - rmsDb (without, z + m * ms, z + (m + 2) * ms));
+        holdAtLeast ("landing in every block: Output down by 40 dB, then Input up by 20", "lowest 2 ms of the 60 from Output under the path's that never landed, dB", lowest, -4.2);
+        holdAtMost ("landing in every block: Output down by 40 dB, then Input up by 20", "lowest 2 ms of the 60 from Output under the path's that never landed, dB", lowest, -3.3);
+        holdAtMost ("landing in every block: Output down by 40 dB, then Input up by 20", "level 60 to 80 ms on, distance from the path that never landed, dB",
+                    std::abs (rmsDb (with, z + 60 * ms, z + 80 * ms) - rmsDb (without, z + 60 * ms, z + 80 * ms)), 0.05);
+    }
+    // What Output answered for is counted from what the output was hearing when Output was
+    // last asked to move. Input up by 10 dB and Output down by 10, both settled; then Input
+    // down by 4, and Output up by 4 three blocks later: the output has heard 1.3 dB of
+    // Input's way down, below where it stood when Output last moved, and the landing takes
+    // that back (up). And after a clean start it is counted from there: from the hot setting
+    // Input down by 20 dB (the path's own clean start), then up by 10, and Output down by 10
+    // three blocks later: 3.2 dB of that rise have been heard, and are taken back. So too
+    // with the rise three blocks after the clean start, before the level it brought has
+    // stood: the same 3.2 dB. (Had the clean start kept what Output answered for before it,
+    // or the ramp of Input it answered for, nothing would be taken back here.)
+    {
+        struct Later { const char* name; bool fromHot; std::size_t dropBefore; double least, most; };
+        const auto later = [&] (const Later& l, bool landed) {
+            TapeMachineDSP d;
+            if (l.fromHot) hotUnlinked (d); else quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (l.fromHot)
+                {
+                    if (b == at - l.dropBefore) d.setInputGainDb (-9.1f);
+                    if (b == at) d.setInputGainDb (0.9f);
+                    if (b == at + 3) { d.setOutputGainDb (-20.9f); if (landed) d.landOutput(); }
+                }
+                else
+                {
+                    if (b == at - 200) d.setInputGainDb (0.9f);
+                    if (b == at - 100) d.setOutputGainDb (-0.9f);
+                    if (b == at) d.setInputGainDb (-3.1f);
+                    if (b == at + 3) { d.setOutputGainDb (3.1f); if (landed) d.landOutput(); }
+                }
+            });
+            return out;
+        };
+        const std::size_t z = (at + 3) * n + kOutAfter;
+        for (const Later& l : { Later { "landing: Input up and Output down, settled, then Input down by 4, then Output up by 4", false, 0, 0.5, 0.9 },
+                                Later { "landing: Input down by 20 dB (a clean start), then up by 10, then Output down by 10", true, 200, -1.9, -1.5 },
+                                Later { "landing: Input down by 20 dB (a clean start), three blocks later up by 10, then Output down by 10", true, 3, -1.9, -1.5 } })
+        {
+            const Render with = later (l, true), without = later (l, false);
+            const double over = rmsDb (with, z + 2 * ms, z + 4 * ms) - rmsDb (without, z + 2 * ms, z + 4 * ms);
+            holdAtLeast (l.name, "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, l.least);
+            holdAtMost (l.name, "level 2 to 4 ms on, the path that landed over the one that did not, dB", over, l.most);
+        }
+    }
+    // What Output has answered for is over once it has been heard. A pair set in one block
+    // (Input up by 20 dB, Output down by 20) and settled for half a second, or heard in full
+    // but not yet standing for 0.1 s (60 ms on); then Input down by 5.9 and Output up by 5.9
+    // six blocks later, or Input up by 5 from a pair that went the other way: the landing is
+    // the one a path prepared on those levels makes, though Input is moving back over ground
+    // the first pair's ramps went over. (Found in review: kept for good, that ground was never
+    // landed on again. After 0.1 s the new run that starts from a level that has stood has
+    // it covered too; at 60 ms only the stretch's following what is heard does.)
+    {
+        struct History { const char* name; float input, output, thenInput, thenOutput; };
+        struct Gap { const char* name; std::size_t blocks; };
+        for (const Gap& gap : { Gap { "", 400 }, Gap { " 60 ms later", 45 } })
+        for (const History& h : { History { "Input up by 20 dB and Output down by 20 in one block, settled, then Input down by 5.9 and Output up by 5.9", 10.9f, -10.9f, 5.0f, -5.0f },
+                                  History { "Input down by 5 dB and Output up by 5 in one block, settled, then Input up by 5 and Output down by 5", -14.1f, 14.1f, -9.1f, 9.1f } })
+        {
+            const auto after = [&] (bool history, bool landed) {
+                TapeMachineDSP d;
+                quietUnlinked (d);
+                if (! history) { d.setInputGainDb (h.input); d.setOutputGainDb (h.output); }
+                d.prepare (kRate, block);
+                Render out (blocks * n);
+                run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                    if (history && b == at - gap.blocks) { d.setInputGainDb (h.input); d.setOutputGainDb (h.output); }
+                    if (b == at) d.setInputGainDb (h.thenInput);
+                    if (b == at + 6) { d.setOutputGainDb (h.thenOutput); if (landed) d.landOutput(); }
+                });
+                return out;
+            };
+            const std::size_t z = (at + 6) * n + kOutAfter;
+            const auto landingOf = [&] (bool history) {
+                const Render with = after (history, true), without = after (history, false);
+                return rmsDb (with, z + 2 * ms, z + 4 * ms) - rmsDb (without, z + 2 * ms, z + 4 * ms);
+            };
+            const double withHistory = landingOf (true), fresh = landingOf (false);
+            holdAtLeast (std::string ("landing: ") + h.name + gap.name, "level 2 to 4 ms on, the path that landed against the one that did not, dB (it lands)", std::abs (withHistory), 1.0);
+            holdAtMost (std::string ("landing: ") + h.name + gap.name, "the same, distance from a path prepared on the pair's levels, dB", std::abs (withHistory - fresh), 0.1);
+        }
+    }
+    // With the link on, the output gain is minus Input, and it lands on minus the Input the
+    // output hears: Input up by 20 dB unlinked, and three blocks later the link (the stored
+    // Output stays +9.1 and counts for nothing). The same 6.3 dB are taken back.
+    {
+        const auto linked = [&] (bool landed) {
+            TapeMachineDSP d;
+            quietUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) d.setInputGainDb (10.9f);
+                if (b == at + 3) { d.setAutoComp (true); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const Render with = linked (true), without = linked (false);
+        const std::size_t z = (at + 3) * n + kOutAfter;
+        const double under = rmsDb (without, z + 2 * ms, z + 4 * ms) - rmsDb (with, z + 2 * ms, z + 4 * ms);
+        holdAtLeast ("landing: Input up by 20 dB, then the link on", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 3.2);
+        holdAtMost ("landing: Input up by 20 dB, then the link on", "level 2 to 4 ms on, the path that did not land over the one that did, dB", under, 3.6);
+    }
+    // restart() in a landing: the render from there is a fresh instance's, bit for bit.
+    {
+        TapeMachineDSP d, fresh;
+        quietUnlinked (d);
+        d.prepare (kRate, block);
+        Render out (blocks * n), ofFresh (blocks * n);
+        run (d, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) d.setInputGainDb (30.9f);
+            if (b == at + 20) { d.setOutputGainDb (-30.9f); d.landOutput(); }      // 39 dB: 3.3 ms; a block on, 23 dB are left,
+            if (b == at + 21) d.restart();                                         // more than the empty path would hide
+        });
+        quietUnlinked (fresh); fresh.setInputGainDb (30.9f); fresh.setOutputGainDb (-30.9f);
+        fresh.prepare (kRate, block);
+        run (fresh, ofFresh, block, at + 21, blocks);
+        hold ("landing: restart() a block into a landing", differing (out, ofFresh, (at + 21) * n, blocks * n) == 0,
+              std::to_string (differing (out, ofFresh, (at + 21) * n, blocks * n)) + " samples differ from an instance prepared there (must be 0)");
+    }
+    // After a clean start there is nothing to take back: Input drops by 20 dB (the path's own
+    // clean start), and Output follows.
+    {
+        const auto hot = [&] (bool landed) {
+            TapeMachineDSP d;
+            hotUnlinked (d);
+            d.prepare (kRate, block);
+            Render out (blocks * n);
+            run (d, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) d.setInputGainDb (-9.1f);
+                if (b == at + 3) { d.setOutputGainDb (9.1f); if (landed) d.landOutput(); }
+            });
+            return out;
+        };
+        const Render with = hot (true), without = hot (false);
+        hold ("landing: Input down by 20 dB (a clean start), then Output up", differing (with, without, 0, blocks * n) == 0,
+              std::to_string (differing (with, without, 0, blocks * n)) + " samples differ from the path that did not land (must be 0)");
+    }
+}
+
+// --- which kept path takes the levels ----------------------------------------------------------
+// A kept path is the old sound if the levels had stood before the deck was switched, and
+// takes nothing; if one of them was moved a short while before, it is on its way and takes
+// them as they are set, as a single path would, and lands. Held against the two paths
+// themselves: the old one as it must have been, mixed with a new one given what is set.
+void checkKeptPath()
+{
+    const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
+    // The fade from `fadeFirst` on: the switcher against `ofOld` mixed with `ofNew` along a
+    // raised cosine; before it `ofOld` (from `sameFrom` on), after it `ofNew`, to the bit.
+    const auto holdTheFade = [&] (const std::string& what, const TapeMachineSwitcher& switcher, const Render& out, const Render& ofOld, const Render& ofNew,
+                                  std::size_t sameFrom, std::size_t fadeFirst) {
+        hold (what, switcher.fadesStarted() == 1, std::to_string (switcher.fadesStarted()) + " fades started (must be 1)");
+        hold (what, differing (out, ofOld, sameFrom, fadeFirst) == 0, std::to_string (differing (out, ofOld, sameFrom, fadeFirst)) + " samples before the fade differ from the old path (must be 0)");
+        hold (what, differing (out, ofNew, fadeFirst + fadeLen, out.left.size()) == 0,
+              std::to_string (differing (out, ofNew, fadeFirst + fadeLen, out.left.size())) + " samples after the fade differ from a path started afresh at its first block (must be 0)");
+        double worst = 0.0, moved = 0.0;
+        std::size_t notNumbers = 0;     // a distance that is not a number would not show in `worst`
+        for (std::size_t i = fadeFirst; i < fadeFirst + fadeLen; ++i)
+        {
+            const float t = static_cast<float> (i - fadeFirst) / static_cast<float> (fadeLen);
+            const float g = 0.5f - 0.5f * std::cos (3.14159265358979f * t);
+            const double offLeft  = std::abs (static_cast<double> (out.left[i]) - (ofOld.left[i] + g * (ofNew.left[i] - ofOld.left[i])));
+            const double offRight = std::abs (static_cast<double> (out.right[i]) - (ofOld.right[i] + g * (ofNew.right[i] - ofOld.right[i])));
+            notNumbers += ! std::isfinite (offLeft) || ! std::isfinite (offRight);
+            worst = std::max (worst, std::max (offLeft, offRight));
+            moved = std::max (moved, std::abs (static_cast<double> (ofNew.left[i]) - ofOld.left[i]));
+        }
+        hold (what, notNumbers == 0, std::to_string (notNumbers) + " samples in the fade are not finite, in the switcher or in a path (must be 0)");
+        holdAtMost (what, "largest distance, in the fade, from the old path as it must be mixed with the new one", worst, 1.0e-6);
+        holdAtLeast (what, "largest distance between the two paths in the fade (they must differ, or the mix holds nothing)", moved, 1.0e-3);
+    };
+
+    // The levels had stood: in the fade of a deck switch, Output alone and then Input reach
+    // the incoming path, and the outgoing one plays on as it was. (checkSwitch holds the fade
+    // to the old path left alone, mixed with a new path given the parts as they are set.)
+    const Setting nothing = [] (TapeMachineSettings&) {};
+    const Setting calibration = [] (TapeMachineSettings& d) { d.setCalibration (3); };
+    const Setting output = [] (TapeMachineSettings& d) { d.setOutputGainDb (9.1f); };
+    const Setting input = [] (TapeMachineSettings& d) { d.setInputGainDb (-9.1f); };
+    for (const int block : { 16, 64 })
+    {
+        checkSwitch ("unlinked: calibration, and in its fade Output alone", hotUnlinked, { calibration, nothing, nothing, nothing, nothing, output }, 1, block);
+        checkSwitch ("unlinked: calibration, and in its fade Output and then Input", hotUnlinked,
+                     { calibration, nothing, nothing, nothing, nothing, output, nothing, nothing, nothing, nothing, input }, 1, block);
+        checkSwitch ("unlinked: calibration, and in its fade Input alone", quietUnlinked, { calibration, nothing, nothing, nothing, nothing, [] (TapeMachineSettings& d) { d.setInputGainDb (10.9f); } }, 1, block);
+    }
+
+    // How long is long. Input is moved alone, `before` blocks later the deck is switched, and
+    // Output follows in the next block (the fade waits a block for it). Stood for
+    // kStandSec and kStandBlocks blocks, the kept path is the old sound: it stays on that
+    // Input and the old Output. One block short of either, it is on its way: it takes the
+    // Output, which lands (all 20 dB: Input's ramp is long over). 4800 samples are 75 blocks
+    // of 64; at blocks of 2048 the eight blocks are the longer of the two.
+    struct Stood { int block; std::size_t before; bool oldSound; };
+    for (const Stood& row : { Stood { 64, 74, false }, Stood { 64, 75, true }, Stood { 2048, 7, false }, Stood { 2048, 8, true } })
+    {
+        const std::size_t n = static_cast<std::size_t> (row.block);
+        const std::size_t moved = static_cast<std::size_t> (kRate) / n, deck = moved + row.before, fadeBlock = deck + 2;
+        const std::size_t blocks = fadeBlock + static_cast<std::size_t> (kRate) / n, total = blocks * n;
+        const std::size_t lastOfTheFade = fadeBlock + (fadeLen + n - 1) / n;
+        const std::string what = "unlinked: Input, " + std::to_string (row.before) + " blocks of " + std::to_string (row.block) + " later the calibration, then Output ("
+                                 + (row.oldSound ? "the levels had stood" : "one block short of standing") + ")";
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, row.block);
+        Render out (total), ofOld (total), ofNew (total);
+        run (switcher, out, row.block, 0, blocks, [&] (std::size_t b) {
+            if (b == moved) switcher.setInputGainDb (10.9f);
+            if (b == deck) switcher.setCalibration (3);
+            if (b == deck + 1) switcher.setOutputGainDb (-10.9f);
+        });
+        TapeMachineDSP old;
+        quietUnlinked (old);
+        old.prepare (kRate, row.block);
+        run (old, ofOld, row.block, 0, blocks, [&] (std::size_t b) {
+            if (b == moved) old.setInputGainDb (10.9f);
+            if (row.oldSound) return;
+            if (b == deck + 1) old.setOutputGainDb (-10.9f);
+            if (b >= deck && b <= lastOfTheFade) old.landOutput();      // a kept path on its way is given the levels in every block
+        });
+        TapeMachineDSP fresh;
+        quietUnlinked (fresh); fresh.setInputGainDb (10.9f); fresh.setOutputGainDb (-10.9f); fresh.setCalibration (3);
+        fresh.prepare (kRate, row.block);
+        run (fresh, ofNew, row.block, fadeBlock, blocks);
+        holdTheFade (what, switcher, out, ofOld, ofNew, 0, fadeBlock * n);
+    }
+
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 750, total = blocks * n;
+    const std::size_t fadeBlocks = (fadeLen + n - 1) / n;
+    // On its way, a kept path goes on taking the levels: Input reaches the running path, the
+    // deck and Output follow three blocks later (the kept path takes that Output, and it
+    // lands), and three blocks into the fade Output is moved again. The outgoing path takes
+    // that one too, on the output gain's own ramp: nothing of Input is left to take back.
+    {
+        const std::size_t fadeBlock = at + 4;
+        const char* what = "unlinked: Input, then the calibration and Output, and in the fade Output again";
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, block);
+        Render out (total), ofOld (total), ofNew (total);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) switcher.setInputGainDb (10.9f);
+            if (b == at + 3) { switcher.setCalibration (3); switcher.setOutputGainDb (-10.9f); }
+            if (b == at + 7) switcher.setOutputGainDb (-0.9f);
+        });
+        TapeMachineDSP old;
+        quietUnlinked (old);
+        old.prepare (kRate, block);
+        run (old, ofOld, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) old.setInputGainDb (10.9f);
+            if (b == at + 3) old.setOutputGainDb (-10.9f);
+            if (b == at + 7) old.setOutputGainDb (-0.9f);
+            if (b >= at + 3 && b <= fadeBlock + fadeBlocks) old.landOutput();      // given the levels in every block it is kept in
+        });
+        TapeMachineDSP fresh;
+        quietUnlinked (fresh); fresh.setInputGainDb (10.9f); fresh.setOutputGainDb (-10.9f); fresh.setCalibration (3);
+        fresh.prepare (kRate, block);
+        run (fresh, ofNew, block, fadeBlock, blocks, [&] (std::size_t b) { if (b == at + 7) fresh.setOutputGainDb (-0.9f); });
+        holdTheFade (what, switcher, out, ofOld, ofNew, 0, fadeBlock * n);
+    }
+
+    // The deck is switched a block before the rest: Input reaches the running path, the deck
+    // follows two blocks later, and Output arrives three blocks into the fade. The outgoing
+    // path has waited for it for five blocks, and lands as if Output had come at once.
+    {
+        const std::size_t fadeBlock = at + 3;
+        const char* what = "unlinked: Input, then the calibration, and in its fade Output";
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, block);
+        Render out (total), ofOld (total), ofNew (total);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) switcher.setInputGainDb (10.9f);
+            if (b == at + 2) switcher.setCalibration (3);
+            if (b == at + 6) switcher.setOutputGainDb (-10.9f);
+        });
+        TapeMachineDSP old;
+        quietUnlinked (old);
+        old.prepare (kRate, block);
+        run (old, ofOld, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) old.setInputGainDb (10.9f);
+            if (b == at + 6) { old.setOutputGainDb (-10.9f); old.landOutput(); }
+        });
+        TapeMachineDSP fresh;
+        quietUnlinked (fresh); fresh.setInputGainDb (10.9f); fresh.setCalibration (3);
+        fresh.prepare (kRate, block);
+        run (fresh, ofNew, block, fadeBlock, blocks, [&] (std::size_t b) { if (b == at + 6) fresh.setOutputGainDb (-10.9f); });
+        holdTheFade (what, switcher, out, ofOld, ofNew, 0, fadeBlock * n);
+    }
+
+    // The blocks that count are the host's, not the pieces a block larger than the prepared
+    // one is worked through in. Prepared for 64, run in blocks of 1024 (16 pieces each):
+    // Input alone, the deck 7 or 8 host blocks later, Output a host block after the deck.
+    // After 7 the levels have stood for 0.15 s and for 112 pieces, but not for 8 blocks:
+    // the path is on its way and takes the Output (it is 20 dB loud for the 21 ms until
+    // then, 17.9 ms of them over the line that is read). After 8 it is the old sound and
+    // stays loud through the fade (29.9 ms).
+    for (const std::size_t before : { std::size_t { 7 }, std::size_t { 8 } })
+    {
+        const std::size_t host = 1024, moved = static_cast<std::size_t> (kRate) / host, deck = moved + before, count = deck + static_cast<std::size_t> (kRate) / host;
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, 64);
+        Render out (count * host);
+        run (switcher, out, static_cast<int> (host), 0, count, [&] (std::size_t b) {
+            if (b == moved) switcher.setInputGainDb (10.9f);
+            if (b == deck) switcher.setCalibration (3);
+            if (b == deck + 1) switcher.setOutputGainDb (-10.9f);
+        });
+        const float limit = static_cast<float> (std::pow (10.0, (peakDb (out, (count - 20) * host, count * host) + 3.0) / 20.0));
+        std::size_t over = 0;
+        for (std::size_t i = deck * host; i < (deck + 12) * host; ++i) over += std::abs (out.left[i]) > limit;
+        const double overMs = 1000.0 * static_cast<double> (over) / kRate;
+        const std::string what = "unlinked, prepared for 64 and run in blocks of 1024: Input, " + std::to_string (before) + " blocks later the calibration, then Output";
+        if (before == 7) holdAtMost (what, "time more than 3 dB over the settled peak from the deck's block on, ms", overMs, 22.0);
+        else             holdAtLeast (what, "time more than 3 dB over the settled peak from the deck's block on, ms (the old sound, through the fade)", overMs, 26.0);
+    }
+
+    // Input moved in every block, across a deck switch, with Output still: the kept path is
+    // on its way and follows Input as a single path would. Nothing lands: a landing is for
+    // an Output that is asked to move (or the link). (The fade waits its two blocks for the
+    // settings to stand still, and then starts.)
+    {
+        const std::size_t first = at - 10, fadeBlock = at + 1 + static_cast<std::size_t> (TapeMachineSwitcher::kMaxWaits);
+        const auto inputAt = [=] (std::size_t b) {
+            const long k = static_cast<long> ((b - first) % 16);
+            return -9.1f + 0.5f * static_cast<float> (8 - std::labs (k - 8));
+        };
+        const char* what = "unlinked: Input moved in every block, across the calibration";
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, block);
+        Render out (total), ofOld (total), ofNew (total);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b >= first && b < first + 64) switcher.setInputGainDb (inputAt (b));
+            if (b == at) switcher.setCalibration (3);
+        });
+        TapeMachineDSP old;
+        quietUnlinked (old);
+        old.prepare (kRate, block);
+        run (old, ofOld, block, 0, blocks, [&] (std::size_t b) { if (b >= first && b < first + 64) old.setInputGainDb (inputAt (b)); });
+        TapeMachineDSP fresh;
+        quietUnlinked (fresh); fresh.setInputGainDb (inputAt (fadeBlock)); fresh.setCalibration (3);
+        fresh.prepare (kRate, block);
+        run (fresh, ofNew, block, fadeBlock, blocks, [&] (std::size_t b) { if (b >= first && b < first + 64) fresh.setInputGainDb (inputAt (b)); });
+        holdTheFade (what, switcher, out, ofOld, ofNew, 0, fadeBlock * n);
+    }
+
+    // A linked path that is kept takes nothing, on its way or not: its output follows its
+    // own Input. Linked, Input down by 2 dB, and a block later the deck and Input down by
+    // another 2: the outgoing path stays on the first.
+    {
+        const std::size_t fadeBlock = at + 2;
+        const char* what = "linked: Input, then the calibration and Input again";
+        TapeMachineSwitcher switcher;
+        hotLinked (switcher);
+        switcher.prepare (kRate, block);
+        Render out (total), ofOld (total), ofNew (total);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) switcher.setInputGainDb (8.9f);
+            if (b == at + 1) { switcher.setCalibration (3); switcher.setInputGainDb (6.9f); }
+        });
+        TapeMachineDSP old;
+        hotLinked (old);
+        old.prepare (kRate, block);
+        run (old, ofOld, block, 0, blocks, [&] (std::size_t b) { if (b == at) old.setInputGainDb (8.9f); });
+        TapeMachineDSP fresh;
+        hotLinked (fresh); fresh.setInputGainDb (6.9f); fresh.setCalibration (3);
+        fresh.prepare (kRate, block);
+        run (fresh, ofNew, block, fadeBlock, blocks);
+        holdTheFade (what, switcher, out, ofOld, ofNew, 0, fadeBlock * n);
+    }
+
+    // What a path was when it was last kept is not what it is the next time. The deck is
+    // switched and switched back (each path has been kept as the old sound once), and then
+    // Input is moved, with the deck and Output three blocks later: the path is on its way
+    // now and takes the Output. And the deck switched once and then prepare(), which makes
+    // the path that was kept in that switch the running one again. Left on Output +9.1 the
+    // path would be 20 dB loud for the fade.
+    for (const bool prepareToo : { false, true })
+    {
+        const std::size_t count = at + 1100;
+        const auto burstOf = [&] (auto& engine) {
+            quietUnlinked (engine);
+            engine.prepare (kRate, block);
+            Render out (count * n);
+            run (engine, out, block, 0, count, [&] (std::size_t b) {
+                if (b == at) engine.setCalibration (3);
+                if (! prepareToo && b == at + 150) engine.setCalibration (1);
+                if (prepareToo && b == at + 290) engine.prepare (kRate, block);
+                if (b == at + 300) engine.setInputGainDb (10.9f);
+                if (b == at + 303) { engine.setCalibration (prepareToo ? 1 : 3); engine.setOutputGainDb (-10.9f); }
+            });
+            const std::size_t z = (at + 300) * n, ms = static_cast<std::size_t> (kRate / 1000.0);
+            return peakDb (out, z, z + 300 * ms) - std::max (peakDb (out, z - 100 * ms, z), peakDb (out, z + 700 * ms, z + 900 * ms));
+        };
+        TapeMachineSwitcher switcher;
+        TapeMachineDSP single;
+        const double ofSwitcher = burstOf (switcher), ofSingle = burstOf (single);
+        holdAtMost (std::string (prepareToo ? "unlinked: the deck switched, prepare()" : "unlinked: the deck switched and switched back") + ", then Input, then the calibration and Output",
+                    "peak over the louder of before and settled, beyond a single path's, dB", std::max (ofSwitcher, 0.0) - std::max (ofSingle, 0.0), 3.0);
+    }
+
+    // reset() between the two: Input is moved, the host resets, and the deck and Output are
+    // set before the next block. reset() gives the path that Input, and it has not stood:
+    // the path is on its way and takes the Output. Left on Output +9.1 it would be 20 dB
+    // loud for the fade.
+    {
+        const char* what = "unlinked: Input, reset(), then the calibration and Output before the next block";
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, block);
+        Render out (total);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) { switcher.setInputGainDb (10.9f); switcher.reset(); switcher.setCalibration (3); switcher.setOutputGainDb (-10.9f); }
+        });
+        const std::size_t z = at * n, ms = static_cast<std::size_t> (kRate / 1000.0);
+        holdAtMost (what, "peak in the 200 ms from the reset over the louder of before and settled, dB",
+                    peakDb (out, z, z + 200 * ms) - std::max (peakDb (out, z - 250 * ms, z), peakDb (out, z + 500 * ms, z + 750 * ms)), 3.0);
+    }
+
+    // prepare() is a new start: what is set then is taken for a setting that has stood. Input
+    // alone, ten blocks later prepare(), then the deck (before the next block, and ten blocks
+    // on), and in its fade Output: the outgoing path is the old sound and plays on as it was
+    // (20 dB loud, as it was asked to be). The third time the path that runs after prepare()
+    // was kept before it, on its way (Input, and the deck a block later): that is over too.
+    struct Again { std::size_t wait; bool keptBefore; };
+    for (const Again& row : { Again { 0, false }, Again { 10, false }, Again { 0, true } })
+    {
+        const std::size_t again = at + 10, deck = again + row.wait, fadeBlock = deck + 1;
+        const int calibrationThen = row.keptBefore ? 3 : 1, calibrationNew = row.keptBefore ? 1 : 3;
+        const std::string what = std::string ("unlinked: ") + (row.keptBefore ? "a path kept on its way, then " : "") + "Input, prepare(), the calibration "
+                                 + (row.wait == 0 ? "before the next block" : "ten blocks on") + ", and in its fade Output";
+        TapeMachineSwitcher switcher;
+        quietUnlinked (switcher);
+        switcher.prepare (kRate, block);
+        Render out (total), ofOld (total), ofNew (total);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (row.keptBefore && b == at - 300) switcher.setInputGainDb (-8.1f);
+            if (row.keptBefore && b == at - 299) switcher.setCalibration (3);
+            if (b == at) switcher.setInputGainDb (10.9f);
+            if (b == again) switcher.prepare (kRate, block);
+            if (b == deck) switcher.setCalibration (calibrationNew);
+            if (b == deck + 5) switcher.setOutputGainDb (-10.9f);
+        });
+        TapeMachineDSP old;
+        quietUnlinked (old); old.setInputGainDb (10.9f); old.setCalibration (calibrationThen);
+        old.prepare (kRate, block);
+        run (old, ofOld, block, again, blocks);
+        TapeMachineDSP fresh;
+        quietUnlinked (fresh); fresh.setInputGainDb (10.9f); fresh.setCalibration (calibrationNew);
+        fresh.prepare (kRate, block);
+        run (fresh, ofNew, block, fadeBlock, blocks, [&] (std::size_t b) { if (b == deck + 5) fresh.setOutputGainDb (-10.9f); });
+        // From prepare() on: the fade on both channels, a sample that is not a number failing
+        // it, and the new path alone after it (found by the automated review: the left channel
+        // alone, and std::max let a NaN through).
+        holdTheFade (what + " (since prepare())", switcher, out, ofOld, ofNew, again * n, fadeBlock * n);
+    }
+
+    // Low programme. On an 80 Hz tone a move of gain shows as a jump from one sample to
+    // the next that the tone itself does not make. Input, then the deck and Output 3 and 20
+    // blocks later, and 0.4 s later (6.3, 19.5 and 20 dB to take back), each at 16 places:
+    // the landing's largest jump over the 16 stays under the largest a single path makes
+    // with its clean start. That is the worst place against the worst place, and no more
+    // than that: at 2 to 5 of the 16 places the landing's jump is the larger one, by up to
+    // 4 dB, and the output gain's own ramp (no landing) reads 6 to 8 dB under the landing's
+    // (5.7 against 13.3 for the 6.3 dB, 19.7 against 25.7 for the 19.5). Known delta.
+    lowTone = true;
+    for (const long gap : { 3L, 20L, 300L })
+    {
+        double ofSwitcher = -100.0, ofSingle = -100.0;
+        for (std::size_t later = 0; later < 16; ++later)
+        {
+            const std::size_t deck = at + later, inputAt = deck - static_cast<std::size_t> (gap);
+            const std::size_t count = deck + 750, z = deck * n, ms = static_cast<std::size_t> (kRate / 1000.0);
+            const auto jumpOf = [&] (auto& engine) {
+                quietUnlinked (engine);
+                engine.prepare (kRate, block);
+                Render out (count * n);
+                run (engine, out, block, 0, count, [&] (std::size_t b) {
+                    if (b == inputAt) engine.setInputGainDb (10.9f);
+                    if (b == deck) { engine.setCalibration (3); engine.setOutputGainDb (-10.9f); }
+                });
+                // The tone's own: before Input was moved, or (with Input moved long before)
+                // just before the deck is switched, where the tone is 20 dB up; and settled.
+                const double before = gap < 100 ? jumpDb (out, z - 600 * ms, z - 500 * ms) : jumpDb (out, z - 250 * ms, z - 1 * ms);
+                return jumpDb (out, z, z + 200 * ms) - std::max (before, jumpDb (out, z + 500 * ms, z + 700 * ms));
+            };
+            TapeMachineSwitcher switcher;
+            TapeMachineDSP single;
+            ofSwitcher = std::max (ofSwitcher, jumpOf (switcher));
+            ofSingle = std::max (ofSingle, jumpOf (single));
+        }
+        const std::string what = "an 80 Hz tone: Input, then the calibration and Output " + std::to_string (gap) + " blocks later, the worst of 16 places";
+        holdAtMost (what, "largest sample jump over the tone's own, the switcher's beyond a single path's, dB", ofSwitcher - ofSingle, 0.0);
+        holdAtLeast (what, "largest sample jump over the tone's own, the switcher's, dB (there is a landing)", ofSwitcher, 3.0);
+    }
+    lowTone = false;
+}
+
 // --- Gain Link off --------------------------------------------------------------------------
 // Two settings whose Input and Output are 20 dB apart and cancel: unlinked, a path with the
 // Input of the one and the Output of the other is 20 dB off. A preset's parts are set blocks
@@ -1128,11 +2260,12 @@ void checkWaitsStartOver()
 // blocks. The single path is off for as long as the parts are apart; the switcher must not be
 // off by more, or for longer.
 // Where it is, within the bounds below: when a later part switches the deck, a single path
-// ends what is left of a mismatch at once, by its clean start, and a kept path here over the
-// gain smoother's time. That costs up to 4.3 dB of peak for a tenth of a millisecond (three
-// switches of the deck with the levels spread between them, 16-sample blocks; 2.2 dB in the
-// two-part deliveries), and from a hot setting to a quiet one the level stays low for some
-// milliseconds longer: up to 7.5 dB under the single path's lowest 10 ms. The bounds are
+// ends what is left of a mismatch at once, by its clean start. A kept path here whose
+// levels were moved just before takes the levels as they are set and lands its Output; one
+// whose levels had stood takes nothing. That costs up to 1.9 dB of peak in the deliveries
+// below at their one place in the programme, and 2.7 dB at the worst of 16 places (Input,
+// then the deck and Output three blocks apart); from a hot setting to a quiet one the level stays low for some
+// milliseconds longer: up to 7.6 dB under the single path's lowest 10 ms. The bounds are
 // there to catch what keeping a path on half a pair costs: 15 to 18 dB for 16 to 57 ms.
 // Known to go further, and not among the deliveries here: a switch of the deck with Input
 // 20 dB down, and Input back one to four blocks later (hot, block 16 or 64) reads up to
@@ -1145,21 +2278,27 @@ struct Delivery
     const char* name;
     Setting before;
     std::vector<std::pair<std::size_t, Setting>> parts;     // blocks after the first part, and what is set there
+    std::vector<std::pair<std::size_t, Setting>> history {};  // blocks BEFORE the first part, and what is set there
 };
 struct Levels { double burst = 0.0, overMs = 0.0, hole = 0.0, shortHole = 0.0; int fades = 0; };
 
 // Peak over the louder of before and settled; time more than 3 dB over that; lowest 10 ms
 // under the quieter of before and settled, and the lowest 2 ms (a cut of 2 ms hardly shows
 // in 10).
+// `later`: the whole delivery that many blocks later, which is another place in the programme.
 template <class Engine>
-Levels deliver (const Delivery& d, int block)
+Levels deliver (const Delivery& d, int block, std::size_t later = 0)
 {
-    const std::size_t n = static_cast<std::size_t> (block), at = static_cast<std::size_t> (0.5 * kRate) / n, blocks = at + static_cast<std::size_t> (1.3 * kRate) / n;
+    const std::size_t n = static_cast<std::size_t> (block), at = static_cast<std::size_t> (0.5 * kRate) / n + later, blocks = at + static_cast<std::size_t> (1.3 * kRate) / n;
+    for (const auto& h : d.history) hold (d.name, h.first <= at, "the history fits before the delivery");
     Engine engine;
     d.before (engine);
     engine.prepare (kRate, block);
     Render out (blocks * n);
-    run (engine, out, block, 0, blocks, [&] (std::size_t b) { for (const auto& part : d.parts) if (b == at + part.first) part.second (engine); });
+    run (engine, out, block, 0, blocks, [&] (std::size_t b) {
+        for (const auto& h : d.history) if (b + h.first == at) h.second (engine);
+        for (const auto& part : d.parts) if (b == at + part.first) part.second (engine);
+    });
     const std::size_t z = at * n, ms = static_cast<std::size_t> (kRate / 1000.0);
     const double loud = std::max (peakDb (out, z - 250 * ms, z), peakDb (out, z + 1000 * ms, z + 1250 * ms));
     const double quiet = std::min (rmsDb (out, z - 250 * ms, z), rmsDb (out, z + 1000 * ms, z + 1250 * ms));
@@ -1203,12 +2342,44 @@ void checkUnlinked()
         deliveries.push_back ({ "Input, then Output, the deck unchanged", quietUnlinked, { { 0, input (10.9f) }, { gap, output (-10.9f) } } });
         deliveries.push_back ({ "calibration, then Input, then Output", quietUnlinked, { { 0, calibration }, { gap, input (10.9f) }, { 2 * gap, output (-10.9f) } } });
         deliveries.push_back ({ "hot to quiet: Input, then calibration and Output", hotUnlinked, { { 0, input (-9.1f) }, { gap, both (calibration, output (9.1f)) } } });
+        // The fade starts with Input alone moved: its outgoing path takes the Output in the fade.
+        deliveries.push_back ({ "Input, then calibration, then Output", quietUnlinked, { { 0, input (10.9f) }, { gap, calibration }, { 2 * gap, output (-10.9f) } } });
+        // What follows Input is the link: the kept path takes it, and lands on minus its Input.
+        deliveries.push_back ({ "unlinked quiet to linked hot: Input, then calibration and link on", quietUnlinked, { { 0, input (10.9f) }, { gap, both (calibration, linkOn) } } });
+        // Input moved twice: the kept path still takes the Output.
+        deliveries.push_back ({ "Input in two moves, then calibration and Output", quietUnlinked, { { 0, input (0.9f) }, { gap, input (10.9f) }, { 2 * gap, both (calibration, output (-10.9f)) } } });
     }
-    // The fade starts on half a pair, and the other half arrives while it runs: both paths
-    // must take it, the incoming one also while a second switch is asked for.
+    // The new path is started on Input alone moved, and Output arrives while the fade runs:
+    // it must take it, also while a second switch is asked for (its levels had not stood).
+    // The outgoing path is the old sound and takes neither.
     deliveries.push_back ({ "calibration and Input, then Output in the fade", quietUnlinked, { { 0, both (calibration, input (10.9f)) }, { 4, output (-10.9f) } } });
     deliveries.push_back ({ "calibration and Input, then the speed, then Output, all in one fade", quietUnlinked,
                             { { 0, both (calibration, input (10.9f)) }, { 3, [] (TapeMachineSettings& d) { d.setTapeSpeed (2); } }, { 5, output (-10.9f) } } });
+    // The same with the second switch in the incoming path's second block: it was started
+    // on levels that had not stood, and takes the Output while it is kept.
+    // And four orders in which the levels or the link reach the running path before the deck
+    // is switched, so that it is kept on the way from one setting to the other. (Found in
+    // review, against a rule that took a path with both levels set for one on a setting: it
+    // stayed there, 9 to 15 dB loud or 12 dB low, for the wait and the fade.)
+    const auto storedOutput = [] (Setting start) { return Setting ([start] (TapeMachineSettings& d) { start (d); d.setOutputGainDb (2.5f); }); };
+    for (const std::size_t gap : { std::size_t { 1 }, std::size_t { 3 } })
+    {
+        deliveries.push_back ({ "unlinked quiet to linked hot, the stored Output +2.5: Input and Output, then calibration and link on", quietUnlinked,
+                                { { 0, both (input (10.9f), output (2.5f)) }, { gap, both (calibration, linkOn) } } });
+        deliveries.push_back ({ "linked hot to unlinked quiet: link off, then calibration, Input and Output", storedOutput (hotLinked),
+                                { { 0, linkOff }, { gap, both (calibration, both (input (-9.1f), output (9.1f))) } } });
+        deliveries.push_back ({ "linked hot to unlinked quiet: Output, link off, then calibration and Input", storedOutput (hotLinked),
+                                { { 0, output (9.1f) }, { gap, linkOff }, { 2 * gap, both (calibration, input (-9.1f)) } } });
+        deliveries.push_back ({ "linked quiet to unlinked hot: Output, link off, then calibration and Input", storedOutput (quietLinked),
+                                { { 0, output (-10.9f) }, { gap, linkOff }, { 2 * gap, both (calibration, input (10.9f)) } } });
+        // The link alone, then the deck in a block of its own: the link is a level too, and
+        // has not stood. (Taken for the old sound, the path would stay unlinked on Input
+        // +10.9 and the stored Output, 13 dB loud.)
+        deliveries.push_back ({ "linked hot to unlinked quiet: link off, then calibration, then Input and Output", storedOutput (hotLinked),
+                                { { 0, linkOff }, { gap, calibration }, { 2 * gap, both (input (-9.1f), output (9.1f)) } } });
+    }
+    deliveries.push_back ({ "calibration and Input, then the speed a block into the fade, then Output", quietUnlinked,
+                            { { 0, both (calibration, input (10.9f)) }, { 2, [] (TapeMachineSettings& d) { d.setTapeSpeed (2); } }, { 5, output (-10.9f) } } });
     deliveries.push_back ({ "linked hot to unlinked quiet: Output, link off, Input", hotLinked, { { 0, output (9.1f) }, { 1, linkOff }, { 2, input (-9.1f) } } });
     deliveries.push_back ({ "linked quiet to unlinked hot: Input, link off, Output", quietLinked, { { 0, input (10.9f) }, { 1, linkOff }, { 2, output (-10.9f) } } });
     // To a linked preset, in the order a preset's values come in (deck, Input, Output, link),
@@ -1253,7 +2424,7 @@ void checkUnlinked()
     deliveries.push_back ({ "a second preset 10 blocks into a fade", hotUnlinked, { { 0, calibration }, { 10, secondPreset } } });
     deliveries.push_back ({ "a second preset 30 blocks into a fade", hotUnlinked, { { 0, calibration }, { 30, secondPreset } } });
 
-    double worstBurst = -100.0;
+    double worstOfSingle = -100.0;
     for (const Delivery& d : deliveries)
         for (const int block : { 16, 64, 512 })
         {
@@ -1264,21 +2435,103 @@ void checkUnlinked()
             // A peak that stays under the louder of before and settled is no burst, whichever
             // of the two engines comes closer to it.
             const double excess = std::max (switcher.burst, 0.0) - std::max (single.burst, 0.0);
-            // 3 dB, and 5 dB for the one delivery with three switches of the deck, which reads
-            // 4.3 dB at 16-sample blocks for a tenth of a millisecond (see the comment above).
-            const bool threeSwitches = std::string (d.name).find ("five blocks apart") != std::string::npos;
-            holdAtMost (what, "peak over the louder of before and settled, beyond a single path's, dB", excess, threeSwitches ? 5.0 : 3.0);
+            holdAtMost (what, "peak over the louder of before and settled, beyond a single path's, dB", excess, 3.0);
             holdAtMost (what, "time more than 3 dB over, beyond a single path's, ms", switcher.overMs - single.overMs, 5.0);
             holdAtLeast (what, "lowest 10 ms under the quieter of before and settled, against a single path's, dB", switcher.hole - single.hole, -9.0);
-            worstBurst = std::max (worstBurst, excess);
+            worstOfSingle = std::max (worstOfSingle, -excess);
             if (std::string (d.name).find ("the whole preset in one block") != std::string::npos)
                 holdAtMost (what, "lowest 2 ms, distance from a single path's (the same cut), dB", std::abs (switcher.shortHole - single.shortHole), 2.0);
             if (std::string (d.name).find ("the calibration alone") != std::string::npos)
                 holdAtLeast (what, "lowest 10 ms against a single path's (a morph, so not lower), dB", switcher.hole - single.hole, -0.5);
         }
-    // The comparisons hold something: the single path is itself far off in some of them, and
-    // the switcher is not simply the single path.
-    holdAtLeast ("Gain Link off, all deliveries", "largest burst the switcher shows over a single path's, dB (it differs somewhere)", worstBurst, 0.5);
+    // Input, then the deck and Output, at 16 places in the programme. The peak that is read
+    // is the wave's as much as the gain's, so one place can read 3 dB under the next: until
+    // Output follows, both engines are louder by the same ramp of Input, and a single path
+    // ends that at once (its clean start) where a kept path goes on being heard. The kept
+    // path's Output lands there (TapeMachineDSP::landOutput): left on its ramp it read 5.0 dB
+    // beyond the single path with the parts three blocks apart and 3.8 dB with six (3 and 1
+    // of the 16 places over 3 dB). With wow and flutter at 0 and as the plugin has them when
+    // nothing is set, and with the link in place of Output.
+    for (const bool wowAndFlutter : { false, true })
+        for (const std::size_t gap : { std::size_t { 3 }, std::size_t { 6 } })
+            for (const bool withTheLink : { false, true })
+        {
+            const Setting before = wowAndFlutter ? Setting ([] (TapeMachineSettings& d) { quietUnlinked (d); d.setWow (7.0f); d.setFlutter (3.0f); })
+                                                 : Setting (quietUnlinked);
+            const Delivery d { withTheLink ? "Input, then calibration and link on" : "Input, then calibration and Output", before,
+                               { { 0, input (10.9f) }, { gap, withTheLink ? both (calibration, linkOn) : both (calibration, output (-10.9f)) } } };
+            double worst = -100.0;
+            for (std::size_t later = 0; later < 16; ++later)
+                worst = std::max (worst, std::max (deliver<TapeMachineSwitcher> (d, 64, later).burst, 0.0) - std::max (deliver<TapeMachineDSP> (d, 64, later).burst, 0.0));
+            holdAtMost (std::string ("levels in parts: ") + d.name + " (blocks 0/" + std::to_string (gap) + "), block 64, at 16 places"
+                            + (wowAndFlutter ? ", wow and flutter as by default" : ""),
+                        "largest peak over the louder of before and settled, beyond a single path's, dB", worst, 3.0);
+        }
+
+    // Three switches of the deck with the levels between them, at 16 places as well: the
+    // outgoing path of the first fade is the old sound and takes neither level, and the
+    // incoming one takes Output while it takes what is set, and Input once it is kept (its
+    // levels had not stood).
+    // (Both given every level as it arrived, they went up Output's ramp together for the ten
+    // blocks to Input: up to 6.3 dB beyond the single path, which is in its clean starts
+    // for that time, and over 5 dB at 6 of the 16 places.)
+    {
+        const Delivery& d = deliveries[deliveries.size() - 3];
+        hold ("levels in parts, at 16 places", std::string (d.name).find ("five blocks apart") != std::string::npos, "the delivery with three switches of the deck is the one read");
+        if (std::string (d.name).find ("five blocks apart") == std::string::npos) return;
+        double worst = -100.0;
+        for (std::size_t later = 0; later < 16; ++later)
+            worst = std::max (worst, std::max (deliver<TapeMachineSwitcher> (d, 16, later).burst, 0.0) - std::max (deliver<TapeMachineDSP> (d, 16, later).burst, 0.0));
+        holdAtMost (std::string ("levels in parts: ") + d.name + ", block 16, at 16 places",
+                    "largest peak over the louder of before and settled, beyond a single path's, dB", worst, 3.0);
+    }
+
+    // The four orders found in review, at 16 places, wow and flutter as by default.
+    for (const Delivery& d : deliveries)
+        if (std::string (d.name).find ("stored Output +2.5") != std::string::npos || std::string (d.name).find ("link off, then calibration") != std::string::npos)
+        {
+            const Setting start = d.before;
+            const Delivery withWow { d.name, [start] (TapeMachineSettings& s) { start (s); s.setWow (7.0f); s.setFlutter (3.0f); }, d.parts };
+            double worst = -100.0, lowest = 100.0;
+            for (std::size_t later = 0; later < 16; ++later)
+            {
+                const Levels single = deliver<TapeMachineDSP> (withWow, 64, later), switcher = deliver<TapeMachineSwitcher> (withWow, 64, later);
+                worst = std::max (worst, std::max (switcher.burst, 0.0) - std::max (single.burst, 0.0));
+                lowest = std::min (lowest, switcher.hole - single.hole);
+            }
+            std::string gaps;
+            for (const auto& part : d.parts) gaps += (gaps.empty() ? "" : "/") + std::to_string (part.first);
+            const std::string what = std::string ("levels in parts: ") + d.name + " (blocks " + gaps + "), block 64, at 16 places, wow and flutter as by default";
+            holdAtMost (what, "largest peak over the louder of before and settled, beyond a single path's, dB", worst, 3.0);
+            holdAtLeast (what, "lowest 10 ms under the quieter of before and settled, against a single path's, dB", lowest, -9.0);
+        }
+
+    // The first delivery above with a history: Output up by 2.9 dB, then a pair (Input up by
+    // 20 dB, Output down by 2.9) set in one block, Input dragged back down alone in ten
+    // steps of 2 dB, a block apart, and the delivery 0.5 s later, at the 16 places in the
+    // programme the review read it at. Input has come to rest where the delivery starts, as
+    // without the history. (Found in review: the landing counted Input's move from the
+    // Input of the pair, read no move at all, and took nothing: 5.0 dB at 3 of 16 places,
+    // as with no landing.)
+    for (const bool wowAndFlutter : { false, true })
+    {
+        std::vector<std::pair<std::size_t, Setting>> history { { 650, output (12.0f) }, { 600, both (input (10.9f), output (9.1f)) } };
+        for (int k = 0; k < 10; ++k) history.push_back ({ static_cast<std::size_t> (400 - k), input (8.9f - 2.0f * static_cast<float> (k)) });
+        const Setting before = wowAndFlutter ? Setting ([] (TapeMachineSettings& d) { quietUnlinked (d); d.setWow (7.0f); d.setFlutter (3.0f); })
+                                             : Setting (quietUnlinked);
+        const Delivery d { "Input, then calibration and Output, after a pair and Input dragged back", before,
+                           { { 0, input (10.9f) }, { 3, both (calibration, output (-10.9f)) } }, history };
+        double worst = -100.0;
+        for (std::size_t later = 300; later < 316; ++later)
+            worst = std::max (worst, std::max (deliver<TapeMachineSwitcher> (d, 64, later).burst, 0.0) - std::max (deliver<TapeMachineDSP> (d, 64, later).burst, 0.0));
+        holdAtMost (std::string ("levels in parts: ") + d.name + " (blocks 0/3), block 64, at 16 places" + (wowAndFlutter ? ", wow and flutter as by default" : ""),
+                    "largest peak over the louder of before and settled, beyond a single path's, dB", worst, 3.0);
+    }
+
+    // The comparisons hold something: the two engines differ, and by a lot where the levels
+    // are apart for long (the single path is on a lone Output at once, the paths here go up
+    // its ramp).
+    holdAtLeast ("Gain Link off, all deliveries", "largest burst a single path shows over the switcher's, dB (they differ somewhere)", worstOfSingle, 0.5);
     hold ("Gain Link off, a second preset 10 blocks into a fade", fadesOf (deliveries[deliveries.size() - 2], 64) == 2, "two fades");
     // Becoming linked with a stored Output that is not the inverse of Input: the kept path
     // must take the link with the levels, or it plays Input +10.9 with Output 0 while it fades
@@ -1687,6 +2940,8 @@ int main (int argc, char** argv)
     checkThroughFirstBlock();
     checkPathDelay();
     checkWaitsStartOver();
+    checkLanding();
+    checkKeptPath();
     checkUnlinked();
     checkInputDropInAFade();
     checkResetInAFade();

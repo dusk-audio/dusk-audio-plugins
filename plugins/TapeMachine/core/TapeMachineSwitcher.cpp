@@ -16,6 +16,7 @@ void TapeMachineSwitcher::prepare (double sampleRate, int maxBlockSize)
     throughR.assign (static_cast<size_t> (maxBlock), 0.0f);
     wetGain.assign (static_cast<size_t> (maxBlock), 0.0f);
     fadeLen = std::max (1, static_cast<int> (kFadeSec * static_cast<float> (sampleRate)));
+    standSamples = std::max (1, static_cast<int> (kStandSec * static_cast<float> (sampleRate)));
     wetLen  = std::max (1, static_cast<int> (kThroughFadeSec * static_cast<float> (sampleRate)));
 
     // Both paths are sized here; the idle one is restarted on its settings when its turn comes.
@@ -28,6 +29,7 @@ void TapeMachineSwitcher::prepare (double sampleRate, int maxBlockSize)
         p.copySettingsFrom (now);
         p.prepare (sampleRate, maxBlock);
     }
+    startLevels();
     running.store (0, std::memory_order_relaxed);
     // Stored here only: a path's processing latency changes in prepare() alone, since its
     // oversampling factor is pinned (TapeMachineDSP's factorFromChoice). Were the factor to
@@ -36,8 +38,9 @@ void TapeMachineSwitcher::prepare (double sampleRate, int maxBlockSize)
     pathLatency.store (latency, std::memory_order_relaxed);
     rate = sampleRate;
     excess = 0;
+    mostBeyond = static_cast<int> (std::ceil (kPathDelayMostSec * sampleRate));
     // The longest delay read, one sample more for the reading between two of them, and a block.
-    const size_t line = static_cast<size_t> (latency + static_cast<int> (std::ceil (kPathDelayMostSec * sampleRate)) + 1 + maxBlock);
+    const size_t line = static_cast<size_t> (latency + mostBeyond + 1 + maxBlock);
     delayL.assign (line, 0.0f);
     delayR.assign (line, 0.0f);
     delayAt = 0;
@@ -52,13 +55,14 @@ void TapeMachineSwitcher::prepare (double sampleRate, int maxBlockSize)
 }
 
 // The running path, given the settings that are asked for (the passthrough taken out, as in
-// prepare()) and reset; a fade is over.
+// prepare()) and reset; a fade is over. (For how long the levels have stood is left to the
+// next block's reading, which finds what was moved since the last one.)
 void TapeMachineSwitcher::reset()
 {
-    TapeMachineDSP& runs = path[running.load (std::memory_order_relaxed)];
+    const int runs = running.load (std::memory_order_relaxed);
     readSettings();
-    runs.copySettingsFrom (now);
-    runs.reset();
+    takeAll (runs);
+    path[runs].reset();
     std::fill (delayL.begin(), delayL.end(), 0.0f);
     std::fill (delayR.begin(), delayR.end(), 0.0f);
     delayAt = 0;
@@ -103,15 +107,32 @@ int TapeMachineSwitcher::latencySamples() const noexcept
 }
 
 // By how much a path on these settings is later than the latency it reports, in seconds.
+// The speed is the tape's: the Input path leaves the tape out, and is in step with the
+// latency at every speed.
 double TapeMachineSwitcher::pathDelaySec (const TapeMachineSettings& of) noexcept
 {
-    const bool slowAmerican = of.tapeMachine() == TapeCore::American && of.tapeSpeed() == TapeCore::Speed_3_75_IPS;
-    double sec = of.signalPath() == TapeCore::Input ? kPathDelayInputSec
-               : slowAmerican ? kPathDelaySlowSec : kPathDelaySec;
+    const bool onTape = of.signalPath() == TapeCore::Repro || of.signalPath() == TapeCore::Sync;
+    const bool slowAmerican = onTape && of.tapeMachine() == TapeCore::American && of.tapeSpeed() == TapeCore::Speed_3_75_IPS;
+    double sec = slowAmerican ? kSlowAmericanSec : 0.0;
     const float hz = of.lowpassHz(), q = of.lowpassQ();
     if (hz < kLowpassOpenHz && hz > 0.0f && q > 0.0f)
         sec += 1.0 / (static_cast<double> (q) * 6.283185307179586 * static_cast<double> (hz));
     return std::min (sec, kPathDelayMostSec);
+}
+
+// What a path `sec` later than the latency is later by, in whole samples. The latency counts
+// the path's own TapeCore::kPathDelaySec rounded to whole samples (TapeMachineDSP::
+// activeLatencySamples), and what lies beyond it is added to that before it is rounded: the
+// delay of the input is the path's, rounded once, as it was before the latency counted the
+// 0.104 ms. (Rounded apart, the two came to a sample more than their sum at 44.1 kHz, where
+// 0.104 ms is 4.59 samples and counted as 5: with the lowpass at 16 kHz the Swiss deck read
+// 128 degrees on the Repro path and 135 on the Input path, where one sample less reads 78
+// and 83.) No more than the line is sized for.
+int TapeMachineSwitcher::beyondLatency (double sec) const noexcept
+{
+    const double counted = static_cast<double> (TapeCore::kPathDelaySec) * rate;
+    const long beyond = std::lround (counted + sec * rate) - std::lround (counted);
+    return static_cast<int> (std::clamp (beyond, 0L, static_cast<long> (mostBeyond)));
 }
 
 // With Gain Link on, Input below what the newest path is on by more than kInputDropDb.
@@ -134,25 +155,73 @@ void TapeMachineSwitcher::follow() noexcept
     runningDelaySec = pathDelaySec (now);
 }
 
-// For a path that is kept on its settings (waiting to be faded out, fading out, or coming in
-// while a second switch is asked for): if it is unlinked it takes Input, Output and the link
-// all the same, whatever is asked for. With the link it becomes a linked path, and is kept
-// from then on. Returns whether the path took them.
-bool TapeMachineSwitcher::giveLevels (TapeMachineDSP& kept) const noexcept
+// For how long the levels have stood (see the header). After prepare() they have: the
+// paths are on what is set, and that is taken for a setting.
+void TapeMachineSwitcher::startLevels() noexcept
 {
-    if (kept.isGainLinked()) return false;
-    kept.setInputGainDb (now.inputGainDb());
-    kept.setOutputGainDb (now.outputGainDb());
-    kept.setAutoComp (now.isGainLinked());
+    askedInputDb = now.inputGainDb();
+    askedOutputDb = now.outputGainDb();
+    askedLinked = now.isGainLinked();
+    stoodSamples = standSamples;
+    stoodBlocks = kStandBlocks;
+    levelsStood = true;
+    kept[0] = kept[1] = oldSound[0] = oldSound[1] = false;
+}
+
+// This block's reading against the last one. A level that arrives in this block has not
+// stood: a path that is first kept in it is on its way, and takes that level and what
+// follows, as it did before there was this rule. From here on it stands. The host sets it
+// before the block, so it is in effect for all of this block: this block is the first of the
+// kStandBlocks it has stood by the start of the block kStandBlocks later (processBlock counts
+// it), as its samples are the first of kStandSec. A level moved kStandBlocks - 1 blocks
+// before the block a path is first kept in has not stood; kStandBlocks before, it has
+// (SwitcherTest's "one block short of standing" and "the levels had stood" hold the edge).
+void TapeMachineSwitcher::readLevels() noexcept
+{
+    if (now.inputGainDb() != askedInputDb || now.outputGainDb() != askedOutputDb || now.isGainLinked() != askedLinked)
+        stoodSamples = stoodBlocks = 0;
+    levelsStood = stoodSamples >= standSamples && stoodBlocks >= kStandBlocks;
+    askedInputDb = now.inputGainDb();
+    askedOutputDb = now.outputGainDb();
+    askedLinked = now.isGainLinked();
+}
+
+// A path takes everything that is set, and is not kept.
+void TapeMachineSwitcher::takeAll (int which) noexcept
+{
+    path[which].copySettingsFrom (now);
+    kept[which] = oldSound[which] = false;
+}
+
+// For a path that is kept on its settings (waiting to be faded out, fading out, or coming in
+// while a second switch is asked for). In the first block it is kept in, it is the old sound
+// if the levels have stood, and takes nothing from then on. Otherwise, and if it is unlinked,
+// it takes Input, Output and the link all the same, whatever is asked for, and where Output
+// or the link is among them, its Output lands; with the link it becomes a linked path, and
+// is kept from then on. Returns whether the path took the levels.
+bool TapeMachineSwitcher::giveLevels (int which) noexcept
+{
+    TapeMachineDSP& p = path[which];
+    if (! kept[which])
+    {
+        kept[which] = true;
+        oldSound[which] = levelsStood;
+    }
+    if (oldSound[which] || p.isGainLinked()) return false;
+    const bool outputAsked = p.outputGainDb() != now.outputGainDb() || p.isGainLinked() != now.isGainLinked();
+    p.setInputGainDb (now.inputGainDb());
+    p.setOutputGainDb (now.outputGainDb());
+    p.setAutoComp (now.isGainLinked());
+    if (outputAsked) p.landOutput();
     return true;
 }
 
-// The newest path is kept on its settings for this block, the levels of an unlinked one
-// excepted. An Input it takes is the Input it is on, and later drops are counted from there:
+// The newest path is kept on its settings for this block, the levels of one that is on its
+// way excepted. An Input it takes is the Input it is on, and later drops are counted from there:
 // otherwise a level it has already been given could pass for a drop, and a switch that was
 // taken back for a switch still. Not so when the drop is the switch that is being waited
 // for: counted from the new Input there would be no switch left to wait for.
-void TapeMachineSwitcher::keep (TapeMachineDSP& newest) noexcept
+void TapeMachineSwitcher::keep (int newest) noexcept
 {
     const bool dropIsTheSwitch = isInputDrop();
     if (giveLevels (newest) && ! dropIsTheSwitch) runningInputDb = now.inputGainDb();
@@ -163,7 +232,7 @@ void TapeMachineSwitcher::startFade() noexcept
 {
     const int from = running.load (std::memory_order_relaxed);
     TapeMachineDSP& next = path[1 - from];
-    next.copySettingsFrom (now);
+    takeAll (1 - from);
     next.restart();
     next.copyMeterStateFrom (path[from]);
     follow();
@@ -180,7 +249,7 @@ void TapeMachineSwitcher::startWet() noexcept
 {
     const int from = running.load (std::memory_order_relaxed);
     TapeMachineDSP& next = path[1 - from];
-    next.copySettingsFrom (now);
+    takeAll (1 - from);
     next.restart();
     next.copyMeterStateFrom (path[from]);
     running.store (1 - from, std::memory_order_relaxed);
@@ -192,6 +261,7 @@ void TapeMachineSwitcher::startWet() noexcept
 void TapeMachineSwitcher::decide() noexcept
 {
     readSettings();                     // the one reading
+    readLevels();
     const bool through = asked.isPassthrough();
     if (firstBlock)
     {
@@ -206,8 +276,12 @@ void TapeMachineSwitcher::decide() noexcept
     {
         // The running path passes the input through and takes what is set. On the way back
         // the other one starts on all of it.
-        if (through) path[runs].copySettingsFrom (asked);
-        else         startWet();
+        if (through)
+        {
+            path[runs].copySettingsFrom (asked);
+            kept[runs] = oldSound[runs] = false;
+        }
+        else startWet();
         return;
     }
 
@@ -216,29 +290,29 @@ void TapeMachineSwitcher::decide() noexcept
         // The incoming path takes what is set, except while a second switch is asked for:
         // then it keeps what it has (half of the next preset would be worse than none of
         // it), and the second switch is the next fade. The outgoing path keeps its settings
-        // throughout. Unlinked levels reach both.
-        giveLevels (path[runs]);
+        // throughout. The levels reach either one that is kept and on its way.
+        giveLevels (runs);
         if (! isSwitch())
         {
-            path[1 - runs].copySettingsFrom (now);
+            takeAll (1 - runs);
             follow();
         }
         else
-            keep (path[1 - runs]);
+            keep (1 - runs);
         return;
     }
 
     if (! isSwitch())
     {
         pending = false;
-        path[runs].copySettingsFrom (now);
+        takeAll (runs);
         follow();
         return;
     }
 
-    // A switch. The running path is left on its old settings from here on (unlinked levels
-    // excepted).
-    keep (path[runs]);
+    // A switch. The running path is left on its old settings from here on (the levels of
+    // one that is on its way excepted).
+    keep (runs);
     if (through)
     {
         // On its way to the passthrough the path is kept for what is left of its fade out:
@@ -309,10 +383,11 @@ void TapeMachineSwitcher::stepThrough (int nCh, int nSamples) noexcept
 void TapeMachineSwitcher::processChunk (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept
 {
     decide();
+    stoodSamples = std::min (stoodSamples + nSamples, standSamples);
     // Before a path writes anything: a host may hand over the same memory for input and
     // output. With all of the output the paths', it is theirs to the bit below.
     const bool mixThrough = ! throughSettled();
-    if (mixThrough && ! wasMixing) excess = static_cast<int> (std::lround (runningDelaySec * rate));    // a fade begins: the newest path's settings
+    if (mixThrough && ! wasMixing) excess = beyondLatency (runningDelaySec);    // a fade begins: the newest path's settings
     feedDelay (inputs, nCh, nSamples);
     if (mixThrough || ! wet) stepThrough (nCh, nSamples);
     wasMixing = ! throughSettled();     // as this block leaves it: a fade that ends in it is over
@@ -336,13 +411,16 @@ void TapeMachineSwitcher::processChunk (const float* const* inputs, float* const
             }
         }
     }
-
-    // The fade to the passed-through input ended in this block: nothing of the paths is heard
-    // any more. The way there is over here, whatever the next block asks for, so a way back
-    // from it restarts the idle path wherever the host's blocks fall. A fade between two paths
-    // is over with it; the running one passes the input through from here on.
     if (wet && ! wetAsked && wetPos == 0)
     {
+        // The fade to the passthrough has reached its end in this block (and the paths
+        // were heard to its end, a fade between two of them included): nothing of the
+        // paths is heard any more. A fade between two of them is over with that, and the
+        // running one is the one that passes the input through from the next block on,
+        // whatever that block asks for: asked back then, the way back is onto the idle path
+        // restarted on what is asked for, whatever the host's blocks are. (Left to the next
+        // block to find, the way back in that block came onto the same path, with its
+        // state, and the block size decided which: found in review.)
         fading = false;
         wet = false;
     }
@@ -391,11 +469,6 @@ void TapeMachineSwitcher::processBlock (const float* const* inputs, float* const
 {
     if (nSamples <= 0) return;
     nCh = clampI (nCh, 1, 2);
-    if (nSamples <= maxBlock)
-    {
-        processChunk (inputs, outputs, nCh, nSamples);
-        return;
-    }
     // A block larger than the one prepared for: in pieces of the prepared size.
     for (int done = 0; done < nSamples; )
     {
@@ -405,5 +478,8 @@ void TapeMachineSwitcher::processBlock (const float* const* inputs, float* const
         processChunk (in, out, nCh, n);
         done += n;
     }
+    // For how long the levels have stood counts the host's blocks, not those pieces, and the
+    // block a level arrived in among them: it was in effect for all of it (readLevels).
+    stoodBlocks = std::min (stoodBlocks + 1, kStandBlocks);
 }
 } // namespace duskaudio
