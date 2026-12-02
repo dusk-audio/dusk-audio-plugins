@@ -223,16 +223,18 @@ the morph to the new setting follows that cut.
 is a short morph too, of about 45 ms, as on the tape machines this plugin is
 modelled on: there is no click and no gap. While the tape path and the direct
 signal both play, the level can dip: by a dB or two on most material, a little
-more on very low and very high notes, and on some presets and settings by 10 to
-16 dB in one band. The dip is deepest halfway through the morph. Switched back
-before the morph is through, it turns round where it stands. A preset loaded while on bypass or the Thru path is all there
-when the tape path comes back.
+more on very low and very high notes. The dip is deepest halfway through the
+morph, and how deep depends on the settings: with the Lowpass turned well down
+one band can dip by up to about 7 dB, and on some presets, such as Sunbaked
+Cassette, by 10 to 18 dB. Switched back before the morph is through, it turns
+round where it stands. A preset loaded while on bypass or the Thru path is all
+there when the tape path comes back.
 
 **The plugin has the same latency when it is bypassed.** On bypass and on the
-Thru path the signal is delayed by the plugin's latency (62 samples), as on the
-tape machines this plugin is modelled on, so a bypassed instance stays in time
-with the rest of the session and the host has nothing to re-align when you
-switch.
+Thru path the signal is delayed by the plugin's latency (87 samples at 44.1
+and 48 kHz), as on the tape machines this plugin is modelled on, so a
+bypassed instance stays in time with the rest of the session and the host has
+nothing to re-align when you switch.
 
 **Bias does not respond.** Auto Bias is on. Disable it before adjusting Bias.
 
