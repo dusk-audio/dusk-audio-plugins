@@ -970,6 +970,8 @@ public:
         m_limPrev = 0.0f; m_shaperPrev = 0.0f;
         m_limAdValid = false; m_adSource = AdSource::None;
         m_lim2x.reset(); m_shaper2x.reset();
+        m_tapeStageDelay.fill (0.0f);
+        m_tapeStageDelayAt = 0;
         crosstalkBuffer = 0.0f;
         m_humPhase = 0.0f;
     }
@@ -1276,7 +1278,17 @@ public:
 
         signal = preEmphasisEQ.processSample (signal);
 
-        if (processTape)
+        // The tape block's two LocalAAStages delay the programme by kTapeStageDelay, and the
+        // reported latency counts it on every path. The Input path skips the block and takes
+        // that delay here instead, from a line fed on every path so that a change to Input
+        // starts on the programme that is playing.
+        const float pastTapeStages = m_tapeStageDelay[static_cast<size_t> (m_tapeStageDelayAt)];
+        m_tapeStageDelay[static_cast<size_t> (m_tapeStageDelayAt)] = signal;
+        if (++m_tapeStageDelayAt == kTapeStageDelay) m_tapeStageDelayAt = 0;
+
+        if (! processTape)
+            signal = pastTapeStages;
+        else
         {
             if (biasAmount > 0.0f)
                 signal = biasFilter.process (signal);
@@ -1523,6 +1535,13 @@ private:
     AdSource m_adSource = AdSource::None;
     bool     m_limAdValid = false;
     LocalAAStage m_lim2x, m_shaper2x;  // soft-limit + shaper: deep local-4x AA (mixed-rate: filters at 2x core, NL alias-free)
+    // The two stages' delay in core-rate samples, as TapeMachineDSP::activeLatencySamples()
+    // reports it, and the line that gives the Input path that delay.
+    static constexpr int kTapeStageDelay = static_cast<int> (2.0f * LocalAAStage::latency());
+    static_assert (static_cast<float> (kTapeStageDelay) == 2.0f * LocalAAStage::latency(),
+                   "the tape stages' delay is a whole number of core-rate samples");
+    std::array<float, kTapeStageDelay> m_tapeStageDelay {};
+    int m_tapeStageDelayAt = 0;
 
     DBiquad headBumpFilter;                 // juce IIR<double> in source
     DBiquad hfLossFilter1, hfLossFilter2;   // juce IIR<double>
@@ -2322,6 +2341,12 @@ public:
     bool  isGainLinked() const noexcept { return pAutoComp.load (std::memory_order_relaxed); }
     // Bypass or the Thru path: the input goes out untouched and nothing is processed.
     bool isPassthrough() const noexcept;
+    int  signalPath() const noexcept { return clampI (pSignalPath.load (std::memory_order_relaxed), 0, 3); }
+    int  tapeMachine() const noexcept { return clampI (pMachine.load (std::memory_order_relaxed), 0, 1); }
+    float lowpassHz() const noexcept { return pLowpassHz.load (std::memory_order_relaxed); }
+    float lowpassQ() const noexcept  { return pLpQ.load (std::memory_order_relaxed); }
+    // The speed the deck runs at (the Swiss deck runs 3.75 IPS at 15).
+    int  tapeSpeed() const noexcept { return effectiveSpeedIndex (tapeMachine(), pSpeed.load (std::memory_order_relaxed)); }
 
 protected:
     template <class A, class B, class Fn>
