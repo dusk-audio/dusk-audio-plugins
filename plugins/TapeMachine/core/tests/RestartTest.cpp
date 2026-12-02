@@ -24,6 +24,9 @@
 #include <new>
 #include <string>
 #include <vector>
+#if defined (_WIN32)
+ #include <malloc.h>
+#endif
 
 namespace
 {
@@ -40,19 +43,39 @@ void operator delete (void* p) noexcept { std::free (p); }
 void operator delete[] (void* p) noexcept { std::free (p); }
 void operator delete (void* p, std::size_t) noexcept { std::free (p); }
 void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
-// The over-aligned forms count as well.
+// The over-aligned forms count as well. The Windows C runtime has no aligned_alloc: its own
+// pair there, each freed by its own (as in SwitcherTest).
+namespace
+{
+void* allocateAligned (std::size_t alignment, std::size_t bytes) noexcept
+{
+   #if defined (_WIN32)
+    return _aligned_malloc (bytes, alignment);
+   #else
+    return std::aligned_alloc (alignment, bytes);
+   #endif
+}
+void freeAligned (void* p) noexcept
+{
+   #if defined (_WIN32)
+    _aligned_free (p);
+   #else
+    std::free (p);
+   #endif
+}
+}
 void* operator new (std::size_t size, std::align_val_t alignment)
 {
     allocations.fetch_add (1, std::memory_order_relaxed);
     const std::size_t a = static_cast<std::size_t> (alignment);
-    if (void* p = std::aligned_alloc (a, (std::max<std::size_t> (size, 1) + a - 1) / a * a)) return p;
+    if (void* p = allocateAligned (a, (std::max<std::size_t> (size, 1) + a - 1) / a * a)) return p;
     throw std::bad_alloc();
 }
 void* operator new[] (std::size_t size, std::align_val_t alignment) { return operator new (size, alignment); }
-void operator delete (void* p, std::align_val_t) noexcept { std::free (p); }
-void operator delete[] (void* p, std::align_val_t) noexcept { std::free (p); }
-void operator delete (void* p, std::size_t, std::align_val_t) noexcept { std::free (p); }
-void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept { std::free (p); }
+void operator delete (void* p, std::align_val_t) noexcept { freeAligned (p); }
+void operator delete[] (void* p, std::align_val_t) noexcept { freeAligned (p); }
+void operator delete (void* p, std::size_t, std::align_val_t) noexcept { freeAligned (p); }
+void operator delete[] (void* p, std::size_t, std::align_val_t) noexcept { freeAligned (p); }
 
 namespace
 {

@@ -634,6 +634,26 @@ public:
         return wowMod + flutterMod;
     }
 
+    // What the line is late by with nothing modulating it, in samples at the host's rate:
+    // the latency reported counts it, so the line is in the path with wow and flutter at 0
+    // as well (delayOnly below).
+    static constexpr int kBaseDelay = 20;
+
+    // The line without modulation: the input of kBaseDelay host samples ago, to the bit.
+    // Written the same way as below, so that wow and flutter turned up find the programme.
+    float delayOnly (float input) noexcept
+    {
+        if (delayBuffer.empty()) return input;
+        if (writeIndex < 0 || writeIndex >= static_cast<int> (delayBuffer.size())) writeIndex = 0;
+        delayBuffer[writeIndex] = input;
+        const int bufferSize = static_cast<int> (delayBuffer.size());
+        const int delaySamples = std::max (2, std::min (kBaseDelay * oversamplingFactor, bufferSize - 3));
+        const int readIndex = writeIndex - delaySamples;
+        const float output = delayBuffer[readIndex < 0 ? readIndex + bufferSize : readIndex];
+        if (++writeIndex >= bufferSize) writeIndex = 0;
+        return output;
+    }
+
     float processSample (float input, float modulationSamples)
     {
         if (delayBuffer.empty()) return input;
@@ -641,7 +661,7 @@ public:
 
         delayBuffer[writeIndex] = input;
 
-        float baseDelay = 20.0f * static_cast<float> (oversamplingFactor);
+        float baseDelay = static_cast<float> (kBaseDelay * oversamplingFactor);
         float totalDelay = baseDelay + modulationSamples;
         int bufferSize = static_cast<int> (delayBuffer.size());
         if (bufferSize <= 0) return input;
@@ -823,6 +843,11 @@ public:
     enum EQStandard  { NAB = 0, CCIR };   // both reference decks expose only NAB/CCIR (no AES)
     enum SignalPath  { Repro = 0, Sync, Input, Thru };
 
+    // What the latency reported counts beyond the samples the path is late by: see
+    // m_inputPathLine.
+    static constexpr float kPathDelaySec = 0.000104f;
+    static constexpr float kInputPathMoreSec = 0.00003f;
+
     TapeCore() { reset(); }
 
     // seedBase distinguishes L/R RNG streams so noise/flutter are decorrelated.
@@ -842,6 +867,10 @@ public:
         currentSampleRate = osRate;
         currentOversamplingFactor = osFactor;
         baseSampleRate = osRate / static_cast<double> (osFactor);
+        const int factor = std::min (osFactor, kLargestFactor);
+        m_inputPathDelay = kStagesDelay + WowFlutterProcessor::kBaseDelay * factor
+                         + std::clamp (static_cast<int> (std::lround (static_cast<double> (kInputPathMoreSec) * baseSampleRate)) * factor,
+                                       0, kInputPathMoreMost);
         m_humPhaseInc = 2.0f * kPiF * 60.0f / static_cast<float> (currentSampleRate);
 
         double antiAliasingCutoff = baseSampleRate * 0.45;
@@ -970,8 +999,7 @@ public:
         m_limPrev = 0.0f; m_shaperPrev = 0.0f;
         m_limAdValid = false; m_adSource = AdSource::None;
         m_lim2x.reset(); m_shaper2x.reset();
-        m_tapeStageDelay.fill (0.0f);
-        m_tapeStageDelayAt = 0;
+        m_inputPathLine.fill (0.0f);    // where it is written next does not matter in an empty line
         crosstalkBuffer = 0.0f;
         m_humPhase = 0.0f;
     }
@@ -1278,17 +1306,15 @@ public:
 
         signal = preEmphasisEQ.processSample (signal);
 
-        // The tape block's two LocalAAStages delay the programme by kTapeStageDelay, and the
-        // reported latency counts it on every path. The Input path skips the block and takes
-        // that delay here instead, from a line fed on every path so that a change to Input
-        // starts on the programme that is playing.
-        const float pastTapeStages = m_tapeStageDelay[static_cast<size_t> (m_tapeStageDelayAt)];
-        m_tapeStageDelay[static_cast<size_t> (m_tapeStageDelayAt)] = signal;
-        if (++m_tapeStageDelayAt == kTapeStageDelay) m_tapeStageDelayAt = 0;
+        // What goes into the tape block, as long ago as the block is late by: the Input
+        // path's signal. Written on every path, so that the line holds the programme when
+        // the path is switched to Input.
+        if (m_inputPathAt >= m_inputPathDelay) m_inputPathAt = 0;
+        const float beforeTheTape = m_inputPathLine[static_cast<size_t> (m_inputPathAt)];
+        m_inputPathLine[static_cast<size_t> (m_inputPathAt)] = signal;
+        ++m_inputPathAt;
 
-        if (! processTape)
-            signal = pastTapeStages;
-        else
+        if (processTape)
         {
             if (biasAmount > 0.0f)
                 signal = biasFilter.process (signal);
@@ -1355,6 +1381,10 @@ public:
                     float totalModulation = modulation + motorFlutterMod * 5.0f;
                     signal = perChannelWowFlutter.processSample (signal, totalModulation);
                 }
+            }
+            else
+            {
+                signal = perChannelWowFlutter.delayOnly (signal);
             }
 
             signal = static_cast<float> (headBumpFilter.process (static_cast<double> (signal)));
@@ -1450,6 +1480,20 @@ public:
             // THD collapsed), so the extra HF loss is dropped — the gap carries the diff.
             signal = playbackHead.process (signal, playbackGapWidth, static_cast<float> (speed));
         }
+        else
+        {
+            // The tape block's line is fed on the Input path too, with the programme as it goes
+            // into the tape block, so that the tape path switched back to finds that in it, not
+            // what it held when Input was chosen (the line's 20 samples of that came back first:
+            // found by the automated review). It is the programme without the tape block's
+            // stages ahead of the line, which do not run on the Input path: back on the tape
+            // path its first 20 samples are that programme through the stages after the line,
+            // and the stages ahead of the line, and those after it, go on from where they
+            // stopped. That is the rest of the transient of a switch from Input back to a tape
+            // path; keeping the tape block running on the Input path is a follow-up.
+            perChannelWowFlutter.delayOnly (signal);
+            signal = beforeTheTape;
+        }
 
         signal = deEmphasisEQ.processSample (signal);
         signal = phaseSmear.processSample (signal);
@@ -1535,13 +1579,27 @@ private:
     AdSource m_adSource = AdSource::None;
     bool     m_limAdValid = false;
     LocalAAStage m_lim2x, m_shaper2x;  // soft-limit + shaper: deep local-4x AA (mixed-rate: filters at 2x core, NL alias-free)
-    // The two stages' delay in core-rate samples, as TapeMachineDSP::activeLatencySamples()
-    // reports it, and the line that gives the Input path that delay.
-    static constexpr int kTapeStageDelay = static_cast<int> (2.0f * LocalAAStage::latency());
-    static_assert (static_cast<float> (kTapeStageDelay) == 2.0f * LocalAAStage::latency(),
-                   "the tape stages' delay is a whole number of core-rate samples");
-    std::array<float, kTapeStageDelay> m_tapeStageDelay {};
-    int m_tapeStageDelayAt = 0;
+    // The Input path does without the tape block, and with it without what is late by a
+    // fixed amount inside it: the two stages above, 37.75 samples each (LocalAAStage::latency()
+    // less the 0.75 its comment explains), and the wow and flutter line, kBaseDelay host
+    // samples. The latency reported counts them on every path. So the Input path goes
+    // through a delay of the three together, to the nearest sample, and comes out as late
+    // as the paths that play the tape. The line has room for the largest oversampling factor.
+    //
+    // The latency reported also counts kPathDelaySec: the paths that play the tape are not a
+    // pure delay, and against their input the delay for which their largest phase error from
+    // 100 Hz to 16 kHz is least is that much longer than the samples above, at every rate
+    // (measured tone by tone, both decks: 5 samples at 44.1 and 48 kHz, 10 at 96 kHz, to a
+    // sample; the American deck is one sample later at 30 IPS and one to three at 3.75 IPS,
+    // and is not followed: one latency for every setting). A track mixed with its own input delayed by the latency is then as much in
+    // step as one delay can make it. The Input path has less of those filters and measures
+    // kInputPathMoreSec short of that, so it is delayed by as much again (base samples, to
+    // the nearest: 1 at 44.1 and 48 kHz, 3 at 96 kHz).
+    static constexpr int kStagesDelay = static_cast<int> (2.0f * (LocalAAStage::latency() - 0.75f) + 0.5f);
+    static constexpr int kLargestFactor = 4;
+    static constexpr int kInputPathMoreMost = 64;       // core-rate samples: 0.03 ms at 384 kHz and four times that
+    std::array<float, static_cast<size_t> (kStagesDelay + WowFlutterProcessor::kBaseDelay * kLargestFactor + kInputPathMoreMost)> m_inputPathLine {};
+    int m_inputPathAt = 0, m_inputPathDelay = kStagesDelay;
 
     DBiquad headBumpFilter;                 // juce IIR<double> in source
     DBiquad hfLossFilter1, hfLossFilter2;   // juce IIR<double>
@@ -2384,6 +2442,9 @@ class TapeMachineDSP : public TapeMachineSettings
 {
 public:
     static constexpr int kMaxChannels = 2;
+    // A level of Input that has stood this long is a setting (followInput); the switcher
+    // takes levels that have stood as long (and for some blocks) the same way.
+    static constexpr float kStandSec = 0.1f;
 
     // Three ways to start over. prepare() sizes everything for a rate and a block size (it
     // may allocate; setup thread only) and ends in restart(). restart() is the start state
@@ -2397,6 +2458,9 @@ public:
     int  latencySamples() const noexcept;
     // The latency of the processing path, whether or not bypass or Thru is on right now.
     int  processingLatencySamples() const noexcept { return activeLatencySamples(); }
+    // For the switcher, on the audio thread, before the block: the levels have just been set
+    // on a path that is kept on its other settings. See the definition.
+    void landOutput() noexcept;
     // The meters go on from where `other`'s are: for a path that takes over from another one
     // in running programme, so that the readings do not start from zero at the handover.
     void copyMeterStateFrom (const TapeMachineDSP& other) noexcept;
@@ -2464,6 +2528,37 @@ private:
     // level after the tape: with the link on, Output is minus Input and that is all.
     SmoothedValue inGain;                   // base-rate ramp, dB (shared by L/R)
     SmoothedValue outGain;                  // OS-rate ramp, dB (shared by L/R)
+    // What the output gain has in front of it: inGain as it was inToOutSamples base samples
+    // ago (the upsampler, the two stages and the wow and flutter line lie between the two
+    // gains). The oldest value is at inGainHeardAt. Read by landOutput() only.
+    static constexpr int kInGainHeardMost = 128;
+    std::array<float, kInGainHeardMost> inGainHeard {};
+    int inGainHeardAt = 0, inToOutSamples = 1;
+    // For landOutput(): what Output has answered for. When Output was last asked to move,
+    // inGainFrom was asked of Input (after a new run, the Input that stood), and Output's own
+    // ramp goes with Input's ramp to it.
+    // - inHeardThen: what the output was hearing of Input then, moved along as the output
+    //   hears the stretch from there to inGainFrom (followInput).
+    // - inAnswered: that ramp of Input, inGain as it was then aimed at the Input asked for
+    //   then (after a new run, the Input that stood) and run on the same arithmetic, so that
+    //   it is the bits inGain would have had Input not moved since. The output hears it
+    //   inToOutSamples later, so it waits inAnsweredWait more base samples before it moves
+    //   (until then the output hears what inGain was: inGainHeard).
+    // And the Output asked for then.
+    float inGainFrom = 0.0f, inHeardThen = 0.0f, lastOutTargetDb = 0.0f;
+    SmoothedValue inAnswered;
+    int inAnsweredWait = 0;
+    void answerInput (float inputTarget) noexcept;
+    float inAnsweredHeard() const noexcept;
+    // For how long the Input that is asked for has stood, in base samples, up to
+    // inputStandSamples (kStandSec): a level of Input that has stood that long is a
+    // setting, and a move from it starts a new run (followInput).
+    int inputStoodSamples = 0, inputStandSamples = 1;
+    void followInput (float inputTarget) noexcept;
+    // The rest of a landing, dB on top of outGain, and how much of it goes per sample.
+    float outLandingDb = 0.0f, outLandingStep = 0.0f;
+    void fillInGainHeard (float db) noexcept;
+    void startInGainHeard (float db) noexcept;
     // A preset-sized change starts from a clean state (see processBlock).
     float lastInputGainDb = 0.0f;
     uint32_t lastTopologyKey = 0u;
