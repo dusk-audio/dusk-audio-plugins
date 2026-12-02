@@ -1,6 +1,7 @@
 #include "UniversalCompressor.h"
 #include "EnhancedCompressorEditor.h"
 #include "CompressorPresets.h"
+#include "core/MultiCompInput.hpp"
 #include "HardwareEmulation/HardwareMeasurements.h"
 #include "HardwareEmulation/WaveshaperCurves.h"
 #include "HardwareEmulation/TransformerEmulation.h"
@@ -3822,13 +3823,16 @@ public:
         hp3_a.resize(sz);
         hp3_b.resize(sz);
 
-        // Sidechain crossover filters (separate instances for SC band splitting)
-        sc_lp1_a.resize(sz); sc_lp1_b.resize(sz);
-        sc_hp1_a.resize(sz); sc_hp1_b.resize(sz);
-        sc_lp2_a.resize(sz); sc_lp2_b.resize(sz);
-        sc_hp2_a.resize(sz); sc_hp2_b.resize(sz);
-        sc_lp3_a.resize(sz); sc_lp3_b.resize(sz);
-        sc_hp3_a.resize(sz); sc_hp3_b.resize(sz);
+        // Sidechain crossover filters (separate instances for SC band splitting). The key can
+        // carry two channels even on a mono track, which takes the larger of its two bands.
+        keyChannels = juce::jmax(numCh, 2);
+        const auto keySz = static_cast<size_t>(keyChannels);
+        sc_lp1_a.resize(keySz); sc_lp1_b.resize(keySz);
+        sc_hp1_a.resize(keySz); sc_hp1_b.resize(keySz);
+        sc_lp2_a.resize(keySz); sc_lp2_b.resize(keySz);
+        sc_hp2_a.resize(keySz); sc_hp2_b.resize(keySz);
+        sc_lp3_a.resize(keySz); sc_lp3_b.resize(keySz);
+        sc_hp3_a.resize(keySz); sc_hp3_b.resize(keySz);
 
         // Initialize per-band compressor state
         for (int band = 0; band < NUM_BANDS; ++band)
@@ -3846,7 +3850,7 @@ public:
         {
             bandBuffers[band].setSize(numCh, allocatedBlockSize);
             bandBuffers[band].clear();
-            scBandBuffers[band].setSize(numCh, allocatedBlockSize);
+            scBandBuffers[band].setSize(keyChannels, allocatedBlockSize);
             scBandBuffers[band].clear();
         }
 
@@ -3934,6 +3938,9 @@ public:
                     filterPool(p, true,  true) [static_cast<size_t>(ch)].reset();
                     filterPool(p, false, false)[static_cast<size_t>(ch)].reset();
                     filterPool(p, false, true) [static_cast<size_t>(ch)].reset();
+                }
+                for (int ch = 0; ch < keyChannels; ++ch)
+                {
                     scFilterPool(p, true,  false)[static_cast<size_t>(ch)].reset();
                     scFilterPool(p, true,  true) [static_cast<size_t>(ch)].reset();
                     scFilterPool(p, false, false)[static_cast<size_t>(ch)].reset();
@@ -3989,8 +3996,11 @@ public:
             lp3_b[ch].coefficients = lp3Coeffs;
             hp3_a[ch].coefficients = hp3Coeffs;
             hp3_b[ch].coefficients = hp3Coeffs;
+        }
 
-            // Sidechain crossover filters (separate instances to avoid corrupting audio path)
+        // Sidechain crossover filters (separate instances to avoid corrupting audio path)
+        for (int ch = 0; ch < keyChannels; ++ch)
+        {
             sc_lp1_a[ch].coefficients = lp1Coeffs;
             sc_lp1_b[ch].coefficients = lp1Coeffs;
             sc_hp1_a[ch].coefficients = hp1Coeffs;
@@ -4020,10 +4030,15 @@ public:
                       const std::array<bool, NUM_BANDS>& enableds,
                       float outputGain, float mixPercent,
                       const juce::AudioBuffer<float>* sidechainBuffer = nullptr,
-                      bool hasExternalSidechain = false)
+                      bool hasExternalSidechain = false,
+                      int sidechainChannels = 0)
     {
         const int numSamples = buffer.getNumSamples();
         const int channels = juce::jmin(buffer.getNumChannels(), numChannels);
+        // The key's channels: one per channel, or both of a stereo key on a mono track.
+        const int keyChannelsUsed = sidechainBuffer != nullptr
+            ? juce::jmin(juce::jmax(channels, sidechainChannels), keyChannels, sidechainBuffer->getNumChannels())
+            : channels;
 
         if (numSamples <= 0 || channels <= 0)
             return;
@@ -4084,7 +4099,7 @@ public:
 
         // Split sidechain into matching bands so each compressor only reacts to SC energy in its range
         if (hasExternalSidechain && sidechainBuffer != nullptr)
-            splitSidechainIntoBands(*sidechainBuffer, numSamples, channels);
+            splitSidechainIntoBands(*sidechainBuffer, numSamples, keyChannelsUsed);
 
         // Phase-matched dry capture (issue #114). The LR4 crossover tree recombines
         // as an ALLPASS (magnitude-flat, but 360 deg of phase rotation per crossover),
@@ -4115,7 +4130,7 @@ public:
                                        thresholds[band], ratios[band],
                                        attacks[band], releases[band], makeups[band],
                                        hasExternalSidechain ? &scBandBuffers[band] : nullptr,
-                                       hasExternalSidechain);
+                                       hasExternalSidechain, keyChannelsUsed);
             }
             else
             {
@@ -4371,10 +4386,15 @@ private:
                                 float thresholdDb, float ratio,
                                 float attackMs, float releaseMs, float makeupDb,
                                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr,
-                                bool hasExternalSidechain = false)
+                                bool hasExternalSidechain = false,
+                                int keyChannelsUsed = 0)
     {
         if (sampleRate <= 0.0 || ratio < 1.0f)
             return;
+
+        // A mono track keyed in stereo follows the larger of the key's two bands.
+        const bool foldKey = channels == 1 && keyChannelsUsed > 1 && hasExternalSidechain
+                             && sidechainBuffer != nullptr && sidechainBuffer->getNumChannels() > 1;
 
         // Calculate envelope coefficients
         float attackTime = juce::jmax(0.0001f, attackMs / 1000.0f);
@@ -4393,6 +4413,7 @@ private:
             const float* scData = nullptr;
             if (hasExternalSidechain && sidechainBuffer != nullptr && sidechainBuffer->getNumChannels() > 0)
                 scData = sidechainBuffer->getReadPointer(juce::jmin(ch, sidechainBuffer->getNumChannels() - 1));
+            const float* scRight = foldKey ? sidechainBuffer->getReadPointer(1) : nullptr;
 
             float makeupGain = juce::Decibels::decibelsToGain(makeupDb);
 
@@ -4402,6 +4423,8 @@ private:
 
                 // Detection: use external sidechain if active, otherwise band-split audio
                 float absInput = (scData != nullptr) ? std::abs(scData[i]) : std::abs(input);
+                if (scRight != nullptr)
+                    absInput = juce::jmax(absInput, std::abs(scRight[i]));
 
                 // Convert to dB
                 float inputDb = juce::Decibels::gainToDecibels(juce::jmax(absInput, 0.00001f));
@@ -4477,7 +4500,8 @@ private:
 
     // Band buffers
     std::array<juce::AudioBuffer<float>, NUM_BANDS> bandBuffers;
-    std::array<juce::AudioBuffer<float>, NUM_BANDS> scBandBuffers;  // Sidechain band buffers
+    std::array<juce::AudioBuffer<float>, NUM_BANDS> scBandBuffers;  // Sidechain band buffers (keyChannels)
+    int keyChannels = 2;   // prepare(): the main channels, two at least
     juce::AudioBuffer<float> tempBuffer;
 
     // Per-band envelope followers (per channel)
@@ -5223,9 +5247,13 @@ void UniversalCompressor::prepareToPlay(double sampleRate, int samplesPerBlock)
     if (multibandCompressor)
         multibandCompressor->prepare(sampleRate, numChannels, samplesPerBlock);
 
+    // The key can carry two channels even on a mono track, which folds them after the
+    // sidechain filters (see processBlock), so the key's stages and buffers hold two at least.
+    const int keyChannels = juce::jmax(numChannels, 2);
+
     // Prepare sidechain filter for all modes
     if (sidechainFilter)
-        sidechainFilter->prepare(sampleRate, numChannels);
+        sidechainFilter->prepare(sampleRate, keyChannels);
 
     // Prepare global lookahead buffer (works for all modes)
     if (lookaheadBuffer)
@@ -5237,11 +5265,11 @@ void UniversalCompressor::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     // Prepare sidechain EQ
     if (sidechainEQ)
-        sidechainEQ->prepare(sampleRate, numChannels);
+        sidechainEQ->prepare(sampleRate, keyChannels);
 
     // Prepare true-peak detector for sidechain
     if (truePeakDetector)
-        truePeakDetector->prepare(sampleRate, numChannels, samplesPerBlock);
+        truePeakDetector->prepare(sampleRate, keyChannels, samplesPerBlock);
 
     // Prepare transient shaper for FET all-buttons mode
     if (transientShaper)
@@ -5270,9 +5298,9 @@ void UniversalCompressor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // Use 8x the block size for safety - DAWs like Logic Pro may pass much larger blocks
     // than specified in prepareToPlay, especially during bounce/offline processing
     int safeBlockSize = samplesPerBlock * 8;
-    filteredSidechain.setSize(numChannels, safeBlockSize);
+    filteredSidechain.setSize(keyChannels, safeBlockSize);
     linkedSidechain.setSize(numChannels, safeBlockSize);
-    externalSidechain.setSize(numChannels, safeBlockSize);
+    externalSidechain.setSize(keyChannels, safeBlockSize);
     // Allocate interpolated sidechain for max 4x oversampling
     interpolatedSidechain.setSize(numChannels, safeBlockSize * 4);
     // Float staging for the double-precision processBlock overload
@@ -5365,7 +5393,19 @@ void UniversalCompressor::releaseResources()
     // Nothing specific to release
 }
 
-void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+// The same input ceiling as Multi-Comp 2. Run before any dry capture, detector
+// or oversampler can retain a bad sample (#426). Only the main bus is writable.
+static void sanitizeMainInput(juce::AudioBuffer<float>& buffer, int mainChannels)
+{
+    for (int ch = 0; ch < mainChannels; ++ch)
+    {
+        const auto* input = buffer.getReadPointer(ch);
+        if (!duskaudio::blockIsAllAudio(input, buffer.getNumSamples()))
+            duskaudio::copyWithoutNonAudio(input, buffer.getWritePointer(ch), buffer.getNumSamples());
+    }
+}
+
+void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juce::MidiBuffer&)
 {
     // Mark that we're inside process() so any latency recompute defers the host
     // notification to the message thread (never setLatencySamples mid-process).
@@ -5380,8 +5420,13 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     #endif
     
     // Safety checks
-    if (buffer.getNumSamples() == 0 || buffer.getNumChannels() == 0)
+    const int mainChannels = juce::jmin(hostBuffer.getNumChannels(), getMainBusNumOutputChannels());
+    if (hostBuffer.getNumSamples() == 0 || mainChannels == 0)
         return;
+
+    // A combined host buffer can also contain read-only sidechain channels.
+    juce::AudioBuffer<float> buffer(hostBuffer.getArrayOfWritePointers(), mainChannels, hostBuffer.getNumSamples());
+    sanitizeMainInput(buffer, mainChannels);
     
     // Check for valid compressor instances
     if (!optoCompressor || !fetCompressor || !vcaCompressor || !busCompressor ||
@@ -6115,41 +6160,54 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     // External sidechain controlled by user toggle only.
     // Bus-state (isEnabled()) is unreliable across formats: LV2 always reports true,
-    // VST3 may report false depending on host. The getBusBuffer channel check below
-    // safely falls back to main input if the host hasn't actually routed audio.
+    // VST3 may report false depending on host. The channel count check below falls
+    // back to the main input only when the host gives the bus no channels; a bus
+    // that is there with nothing routed to it (CLAP and LV2 enable every bus)
+    // keys the detectors with silence.
     bool hasExternalSidechain = useExternalSidechain;
 
     externalSidechainActive.store(hasExternalSidechain, std::memory_order_relaxed);
 
     // Ensure pre-allocated buffers are sized correctly
-    if (filteredSidechain.getNumChannels() < numChannels || filteredSidechain.getNumSamples() < numSamples)
-        filteredSidechain.setSize(numChannels, numSamples, false, false, true);
-    if (externalSidechain.getNumChannels() < numChannels || externalSidechain.getNumSamples() < numSamples)
-        externalSidechain.setSize(numChannels, numSamples, false, false, true);
+    const int keyBufferChannels = juce::jmax(numChannels, 2);   // as prepareToPlay sizes them
+    if (filteredSidechain.getNumChannels() < keyBufferChannels || filteredSidechain.getNumSamples() < numSamples)
+        filteredSidechain.setSize(keyBufferChannels, numSamples, false, false, true);
+    if (externalSidechain.getNumChannels() < keyBufferChannels || externalSidechain.getNumSamples() < numSamples)
+        externalSidechain.setSize(keyBufferChannels, numSamples, false, false, true);
 
     // Get sidechain source: external if enabled and available, otherwise internal (main input)
     const juce::AudioBuffer<float>* sidechainSource = &buffer;
+    // A mono track keyed in stereo: both key channels go through the sidechain filters and
+    // are folded after them (below).
+    bool foldStereoKey = false;
 
     if (hasExternalSidechain)
     {
-        // Get sidechain bus buffer using JUCE's bus API (bus 1 = sidechain input)
-        // This is the proper way to access separate input buses in JUCE
-        auto sidechainBusBuffer = getBusBuffer(buffer, true, 1);
-        if (sidechainBusBuffer.getNumChannels() > 0)
+        // The key lives in the host buffer (the view above holds the main bus only), and
+        // its samples pass the same ceiling as the main input. A mono key feeds every
+        // detector: a stereo track's second detector would otherwise read a channel of
+        // externalSidechain that nothing writes.
+        const int offset = getChannelIndexInProcessBlockBuffer(true, 1, 0);
+        const int sideChannels = juce::jmin(getChannelCountOfBus(true, 1), hostBuffer.getNumChannels() - offset);
+        if (sideChannels > 0)
         {
-            for (int ch = 0; ch < numChannels && ch < sidechainBusBuffer.getNumChannels(); ++ch)
+            foldStereoKey = numChannels == 1 && sideChannels > 1;
+            const int keyChannels = foldStereoKey ? 2 : numChannels;
+            for (int ch = 0; ch < keyChannels; ++ch)
             {
-                externalSidechain.copyFrom(ch, 0, sidechainBusBuffer, ch, 0, numSamples);
+                const auto* input = hostBuffer.getReadPointer(offset + juce::jmin(ch, sideChannels - 1));
+                duskaudio::copyWithoutNonAudio(input, externalSidechain.getWritePointer(ch), numSamples);
             }
             sidechainSource = &externalSidechain;
         }
         // If sidechain bus has no channels, fall back to main input (sidechainSource already points to buffer)
     }
+    const int sidechainChannels = foldStereoKey ? 2 : numChannels;
 
     // Apply sidechain HP filter at original sample rate (filter is prepared for this rate)
     // filteredSidechain stores the HP-filtered sidechain signal for each channel.
     // When sidechainHpEnabled is false (slider at 0/Off), bypass the filter entirely.
-    for (int channel = 0; channel < numChannels; ++channel)
+    for (int channel = 0; channel < sidechainChannels; ++channel)
     {
         const float* inputData = sidechainSource->getReadPointer(juce::jmin(channel, sidechainSource->getNumChannels() - 1));
         float* scData = filteredSidechain.getWritePointer(channel);
@@ -6169,7 +6227,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // Apply sidechain shelf EQ (after HP filter, before stereo linking)
     if (sidechainEQ)
     {
-        for (int channel = 0; channel < numChannels; ++channel)
+        for (int channel = 0; channel < sidechainChannels; ++channel)
         {
             float* scData = filteredSidechain.getWritePointer(channel);
             for (int i = 0; i < numSamples; ++i)
@@ -6185,7 +6243,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         int truePeakQuality = (truePeakQualityParam != nullptr) ? static_cast<int>(truePeakQualityParam->load()) : 0;
         truePeakDetector->setOversamplingFactor(truePeakQuality);
 
-        for (int channel = 0; channel < numChannels; ++channel)
+        for (int channel = 0; channel < sidechainChannels; ++channel)
         {
             float* scData = filteredSidechain.getWritePointer(channel);
             truePeakDetector->processBlock(scData, numSamples, channel);
@@ -6194,7 +6252,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     // Update sidechain meter (post-filter level)
     float sidechainLevel = 0.0f;
-    for (int ch = 0; ch < numChannels; ++ch)
+    for (int ch = 0; ch < sidechainChannels; ++ch)
     {
         const float* scData = filteredSidechain.getReadPointer(ch);
         float channelPeak = SIMDHelpers::getPeakLevel(scData, numSamples);
@@ -6255,6 +6313,20 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         }
     }
 
+    // A mono track keyed in stereo: its one detector follows the larger of the two filtered
+    // key levels, what the stereo link (Stereo, 100%) gives each channel of a stereo track.
+    // Multiband splits both filtered key channels and takes the larger band; Sidechain
+    // Listen plays (L + R) / 2.
+    if (foldStereoKey)
+    {
+        const float* left = filteredSidechain.getReadPointer(0);
+        const float* right = filteredSidechain.getReadPointer(1);
+        float* level = linkedSidechain.getWritePointer(0);
+        for (int i = 0; i < numSamples; ++i)
+            level[i] = juce::jmax(std::abs(left[i]), std::abs(right[i]));
+    }
+    const bool useLinkedSidechain = useStereoLink || useMidSide || foldStereoKey;
+
     // Track lookahead changes for DAW PDC updates and dry/wet alignment
     {
         int globalLookaheadSamples = static_cast<int>(std::round((globalLookaheadMs / 1000.0f) * static_cast<float>(currentSampleRate)));
@@ -6302,14 +6374,29 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     // Global sidechain listen: output the sidechain signal instead of processed audio
     if (globalSidechainListen)
     {
-        // Output the filtered sidechain signal for monitoring
+        // Output the filtered sidechain signal for monitoring; a mono track keyed in stereo
+        // plays (L + R) / 2 of it.
+        float listenLevel = 0.0f;
         for (int channel = 0; channel < numChannels; ++channel)
         {
-            buffer.copyFrom(channel, 0, filteredSidechain, channel, 0, numSamples);
+            if (foldStereoKey)
+            {
+                const float* left = filteredSidechain.getReadPointer(0);
+                const float* right = filteredSidechain.getReadPointer(1);
+                float* out = buffer.getWritePointer(channel);
+                for (int i = 0; i < numSamples; ++i)
+                    out[i] = 0.5f * (left[i] + right[i]);
+            }
+            else
+            {
+                buffer.copyFrom(channel, 0, filteredSidechain, channel, 0, numSamples);
+            }
+            listenLevel = juce::jmax(listenLevel, SIMDHelpers::getPeakLevel(buffer.getReadPointer(channel), numSamples));
         }
 
-        // Update output meter with sidechain signal
-        outputMeter.store(sidechainDb, std::memory_order_relaxed);
+        // The output meter shows what Listen plays.
+        outputMeter.store(listenLevel > 1e-5f ? juce::Decibels::gainToDecibels(listenLevel) : -60.0f,
+                          std::memory_order_relaxed);
         grMeter.store(0.0f, std::memory_order_relaxed);
         return;  // Skip compression processing
     }
@@ -6399,13 +6486,29 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             if (!enableds[band])
                 bypasses[band] = true;
 
+        // Mid-Side runs Multiband on the M/S programme encoded above, so its key is encoded
+        // the same way: signed, because Multiband splits the key into bands itself (the other
+        // modes take |M| and |S| from linkedSidechain). A mono key keys the mid only.
+        if (useMidSide && hasExternalSidechain)
+        {
+            float* keyMid = filteredSidechain.getWritePointer(0);
+            float* keySide = filteredSidechain.getWritePointer(1);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float l = keyMid[i];
+                const float r = keySide[i];
+                keyMid[i] = (l + r) * 0.5f;
+                keySide[i] = (l - r) * 0.5f;
+            }
+        }
+
         // Process through multiband compressor (pass sidechain for external SC detection).
         // The multiband compressor enforces its own minimum-2 invariant on
         // enableds[] before deriving the splitter mask.
         multibandCompressor->processBlock(buffer, thresholds, ratios, attacks, releases,
                                           makeups, bypasses, solos, enableds,
                                           mbOutput, mbMix,
-                                          &filteredSidechain, hasExternalSidechain);
+                                          &filteredSidechain, hasExternalSidechain, sidechainChannels);
 
         // Update per-band GR meters for UI
         for (int band = 0; band < kBands; ++band)
@@ -6534,7 +6637,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         // PRE-INTERPOLATE sidechain buffer ONCE before the channel loop
         // This eliminates per-sample getSample() calls and bounds checking in the hot loop
         // Select source buffer once based on stereo link or Mid-Side setting
-        const auto& scSource = (useStereoLink || useMidSide) ? linkedSidechain : filteredSidechain;
+        const auto& scSource = useLinkedSidechain ? linkedSidechain : filteredSidechain;
 
         // Ensure interpolated buffer is sized correctly
         if (interpolatedSidechain.getNumChannels() < osNumChannels ||
@@ -6694,7 +6797,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                     for (int i = 0; i < numSamples; ++i)
                     {
                         float scSignal;
-                        if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                        if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                             scSignal = linkedSidechain.getSample(channel, i);
                         else
                             scSignal = filteredSidechain.getSample(channel, i);
@@ -6705,7 +6808,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                     for (int i = 0; i < numSamples; ++i)
                     {
                         float scSignal;
-                        if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                        if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                             scSignal = linkedSidechain.getSample(channel, i);
                         else
                             scSignal = filteredSidechain.getSample(channel, i);
@@ -6720,7 +6823,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                     for (int i = 0; i < numSamples; ++i)
                     {
                         float scSignal;
-                        if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                        if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                             scSignal = linkedSidechain.getSample(channel, i);
                         else
                             scSignal = filteredSidechain.getSample(channel, i);
@@ -6752,7 +6855,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                         for (int i = 0; i < numSamples; ++i)
                         {
                             float scSignal;
-                            if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                            if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                                 scSignal = linkedSidechain.getSample(channel, i);
                             else
                                 scSignal = filteredSidechain.getSample(channel, i);
@@ -6766,7 +6869,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                         // Use linked sidechain if stereo linking or Mid-Side is enabled, otherwise use pre-filtered signal
                         // Note: filter was already applied when building filteredSidechain
                         float scSignal;
-                        if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                        if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                             scSignal = linkedSidechain.getSample(channel, i);
                         else
                             scSignal = filteredSidechain.getSample(channel, i);
@@ -6779,7 +6882,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                         // Use linked sidechain if stereo linking or Mid-Side is enabled, otherwise use pre-filtered signal
                         // Note: filter was already applied when building filteredSidechain
                         float scSignal;
-                        if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                        if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                             scSignal = linkedSidechain.getSample(channel, i);
                         else
                             scSignal = filteredSidechain.getSample(channel, i);
@@ -6791,7 +6894,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                     for (int i = 0; i < numSamples; ++i)
                     {
                         float scSignal;
-                        if ((useStereoLink || useMidSide) && channel < linkedSidechain.getNumChannels())
+                        if (useLinkedSidechain && channel < linkedSidechain.getNumChannels())
                             scSignal = linkedSidechain.getSample(channel, i);
                         else
                             scSignal = filteredSidechain.getSample(channel, i);
@@ -7006,6 +7109,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const int numChannels = buffer.getNumChannels();
     const int numSamples = buffer.getNumSamples();
     const int chunkCapacity = doubleConvBuffer.getNumSamples();
+    const int mainChannels = juce::jmin(numChannels, getMainBusNumOutputChannels());
 
     // prepareToPlay owns the staging allocation. If the host supplies a larger
     // block, process it in capacity-sized chunks without resizing on this thread.
@@ -7029,7 +7133,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                                             numChannels, chunkSamples);
         processBlock(floatChunk, midiMessages);
 
-        for (int ch = 0; ch < numChannels; ++ch)
+        for (int ch = 0; ch < mainChannels; ++ch)
         {
             const float* src = doubleConvBuffer.getReadPointer(ch);
             double* dst = buffer.getWritePointer(ch, offset);
@@ -7225,7 +7329,7 @@ void UniversalCompressor::processBlockBypassed(juce::AudioBuffer<float>& buffer,
 {
     // Host bypass (fallback — with getBypassParameter() set, this should rarely be called).
     // Do NOT change latency here: keep the constant reported latency so the host does not restart
-    // its audio engine on bypass (issue #106). Audio passes through unchanged.
+    // its audio engine on bypass (issue #106).
     // Mark as bypassed so processBlock can detect the transition and restore latency.
     wasBypassedLastBlock = true;
     // Clear bypass fade state so stale delay-line samples don't leak into the next fade
@@ -7233,8 +7337,7 @@ void UniversalCompressor::processBlockBypassed(juce::AudioBuffer<float>& buffer,
     bypassFadeBuffer.clear();
     bypassFadeDelayBuf.clear();
     std::fill(bypassFadeDelayWritePos.begin(), bypassFadeDelayWritePos.end(), 0);
-    // Audio passes through unchanged — JUCE default clears output, we just leave input as-is.
-    juce::ignoreUnused(buffer);
+    sanitizeMainInput(buffer, juce::jmin(buffer.getNumChannels(), getMainBusNumOutputChannels()));
 }
 
 double UniversalCompressor::getTailLengthSeconds() const
