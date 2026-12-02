@@ -8,6 +8,7 @@
 // 2. The key reaches the detectors. A mono track keyed in stereo filters both key channels
 //    and follows the larger level, as the stereo link would (Multiband: the larger band);
 //    its Listen plays (L + R) / 2. A stereo track keyed in mono keys both channels.
+// 3. A legal sample, however loud, never makes the output non-finite.
 #include <JuceHeader.h>
 #include "../UniversalCompressor.h"
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace
@@ -398,6 +400,79 @@ bool checkMultibandMidSideKey()
     return ok;
 }
 
+// Loud legal input, up to just under the ceiling, in every mode: at the default settings and at
+// full drive (every gain at its maximum) with FET's All ratio at its slowest attack, at 1x and 2x, on a
+// mono and a stereo track, as one sample or a 10-block burst. FET, Bus and Studio FET used to
+// overflow float in their output transformers from 112, 400 and 256 and leave the channel NaN;
+// every output sample must stay finite.
+bool checkLegalOverload()
+{
+    const std::pair<const char*, float> fullDrive[] = {
+        { "fet_input", 40.0f }, { "fet_output", 20.0f }, { "opto_gain", 100.0f }, { "opto_peak_reduction", 100.0f },
+        { "vca_output", 20.0f }, { "bus_makeup", 20.0f }, { "studio_vca_output", 20.0f },
+        { "digital_output", 24.0f }, { "mb_output", 24.0f }, { "fet_ratio", 4.0f }, { "fet_attack", 80.0f } };
+    const char* modeNames[] = { "Opto", "FET", "VCA", "Bus", "Studio FET", "Studio VCA", "Digital", "Multiband" };
+
+    // Non-finite output samples in one render, or -1 if the layout was refused.
+    const auto nonFiniteSamples = [&](int mode, bool drive, int oversampling, int channels, bool burst, float level)
+    {
+        UniversalCompressor plugin;
+        if (!prepare(plugin, channels, 0, static_cast<CompressorMode>(mode), oversampling, false))
+            return -1;
+        if (drive)
+            for (const auto& [id, value] : fullDrive)
+                *plugin.getParameters().getRawParameterValue(id) = value;
+        juce::AudioBuffer<float> buffer(channels, blockSize);
+        juce::MidiBuffer midi;
+        int nonFinite = 0;
+        for (int block = 0; block < 40; ++block)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double tone = std::sin(0.04 * (block * blockSize + i) + ch);
+                    const bool loud = burst && block >= faultBlock && block < faultBlock + 10;
+                    buffer.setSample(ch, i, static_cast<float>((loud ? level : 0.25) * tone));
+                }
+            if (!burst && block == faultBlock)
+                buffer.setSample(0, 5, level);
+            plugin.processBlock(buffer, midi);
+            for (int ch = 0; ch < channels; ++ch)
+                for (int i = 0; i < blockSize; ++i)
+                    if (!std::isfinite(buffer.getSample(ch, i)))
+                        ++nonFinite;
+        }
+        return nonFinite;
+    };
+
+    bool ok = true;
+    for (int mode = 0; mode < 8; ++mode)
+    {
+        int renders = 0, failing = 0;
+        for (const bool drive : { false, true })
+            for (const int oversampling : { 0, 1 })
+                for (const int channels : { 1, 2 })
+                    for (const bool burst : { false, true })
+                        for (const float level : { 128.0f, 512.0f, 1023.9f })
+                        {
+                            const int nonFinite = nonFiniteSamples(mode, drive, oversampling, channels, burst, level);
+                            ++renders;
+                            if (nonFinite != 0)
+                            {
+                                ++failing;
+                                std::printf("  %s, %s, %s, %s, %s at %.1f: %d non-finite output samples\n",
+                                            modeNames[mode], drive ? "full drive" : "default",
+                                            oversampling == 0 ? "1x" : "2x", channels == 1 ? "mono" : "stereo",
+                                            burst ? "burst" : "spike", level, nonFinite);
+                            }
+                        }
+        std::printf("legal overload, %-10s %2d of %2d renders finite: %s\n", modeNames[mode], renders - failing, renders,
+                    failing == 0 ? "PASS" : "FAIL");
+        ok &= failing == 0;
+    }
+    return ok;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -437,5 +512,6 @@ int main()
     ok &= checkMonoTrackStereoKey();
     ok &= checkStereoTrackMonoKey();
     ok &= checkMultibandMidSideKey();
+    ok &= checkLegalOverload();
     return ok ? 0 : 1;
 }

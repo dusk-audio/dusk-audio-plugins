@@ -88,6 +88,21 @@ namespace SIMDHelpers {
     }
 }
 
+// Drive ceiling for the output transformers of FET, Bus and Studio FET: the input ceiling. The
+// transformer's harmonics are a small-signal polynomial (x + h2 x^2 + h3 x^3). A loud but legal input
+// sample left the input transformer at up to about 1e6 and those modes' own x^3 stages higher still,
+// and the output transformer's x^3 then overflowed float, leaving that channel's output NaN from then
+// on (FET from a single sample of 112 to 1000 depending on Input, Ratio and Attack, Bus from 400,
+// Studio FET from 256 at full drive). Bounded here, every sample stays finite. Only extreme drive
+// reaches the bound: an onset that finds FET at rest (no gain reduction under way, as after silence)
+// with a first sample that, times the Input gain, exceeds about 60 (about 55 with the All ratio; 0.6
+// FS at +40 dB Input), and louder onsets still in Bus and Studio FET. The output is at the hard limit
+// there with or without the bound.
+static inline float boundedDrive(float x) noexcept
+{
+    return juce::jlimit(-duskaudio::kInputCeiling, duskaudio::kInputCeiling, x);
+}
+
 namespace Constants {
     // T4B Optical Cell — CdS photoresistor + electroluminescent panel
     constexpr float T4B_ATTACK_TIME = 0.002f;             // 2ms CdS fast charge
@@ -2044,7 +2059,7 @@ public:
 
         // ─── Output chain ───
         float output = saturated;
-        output = outputTransformer.processSample(output, channel);
+        output = outputTransformer.processSample(boundedDrive(output), channel);
         output = convolution.processSample(output, channel);
         output *= hardwareGainCompensation;
 
@@ -2764,7 +2779,7 @@ public:
         processed = processed + k2 * x2 + k3 * x3;
 
         // Bus output transformer — console iron coloration
-        processed = outputTransformer.processSample(processed, channel);
+        processed = outputTransformer.processSample(boundedDrive(processed), channel);
 
         // Console transformer frequency response (short convolution — 2.5kHz punch, HF extension)
         processed = convolution.processSample(processed, channel);
@@ -2823,7 +2838,7 @@ public:
             float p = compressed;
             const float x2 = p * p, x3 = x2 * p;
             p = p + k2 * x2 + k3 * x3;
-            p = outputTransformer.processSample (p, ch);
+            p = outputTransformer.processSample (boundedDrive (p), ch);
             p = convolution.processSample (p, ch);
             p *= hardwareGainCompensation;
             const float out = p * juce::Decibels::decibelsToGain (makeup);
@@ -3268,7 +3283,7 @@ public:
         }
 
         // Hardware emulation: Output transformer (WA76/MC77 style)
-        output = outputTransformer.processSample(output, channel);
+        output = outputTransformer.processSample(boundedDrive(output), channel);
 
         // Apply output gain
         float finalOutput = output * juce::Decibels::decibelsToGain(outputGain);

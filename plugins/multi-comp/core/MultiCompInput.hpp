@@ -19,7 +19,8 @@ namespace duskaudio
 // non-finite. Exact: nothing below the ceiling is touched. Per sample, not per block, so the result does not
 // depend on the host's block size; a burst that straddles the ceiling keeps its sub-ceiling samples. Both
 // processors run the guard ahead of their bypass paths too, so a settled bypass also emits silence there.
-constexpr std::uint32_t kInputCeilingExponentBits = 0x89u << 23;   // |x| >= 1024
+constexpr float kInputCeiling = 1024.0f;                           // 2^10, +60.2 dBFS
+constexpr std::uint32_t kInputCeilingExponentBits = 0x89u << 23;   // |x| >= kInputCeiling
 
 inline bool blockIsAllAudio(const float* samples, int numSamples) noexcept
 {
