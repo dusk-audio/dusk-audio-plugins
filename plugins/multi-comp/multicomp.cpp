@@ -6486,6 +6486,22 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
             if (!enableds[band])
                 bypasses[band] = true;
 
+        // Mid-Side runs Multiband on the M/S programme encoded above, so its key is encoded
+        // the same way: signed, because Multiband splits the key into bands itself (the other
+        // modes take |M| and |S| from linkedSidechain). A mono key keys the mid only.
+        if (useMidSide && hasExternalSidechain)
+        {
+            float* keyMid = filteredSidechain.getWritePointer(0);
+            float* keySide = filteredSidechain.getWritePointer(1);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float l = keyMid[i];
+                const float r = keySide[i];
+                keyMid[i] = (l + r) * 0.5f;
+                keySide[i] = (l - r) * 0.5f;
+            }
+        }
+
         // Process through multiband compressor (pass sidechain for external SC detection).
         // The multiband compressor enforces its own minimum-2 invariant on
         // enableds[] before deriving the splitter mask.

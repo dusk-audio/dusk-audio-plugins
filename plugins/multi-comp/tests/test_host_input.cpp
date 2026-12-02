@@ -164,6 +164,7 @@ struct KeyedRender
     int rightLag = 0;
     bool foldedKey = false;
     int linkMode = 0;              // 0 Stereo (100 % by default), 1 Mid-Side, 2 Dual Mono
+    float programmeRight = 1.0f;   // the right channel's programme: 1 mid only, -1 side only
     float sidechainHpHz = 0.0f;    // 0 = off
     bool listen = false;
 };
@@ -192,7 +193,7 @@ std::vector<std::vector<float>> renderKeyed(const KeyedRender& r)
         {
             const double n = block * blockSize + i;
             for (int ch = 0; ch < r.mainChannels; ++ch)
-                buffer.setSample(ch, i, static_cast<float>(0.25 * std::sin(0.04 * n)));
+                buffer.setSample(ch, i, static_cast<float>((ch == 0 ? 1.0 : r.programmeRight) * 0.25 * std::sin(0.04 * n)));
             const float left = static_cast<float>(r.keyLeft * key(n));
             const float right = static_cast<float>(r.keyRight * key(n - r.rightLag));
             if (r.foldedKey)
@@ -352,6 +353,51 @@ bool checkStereoTrackMonoKey()
 }
 }
 
+// Mid-Side keys Multiband with the key's own mid and side, as it does the other modes: a mono
+// key has no side, and a key that is all side (L = -R) has no mid. Each must render bit for
+// bit as the same key silent, and the key must take 3 dB or more off where it has something
+// to key.
+bool checkMultibandMidSideKey()
+{
+    bool ok = true;
+    KeyedRender monoKey;                 // Multiband, stereo track, mono key, Mid-Side
+    monoKey.mode = CompressorMode::Multiband;
+    monoKey.mainChannels = 2;
+    monoKey.sideChannels = 1;
+    monoKey.linkMode = 1;
+    KeyedRender sideProgramme = monoKey;
+    sideProgramme.programmeRight = -1.0f;
+    KeyedRender sideProgrammeSilent = sideProgramme;
+    sideProgrammeSilent.keyLeft = 0.0f;
+    ok &= report("Multiband Mid-Side, mono key on side-only programme = no key",
+                 sameBits(renderKeyed(sideProgramme), renderKeyed(sideProgrammeSilent)), reduction(monoKey, 0));
+
+    KeyedRender sideKey = monoKey;       // a stereo key that is all side, on mid-only programme
+    sideKey.sideChannels = 2;
+    sideKey.keyRight = -1.0f;
+    KeyedRender sideKeySilent = sideKey;
+    sideKeySilent.keyLeft = sideKeySilent.keyRight = 0.0f;
+    KeyedRender midKey = sideKey;
+    midKey.keyRight = 1.0f;
+    ok &= report("Multiband Mid-Side, all-side key on mid-only programme = no key",
+                 sameBits(renderKeyed(sideKey), renderKeyed(sideKeySilent)), reduction(midKey, 0));
+
+    // The key is encoded at the programme's scale, mid and side alike: mid-only programme keyed in
+    // mono, and side-only programme keyed by an all-side key, render in Mid-Side exactly as in Dual
+    // Mono, where nothing is encoded at all.
+    KeyedRender dualMono = monoKey;
+    dualMono.linkMode = 2;
+    ok &= report("Multiband Mid-Side, mono key on mid-only programme = Dual Mono",
+                 sameBits(renderKeyed(monoKey), renderKeyed(dualMono)), reduction(monoKey, 0));
+    KeyedRender sideOnSide = sideKey;
+    sideOnSide.programmeRight = -1.0f;
+    KeyedRender sideOnSideDual = sideOnSide;
+    sideOnSideDual.linkMode = 2;
+    ok &= report("Multiband Mid-Side, all-side key on side-only programme = Dual Mono",
+                 sameBits(renderKeyed(sideOnSide), renderKeyed(sideOnSideDual)), reduction(sideOnSide, 0));
+    return ok;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -390,5 +436,6 @@ int main()
     ok &= checkHostBypass();
     ok &= checkMonoTrackStereoKey();
     ok &= checkStereoTrackMonoKey();
+    ok &= checkMultibandMidSideKey();
     return ok ? 0 : 1;
 }
