@@ -1,7 +1,7 @@
 ---
 slug: multi-comp
-version: 1.3.9
-last_updated: 2026-10-30
+version: 1.3.10
+last_updated: 2026-12-02
 tagline: Multi-mode dynamics compressor (8 modes plus 4-band multiband)
 ---
 
