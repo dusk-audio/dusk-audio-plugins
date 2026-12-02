@@ -7,7 +7,7 @@
 //    come back untouched.
 // 2. The key reaches the detectors. A mono track keyed in stereo filters both key channels
 //    and follows the larger level, as the stereo link would (Multiband: the larger band);
-//    its Listen plays (L + R) / 2.
+//    its Listen plays (L + R) / 2. A stereo track keyed in mono keys both channels.
 #include <JuceHeader.h>
 #include "../UniversalCompressor.h"
 #include <algorithm>
@@ -111,7 +111,9 @@ bool check(const Case& c)
         for (int ch = 0; ch < c.mainChannels; ++ch)
             for (int i = 0; i < blockSize; ++i)
             {
-                const auto ref = expected.getSample(ch, i);
+                // Both outputs must carry a mono key in listen mode.
+                const int referenceChannel = c.path == SignalPath::SidechainListen && c.sideChannels == 1 ? 0 : ch;
+                const auto ref = expected.getSample(referenceChannel, i);
                 const auto out = actual.getSample(ch, i);
                 if (!std::isfinite(out))
                     ++nonFinite;
@@ -333,6 +335,21 @@ bool checkMonoTrackStereoKey()
     ok &= listenOk;
     return ok;
 }
+
+bool checkStereoTrackMonoKey()
+{
+    // Dual Mono, so each detector reads only its own key channel: the right one must get
+    // the key too, as a stereo key carrying it on both sides gives it.
+    KeyedRender monoKey;
+    monoKey.mainChannels = 2;
+    monoKey.sideChannels = 1;
+    monoKey.linkMode = 2;
+    KeyedRender dualKey = monoKey;
+    dualKey.sideChannels = 2;
+    dualKey.keyRight = 1.0f;
+    return report("stereo track, mono key (Dual Mono) = that key on both sides",
+                  sameBits(renderKeyed(monoKey), renderKeyed(dualKey)), reduction(dualKey, 1));
+}
 }
 
 int main()
@@ -367,7 +384,11 @@ int main()
     ok &= check<float>({ "stereo key, listen", M::FET, 2, 2, 0, P::SidechainListen });
     ok &= check<float>({ "stereo key, keyed", M::FET, 2, 2, 0, P::Wet, 0.8 });
     ok &= check<float>({ "mono track, stereo key, keyed", M::FET, 1, 2, 0, P::Wet, 0.8 });
+    ok &= check<float>({ "mono key, listen", M::FET, 2, 1, 0, P::SidechainListen });
+    ok &= check<double>({ "mono key, listen, double 2x", M::FET, 2, 1, 1, P::SidechainListen });
+    ok &= check<float>({ "mono key, keyed", M::FET, 2, 1, 0, P::Wet, 0.8 });
     ok &= checkHostBypass();
     ok &= checkMonoTrackStereoKey();
+    ok &= checkStereoTrackMonoKey();
     return ok ? 0 : 1;
 }

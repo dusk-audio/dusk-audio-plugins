@@ -6184,16 +6184,18 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     if (hasExternalSidechain)
     {
         // The key lives in the host buffer (the view above holds the main bus only), and
-        // its samples pass the same ceiling as the main input.
+        // its samples pass the same ceiling as the main input. A mono key feeds every
+        // detector: a stereo track's second detector would otherwise read a channel of
+        // externalSidechain that nothing writes.
         const int offset = getChannelIndexInProcessBlockBuffer(true, 1, 0);
         const int sideChannels = juce::jmin(getChannelCountOfBus(true, 1), hostBuffer.getNumChannels() - offset);
         if (sideChannels > 0)
         {
             foldStereoKey = numChannels == 1 && sideChannels > 1;
             const int keyChannels = foldStereoKey ? 2 : numChannels;
-            for (int ch = 0; ch < keyChannels && ch < sideChannels; ++ch)
+            for (int ch = 0; ch < keyChannels; ++ch)
             {
-                const auto* input = hostBuffer.getReadPointer(offset + ch);
+                const auto* input = hostBuffer.getReadPointer(offset + juce::jmin(ch, sideChannels - 1));
                 duskaudio::copyWithoutNonAudio(input, externalSidechain.getWritePointer(ch), numSamples);
             }
             sidechainSource = &externalSidechain;
