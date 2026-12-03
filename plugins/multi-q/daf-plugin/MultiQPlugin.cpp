@@ -18,6 +18,7 @@
 #include "DuskInputGuard.hpp"
 #include "util/CrashLog.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -78,7 +79,7 @@ public:
     {
         const StateGuard guard(stateMutex);
         // Read the live Match params (mirrors MultiQ::computeMatchCorrection).
-        auto f = [this](int i) { return values[i].load(std::memory_order_relaxed); };
+        auto f = [this](int i) { return param((uint32_t)i); };
         const float applyAmount = f(kParamMatchApply) / 100.0f;      // -1..+1
         const float smoothing   = f(kParamMatchSmoothing);          // semitones
         const bool  limitBoost  = f(kParamMatchLimitBoost) > 0.5f;
@@ -409,10 +410,18 @@ private:
         dsp.matchProcessor().deserialize(matchStateStr);
     }
 
+    // A parameter's value, held to its declared range. A host need not keep values in range (an
+    // LV2 host's control ports, for one; DAF drops only non-finite values), and one block of a
+    // Tube input gain of 800 dB overflowed the Tube path and left it silent for good.
+    float param(uint32_t i) const noexcept
+    {
+        return std::clamp(values[i].load(std::memory_order_relaxed), kMqParams[i].min, kMqParams[i].max);
+    }
+
     // Snapshot the atomic value cache into the core's per-block Params struct.
     void fillParams(MultiQDSP::Params& p) const
     {
-        auto f  = [this](int i) { return values[i].load(std::memory_order_relaxed); };
+        auto f  = [this](int i) { return param((uint32_t)i); };
         auto bl = [&](int i)    { return f(i) > 0.5f; };
         auto ci = [&](int i)    { return (int)std::lround(f(i)); };
         auto lut = [](const float* a, int n, int i)

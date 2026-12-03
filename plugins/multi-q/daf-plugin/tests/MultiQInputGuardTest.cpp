@@ -59,6 +59,7 @@ public:
         float* out[] = {outL, outR};
         plugin->run(in, out, (uint32_t)frames);
     }
+    void set(uint32_t id, float value) { plugin->setParameterValue(id, value); }
 
 private:
     std::unique_ptr<DAF_NAMESPACE::PluginExporter> plugin;
@@ -116,6 +117,36 @@ void character(double sr, int eqType, float tubeInputDb, float bad, int length, 
     check(inputKept, "the host's input buffers are left alone");
 }
 
+// A value outside a parameter's range plays as the range's end. A host need not keep values in
+// range (an LV2 host's control ports, for one): one 512-sample block of a Tube input gain of
+// 800 dB overflowed the Tube path and left it silent for good. The tone at -20 dBFS, the gain
+// out of range for one block at 1 s, then back at 0 dB: 1.5 s later the character plays at its
+// level from before, and every output sample is finite.
+void outOfRange(double sr, uint32_t id, float value)
+{
+    Plugin plugin(sr, 512, [](DAF_NAMESPACE::PluginExporter& p) { p.setParameterValue(kParamEqType, (float)Tube); });
+    const float normal = kMqParams[id].def;
+    const int total = (int)(3.0 * sr);
+    std::vector<float> l((size_t)total), r((size_t)total);
+    for (int i = 0; i < total; ++i)
+        l[(size_t)i] = r[(size_t)i] = (float)(0.1 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / sr));
+    const int at = (int)sr;
+    for (int pos = 0; pos < total; pos += 512)
+    {
+        plugin.set(id, pos >= at && pos < at + 512 ? value : normal);
+        const int n = std::min(512, total - pos);
+        plugin.run(&l[(size_t)pos], &r[(size_t)pos], &l[(size_t)pos], &r[(size_t)pos], n);
+    }
+    bool finite = true;
+    for (int i = 0; i < total; ++i) finite = finite && std::isfinite(l[(size_t)i]) && std::isfinite(r[(size_t)i]);
+    const double changeL = 20.0 * std::log10(rmsOver(l, sr, 2.5, 3.0) / rmsOver(l, sr, 0.5, 1.0));
+    const double changeR = 20.0 * std::log10(rmsOver(r, sr, 2.5, 3.0) / rmsOver(r, sr, 0.5, 1.0));
+    std::printf("  Tube    %6.0f Hz, %s %g for one block: level 1.5 s after %+7.2f / %+7.2f dB, output finite %d\n",
+                sr, kMqParams[id].name, (double)value, changeL, changeR, (int)finite);
+    check(finite, "every output sample is finite");
+    check(std::abs(changeL) <= 0.1 && std::abs(changeR) <= 0.1, "an out-of-range value leaves nothing behind");
+}
+
 // In the hard bypass the output is the input with every sample that is not audio silenced,
 // bit for bit: in place and into separate output buffers.
 void bypassIsTheGuardedInput(bool inPlace)
@@ -166,6 +197,9 @@ int main()
         character(sr, Tube, 0.0f, 3.0e38f, 1);
         character(sr, Tube, 12.0f, 1.0e38f, 1);
         character(sr, Tube, 12.0f, 5.0e37f, 4);
+        for (float value : {800.0f, 1.0e30f, -1.0e30f})
+            outOfRange(sr, kParamTubeEqInputGain, value);
+        outOfRange(sr, kParamTubeEqOutputGain, 1.0e30f);
     }
     bypassIsTheGuardedInput(true);
     bypassIsTheGuardedInput(false);
