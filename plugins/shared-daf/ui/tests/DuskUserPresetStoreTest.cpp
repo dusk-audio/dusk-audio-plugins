@@ -1,7 +1,11 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see repository LICENSE).
 
+// Lets this test make publication steps fail as they do on FAT32/exFAT, so every
+// fallback runs on whatever disk CI has (see DuskUserPresetStore.hpp).
+#define DUSK_USER_PRESET_STORE_TEST_SEAM 1
 #include "DuskUserPresetStore.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -14,13 +18,35 @@
 #include <thread>
 #include <vector>
 #if !defined(_WIN32)
+#include <csignal>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 namespace
 {
+// The step that publishes each new file: the earlier steps are made to fail.
+enum class Publication { hardLink, exclusiveRename, exclusiveCreate };
+
+const char* describe(Publication publication)
+{
+    switch (publication)
+    {
+        case Publication::hardLink:        return "hard link";
+        case Publication::exclusiveRename: return "exclusive rename";
+        case Publication::exclusiveCreate: return "exclusive create";
+    }
+    return "?";
+}
+
+void publishBy(Publication publication)
+{
+    duskdaf::detail::testHardLinkUnsupported = publication != Publication::hardLink;
+    duskdaf::detail::testExclusiveRenameUnsupported = publication == Publication::exclusiveCreate;
+}
+
 struct CommaDecimal : std::numpunct<char>
 {
     char do_decimal_point() const override { return ','; }
@@ -59,8 +85,10 @@ std::string fileContents(const std::filesystem::path& path)
 }
 } // namespace
 
-int main()
+static int runContract(Publication publication)
 {
+    publishBy(publication);
+    const char* const step = describe(publication);
     TempDirectory temporary;
     const auto library = temporary.path / "library";
 
@@ -80,7 +108,7 @@ int main()
     int failures = 0;
     const auto check = [&](bool condition, const char* message)
     {
-        if (!condition) { std::cerr << "FAIL: " << message << '\n'; ++failures; }
+        if (!condition) { std::cerr << "FAIL [" << step << "]: " << message << '\n'; ++failures; }
     };
     const auto unapproved = duskdaf::writeUserPreset(
         library, ".preset", "Alpha/Beta",
@@ -100,10 +128,32 @@ int main()
     };
     std::thread left(competingSave, 0), right(competingSave, 1);
     left.join(); right.join();
-    check(bool(winners[0]) != bool(winners[1]), "only one concurrent unapproved save may publish");
-    const int winner = winners[0] ? 0 : 1;
-    check(fileContents(raceDirectory / "Same_Name.preset") == "name=Same Name\nvalue="
-              + std::to_string(winner) + "\n", "losing concurrent save cannot overwrite winner bytes");
+    if (publication != Publication::exclusiveCreate)
+    {
+        check(bool(winners[0]) != bool(winners[1]), "only one concurrent unapproved save may publish");
+        const int winner = winners[0] ? 0 : 1;
+        check(fileContents(raceDirectory / "Same_Name.preset") == "name=Same Name\nvalue="
+                  + std::to_string(winner) + "\n", "losing concurrent save cannot overwrite winner bytes");
+    }
+    else
+    {
+        // Not atomic: the loser may read the winner's file before its name line
+        // and publish under the next suffix. It still may not overwrite it.
+        std::vector<std::string> published, onDisk;
+        for (int index = 0; index < 2; ++index)
+            if (winners[index])
+                published.push_back(fileContents(winners[index].path));
+        for (const auto& entry : std::filesystem::directory_iterator(raceDirectory))
+            onDisk.push_back(fileContents(entry.path()));
+        std::sort(published.begin(), published.end());
+        std::sort(onDisk.begin(), onDisk.end());
+        std::vector<std::string> expectedPublished;
+        for (int index = 0; index < 2; ++index)
+            if (winners[index])
+                expectedPublished.push_back("name=Same Name\nvalue=" + std::to_string(index) + "\n");
+        check(!expectedPublished.empty() && published == expectedPublished && onDisk == expectedPublished,
+              "concurrent exclusive creates each keep only their own complete bytes");
+    }
 #if !defined(_WIN32)
     // Both independent processes finish writing before either publishes. This
     // deterministically exercises filenames selected concurrently by the old code.
@@ -269,12 +319,115 @@ int main()
         "failed=0\n";
     if (actual.str() != expected)
     {
-        std::cerr << "FAIL: shared user-preset store contract\n"
+        std::cerr << "FAIL [" << step << "]: shared user-preset store contract\n"
                   << "expected:\n" << expected
                   << "actual:\n" << actual.str();
         return 1;
     }
 
-    std::cout << "PASS: shared user-preset store contract\n" << actual.str();
+    std::cout << "PASS [" << step << "]: shared user-preset store contract\n" << actual.str();
     return failures == 0 ? 0 : 1;
+}
+
+#if !defined(_WIN32)
+// A copy that fails part-way must leave neither a partial preset nor its stage.
+// The writer flushes the staged file and then lowers RLIMIT_FSIZE, so the kernel
+// writes 16 bytes of the copy and fails the rest with EFBIG. An earlier save in
+// the same child must publish, which shows the exclusive create is what runs.
+static int failedCopyLeavesNothing()
+{
+    publishBy(Publication::exclusiveCreate);
+    TempDirectory temporary;
+    const auto library = temporary.path / "library";
+    const pid_t child = fork();
+    if (child < 0) return 2;
+    if (child == 0)
+    {
+        std::signal(SIGXFSZ, SIG_IGN);
+        if (!duskdaf::writeUserPreset(library, ".preset", "Copy Works",
+                                      [](std::ostream& output) { output << "value=1\n"; }))
+            _exit(4);
+        const auto saved = duskdaf::writeUserPreset(
+            library, ".preset", "Copy Fails", [](std::ostream& output)
+            {
+                output << "value=" << std::string(4096, 'x') << '\n';
+                output.flush();
+                rlimit limit{};
+                if (!output || getrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(3);
+                limit.rlim_cur = 16;
+                if (setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(3);
+            });
+        _exit(saved ? 1 : 0);
+    }
+    int status = 0;
+    const bool asExpected = waitpid(child, &status, 0) == child && WIFEXITED(status)
+                            && WEXITSTATUS(status) == 0;
+    std::vector<std::string> entries;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(library, error), end; !error && it != end; it.increment(error))
+        entries.push_back(it->path().filename().string());
+    if (!asExpected || error || entries != std::vector<std::string>{"Copy_Works.preset"}
+        || fileContents(library / "Copy_Works.preset") != "name=Copy Works\nvalue=1\n")
+    {
+        std::cerr << "FAIL [exclusive create]: a failed copy reports failure and leaves nothing (child exit "
+                  << (WIFEXITED(status) ? WEXITSTATUS(status) : -1) << ", library:";
+        for (const auto& entry : entries) std::cerr << ' ' << entry;
+        std::cerr << ")\n";
+        return 1;
+    }
+    std::cout << "PASS [exclusive create]: a failed copy reports failure and leaves nothing\n";
+    return 0;
+}
+#endif
+
+// On FAT32 and exFAT, macOS writes a "._<name>" companion beside every preset it
+// gives an extended attribute, extension included. The scan must not list one,
+// even where the reader would accept it (here it holds a valid preset, as several
+// editors' readers accept any file), and must still list every preset the store
+// saves, one whose display name starts with a dot included.
+static int sidecarsAreNotListed()
+{
+    publishBy(Publication::hardLink);
+    TempDirectory temporary;
+    const auto library = temporary.path / "sidecars";
+    const auto dotted = duskdaf::writeUserPreset(
+        library, ".preset", ".hidden", [](std::ostream& output) { output << "value=1\n"; });
+    const auto plain = duskdaf::writeUserPreset(
+        library, ".preset", "Plain", [](std::ostream& output) { output << "value=2\n"; });
+    {
+        std::ofstream sidecar(library / "._Plain.preset");
+        sidecar << "name=Sidecar\nvalue=3\n";
+    }
+    std::vector<Preset> presets;
+    duskdaf::scanUserPresets(library, ".preset", presets,
+        [](const std::filesystem::path& path, Preset& preset)
+        {
+            preset.name = duskdaf::storedUserPresetName(path);
+            return !preset.name.empty();
+        });
+    std::string listed;
+    for (const auto& preset : presets)
+        listed += preset.name + " <- " + std::filesystem::path(preset.path).filename().string() + "\n";
+    const std::string expected = ".hidden <- _hidden.preset\nPlain <- Plain.preset\n";
+    if (!dotted || !plain || listed != expected)
+    {
+        std::cerr << "FAIL: the scan lists every saved preset and no ._ companion\nexpected:\n"
+                  << expected << "actual:\n" << listed;
+        return 1;
+    }
+    std::cout << "PASS: the scan lists every saved preset and no ._ companion\n" << listed;
+    return 0;
+}
+
+int main()
+{
+    int status = 0;
+    for (const auto publication :
+         {Publication::hardLink, Publication::exclusiveRename, Publication::exclusiveCreate})
+        status |= runContract(publication);
+#if !defined(_WIN32)
+    status |= failedCopyLeavesNothing();
+#endif
+    status |= sidecarsAreNotListed();
+    return status;
 }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -21,6 +22,10 @@
 #  define NOMINMAX
 # endif
 # include <windows.h>
+#else
+# include <fcntl.h>
+# include <stdio.h> // renamex_np (macOS), renameat2 (glibc)
+# include <unistd.h>
 #endif
 
 namespace duskdaf
@@ -97,6 +102,152 @@ struct SavedUserPreset
     explicit operator bool() const noexcept { return !path.empty(); }
 };
 
+namespace detail
+{
+#if defined(DUSK_USER_PRESET_STORE_TEST_SEAM)
+// DuskUserPresetStoreTest defines DUSK_USER_PRESET_STORE_TEST_SEAM so CI runs
+// every fallback below on its own disk: these make the hard link and the
+// exclusive rename fail with ENOTSUP, as both do on exFAT under macOS. No
+// plugin defines it.
+inline bool testHardLinkUnsupported = false;
+inline bool testExclusiveRenameUnsupported = false;
+#endif
+
+inline std::error_code lastPlatformError()
+{
+   #if defined(_WIN32)
+    return {static_cast<int>(::GetLastError()), std::system_category()};
+   #else
+    return {errno, std::generic_category()};
+   #endif
+}
+
+inline std::error_code publishByHardLink(const std::filesystem::path& staged,
+                                         const std::filesystem::path& destination)
+{
+   #if defined(DUSK_USER_PRESET_STORE_TEST_SEAM)
+    if (testHardLinkUnsupported)
+        return std::make_error_code(std::errc::not_supported);
+   #endif
+    std::error_code error;
+    std::filesystem::create_hard_link(staged, destination, error);
+    return error;
+}
+
+inline std::error_code publishByExclusiveRename(const std::filesystem::path& staged,
+                                                const std::filesystem::path& destination)
+{
+   #if defined(DUSK_USER_PRESET_STORE_TEST_SEAM)
+    if (testExclusiveRenameUnsupported)
+        return std::make_error_code(std::errc::not_supported);
+   #endif
+   #if defined(_WIN32)
+    return ::MoveFileExW(staged.c_str(), destination.c_str(), 0)
+        ? std::error_code() : lastPlatformError();
+   #elif defined(__APPLE__)
+    return ::renamex_np(staged.c_str(), destination.c_str(), RENAME_EXCL) == 0
+        ? std::error_code() : lastPlatformError();
+   #elif defined(__linux__) && defined(RENAME_NOREPLACE)
+    return ::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0
+        ? std::error_code() : lastPlatformError();
+   #else
+    (void) staged;
+    (void) destination;
+    return std::make_error_code(std::errc::not_supported);
+   #endif
+}
+
+inline std::error_code publishByExclusiveCreate(const std::filesystem::path& staged,
+                                                const std::filesystem::path& destination)
+{
+    std::error_code error;
+    const auto size = std::filesystem::file_size(staged, error);
+    if (error)
+        return error;
+    // Binary on both ends: the published bytes equal the staged file's, as they
+    // do when the staged file itself is linked or renamed into place.
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    std::ifstream input(staged, std::ios::binary);
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+        return std::make_error_code(std::errc::io_error);
+
+   #if defined(_WIN32)
+    // Unshared until closed, so no other save can read or replace the file
+    // while it is incomplete, and a failed write deletes exactly this file.
+    const HANDLE file = ::CreateFileW(destination.c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
+                                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return lastPlatformError();
+    DWORD written = 0;
+    if (!::WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr))
+        error = lastPlatformError();
+    else if (written != bytes.size())
+        error = std::make_error_code(std::errc::io_error);
+    if (error)
+    {
+        FILE_DISPOSITION_INFO deletion{TRUE};
+        ::SetFileInformationByHandle(file, FileDispositionInfo, &deletion, sizeof(deletion));
+    }
+    if (!::CloseHandle(file) && !error)
+        error = lastPlatformError();
+   #else
+    const int file = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (file < 0)
+        return lastPlatformError();
+    for (std::size_t offset = 0; offset < bytes.size() && !error;)
+    {
+        const auto written = ::write(file, bytes.data() + offset, bytes.size() - offset);
+        if (written > 0)
+            offset += static_cast<std::size_t>(written);
+        else if (written == 0)
+            error = std::make_error_code(std::errc::io_error);
+        else if (errno != EINTR)
+            error = lastPlatformError();
+    }
+    // On failure, empty the file through this descriptor, then remove its name
+    // only while that name still holds an empty file: a save that replaced the
+    // file in the meantime published a complete preset, which stays. The one
+    // window left is a replace that read a name from the partial file landing
+    // between the size check and the removal.
+    const bool emptied = error && ::ftruncate(file, 0) == 0;
+    if (::close(file) != 0 && !error)
+        error = lastPlatformError();
+    if (emptied)
+    {
+        std::error_code ignored;
+        if (std::filesystem::file_size(destination, ignored) == 0 && !ignored)
+            std::filesystem::remove(destination, ignored);
+    }
+   #endif
+    return error;
+}
+
+// Publishes the complete staged file under `destination` unless an entry of
+// that name exists, which is reported as file_exists. Each step either does
+// that or fails without touching an existing entry, so falling through to the
+// next one on any other error can never overwrite another save:
+//  1. Hard link: atomic. Readers see no file or the whole file, and of two
+//     saves racing for one name, the loser always sees the winner's name.
+//     Unsupported on FAT32 and exFAT (macOS: ENOTSUP).
+//  2. Exclusive rename (renamex_np RENAME_EXCL, renameat2 RENAME_NOREPLACE,
+//     MoveFileExW without MOVEFILE_REPLACE_EXISTING): atomic, as above.
+//     Works on FAT32 under macOS; exFAT there answers ENOTSUP.
+//  3. Exclusive create, then copy: still never replaces an existing entry, but
+//     not atomic. The name exists before its bytes, so a reader can see a
+//     partial file, a crash can leave one, and a concurrent save of the same
+//     name may read it before its name line and take the next suffix.
+inline std::error_code publishWithoutReplacing(const std::filesystem::path& staged,
+                                               const std::filesystem::path& destination)
+{
+    std::error_code error = publishByHardLink(staged, destination);
+    if (error && error != std::errc::file_exists)
+        error = publishByExclusiveRename(staged, destination);
+    if (error && error != std::errc::file_exists)
+        error = publishByExclusiveCreate(staged, destination);
+    return error;
+}
+} // namespace detail
+
 // The writer appends the plugin-specific payload after the shared name= line.
 // nameReader exists because a format may require a complete decode before it
 // considers an existing file eligible for an in-place re-save.
@@ -166,11 +317,10 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
         const std::filesystem::path candidate = directory / filename;
         SavedUserPreset result{name, candidate.string()};
 
-        // A hard link publishes the complete staged file atomically and cannot
-        // replace an existing directory entry, even across processes. The stage
-        // is on the same filesystem; its private link is removed by RAII.
-        error.clear();
-        std::filesystem::create_hard_link(staged.file, candidate, error);
+        // Publication never replaces an existing directory entry, even across
+        // processes (see publishWithoutReplacing). The stage is on the same
+        // filesystem; whatever of it remains is removed by RAII.
+        error = detail::publishWithoutReplacing(staged.file, candidate);
         if (!error) return result;
         if (error != std::errc::file_exists) return {};
 
@@ -219,6 +369,15 @@ void scanUserPresets(const std::filesystem::path& directory,
          !error && it != end; it.increment(error))
     {
         if (it->path().extension() != extension)
+            continue;
+        // Never list a dot-file. userPresetFilenameStem turns '.' into '_' like
+        // every other non-alphanumeric byte, so no preset this store saves (nor
+        // one the editors saved before it, with the same rule) starts with '.'.
+        // What does: the "._<name>" companion macOS writes beside a file it gives
+        // an extended attribute on FAT32 or exFAT, which several editors' readers
+        // would otherwise list as a preset.
+        const std::filesystem::path filename = it->path().filename();
+        if (!filename.empty() && filename.native().front() == '.')
             continue;
         Preset preset{};
         preset.path = it->path().string();
