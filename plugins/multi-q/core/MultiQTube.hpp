@@ -26,6 +26,7 @@
 #include "../../shared-daf/dsp/DuskDenormals.hpp"
 #include "../../shared-daf/dsp/DuskOversampler.hpp"
 #include "MultiQOversamplerDelay.hpp"
+#include "MultiQTubeAmp.hpp"
 #include "MultiQTubeNetwork.hpp"
 
 #include <algorithm>
@@ -149,7 +150,8 @@ public:
         for (int mode = 0; mode < 3; ++mode)
         {
             const int f = factorForMode(mode);
-            osDelay[static_cast<size_t>(mode)] = f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0;
+            osDelay[static_cast<size_t>(mode)] = (f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0)
+                                                 + static_cast<double>(tubeamp::Amp2x::kDelay + midPad(f)) / f;
         }
         osFactor = factorForMode(osMode);
         for (auto& os : oversamplers) { os.setFactor(osFactor); os.reset(); }
@@ -162,9 +164,11 @@ public:
         for (auto& os : oversamplers) os.reset();
         eqpFilter.reset();
         meqFilter.reset();
-        for (auto& a : eqpAmp) a.reset();
-        for (auto& a : meqAmp) a.reset();
-        for (double& v : alignDelay) v = 0.0;
+        eqpAmp.reset();
+        meqAmp.reset();
+        programLine.fill(Pair(0.0));
+        tailLine.fill(Pair(0.0));
+        programPos = tailPos = 0;
         eqpFade = meqFade = 0.0;
         driveRamp = 0;
         snap = true;
@@ -198,8 +202,10 @@ public:
 
     // Delay, in host-rate samples, the path renders at Oversampling `mode`: the oversampler's
     // round trip plus one sample at the oversampled rate, which brings it to a whole number
-    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), so the reported latency is
-    // the rendered delay and not its rounding.
+    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), plus the midrange amplifier's
+    // 2x stage (Amp2x::kDelay at the path's rate, padded to whole host samples: 5.5 + 0.5 at
+    // 2x, 2.75 + 0.25 at 4x, 11 at 1x), which the program unit's output waits out with the
+    // mid section in or out. So the reported latency is the rendered delay, not its rounding.
     double oversamplingDelay(int mode) const noexcept
     {
         return osDelay[static_cast<size_t>(std::clamp(mode, 0, 2))];
@@ -247,28 +253,42 @@ public:
                 if (driveRamp > 0)
                 {
                     driveNow = --driveRamp == 0 ? driveGoal : driveNow + driveStep;
-                    for (auto& a : eqpAmp) a.setDrive(driveNow);
-                    for (auto& a : meqAmp) a.setDrive(driveNow);
+                    eqpAmp.setDrive(driveNow);
+                    meqAmp.setDrive(driveNow);
                 }
-                for (int ch = 0; ch < chans; ++ch)
+                // The networks and amplifiers run both channels at once, one in each lane (a
+                // mono path leaves the second lane at rest).
+                const Pair in(static_cast<double>(phases[0][ph]), chans > 1 ? static_cast<double>(phases[1][ph]) : 0.0);
+                Pair net = eqpFilter.tick(in);
+                if (eqpFade > 0.0)
+                    net = mulAdd(Pair(eqpOldGain), eqpOld.tick(in) - net, net);   // the design before the switch, fading out
+                Pair v = eqpAmp.process(net);
+                // The midrange amplifier's 2x stage returns its signal Amp2x::kDelay samples
+                // late; the program unit's output waits as long, mid section in or out.
+                const Pair dry = programLine[static_cast<size_t>(programPos)];
+                programLine[static_cast<size_t>(programPos)] = v;
+                programPos = programPos + 1 < tubeamp::Amp2x::kDelay ? programPos + 1 : 0;
+                if (mid)
                 {
-                    const double in = static_cast<double>(phases[ch][ph]);
-                    double net = eqpFilter.tick(ch, in);
-                    if (eqpFade > 0.0)
-                        net += eqpOldGain * (eqpOld.tick(ch, in) - net);   // the design before the switch, fading out
-                    double v = eqpAmp[static_cast<size_t>(ch)].process(net);
-                    if (mid)
-                    {
-                        double mnet = meqFilter.tick(ch, v);
-                        if (meqFade > 0.0)
-                            mnet += meqOldGain * (meqOld.tick(ch, v) - mnet);
-                        const double m = meqAmp[static_cast<size_t>(ch)].process(mnet);
-                        v += midMix * (m - v);
-                    }
-                    if (osFactor > 1)
-                        std::swap(v, alignDelay[static_cast<size_t>(ch)]);   // one oversampled sample: see oversamplingDelay()
-                    phases[ch][ph] = static_cast<float>(v);
+                    Pair mnet = meqFilter.tick(v);
+                    if (meqFade > 0.0)
+                        mnet = mulAdd(Pair(meqOldGain), meqOld.tick(v) - mnet, mnet);
+                    v = mulAdd(Pair(midMix), meqAmp.process(mnet) - dry, dry);
                 }
+                else
+                {
+                    v = dry;
+                }
+                // The last few oversampled samples (see oversamplingDelay()) bring the delay to
+                // a whole number of host samples.
+                if (tailLength > 0)
+                {
+                    tailLine[static_cast<size_t>(tailPos)] = v;
+                    v = tailLine[static_cast<size_t>((tailPos + kTailCap - tailLength) % kTailCap)];
+                }
+                tailPos = (tailPos + 1) % kTailCap;
+                for (int ch = 0; ch < chans; ++ch)
+                    phases[ch][ph] = static_cast<float>(v.lane(ch));
             }
             for (int ch = 0; ch < chans; ++ch)
             {
@@ -289,6 +309,8 @@ public:
 
 private:
     static constexpr int kChannels = 2;
+    static_assert(kChannels == 2, "the networks and amplifiers run the two channels as one pair (tubenet::Pair)");
+    using Pair = tubenet::Pair;
     // Time between control updates. While a knob moves, its network is redesigned once per
     // interval and the coefficients ramp across it. Kept in time, not samples, so the cost
     // of a moving control and the length of a ramp do not depend on the rate.
@@ -297,65 +319,9 @@ private:
     static constexpr double kMidFadeSeconds = 0.010;
     static constexpr double kSwitchFadeSeconds = 0.010;
 
-    // The amplifier behind a network, per channel (its makeup gain and roll-off are part of
-    // the network filter's input FIR). With v the level the amplifier works at:
-    //
-    //     p = one-pole low-pass of v at kNlFluxHz   (above the corner: v integrated, i.e. flux)
-    //     y = v + v (k2 p + k3 p^2) + a2 v^2 + a3 v^3 - cp max(v - tp, 0)^2 + cn max(-v - tn, 0)^2
-    //
-    // The polynomial is the valve stage. The p terms are the transformer: its distortion
-    // rises toward low frequencies, the second harmonic as 1/f and a quarter cycle away from
-    // the polynomial's, the third as 1/f^2. The two knees are the midrange unit's amplifier
-    // running out of swing, earlier on one side than the other (the program unit has none in
-    // the fitted range). The polynomial is third order, which at 88.2 kHz and above folds
-    // nothing back below 20 kHz. The knees and the limit are not polynomials: driven into
-    // them (the midrange amplifier past 0 dBFS, or Drive well above 0.3) some of their
-    // products do fold back, about -55 dBc for a full-scale 15 kHz tone at Drive 1.
-    // A 1 Hz high-pass follows, as in the reference.
-    struct Amp
-    {
-        void reset() noexcept { dc = 0.0; flux = 0.0; }
-
-        void configure(double rate, double highPassHz, const double* nl, const double* knee) noexcept
-        {
-            coeff = 1.0 - std::exp(-2.0 * tubenet::kPi * highPassHz / rate);
-            fluxCoeff = 1.0 - std::exp(-2.0 * tubenet::kPi * tubenet::kNlFluxHz / rate);
-            a2 = nl[0]; a3 = nl[1]; k2 = nl[2]; k3 = nl[3];
-            if (knee != nullptr) { tp = knee[0]; tn = knee[1]; cp = knee[2]; cn = knee[3]; }
-        }
-
-        // Drive scales the level the nonlinearity sees and scales its product back, so the
-        // small-signal response does not move. 0 switches the nonlinearity off.
-        void setDrive(double scale) noexcept
-        {
-            drive = scale;
-            invDrive = scale > 0.0 ? 1.0 / scale : 0.0;
-        }
-
-        inline double process(double x) noexcept
-        {
-            // The terms are fitted up to +4 dBFS; past +12 dBFS they are held, not extrapolated.
-            // The flux follows the signal even with Drive at 0 (it then decays to rest), so
-            // what it held is gone by the time Drive comes back up.
-            const double v = std::clamp(x * drive, -kNlLimit, kNlLimit);
-            flux += fluxCoeff * (v - flux);
-            if (drive > 0.0)
-            {
-                const double over = std::max(v - tp, 0.0), under = std::max(-v - tn, 0.0);
-                x += (v * (k2 * flux + k3 * flux * flux) + a2 * v * v + a3 * v * v * v
-                      - cp * over * over + cn * under * under) * invDrive;
-            }
-            dc += coeff * (x - dc);
-            return x - dc;
-        }
-
-        static constexpr double kNlLimit = 4.0;
-        double coeff = 0.0, fluxCoeff = 0.0;
-        double a2 = 0.0, a3 = 0.0, k2 = 0.0, k3 = 0.0;
-        double tp = kNlLimit, tn = kNlLimit, cp = 0.0, cn = 0.0;
-        double drive = 1.0, invDrive = 1.0;
-        double dc = 0.0, flux = 0.0;
-    };
+    // The amplifier behind each network (MultiQTubeAmp.hpp): its makeup gain and roll-off are
+    // part of the network filter's input FIR, its nonlinearity and coupling are tubeamp::Amp;
+    // the midrange unit's runs at twice the path's rate (tubeamp::Amp2x).
 
     // Tube Drive: 0.3 is the reference units' own level. Above it the amplifiers are driven
     // harder (+24 dB at 1), below it softer; 0 is a clean path.
@@ -380,6 +346,20 @@ private:
         return safeIsFinite(v) ? std::clamp(static_cast<double>(v), 0.0, 10.0) : 0.0;
     }
 
+    // Samples at the path's rate the midrange amplifier's 2x stage needs on top of its own
+    // delay to come to a whole number of host samples.
+    static constexpr int midPad(int factor) noexcept
+    {
+        return (factor - tubeamp::Amp2x::kDelay % factor) % factor;
+    }
+
+    // Samples the tail line delays the path by at a rate factor: the one oversampled sample
+    // that completes the oversampler's round trip, and the midrange stage's padding.
+    static constexpr int tailFor(int factor) noexcept
+    {
+        return (factor > 1 ? 1 : 0) + midPad(factor);
+    }
+
     int factorForMode(int mode) const noexcept
     {
         const int user = mode == 2 ? 4 : mode == 1 ? 2 : 1;
@@ -393,8 +373,14 @@ private:
         updateInterval = std::max(16, static_cast<int>(std::lround(internalRate * kUpdateSeconds)));
         knobCoeff = 1.0 - std::exp(-updateInterval / (internalRate * kKnobSmoothingSeconds));
         fadeStep = 1.0 / (internalRate * kSwitchFadeSeconds);
-        for (auto& a : eqpAmp) a.configure(internalRate, tubenet::kEqpAmpHighPassHz, tubenet::kNlEqp, nullptr);
-        for (auto& a : meqAmp) a.configure(internalRate, tubenet::kMeqAmpHighPassHz, tubenet::kNlMeq, tubenet::kNlMeqKnee);
+        eqpAmp.configure(internalRate, tubenet::kEqpAmp);
+        meqAmp.configure(internalRate, tubenet::kMeqAmp);   // runs at twice internalRate
+        // The line reads `tailLength` samples back from the one just written: a tail as long as
+        // the line would read that sample itself, with no delay. Every factor the path runs at
+        // (factorForMode: 1, 2 or 4) has to fit.
+        static_assert(tailFor(1) < kTailCap && tailFor(2) < kTailCap && tailFor(4) < kTailCap,
+                      "the tail line must be longer than the longest tail");
+        tailLength = tailFor(osFactor);
         untilUpdate = 0;
     }
 
@@ -438,8 +424,8 @@ private:
             midStep = 0.0;
             driveNow = driveGoal = driveTarget;
             driveRamp = 0;
-            for (auto& a : eqpAmp) a.setDrive(driveNow);
-            for (auto& a : meqAmp) a.setDrive(driveNow);
+            eqpAmp.setDrive(driveNow);
+            meqAmp.setDrive(driveNow);
         }
         else
         {
@@ -480,7 +466,7 @@ private:
                 {
                     meqFilter.reset();
                     meqFade = 0.0;
-                    for (auto& a : meqAmp) a.reset();
+                    meqAmp.reset();
                     meqMoved = true;
                     meqEntering = true;
                 }
@@ -541,7 +527,8 @@ private:
     tubenet::NetworkFilter eqpFilter, meqFilter;
     tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
     double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
-    std::array<Amp, kChannels> eqpAmp, meqAmp;
+    tubeamp::Amp eqpAmp;
+    tubeamp::Amp2x meqAmp;
 
     tubenet::EqpSettings eqpTarget, eqpNow;
     tubenet::MeqSettings meqTarget, meqNow;
@@ -551,7 +538,13 @@ private:
     double knobCoeff = 1.0;
     int updateInterval = 256;
     int untilUpdate = 0;
-    std::array<double, kChannels> alignDelay {};
+    // The program unit's output while the midrange amplifier's 2x stage catches up, and the
+    // samples that make the path's delay a whole number of host samples (see
+    // oversamplingDelay()).
+    static constexpr int kTailCap = 4;
+    std::array<Pair, tubeamp::Amp2x::kDelay> programLine {};
+    std::array<Pair, kTailCap> tailLine {};
+    int programPos = 0, tailPos = 0, tailLength = 0;
     bool snap = true;          // next update lands on the targets without a ramp
     bool meqEntering = false;  // mid section coming back in: no ramp from stale coefficients
 };

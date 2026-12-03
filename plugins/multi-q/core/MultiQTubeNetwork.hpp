@@ -20,12 +20,15 @@
 //                            by least squares, removes what the hold leaves over
 //                            the audio band and carries the amplifier's gain and
 //                            roll-off (and is held near the analog response above it).
-//   3. NetworkFilter         x[n+1] = P x[n] + g u[n],  y[n] = c x[n] + d u[n]
+//   3. NetworkFilter         x[n+1] = P x[n] + g u[n],  y[n] = c x[n] + d u[n],
+//                            both channels at once (one in each lane of a Pair)
 //
 // Steps 1 and 2 run only when a setting changes, at control rate; coefficients then
 // ramp linearly to the new design. Nothing here allocates.
 
 #pragma once
+
+#include "MultiQTubePair.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +37,20 @@ namespace duskaudio
 {
 namespace tubenet
 {
+
+// The fitted large-signal model of one unit's amplifier; tubeamp::Amp (MultiQTubeAmp.hpp) runs it.
+struct AmpFit
+{
+    double fluxHz;                          // transformer core: corner of the flux one-pole
+    double phi0, fa, fb, fc;                // core gain law, rational form (qp = 0)
+    double k2, k3, k4, k5, qp, qo;          // core gain law, flux polynomial form (qp > 0)
+    double tp, wp, tn, wn;                  // first stage's swing limits (knee start, half-width)
+    double c1, s1, ws;                      // next grid's conduction: threshold, slope above, half-width
+    double a2, a3, a5;                      // valve curvature
+    double t2p, w2p, t2n, w2n;              // second stage's limits
+    double kc, kd, r, cathodeHz;            // bias: charge and discharge rates (1/s), slow-gain ratio, bypass corner
+    double highPassHz;                      // output coupling
+};
 
 #include "MultiQTubeFit.inc"
 
@@ -584,8 +601,8 @@ class NetworkFilter
 public:
     void reset() noexcept
     {
-        for (auto& ch : state) for (double& v : ch) v = 0.0;
-        for (auto& ch : history) for (double& v : ch) v = 0.0;
+        for (Pair& v : state) v = Pair(0.0);
+        for (Pair& v : history) v = Pair(0.0);
         rampLeft = 0;
     }
 
@@ -610,7 +627,7 @@ public:
         rampLeft = rampSamples;
     }
 
-    // Call once per sample frame, before tick() for each channel.
+    // Call once per sample frame, before tick().
     inline void advance() noexcept
     {
         if (rampLeft <= 0)
@@ -630,33 +647,34 @@ public:
         for (int k = 0; k < kFirTaps; ++k) cur.fir[k] += step.fir[k];
     }
 
-    inline double tick(int ch, double in) noexcept
+    // Both channels, one in each lane. Per lane these are the operations of a one-channel
+    // step in the same order (each multiply-accumulate a mulAdd, formed as the scalar
+    // a * b + c is), so a lane gives what that step gives.
+    inline Pair tick(Pair in) noexcept
     {
-        double* h = history[ch];
-        for (int k = kFirTaps - 1; k > 0; --k) h[k] = h[k - 1];
-        h[0] = in;
-        double u = 0.0;
-        for (int k = 0; k < kFirTaps; ++k) u += cur.fir[k] * h[k];
+        for (int k = kFirTaps - 1; k > 0; --k) history[k] = history[k - 1];
+        history[0] = in;
+        Pair u(0.0);
+        for (int k = 0; k < kFirTaps; ++k) u = mulAdd(Pair(cur.fir[k]), history[k], u);
 
-        double* x = state[ch];
-        double y = cur.d * u;
-        double next[kMaxStates];
+        Pair y = Pair(cur.d) * u;
+        Pair next[kMaxStates];
         for (int i = 0; i < kMaxStates; ++i)
         {
-            y += cur.c[i] * x[i];
-            double v = cur.g[i] * u;
-            for (int j = 0; j < kMaxStates; ++j) v += cur.P[i][j] * x[j];
+            y = mulAdd(Pair(cur.c[i]), state[i], y);
+            Pair v = Pair(cur.g[i]) * u;
+            for (int j = 0; j < kMaxStates; ++j) v = mulAdd(Pair(cur.P[i][j]), state[j], v);
             next[i] = v;
         }
-        for (int i = 0; i < kMaxStates; ++i) x[i] = next[i];
+        for (int i = 0; i < kMaxStates; ++i) state[i] = next[i];
         return y;
     }
 
 private:
     Discrete cur, step, goal;
     int rampLeft = 0;
-    double state[2][kMaxStates] = {};
-    double history[2][kFirTaps] = {};
+    Pair state[kMaxStates];
+    Pair history[kFirTaps];
 };
 
 } // namespace tubenet

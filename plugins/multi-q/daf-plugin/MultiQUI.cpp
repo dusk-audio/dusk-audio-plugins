@@ -15,11 +15,11 @@
 // Digital (8-band curve editor + strips + detail panel), Match (spectrum-learn
 // overlays + LEARN & MATCH panel), British (this console) and Tube (passive tube program EQ).
 //
-// Everything is drawn in a 960x680 design space, uniformly scaled and letterboxed
-// inside the 1040x680 window (side chassis margins), exactly as FourKEQUI does.
+// The default window fits the 960x680 face. Host-supplied sizes scale it uniformly.
 
 #include "DafUI.hpp"
 #include "MultiQParams.hpp"
+#include "MultiQVersion.hpp"
 #include "MultiQProgramPresets.hpp"  // Digital factory presets (header dropdown)
 #include "MultiQAccess.hpp"   // same-process meter/analyzer bridge (weak accessors)
 #include "FourKEQDSP.hpp"
@@ -27,6 +27,7 @@
 #include "MultiQTube.hpp"     // Tube curve: the audio path's own networks
 #include "MultiQTubeTransfer.hpp"   // Tube -> Digital bands
 
+#include "DearImGui/imgui_internal.h"  // gradient shading on the Tube control meshes
 #include "DuskKnobRing.hpp"
 #include "DuskImGuiFont.hpp"
 #include "DuskImGuiTextInput.hpp"
@@ -46,9 +47,12 @@ START_NAMESPACE_DAF
 
 namespace
 {
-    constexpr float kDesignW = 960.0f;
-    constexpr float kDesignH = 680.0f;             // graph shown
-    constexpr float kDesignHCollapsed = 556.0f;    // graph hidden (band removed)
+    constexpr float kDesignW = DAF_UI_DEFAULT_WIDTH;
+    constexpr float kDesignH = DAF_UI_DEFAULT_HEIGHT; // graph shown
+    constexpr float kMinScale = 0.6f;
+    constexpr uint kMinWidth = static_cast<uint>(kDesignW * kMinScale + 0.5f);
+    constexpr uint kMinHeight = static_cast<uint>(kDesignH * kMinScale + 0.5f);
+    constexpr float kBritishCollapsedH = 556.0f;   // British graph band removed
     constexpr float kFMin = 20.0f, kFMax = 20000.0f;
 
     // graph + meter rects
@@ -59,10 +63,19 @@ namespace
     // column dividers
     constexpr float COL[7] = { 40, 186, 331, 477, 622, 768, 920 };
 
-    // preset dropdown box (design coords) — shared by the header box + popup.
-    constexpr float kPresetX0 = 200.f, kPresetY0 = 26.f, kPresetX1 = 396.f, kPresetY1 = 56.f;
-    constexpr float kPresetRowH = 22.f;
-    constexpr float kHdrY0 = 26.f, kHdrY1 = 56.f;   // header button row
+    // Multi-Comp 2's rack header materials and mode-tab dimensions.
+    namespace headerTheme
+    {
+        constexpr ImU32 ink = IM_COL32(232, 234, 238, 255);
+        constexpr ImU32 dim = IM_COL32(162, 168, 180, 255);
+        constexpr ImU32 well = IM_COL32(24, 25, 29, 255);
+        constexpr ImU32 raised = IM_COL32(43, 46, 54, 255);
+        constexpr ImU32 edge = IM_COL32(75, 79, 90, 255);
+        constexpr ImU32 green = IM_COL32(76, 103, 48, 255);
+        constexpr ImU32 greenDark = IM_COL32(39, 57, 24, 255);
+        constexpr ImU32 greenEdge = IM_COL32(103, 132, 75, 255);
+        constexpr float tabWidth = 92.f, tabGap = 4.f, rowTop = 48.f, rowBottom = 74.f;
+    }
 
     // band face colours
     constexpr ImU32 C_LF_BROWN  = IM_COL32(96, 56, 48, 255);   // British LF maroon knob
@@ -77,7 +90,6 @@ namespace
     const     char*  MK_DRIVE_L[] = { "0", "25", "50", "75", "100" };
 
     constexpr ImU32 kPanel   = IM_COL32(34, 34, 37, 255);
-    constexpr ImU32 kHeader  = IM_COL32(18, 18, 20, 255);
     constexpr ImU32 kAmber   = IM_COL32(150, 96, 32, 255);
     constexpr ImU32 kGreenBtn = IM_COL32(48, 108, 56, 255);
 
@@ -205,19 +217,59 @@ namespace
         }
     }
 
-    // Tube face theme, by role. The control panel below the plot uses only these.
+    // Both modules share the program EQ's grey-green enamel and cream silkscreen.
+    // The red pilot in the header shows whether the whole rack is processing audio.
     namespace tubeTheme
     {
-        constexpr ImU32 chassis      = IM_COL32(46, 38, 31, 255);    // panel ground
-        constexpr ImU32 chassisEdge  = IM_COL32(80, 66, 52, 255);    // panel outline
-        constexpr ImU32 seam         = IM_COL32(30, 24, 19, 255);    // between the two units, and the gain column
-        constexpr ImU32 legend       = IM_COL32(214, 196, 168, 255); // control and section legends
-        constexpr ImU32 legendDim    = IM_COL32(128, 116, 100, 255); // legends of a section that is out
-        constexpr ImU32 numeral      = IM_COL32(186, 170, 146, 255); // printed scale around a control
-        constexpr ImU32 knobFace     = IM_COL32(120, 78, 52, 255);   // bronze knob face
-        constexpr ImU32 selectorFace = IM_COL32(58, 46, 37, 255);    // rotary switch face
-        constexpr ImU32 lampOn       = IM_COL32(48, 108, 56, 255);   // IN switch, section in
-        constexpr ImU32 lampOff      = IM_COL32(50, 44, 38, 255);    // IN switch, section out
+        // faceplates
+        constexpr ImU32 plate        = IM_COL32(73, 86, 88, 255);
+        constexpr ImU32 plateRim     = IM_COL32(40, 48, 50, 255);    // plate outline
+        constexpr ImU32 plateBevel   = IM_COL32(104, 118, 121, 255); // the lit top edge
+        constexpr ImU32 rackEar      = IM_COL32(26, 26, 25, 255);    // rack-ear slots
+        constexpr ImU32 screwHead    = IM_COL32(150, 153, 152, 255);
+        constexpr ImU32 screwShade   = IM_COL32(84, 88, 88, 255);
+        constexpr ImU32 screwSlot    = IM_COL32(44, 46, 46, 255);
+        // silkscreen
+        constexpr ImU32 legend       = IM_COL32(237, 232, 207, 255); // legends, scales, nameplates
+        constexpr ImU32 legendDim    = IM_COL32(188, 190, 179, 255); // on a unit that is out
+        // controls
+        constexpr ImU32 knobBody     = IM_COL32(16, 16, 17, 255);    // knob skirt, lever bar
+        constexpr ImU32 knobFlute    = IM_COL32(46, 46, 49, 255);    // fluted grip, lever top
+        constexpr ImU32 bakeliteLight = IM_COL32(104, 101, 91, 255);
+        constexpr ImU32 bakeliteDark  = IM_COL32(12, 12, 13, 255);
+        constexpr ImU32 capLight      = IM_COL32(63, 61, 55, 255);
+        constexpr ImU32 chromeLight   = IM_COL32(228, 226, 210, 255);
+        constexpr ImU32 rubyLight     = IM_COL32(255, 111, 94, 255);
+        constexpr ImU32 rubyShade     = IM_COL32(102, 9, 12, 255);
+        constexpr ImU32 knobCap      = IM_COL32(25, 25, 27, 255);
+        constexpr ImU32 knobSheen    = IM_COL32(255, 255, 255, 30);
+        constexpr ImU32 knobShadow   = IM_COL32(0, 0, 0, 80);        // cast down and right
+        constexpr ImU32 pointer      = IM_COL32(236, 232, 220, 255); // white line at the value
+        constexpr ImU32 chromeShade  = IM_COL32(106, 109, 113, 255);
+        constexpr ImU32 lampLit      = IM_COL32(232, 38, 34, 255);   // pilot lamp: unit on
+        constexpr ImU32 lampHot      = IM_COL32(255, 190, 180, 255); // its bright core
+        constexpr ImU32 lampGlow     = IM_COL32(232, 38, 34, 56);
+        constexpr ImU32 lampDark     = IM_COL32(72, 28, 26, 255);    // unit off
+        // this plug-in's own trims, on a plain strip: not part of the units
+        constexpr ImU32 strip        = IM_COL32(34, 36, 38, 255);
+        constexpr ImU32 stripRim     = IM_COL32(56, 60, 62, 255);
+        constexpr ImU32 stripText    = IM_COL32(196, 198, 200, 255);
+        // response plot
+        constexpr ImU32 plotFrame    = IM_COL32(52, 62, 65, 255);
+        constexpr ImU32 plotGround   = IM_COL32(16, 20, 22, 255);
+        constexpr ImU32 plotGridFreq = IM_COL32(38, 46, 49, 255);
+        constexpr ImU32 plotGridDb   = IM_COL32(34, 41, 44, 255);
+        constexpr ImU32 plotZero     = IM_COL32(68, 81, 84, 255);
+        constexpr ImU32 plotFreqText = IM_COL32(140, 150, 150, 255);
+        constexpr ImU32 plotDbText   = IM_COL32(160, 168, 166, 255);
+        constexpr ImU32 plotNote     = IM_COL32(104, 116, 116, 255);   // READ-ONLY
+        constexpr ImU32 curveLow     = IM_COL32(96, 160, 200, 205);    // low boost / cut
+        constexpr ImU32 curveHigh    = IM_COL32(130, 196, 224, 205);   // high boost / cut
+        constexpr ImU32 curveMid     = IM_COL32(216, 168, 110, 205);   // mid-range unit
+        constexpr ImU32 curveTotal   = IM_COL32(236, 232, 220, 255);   // the whole path
+        constexpr ImU32 hudOff       = IM_COL32(38, 46, 49, 235);      // analyzer / freeze off
+        constexpr ImU32 hudFrozen    = IM_COL32(40, 110, 150, 255);
+
     }
     // A frequency switch's printed positions and the frequency each one is.
     struct TubeSwitchTyping
@@ -261,18 +313,27 @@ namespace
         return true;
     }
     // Tube type scale (baked sizes, see kFontSizes): legends and captions, printed scales.
+    // Sized for legibility, not looks, so neither may shrink. The owner's floor asks for legends
+    // of 16 px and up on screen at the smallest window; these are design px, and at the 0.6
+    // minimum scale a 16 px legend shows at 9.6 px, under that floor (a plugin-wide question
+    // left open for the owner).
     constexpr float kTubeLegendSize  = 16.f;
     constexpr float kTubeNumeralSize = 13.f;
     // Tube control sizes (radius, design px), by importance.
-    constexpr float kTubeMainR   = 28.f;   // boost, atten, peak and dip knobs
-    constexpr float kTubeTrimR   = 22.f;   // input, drive, output
-    constexpr float kTubeBwR     = 20.f;   // bandwidth
-    constexpr float kTubeSwitchR = 18.f;   // frequency switches
-    constexpr float kTubeSelR    = 16.f;   // attenuation select
-    // Centre of the column at the units' left edge (IN and POWER switches, MID-RANGE caption):
-    // the caption clears the panel edge (44) and the switches the low-peak switch's numerals.
-    constexpr float kTubeSideX   = 92.f;
-    constexpr float TGY0 = 104.f, TGY1 = 244.f;                 // tube response plot
+    constexpr float kTubeMainR    = 30.f;   // boost, atten, peak and dip: fluted knobs
+    constexpr float kTubeBwR      = 20.f;   // bandwidth: fluted knob
+    constexpr float kTubeSwitchR  = 19.f;   // frequency selectors: bar levers
+    constexpr float kTubeSelR     = 17.f;   // attenuation select: arrowhead knob
+    constexpr float kTubeTrimR    = 17.f;   // input, drive, output: small round knobs
+    constexpr float kTubeScaleGap = 10.f;   // printed scale, out from a knob's edge
+    // The two units' faceplates and the strip for the plug-in's trims (x0, y0, x1, y1). Inside
+    // a plate the controls sit where they sit on the unit, scaled to the plate; legends and
+    // scales are larger than the units' print, for reading at the plug-in's window sizes.
+    constexpr float kProgramPlate[4] = { 44.f, 236.f, 828.f, 478.f };
+    constexpr float kMidPlate[4]     = { 44.f, 486.f, 828.f, 658.f };
+    constexpr float kTrimStrip[4]    = { 836.f, 236.f, 916.f, 658.f };
+    constexpr float TGY0 = 100.f, TGY1 = 226.f;                 // tube response plot
+    constexpr float kTubeGraphBand = kProgramPlate[1] - TGY0;
 }
 
 class MultiQUI : public UI, public duskdaf::ParamHost
@@ -285,7 +346,7 @@ public:
             values[i] = kMqParams[i].def;
         // Free resize with a sane minimum; onImGuiDisplay uniformly scales +
         // letterboxes the fixed 960x680 design into any window size (no distortion).
-        setGeometryConstraints(624, 408, false);
+        setGeometryConstraints(kMinWidth, kMinHeight, false);
         static const float kFontSizes[] = { 9.f, 11.f, 13.f, 16.f, 20.f, 26.f };
         fontSet = duskdaf::loadCrispFontSet(kFontSizes, 6, getScaleFactor());
         labelFont = fontSet.primary();
@@ -336,18 +397,19 @@ protected:
            #endif
         }
 
-        const bool british = (int)std::lround(values[kParamEqType]) == kBritishModeIndex;
+        const int mode = choiceIdx(kParamEqType);
 
         // Uniform scale + letterbox: scale the whole design by the SMALLER of the
         // width/height ratios and centre it; leftover area is a chassis margin.
-        const float designH = (british && !showGraph) ? kDesignHCollapsed : kDesignH;
+        const float designH = designHeight(mode);
+        const bool graphVisible = designH == kDesignH;
         const float s = std::min(winW / kDesignW, winH / designH);
         const ImVec2 org((winW - kDesignW * s) * 0.5f, (winH - designH * s) * 0.5f);
         panel.begin(s, org, labelFont, this);
 
         // Control rows keep their design spacing (no vertical compression); shift
         // up when the graph is hidden to fill the reclaimed band.
-        ctlDstTop_ = showGraph ? 220.0f : 96.0f;
+        ctlDstTop_ = graphVisible ? 220.0f : 96.0f;
         ctlScaleY_ = 1.0f;
 
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -365,46 +427,25 @@ protected:
         const bool helpOverlayWasOpen = showHelpOverlay_;
         const bool creditsWasOpen = showCredits;
 
-        if (british)
+        // Claim pointer input before submitting any controls under an overlay.
+        if (showCredits || showHelpOverlay_)
         {
-            drawHeader(dl);
-            drawCharSelector(dl);
-            if (showGraph)
-                drawGraph(dl);
-            // Absorb input under a modal (preset list / credits / '?' overlay)
-            // BEFORE controls, so the blocker wins ImGui's hover. The help
-            // overlay MUST be in here: knob value bubbles draw on the foreground
-            // draw list, which composites after every window, so a knob left
-            // hoverable under the overlay paints its bubble over the scrim.
-            if (presetOpen || showCredits || showHelpOverlay_)
-            {
-                ImGui::SetCursorScreenPos(ImVec2(0, 0));
-                ImGui::InvisibleButton("modalblock", ImVec2(winW, winH));
-                if (showHelpOverlay_ && ImGui::IsItemClicked()) showHelpOverlay_ = false;
-            }
+            ImGui::SetCursorScreenPos(ImVec2(0, 0));
+            ImGui::InvisibleButton("modalblock", ImVec2(winW, winH));
+            if (showHelpOverlay_ && ImGui::IsItemClicked()) showHelpOverlay_ = false;
+        }
+
+        drawRackHeader(dl, mode, winW);
+        switch (mode)
+        {
+        case kBritishModeIndex:
+            if (graphVisible) drawGraph(dl);
             drawColumns(dl);
             drawMeters(dl);
-            if (presetOpen)
-                drawPresetPopup(dl, winW, winH);
-        }
-        else
-        {
-            const int mode = (int)std::lround(values[kParamEqType]);
-            drawSimpleHeader(dl, "Dusk Audio");
-            // Same pre-controls blocker as the British branch above; see the note
-            // there for why showHelpOverlay_ has to be part of it.
-            if (showCredits || showHelpOverlay_)
-            {
-                ImGui::SetCursorScreenPos(ImVec2(0, 0));
-                ImGui::InvisibleButton("modalblock", ImVec2(winW, winH));
-                if (showHelpOverlay_ && ImGui::IsItemClicked()) showHelpOverlay_ = false;
-            }
-            // Digital gets the full JUCE-style header (A/B, character dropdown,
-            // preset, Save, Auto Gain, mode, range, Oversample, Bypass); Match/Tube
-            // keep the shared 4-segment EQ-TYPE character selector.
-            if (mode == kDigitalModeIndex)   { drawDigitalHeader(dl); drawDigital(dl); }
-            else if (mode == kTubeModeIndex) { drawCharSelector(dl); drawTubePresetCombo(dl); drawTube(dl); }
-            else                             { drawCharSelector(dl); drawMatch(dl); } // Match spectrum-learn UI
+            break;
+        case kTubeModeIndex: drawTube(dl, graphVisible); break;
+        case kMatchModeIndex: drawMatch(dl); break;
+        default: drawDigital(dl); break;
         }
 
         if (showCredits)
@@ -415,16 +456,25 @@ protected:
         handleKeyboardShortcuts();
         if (showHelpOverlay_)
             drawHelpOverlay(dl, winW, winH);
+        // Keyboard navigation reaches the face past the pointer block: with an overlay up, Space
+        // or Enter would still activate a focused control (the header's BYPASS among them), and
+        // a disabled item would not stop it (ImGui's nav activation does not test the flag).
+        // ImGui activates only under a visible nav cursor, so it is hidden while an overlay is up.
+        // Set here, after the overlay opens, it holds from the next frame's input on, the key that
+        // closes the overlay included, and stays hidden after it until navigation (an arrow or
+        // Tab) shows it again.
+        if (showCredits || showHelpOverlay_)
+            ImGui::SetNavCursorVisible(false);
 
         // Own resize grip, submitted LAST so it wins ImGui's hover race (over the
         // preset popup, the credits card and the '?' overlay alike) and paints over
         // everything. AUv2 hosts (Logic) never provide a window grip of their own;
         // on VST3/CLAP the host's grip stays available and this is simply a second
-        // way to do the same thing. `designH`, not kDesignH: the British skin's
-        // design is shorter with the graph hidden, and the grip has to drive the
+        // way to do the same thing. `designH`, not kDesignH: the hardware skins'
+        // designs are shorter with the graph hidden, and the grip has to drive the
         // same aspect this frame was letterboxed to.
         const duskdaf::ResizeGripState grip =
-            panel.resizeGrip(dl, winW, winH, kDesignW, designH);
+            panel.resizeGrip(dl, winW, winH, kDesignW, designH, kMinScale);
 
         ImGui::End();
         ImGui::PopStyleVar(2);
@@ -442,15 +492,48 @@ protected:
 
         // Applied after End() so a host that services the resize synchronously
         // cannot re-enter the UI in the middle of this window's submission.
-        if (grip.resized)
+        const float nextDesignH = designHeight(choiceIdx(kParamEqType));
+        const uint height = static_cast<uint>(winH);
+        if (height != observedWindowHeight_)
+        {
+            // A host can resize freely or delay/decline a request. Keep the
+            // user's zoom and avoid accumulating rounding on hide/show cycles.
+            if (height != std::lround(windowHeightScale_ * lastDesignHeight_))
+                windowHeightScale_ = winH / lastDesignHeight_;
+            observedWindowHeight_ = height;
+        }
+        if (nextDesignH != lastDesignHeight_)
+        {
+            lastDesignHeight_ = nextDesignH;
+            const uint minH = static_cast<uint>(std::lround(kMinHeight * nextDesignH / kDesignH));
+            setGeometryConstraints(kMinWidth, minH, false);
+            if (!resetSizePending_)
+                setSize(static_cast<uint>(winW),
+                        std::max(minH, static_cast<uint>(std::lround(windowHeightScale_ * nextDesignH))));
+        }
+        else if (grip.resized && !resetSizePending_)
             setSize(grip.width, grip.height);
+        // Ctrl+0 (handleKeyboardShortcuts) asks for the default size of this frame's layout.
+        // It is the frame's only size request: a layout change or a grip drag in the same
+        // frame would otherwise follow it and undo the reset.
+        if (resetSizePending_)
+        {
+            resetSizePending_ = false;
+            setSize(DAF_UI_DEFAULT_WIDTH,
+                    static_cast<uint>(std::lround(DAF_UI_DEFAULT_HEIGHT * nextDesignH / kDesignH)));
+        }
     }
 
     // Control-area vertical remap (see FourKEQUI): maps a design Y in the
     // [220..662] band to the repositioned band so the strip fills the height.
     float cY(float y) const { return ctlDstTop_ + (y - 220.0f) * ctlScaleY_; }
 
-    void toggleGraph() { showGraph = !showGraph; }
+    float designHeight(int mode) const
+    {
+        if (mode == kBritishModeIndex && !britishGraphVisible_) return kBritishCollapsedH;
+        if (mode == kTubeModeIndex && !tubeGraphVisible_) return kDesignH - kTubeGraphBand;
+        return kDesignH;
+    }
 
     //========================================================================
     // Keyboard shortcuts — parity with JUCE MultiQEditor::keyPressed / the '?'
@@ -464,7 +547,7 @@ protected:
         if (io.WantTextInput) return;
         auto pressed = [](ImGuiKey k) { return ImGui::IsKeyPressed(k, false); };
 
-        // Overlay up: any key dismisses it (and swallows this frame's input).
+        // Overlay up: any key dismisses it, and no shortcut acts on that key.
         if (showHelpOverlay_)
         {
             for (ImGuiKey k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k = (ImGuiKey)(k + 1))
@@ -480,7 +563,12 @@ protected:
         if (!io.KeyShift && pressed(ImGuiKey_Q)) { cycleParam(kParamQCoupleMode, 9); return; }
         if (pressed(ImGuiKey_M)) { cycleParam(kParamProcessingMode, 5); return; }
         if (pressed(ImGuiKey_F)) { toggleFreeze(); return; }
-        if (io.KeyCtrl && pressed(ImGuiKey_0)) { setSize(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT); return; }
+        if (io.KeyCtrl && pressed(ImGuiKey_0))
+        {
+            // Resolved after ImGui::End() with the layout and grip requests (see onImGuiDisplay).
+            resetSizePending_ = true;
+            return;
+        }
 
         // ---- Digital / Match only (JUCE bails for British/Tube) ----
         const int mode = (int)std::lround(values[kParamEqType]);
@@ -597,169 +685,154 @@ protected:
 
 private:
     bool showHelpOverlay_ = false;
+    bool resetSizePending_ = false;   // Ctrl+0 asked for the default size this frame
     static constexpr int kFftSize = 2048;
     const auto& pal() const { return panel.palette(); }
     float sc() const { return panel.scale(); }
 
     //========================================================================
-    // character selector (Digital / Match / British / Tube) — always visible
+    // Shared rack header. Hosts, presets and clicks all drive the same EQ Type.
     //========================================================================
-    void drawCharSelector(ImDrawList* dl)
+    bool rackButton(ImDrawList* dl, const char* id, float left, float right,
+                    float top, float bottom, const char* label, float textSize,
+                    bool lit = false, bool modeTab = false)
     {
-        panel.text(dl, 352, 72, 10.5f, IM_COL32(150, 152, 156, 255), "EQ TYPE", 1, true);
-        const int cur = (int)std::lround(values[kParamEqType]);
-        // Right edge kept clear of the "DUSK AUDIO" label (right-aligned at x~934).
-        // Reserve the last slot for the cross-mode Transfer button (below).
-        const float x0 = 360.f, x1 = 786.f, segGap = 6.f;
-        const float segW = (x1 - x0 - 3.f * segGap) / 4.f;
+        namespace ht = headerTheme;
+        const ImVec2 a = panel.P(left, top), b = panel.P(right, bottom);
+        ImGui::SetCursorScreenPos(a);
+        const bool clicked = ImGui::InvisibleButton(id, b - a, ImGuiButtonFlags_EnableNav);
+        const bool hot = ImGui::IsItemHovered();
+        dl->AddRectFilled(a, b, ImGui::GetColorU32(lit ? ht::greenDark : hot ? ht::raised : ht::well), 2.f * sc());
+        dl->AddRect(a, b, ImGui::GetColorU32(lit ? ht::greenEdge : ht::edge), 2.f * sc(), 0, sc());
+        if (lit && modeTab)
+            dl->AddRectFilled(panel.P(left + 2.f, bottom - 2.f), panel.P(right - 2.f, bottom), ht::green);
+        if (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)
+            dl->AddRect(a, b, ht::ink, 2.f * sc(), 0, sc());
+        panel.text(dl, (left + right) * 0.5f, (top + bottom - textSize) * 0.5f, textSize,
+                   ImGui::GetColorU32(lit || hot ? ht::ink : ht::dim), label, 0, true);
+        return clicked;
+    }
+
+    template <size_t Count, class Load>
+    void drawFactoryMenu(const char* id, const mqprog::Program (&programs)[Count],
+                         int selected, bool allowInit, Load load)
+    {
+        const char* preview = selected >= 0 && selected < static_cast<int>(Count)
+                                  ? programs[selected].name : (allowInit ? "Init" : "Default");
+        ImGui::SetCursorScreenPos(panel.P(244, 9));
+        ImGui::SetNextItemWidth(228.f * sc());
+        ImGui::PushStyleColor(ImGuiCol_Button, headerTheme::greenDark);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, headerTheme::green);
+        if (ImGui::BeginCombo(id, preview))
+        {
+            if (allowInit && ImGui::Selectable("Init", selected < 0)) load(-1);
+            for (int i = 0; i < static_cast<int>(Count); ++i)
+            {
+                if (ImGui::Selectable(programs[i].name, i == selected)) load(i);
+                if (i == selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopStyleColor(2);
+    }
+
+    void drawRackHeader(ImDrawList* dl, int mode, float winW)
+    {
+        namespace ht = headerTheme;
+        const float s = sc();
+        const float top = panel.P(0, 0).y;
+        dl->AddRectFilled(ImVec2(0, top), ImVec2(winW, top + 80.f * s), IM_COL32(14, 14, 15, 255));
+        dl->AddRectFilledMultiColor(ImVec2(0, top), ImVec2(winW, top + 4.f * s),
+                                    IM_COL32(205, 203, 197, 255), IM_COL32(155, 154, 151, 255),
+                                    IM_COL32(91, 91, 91, 255), IM_COL32(118, 118, 116, 255));
+        dl->AddLine(ImVec2(0, top + 43.f * s), ImVec2(winW, top + 43.f * s), ht::edge, s);
+        const ImVec2 plate = panel.P(16, 6), end = panel.P(193, 38);
+        dl->AddRectFilledMultiColor(plate, end, IM_COL32(37, 37, 38, 255), IM_COL32(29, 29, 30, 255),
+                                   IM_COL32(16, 16, 17, 255), IM_COL32(19, 19, 20, 255));
+        dl->AddRect(plate, end, IM_COL32(185, 184, 180, 220), 3.5f * s, 0, s);
+        dl->AddLine(panel.P(24, 35), panel.P(185, 35), ht::greenEdge, s);
+        panel.text(dl, 25, 8, 23.f, ht::ink, "MULTI-Q 2", -1, true);
+        panel.text(dl, 184, 15, 12.f, ht::dim, "v" MQ2_VERSION_STRING, 1);
+        panel.text(dl, 944, 10, 21.f, ht::ink, "DUSK AUDIO", 1, true);
+        ImGui::SetCursorScreenPos(plate);
+        if (ImGui::InvisibleButton("titlecredits", end - plate))
+        {
+            showCredits = true;
+            creditsArmed = false;
+            creditsActionPressOwned = false;
+            creditsScroll = 0.f;
+        }
+
         for (int i = 0; i < 4; ++i)
         {
-            const float sx0 = x0 + i * (segW + segGap);
-            const float sx1 = sx0 + segW;
-            const bool on = (i == cur);
-            const ImVec2 b0 = panel.P(sx0, 61), b1 = panel.P(sx1, 83);
-            char id[16]; std::snprintf(id, sizeof(id), "char%d", i);
-            ImGui::SetCursorScreenPos(b0);
-            ImGui::InvisibleButton(id, ImVec2(b1.x - b0.x, b1.y - b0.y));
-            const bool hov = ImGui::IsItemHovered();
-            if (ImGui::IsItemClicked() && !on)
-            {
-                editParameter(kParamEqType, true);
-                values[kParamEqType] = (float)i;
-                setParameterValue(kParamEqType, (float)i);
-                editParameter(kParamEqType, false);
-            }
-            dl->AddRectFilled(b0, b1, on ? IM_COL32(60, 92, 130, 255) : IM_COL32(44, 44, 48, 255), 4.f * sc());
-            dl->AddRect(b0, b1, on ? IM_COL32(120, 160, 210, 240)
-                                   : (hov ? IM_COL32(150, 152, 156, 220) : IM_COL32(84, 84, 90, 200)),
-                        4.f * sc(), 0, 1.2f * sc());
-            panel.text(dl, 0.5f * (sx0 + sx1), 66, 10.5f,
-                       on ? pal().white : IM_COL32(168, 170, 174, 255), kCharLabels[i], 0, true);
+            const float left = 16.f + i * (ht::tabWidth + ht::tabGap);
+            char id[16];
+            std::snprintf(id, sizeof(id), "char%d", i);
+            if (rackButton(dl, id, left, left + ht::tabWidth, ht::rowTop, ht::rowBottom,
+                           kCharLabels[i], 16.f, mode == i, true) && mode != i)
+                setParamNotify(kParamEqType, static_cast<float>(i));
         }
 
-        // Cross-mode Transfer: bake the current British/Tube/Match curve into the
-        // Digital bands and switch to Digital (JUCE transferToDigitalButton, shown
-        // in every non-Digital mode). Never drawn in Digital (this fn isn't called).
+        pushComboStyle(s);
+        ImGui::PushFont(panel.pickFont(14.f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 2.f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(7.f * s, std::max(0.f, (26.f * s - ImGui::GetFontSize()) * 0.5f)));
+        if (mode != kMatchModeIndex)
         {
-            const ImVec2 b0 = panel.P(792.f, 61), b1 = panel.P(852.f, 83);
-            ImGui::SetCursorScreenPos(b0);
-            ImGui::InvisibleButton("xfer2dig", ImVec2(b1.x - b0.x, b1.y - b0.y));
-            const bool hov = ImGui::IsItemHovered();
-            if (ImGui::IsItemClicked()) transferCurrentEQToDigital();
-            dl->AddRectFilled(b0, b1, IM_COL32(52, 78, 120, 255), 4.f * sc());
-            dl->AddRect(b0, b1, hov ? IM_COL32(150, 180, 220, 240) : IM_COL32(84, 84, 90, 200), 4.f * sc(), 0, 1.2f * sc());
-            panel.text(dl, 822.f, 66, 9.5f, pal().white, "-> DIGITAL", 0, true);
-            if (hov) ImGui::SetTooltip("Transfer current EQ curve to Digital mode bands");
+            if (rackButton(dl, "compare", 202, 238, 9, 35, abIsA_ ? "A" : "B", 14.f, abIsA_)) toggleAB();
+            ImGui::SetItemTooltip("Switch A/B comparison bank");
+            if (mode == kDigitalModeIndex)
+                drawFactoryMenu("##dppreset", mqprog::kDigitalPrograms, digPreset_, true, [this](int i){ applyDigitalPreset(i); });
+            else if (mode == kBritishModeIndex)
+                drawFactoryMenu("##brpreset", mqprog::kBritishPrograms, currentPreset, false, [this](int i){ applyPreset(i); });
+            else
+                drawFactoryMenu("##tbpreset", mqprog::kTubePrograms, tubePreset_, true, [this](int i){ applyTubePreset(i); });
         }
+        if (mode != kDigitalModeIndex)
+        {
+            const float left = mode == kMatchModeIndex ? 202.f : 481.f;
+            const bool waitingForMatch = mode == kMatchModeIndex && !matchHasCorrection();
+            ImGui::BeginDisabled(waitingForMatch);
+            if (rackButton(dl, "xfer2dig", left, left + 146.f, 9, 35, "TRANSFER TO DIGITAL", 13.f))
+                transferCurrentEQToDigital();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", waitingForMatch ? "Learn Current and Reference, then click Match."
+                                                        : "Transfer the current EQ curve to Digital mode bands");
+        }
+        if (mode == kTubeModeIndex || mode == kBritishModeIndex)
+        {
+            bool& visible = mode == kTubeModeIndex ? tubeGraphVisible_ : britishGraphVisible_;
+            if (rackButton(dl, "hidegraph", 636, 753, 9, 35, visible ? "HIDE GRAPH" : "SHOW GRAPH", 13.f))
+                visible = !visible;
+        }
+
+        if (mode == kDigitalModeIndex) drawDigitalHeader(dl);
+        if (mode == kBritishModeIndex) drawBritishHeader(dl);
+        if (mode == kTubeModeIndex) drawTubeRouting(dl);
+        const bool bypass = values[kBypass] > 0.5f;
+        if (rackButton(dl, "rackbypass", 858, 944, ht::rowTop, ht::rowBottom,
+                       bypass ? "BYPASSED" : "BYPASS", 14.f, bypass)) toggleParam(kBypass);
+        ImGui::PopStyleVar(2);
+        ImGui::PopFont();
+        popComboStyle();
     }
 
-    //========================================================================
-    // header (British console) — title + preset + control-row buttons
-    //========================================================================
-    void drawHeader(ImDrawList* dl)
+    void drawBritishHeader(ImDrawList* dl)
     {
-        dl->AddRectFilled(panel.P(0, 0), panel.P(kDesignW, 88), kHeader);
-        dl->AddRectFilled(panel.P(0, 0), panel.P(kDesignW, 3), IM_COL32(150, 150, 152, 255));
-        dl->AddLine(panel.P(0, 88), panel.P(kDesignW, 88), IM_COL32(60, 60, 63, 255), 1.5f * sc());
-
-        drawTitle(dl);
-
-        // A/B compare — real two-bank swap (shares toggleAB() with the Digital
-        // header). Sits in the gap between the title and the preset dropdown.
-        headerButton(dl, "brab", 172, kHdrY0, 196, kHdrY1, abIsA_ ? "A" : "B",
-                     abIsA_ ? kGreenBtn : IM_COL32(60, 60, 64, 255), pal().white,
-                     [&]{ toggleAB(); });
-
-        // preset dropdown — custom crisp widget; the expanded list draws later, on top.
-        {
-            const ImVec2 p0 = panel.P(kPresetX0, kPresetY0), p1 = panel.P(kPresetX1, kPresetY1);
-            dl->AddRectFilled(p0, p1, IM_COL32(46, 46, 50, 255), 3.f * sc());
-            dl->AddRect(p0, p1, presetOpen ? IM_COL32(120, 150, 200, 240) : IM_COL32(90, 90, 96, 220), 3.f * sc(), 0, 1.f * sc());
-            const char* preview = (currentPreset >= 0 && currentPreset < mqprog::kNumBritishPrograms)
-                                      ? mqprog::kBritishPrograms[currentPreset].name : "Default";
-            panel.text(dl, kPresetX0 + 9.f, 0.5f * (kPresetY0 + kPresetY1) - 6.5f, 13.f, IM_COL32(228, 228, 224, 255), preview, -1);
-            const ImVec2 ac = panel.P(kPresetX1 - 13.f, 0.5f * (kPresetY0 + kPresetY1));
-            dl->AddTriangleFilled(ImVec2(ac.x - 4.f * sc(), ac.y - 2.5f * sc()),
-                                  ImVec2(ac.x + 4.f * sc(), ac.y - 2.5f * sc()),
-                                  ImVec2(ac.x, ac.y + 3.5f * sc()), IM_COL32(180, 182, 186, 255));
-            ImGui::SetCursorScreenPos(p0);
-            ImGui::InvisibleButton("presetbox", ImVec2(p1.x - p0.x, p1.y - p0.y));
-            if (ImGui::IsItemClicked()) presetOpen = !presetOpen;
-        }
-
-        const ImU32 btnBg = IM_COL32(46, 46, 50, 255);
-
-        // Oversample (cycles 1x/2x/4x — maps to Multi-Q hq_enabled Off/2x/4x).
-        static const char* kOsBtn[3] = { "Oversample: 1x", "Oversample: 2x", "Oversample: 4x" };
-        int osi = (int)(values[kOversampling] + 0.5f); osi = osi < 0 ? 0 : (osi > 2 ? 2 : osi);
-        headerButton(dl, "os", 412, kHdrY0, 536, kHdrY1, kOsBtn[osi], btnBg, pal().white,
-                     [&]{ cycleParam(kOversampling, 3); });
-
-        // Brown / Black voicing.
+        namespace ht = headerTheme;
+        char os[32];
+        std::snprintf(os, sizeof(os), "Oversample: %s", mqp::kOversampling[choiceIdx(kOversampling)]);
+        if (rackButton(dl, "os", 405, 548, ht::rowTop, ht::rowBottom, os, 14.f)) cycleParam(kOversampling, 3);
         const bool brown = values[kEqType] < 0.5f;
-        headerButton(dl, "eqtype", 548, kHdrY0, 640, kHdrY1, brown ? "BROWN" : "BLACK",
-                     brown ? kAmber : IM_COL32(60, 74, 96, 255), IM_COL32(245, 240, 232, 255),
-                     [&]{ cycleParam(kEqType, 2); });
-
-        headerButton(dl, "hidegraph", 652, kHdrY0, 740, kHdrY1, showGraph ? "Hide Graph" : "Show Graph",
-                     btnBg, pal().white, [&]{ toggleGraph(); });
-
-        headerButton(dl, "fft", 752, kHdrY0, 822, kHdrY1, showFft ? "FFT: On" : "FFT: Off",
-                     showFft ? IM_COL32(52, 70, 92, 255) : btnBg,
-                     showFft ? IM_COL32(210, 224, 240, 255) : IM_COL32(150, 152, 156, 255),
-                     [&]{ showFft = !showFft; });
-
-        headerButton(dl, "prepost", 834, kHdrY0, 920, kHdrY1,
-                     values[kSpectrumPrePost] > 0.5f ? "FFT PRE" : "FFT POST",
-                     btnBg, IM_COL32(180, 182, 186, 255),
-                     [&]{ toggleParam(kSpectrumPrePost); });
-    }
-
-    // Simple header for the non-British character skins (title only). `brand` lets
-    // Digital use title-case "Dusk Audio" while British/Tube keep "DUSK AUDIO".
-    void drawSimpleHeader(ImDrawList* dl, const char* brand = "Dusk Audio")
-    {
-        const float s = sc();
-        // JUCE header (MultiQEditor.cpp:560-567): NO bordered container. A gradient
-        // title band 0..50 (0xff2a2a2a -> 0xff1f1f1f) over the main background, a 1px
-        // divider, then the flat toolbar band 50..88 (0xff1c1c1c) with its own divider.
-        dl->AddRectFilledMultiColor(panel.P(0, 0), panel.P(kDesignW, 50),
-                                    IM_COL32(42, 42, 42, 255), IM_COL32(42, 42, 42, 255),
-                                    IM_COL32(31, 31, 31, 255), IM_COL32(31, 31, 31, 255));
-        dl->AddLine(panel.P(0, 49.5f), panel.P(kDesignW, 49.5f), IM_COL32(58, 58, 58, 255), 1.f * s);
-        dl->AddRectFilled(panel.P(0, 50), panel.P(kDesignW, 88), IM_COL32(28, 28, 28, 255));
-        dl->AddLine(panel.P(0, 87.5f), panel.P(kDesignW, 87.5f), IM_COL32(51, 51, 51, 255), 1.f * s);
-        drawTitle(dl, brand);
-    }
-
-    void drawTitle(ImDrawList* dl, const char* brand = "Dusk Audio")
-    {
-        // Title block hard against the left edge (JUCE x=15). Product name kept as
-        // "Multi-Q 2" (distinct coexisting product) but styled to the JUCE title:
-        // bold near-white 0xffe8e8e8, gray subtitle 0xff808080 directly beneath.
-        panel.text(dl, 15, 10, 23.f, IM_COL32(232, 232, 232, 255), "Multi-Q 2", -1, true);
-        static const char* kSub[4] = {
-            "Universal EQ", "Universal EQ - Match",
-            "British-style EQ", "Passive Program EQ - Tube" };
-        const int m = (int)std::lround(values[kParamEqType]);
-        panel.text(dl, 16, 34, 10.f, IM_COL32(128, 128, 128, 255),
-                   kSub[(m >= 0 && m < 4) ? m : 0], -1);
-        // Clickable title -> Patreon supporters overlay.
-        {
-            const ImVec2 t0 = panel.P(13, 6), t1 = panel.P(160, 46);
-            ImGui::SetCursorScreenPos(t0);
-            ImGui::InvisibleButton("titlecredits", ImVec2(t1.x - t0.x, t1.y - t0.y));
-            if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            if (ImGui::IsItemClicked())
-            {
-                showCredits = true;
-                creditsArmed = false;
-                creditsActionPressOwned = false;
-                creditsScroll = 0.f;
-            }
-        }
-        // "Dusk Audio" — small gray, top-right corner of the title band (JUCE y=32).
-        panel.text(dl, kDesignW - 15, 34, 10.f, IM_COL32(96, 96, 96, 255), brand, 1);
+        if (rackButton(dl, "eqtype", 554, 642, ht::rowTop, ht::rowBottom, brown ? "BROWN" : "BLACK", 14.f))
+            cycleParam(kEqType, 2);
+        if (rackButton(dl, "fft", 648, 740, ht::rowTop, ht::rowBottom, showFft ? "FFT ON" : "FFT OFF", 14.f, showFft))
+            showFft = !showFft;
+        if (rackButton(dl, "prepost", 746, 852, ht::rowTop, ht::rowBottom,
+                       values[kSpectrumPrePost] > 0.5f ? "FFT PRE" : "FFT POST", 14.f))
+            toggleParam(kSpectrumPrePost);
     }
 
     //========================================================================
@@ -797,7 +870,7 @@ private:
     static float digRangeDb(int idx) { static const float R[5] = { 12.f, 24.f, 30.f, 60.f, 24.f }; return R[idx < 0 ? 0 : (idx > 4 ? 4 : idx)]; }
     bool  digWarped()  const { return digRangeIdx == 4; }
     int   digGridStep() const { return digRangeIdx == 3 ? 20 : (digRangeIdx == 2 ? 10 : 6); }
-    float digY(float db) const
+    float digY(float db, float bottom = DGY1) const
     {
         if (digWarped())
         {
@@ -806,11 +879,11 @@ private:
             const float m = 24.f;
             float d = db < -m ? -m : (db > m ? m : db);
             const float tt = (d >= 0.f ? 1.f : -1.f) * std::sqrt(std::abs(d) / m);
-            return DGY0 + (0.5f - 0.5f * tt) * (DGY1 - DGY0);
+            return DGY0 + (0.5f - 0.5f * tt) * (bottom - DGY0);
         }
         const float r = digRangeDb(digRangeIdx);
         float d = db < -r ? -r : (db > r ? r : db);
-        return DGY0 + (0.5f - 0.5f * d / r) * (DGY1 - DGY0);
+        return DGY0 + (0.5f - 0.5f * d / r) * (bottom - DGY0);
     }
     // Inverse of digY — MUST stay the exact inverse (incl. Warped) so dragged nodes
     // track the cursor. For the linear scales this is the original formula; for
@@ -1069,7 +1142,7 @@ private:
 
     // Real A/B compare (JUCE MultiQEditor::toggleDigitalAB / toggleBritishAB):
     // hold two full parameter snapshots and swap the LIVE params to the other
-    // bank on click. Shared by the Digital AND British headers.
+    // bank on click. Shared by the Digital, British and Tube headers.
     //   - First use: seed BOTH banks from the current state, so A==B until the
     //     user edits something (exactly like JUCE, where B starts as a copy of A).
     //   - Click: save the current live values[] into the active bank, flip the
@@ -1492,6 +1565,8 @@ private:
     static constexpr int kMatchBins = 2049;   // == MultiQMatch::NUM_BINS (4096-pt FFT)
     void drawMatch(ImDrawList* dl)
     {
+        constexpr float controlsTop = 424.f;
+        constexpr float plotBottom = controlsTop - 12.f;
         const float s = sc();
         const bool bridge  = matchBridge();
         const bool learnC  = matchLearningCurrent();
@@ -1506,16 +1581,16 @@ private:
         const ImU32 corLine = IM_COL32(0xff, 0xaa, 0x44, 0xe6), corFill = IM_COL32(0xff, 0xaa, 0x44, 0x40);
 
         // ---- plot frame + background (shared with Digital) ----
-        dl->AddRectFilled(panel.P(DGX0 - 3, DGY0 - 3), panel.P(DGX1 + 3, DGY1 + 3), IM_COL32(60, 60, 63, 255), 3.f * s);
-        dl->AddRectFilled(panel.P(DGX0, DGY0), panel.P(DGX1, DGY1), IM_COL32(12, 13, 15, 255));
-        dl->PushClipRect(panel.P(DGX0, DGY0), panel.P(DGX1, DGY1), true);
+        dl->AddRectFilled(panel.P(DGX0 - 3, DGY0 - 3), panel.P(DGX1 + 3, plotBottom + 3), IM_COL32(60, 60, 63, 255), 3.f * s);
+        dl->AddRectFilled(panel.P(DGX0, DGY0), panel.P(DGX1, plotBottom), IM_COL32(12, 13, 15, 255));
+        dl->PushClipRect(panel.P(DGX0, DGY0), panel.P(DGX1, plotBottom), true);
 
         // frequency grid (verbatim from drawDigital)
         for (int i = 0; i < (int)(sizeof(kGridF) / sizeof(kGridF[0])); ++i)
         {
             const float x = DGX0 + flog((float)kGridF[i]) * (DGX1 - DGX0);
-            dl->AddLine(panel.P(x, DGY0), panel.P(x, DGY1), IM_COL32(38, 41, 45, 255), 1.f * s);
-            panel.text(dl, x, DGY1 - 13, 8.5f, IM_COL32(120, 124, 130, 255), kGridFL[i], 0);
+            dl->AddLine(panel.P(x, DGY0), panel.P(x, plotBottom), IM_COL32(38, 41, 45, 255), 1.f * s);
+
         }
         // dB grid (uses the shared digY scale so 0 dB is centred)
         {
@@ -1523,12 +1598,14 @@ private:
             const int step = digGridStep();
             for (int db = -R; db <= R; db += step)
             {
-                const float y = digY((float)db);
+                const float y = digY((float)db, plotBottom);
                 dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y),
                             db == 0 ? IM_COL32(64, 68, 74, 255) : IM_COL32(30, 33, 37, 255), 1.f * s);
                 char b[8]; std::snprintf(b, sizeof(b), "%+d", db);
-                float ly = y - 6.f; ly = ly < DGY0 + 1.f ? DGY0 + 1.f : (ly > DGY1 - 13.f ? DGY1 - 13.f : ly);
-                panel.text(dl, DGX0 + 5, ly, 9.5f, IM_COL32(150, 154, 160, 255), db == 0 ? "0" : b, -1);
+                const float size = std::max(9.5f, 8.f / sc());
+                // The lowest graduation sits above the frequency labels.
+                const float ly = std::clamp(y - size * 0.5f, DGY0 + 1.f, plotBottom - size - std::max(9.f, 9.f / sc()) - 3.f);
+                panel.text(dl, DGX0 + 5, ly, size, IM_COL32(150, 154, 160, 255), db == 0 ? "0" : b, -1);
             }
         }
 
@@ -1548,31 +1625,40 @@ private:
                 const float x  = DGX0 + lx * (DGX1 - DGX0);
                 const float f  = std::pow(10.f, std::log10(kFMin) + lx * (std::log10(kFMax) - std::log10(kFMin)));
                 int bin = (int)(f / binW); bin = bin < 0 ? 0 : (bin > kMatchBins - 1 ? kMatchBins - 1 : bin);
-                line.push_back(panel.P(x, digY(buf[bin])));
+                line.push_back(panel.P(x, digY(buf[bin], plotBottom)));
             }
-            const float baseY = panel.P(0.f, fromZero ? digY(0.f) : DGY1).y;
+            const float baseY = panel.P(0.f, fromZero ? digY(0.f, plotBottom) : plotBottom).y;
+            // Adjacent strips share an edge. Edge anti-aliasing would draw a seam at every bin.
+            const auto flags = dl->Flags;
+            dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;
             for (size_t i = 0; i + 1 < line.size(); ++i)
                 dl->AddQuadFilled(line[i], line[i + 1],
                                   ImVec2(line[i + 1].x, baseY), ImVec2(line[i].x, baseY), fillCol);
+            dl->Flags = flags;
             dl->AddPolyline(line.data(), (int)line.size(), lineCol, 0, (fromZero ? 2.2f : 1.5f) * s);
         };
         if (hasC)    plotCurve(0, curLine, curFill, false);
         if (hasR)    plotCurve(1, refLine, refFill, false);
         if (hasCorr) plotCurve(2, corLine, corFill, true);
+        for (int i = 0; i < IM_ARRAYSIZE(kGridF); ++i)
+        {
+            const float x = DGX0 + flog(float(kGridF[i])) * (DGX1 - DGX0);
+            frequencyLabel(dl, i, x, plotBottom, IM_COL32(168, 172, 178, 255));
+        }
         dl->PopClipRect();
 
         // ---- legend (top-left of plot) ----
         auto legend = [&](float ly, ImU32 c, const char* t, bool lit)
         {
-            dl->AddRectFilled(panel.P(DGX0 + 12, ly), panel.P(DGX0 + 26, ly + 8), lit ? c : IM_COL32(70, 72, 76, 255), 1.5f * s);
-            panel.text(dl, DGX0 + 32, ly - 1, 9.5f, lit ? IM_COL32(200, 202, 206, 255) : IM_COL32(120, 122, 126, 255), t, -1);
+            dl->AddRectFilled(panel.P(DGX0 + 37, ly), panel.P(DGX0 + 51, ly + 8), lit ? c : IM_COL32(70, 72, 76, 255), 1.5f * s);
+            panel.text(dl, DGX0 + 57, ly - 1, std::max(9.5f, 8.f / s), lit ? IM_COL32(200, 202, 206, 255) : IM_COL32(120, 122, 126, 255), t, -1);
         };
         legend(DGY0 + 10, curLine, "CURRENT",    hasC);
         legend(DGY0 + 24, refLine, "REFERENCE",  hasR);
         legend(DGY0 + 38, corLine, "CORRECTION", hasCorr);
 
         // ============ control chassis (replaces the dynamics detail panel) ============
-        const float PY0 = 424.f, PY1 = 662.f, DIVX = 624.f;
+        const float PY0 = controlsTop, PY1 = 662.f, DIVX = 624.f;
         dl->AddRectFilled(panel.P(DGX0, PY0), panel.P(DGX1, PY1), IM_COL32(28, 30, 34, 255), 5.f * s);
         dl->AddRect(panel.P(DGX0, PY0), panel.P(DGX1, PY1), IM_COL32(64, 66, 72, 255), 5.f * s, 0, 1.4f * s);
         dl->AddLine(panel.P(DIVX, PY0 + 12), panel.P(DIVX, PY1 - 12), IM_COL32(50, 52, 58, 255), 1.4f * s);
@@ -1718,6 +1804,16 @@ private:
         panel.text(dl, bx + padX, by + 44.f, 9.5f, IM_COL32(136, 204, 255, 255), l4, -1);
     }
 
+    void frequencyLabel(ImDrawList* dl, int i, float x, float bottom, ImU32 colour) const
+    {
+        const int hz = kGridF[i];
+        if (sc() < 0.85f && hz != 20 && hz != 100 && hz != 1000 && hz != 10000 && hz != 20000)
+            return;
+        const float size = std::max(9.f, 9.f / sc());
+        const int align = hz == 20 ? -1 : (hz == 20000 ? 1 : 0);
+        panel.text(dl, x - 3.f * align, bottom - size - 2.f, size, colour, kGridFL[i], align);
+    }
+
     void drawDigital(ImDrawList* dl)
     {
         const float s = sc();
@@ -1736,8 +1832,7 @@ private:
             const float x = DGX0 + flog((float)f) * (DGX1 - DGX0);
             dl->AddLine(panel.P(x, DGY0), panel.P(x, DGY1),
                         major ? IM_COL32(255, 255, 255, 30) : IM_COL32(255, 255, 255, 16), 1.f * s);
-            panel.text(dl, x, DGY1 - 13, 8.5f,
-                       major ? IM_COL32(138, 138, 138, 255) : IM_COL32(96, 96, 96, 255), kGridFL[i], 0);
+            frequencyLabel(dl, i, x, DGY1, major ? IM_COL32(152, 152, 152, 255) : IM_COL32(120, 120, 120, 255));
         }
         // piano strip along the bottom of the plot: white/black key ticks with C
         // labels (JUCE drawPianoOverlay :569-636). MIDI 24 (C1) .. 108 (C8); black
@@ -1745,7 +1840,7 @@ private:
         // above the frequency-axis labels; kept subtle so it reads behind curves.
         {
             static const bool  kBlack[12] = { false,true,false,true,false,false,true,false,true,false,true,false };
-            const float stripH = 11.f, stripY = DGY1 - 24.f;
+            const float stripH = 11.f, stripY = DGY1 - std::max(9.f, 9.f / s) - 4.f - stripH;
             dl->AddRectFilled(panel.P(DGX0, stripY), panel.P(DGX1, stripY + stripH), IM_COL32(0, 0, 0, 32));
             dl->AddLine(panel.P(DGX0, stripY), panel.P(DGX1, stripY), IM_COL32(255, 255, 255, 32), 0.5f * s);
             for (int midi = 24; midi <= 108; ++midi)
@@ -1758,7 +1853,7 @@ private:
                 {
                     dl->AddLine(panel.P(x, stripY), panel.P(x, stripY + stripH), IM_COL32(255, 255, 255, 96), 1.f * s);
                     char lb[8]; std::snprintf(lb, sizeof(lb), "C%d", (midi / 12) - 1);
-                    panel.text(dl, x + 2.f, stripY + 1.f, 7.5f, IM_COL32(153, 153, 153, 210), lb, -1);
+                    if (s >= 0.85f) panel.text(dl, x + 2.f, stripY + 1.f, 7.5f, IM_COL32(153, 153, 153, 210), lb, -1);
                 }
                 else if (kBlack[noteInOct])
                     dl->AddLine(panel.P(x, stripY + stripH * 0.5f), panel.P(x, stripY + stripH), IM_COL32(255, 255, 255, 32), 0.5f * s);
@@ -1782,8 +1877,10 @@ private:
                 else
                     dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y), IM_COL32(255, 255, 255, 16), 1.f * s);
                 char b[8]; std::snprintf(b, sizeof(b), "%+d", db);
-                float ly = y - 6.f; ly = ly < DGY0 + 1.f ? DGY0 + 1.f : (ly > DGY1 - 13.f ? DGY1 - 13.f : ly);
-                panel.text(dl, DGX0 + 5, ly, 9.5f, IM_COL32(150, 154, 160, 255), db == 0 ? "0" : b, -1);
+                const float size = std::max(9.5f, 8.f / sc());
+                // The lowest graduation sits above the frequency labels.
+                const float ly = std::clamp(y - size * 0.5f, DGY0 + 1.f, DGY1 - size - std::max(9.f, 9.f / sc()) - 3.f);
+                panel.text(dl, DGX0 + 5, ly, size, IM_COL32(150, 154, 160, 255), db == 0 ? "0" : b, -1);
             }
         }
 
@@ -2127,16 +2224,16 @@ private:
         digDrawContextMenu();
         digDrawHoverReadout(dl);
 
-        drawDigitalMeters(dl);
+        drawEdgeMeters(dl, DGY0, DGY1);
         drawDigitalStrips(dl);
         drawDetailPanel(dl);
     }
 
     //========================================================================
-    // IN/OUT meters flanking the Digital graph (thin vertical strips). Reuses the
+    // IN/OUT meters flanking the Digital graph or Tube rack. Reuses the
     // same same-process bridge accessors + green->yellow->red look as British.
     //========================================================================
-    void drawDigitalMeters(ImDrawList* dl)
+    void drawEdgeMeters(ImDrawList* dl, float top, float bottom)
     {
         float inL = 0, inR = 0, outL = 0, outR = 0;
        #if DAF_PLUGIN_WANT_DIRECT_ACCESS
@@ -2147,26 +2244,26 @@ private:
                 outL = multiQGetOutputPeakL(inst); outR = multiQGetOutputPeakR(inst);
             }
        #endif
-        panel.text(dl, 0.5f * (DINX0 + DINX1),  DGY0 - 11, 9.f, IM_COL32(128, 128, 136, 255), "IN",  0, true);
-        panel.text(dl, 0.5f * (DOUTX0 + DOUTX1), DGY0 - 11, 9.f, IM_COL32(128, 128, 136, 255), "OUT", 0, true);
-        digMeterPair(dl, DINX0, DINX1, inL, inR, 0);
-        digMeterPair(dl, DOUTX0, DOUTX1, outL, outR, 2);
+        panel.text(dl, 0.5f * (DINX0 + DINX1),  top - 11, 9.f, IM_COL32(128, 128, 136, 255), "IN",  0, true);
+        panel.text(dl, 0.5f * (DOUTX0 + DOUTX1), top - 11, 9.f, IM_COL32(128, 128, 136, 255), "OUT", 0, true);
+        digMeterPair(dl, DINX0, DINX1, top, bottom, inL, inR, 0);
+        digMeterPair(dl, DOUTX0, DOUTX1, top, bottom, outL, outR, 2);
         // No numeric dB readout: JUCE Digital meters show only IN/OUT (top) + L/R
         // (bottom); the old readout displayed "-100" at silence and leaked into the graph.
     }
 
-    void digMeterPair(ImDrawList* dl, float x0, float x1, float l, float r, int slotBase)
+    void digMeterPair(ImDrawList* dl, float x0, float x1, float top, float bottom, float l, float r, int slotBase)
     {
         const float s = sc();
         // JUCE LEDMeter bezel (LEDMeter.cpp:312-323): fill 0x0a0a0a r4, 0x2a2a2a border.
         // Bottom 12px reserved for the L/R labels (LEDMeter.cpp:344-351).
-        dl->AddRectFilled(panel.P(x0 - 2, DGY0 - 2), panel.P(x1 + 2, DGY1 + 2), IM_COL32(10, 10, 10, 255), 4.f * s);
-        dl->AddRect(panel.P(x0 - 2, DGY0 - 2), panel.P(x1 + 2, DGY1 + 2), IM_COL32(42, 42, 42, 255), 4.f * s, 0, 1.f * s);
+        dl->AddRectFilled(panel.P(x0 - 2, top - 2), panel.P(x1 + 2, bottom + 2), IM_COL32(10, 10, 10, 255), 4.f * s);
+        dl->AddRect(panel.P(x0 - 2, top - 2), panel.P(x1 + 2, bottom + 2), IM_COL32(42, 42, 42, 255), 4.f * s, 0, 1.f * s);
         const float labelH = 12.f, gap = 2.f;
-        const float barBot = DGY1 - labelH;
+        const float barBot = bottom - labelH;
         const float colW = (x1 - x0 - gap) * 0.5f;
-        ledMeterBar(dl, x0,              x0 + colW, DGY0, barBot, l, slotBase);
-        ledMeterBar(dl, x0 + colW + gap, x1,        DGY0, barBot, r, slotBase + 1);
+        ledMeterBar(dl, x0,              x0 + colW, top, barBot, l, slotBase);
+        ledMeterBar(dl, x0 + colW + gap, x1,        top, barBot, r, slotBase + 1);
         panel.text(dl, x0 + 0.5f * colW, barBot + 1.f, 8.f, IM_COL32(150, 150, 150, 160), "L", 0);
         panel.text(dl, x1 - 0.5f * colW, barBot + 1.f, 8.f, IM_COL32(150, 150, 150, 160), "R", 0);
     }
@@ -2174,7 +2271,7 @@ private:
     // Discrete LED-segment meter matching the JUCE shared LEDMeter (LEDMeter.cpp:145-192):
     // 12 segments over -60..+6 dB; zones by index — 0-6 green, 7-9 yellow, 10-11 red;
     // 2px gaps; lit/unlit colors per zone; a single peak-hold segment. `slot` indexes
-    // per-channel peak state (0-3 Digital in/out L/R, 4-7 British in/out L/R).
+    // per-channel peak state (0-3 Digital/Tube in/out L/R, 4-7 British in/out L/R).
     void ledMeterBar(ImDrawList* dl, float x0, float x1, float y0, float y1, float lin, int slot)
     {
         const float s  = sc();
@@ -2636,115 +2733,79 @@ private:
         pushUiPresets();
     }
 
-    // Tube preset dropdown — factory Tube presets (mqprog::kTubePrograms). Sits in
-    // the header gap between the title and the shared EQ-TYPE character selector.
-    void drawTubePresetCombo(ImDrawList* dl)
+    // A single editor for the two stages. Taking the mid unit out leaves its
+    // network selection parked, as it is in existing sessions and automation.
+    void drawTubeRouting(ImDrawList* dl)
     {
-        const float s = sc();
-        const float y0 = 61.f, y1 = 83.f;
-        // x 120..300: clear of the EQ TYPE label, which ends at 352 right-aligned.
-        constexpr float x0 = 120.f, x1 = 300.f;
-        panel.text(dl, x0, 52.f, 9.5f, IM_COL32(150, 152, 156, 255), "PRESET", -1, true);
-        const char* cur = (tubePreset_ >= 0 && tubePreset_ < mqprog::kNumTubePrograms)
-                              ? mqprog::kTubePrograms[tubePreset_].name : "Init";
-        ImGui::SetCursorScreenPos(panel.P(x0, y0));
-        ImGui::SetNextItemWidth((x1 - x0) * s);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(50, 42, 34, 255));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(28, 22, 17, 255));
-        ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(96, 70, 44, 255));
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(214, 196, 168, 255));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.f * s, 4.f * s));
-        if (ImGui::BeginCombo("##tbpreset", cur))
-        {
-            if (ImGui::Selectable("Init", tubePreset_ < 0)) applyTubePreset(-1);
-            for (int i = 0; i < mqprog::kNumTubePrograms; ++i)
-                if (ImGui::Selectable(mqprog::kTubePrograms[i].name, i == tubePreset_))
-                    applyTubePreset(i);
-            ImGui::EndCombo();
-        }
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor(4);
-        (void)y1;
+        const bool programIn = values[kParamTubeEqProgramIn] > 0.5f;
+        const bool midPower = values[kParamTubeEqMidEnabled] > 0.5f;
+        const bool midIn = values[kParamTubeEqMidIn] > 0.5f;
+        char path[48];
+        std::snprintf(path, sizeof(path), "%s  /  %s", programIn ? "Program EQ" : "Program amp",
+                      !midPower ? "Mid out" : midIn ? "Mid EQ" : "Mid amp");
+        panel.text(dl, 510, 54, 13.f, headerTheme::dim, "SIGNAL PATH", 1, true);
+        ImGui::SetCursorScreenPos(panel.P(518, headerTheme::rowTop));
+        ImGui::SetNextItemWidth(252.f * sc());
+        if (!ImGui::BeginCombo("##tuberouting", path, ImGuiComboFlags_HeightLarge))
+            return;
+
+        constexpr auto stayOpen = ImGuiSelectableFlags_DontClosePopups;
+        ImGui::TextDisabled("PROGRAM STAGE");
+        if (ImGui::Selectable("Equalizer##program", programIn, stayOpen) && !programIn)
+            setParamNotify(kParamTubeEqProgramIn, 1.f);
+        if (ImGui::Selectable("Amplifier only##program", !programIn, stayOpen) && programIn)
+            setParamNotify(kParamTubeEqProgramIn, 0.f);
+        ImGui::Separator();
+        ImGui::TextDisabled("MID-RANGE STAGE");
+        auto selectMid = [&](const char* label, bool network) {
+            if (ImGui::Selectable(label, midPower && midIn == network, stayOpen))
+            {
+                // Set the network first when inserting a previously parked stage.
+                if (midIn != network)
+                    setParamNotify(kParamTubeEqMidIn, network ? 1.f : 0.f);
+                if (!midPower)
+                    setParamNotify(kParamTubeEqMidEnabled, 1.f);
+            }
+        };
+        selectMid("Equalizer##mid", true);
+        selectMid("Amplifier only##mid", false);
+        if (ImGui::Selectable("Out of path", !midPower, stayOpen) && midPower)
+            setParamNotify(kParamTubeEqMidEnabled, 0.f);
+        ImGui::EndCombo();
     }
 
     //========================================================================
-    // DIGITAL header — A/B, character dropdown, preset, Save, Auto Gain, mode,
-    // graph range, Oversample, Bypass (JUCE MultiQEditor header layout).
+    // Digital processing controls share the mode row with the tabs.
     //========================================================================
     void drawDigitalHeader(ImDrawList* dl)
     {
-        const float s = sc();
-        // JUCE toolbar row: y=56, height 26 (MultiQEditor.cpp:2348). Left group
-        // (A | mode | preset | Save) anchored at x15/48/138/293; right group
-        // (Auto Gain | mode | scale | Oversample | BYPASS) right-aligned off W=960.
-        const ImU32 btnBg = IM_COL32(37, 37, 40, 255);   // JUCE toggle off fill
-        const float y0 = 56.f, y1 = 82.f;
+        namespace ht = headerTheme;
+        const bool autoGain = values[kAutoGain] > 0.5f;
+        if (rackButton(dl, "dpautog", 403, 496, ht::rowTop, ht::rowBottom, "AUTO GAIN", 14.f, autoGain))
+            toggleParam(kAutoGain);
 
-        // A/B compare — real two-bank parameter swap (shared toggleAB()). JUCE A
-        // toggle = green square, x15 w28.
+        ImGui::SetCursorScreenPos(panel.P(501, ht::rowTop));
+        ImGui::SetNextItemWidth(90.f * sc());
+        if (ImGui::BeginCombo("##pmode", mqp::kProcMode[choiceIdx(kParamProcessingMode)]))
         {
-            const ImVec2 b0 = panel.P(15, y0), b1 = panel.P(43, y1);
-            ImGui::SetCursorScreenPos(b0);
-            ImGui::InvisibleButton("abbtn", ImVec2(b1.x - b0.x, b1.y - b0.y));
-            if (ImGui::IsItemClicked()) toggleAB();
-            dl->AddRectFilled(b0, b1, abIsA_ ? kGreenBtn : IM_COL32(37, 37, 40, 255), 5.f * s);
-            dl->AddRect(b0, b1, IM_COL32(58, 58, 62, 220), 5.f * s, 0, 1.f * s);
-            panel.text(dl, 29, y0 + 0.5f * (y1 - y0) - 6.f, 11.f, pal().white, abIsA_ ? "A" : "B", 0, true);
+            for (int i = 0; i < kMqParams[kParamProcessingMode].numChoices; ++i)
+                if (ImGui::Selectable(mqp::kProcMode[i], i == choiceIdx(kParamProcessingMode)))
+                    setParamNotify(kParamProcessingMode, static_cast<float>(i));
+            ImGui::EndCombo();
         }
 
-        // Character dropdown (Digital/Match/British/Tube) -> kParamEqType.
-        headerCombo(dl, "##charsel", 48, y0, 133, y1, kParamEqType, mqp::kEqType, 4);
-
-        // Preset dropdown — Digital factory presets (mqprog::kDigitalPrograms).
+        static const char* ranges[] = { "+/-12 dB", "+/-24 dB", "+/-30 dB", "+/-60 dB", "Warped" };
+        ImGui::SetCursorScreenPos(panel.P(596, ht::rowTop));
+        ImGui::SetNextItemWidth(108.f * sc());
+        if (ImGui::BeginCombo("##digrange", ranges[digRangeIdx]))
         {
-            const char* cur = (digPreset_ >= 0 && digPreset_ < mqprog::kNumDigitalPrograms)
-                                  ? mqprog::kDigitalPrograms[digPreset_].name : "Init";
-            ImGui::SetCursorScreenPos(panel.P(138, y0));
-            ImGui::SetNextItemWidth(150.f * s);
-            pushComboStyle(s);
-            if (ImGui::BeginCombo("##dppreset", cur))
-            {
-                if (ImGui::Selectable("Init", digPreset_ < 0)) applyDigitalPreset(-1);
-                for (int i = 0; i < mqprog::kNumDigitalPrograms; ++i)
-                    if (ImGui::Selectable(mqprog::kDigitalPrograms[i].name, i == digPreset_))
-                        applyDigitalPreset(i);
-                ImGui::EndCombo();
-            }
-            popComboStyle();
+            for (int i = 0; i < 5; ++i)
+                if (ImGui::Selectable(ranges[i], i == digRangeIdx)) digRangeIdx = i;
+            ImGui::EndCombo();
         }
-
-        // Save — VISUAL ONLY (no user-preset store wired in the DAF shell yet).
-        // JUCE blue-gray 0xff3a5a8a.
-        headerButton(dl, "dpsave", 293, y0, 338, y1, "Save", IM_COL32(58, 90, 138, 255), pal().white, []{});
-
-        // ---- right group (right-aligned off W=960) ----
-        headerButton(dl, "dpautog", 475, y0, 547, y1, "Auto Gain",
-                     values[kAutoGain] > 0.5f ? kGreenBtn : btnBg, pal().white,
-                     [&]{ toggleParam(kAutoGain); });
-        // Processing mode (Stereo/Left/Right/Mid/Side)
-        headerCombo(dl, "##pmode", 550, y0, 632, y1, kParamProcessingMode, mqp::kProcMode, 5);
-        // Graph range — JUCE DisplayScaleMode set {±12, ±24, ±30, ±60, Warped}
-        {
-            static const char* kDR[5] = { "+/-12 dB", "+/-24 dB", "+/-30 dB", "+/-60 dB", "Warped" };
-            ImGui::SetCursorScreenPos(panel.P(640, y0));
-            ImGui::SetNextItemWidth(105.f * s);
-            pushComboStyle(s);
-            if (ImGui::BeginCombo("##digrange", kDR[digRangeIdx]))
-            {
-                for (int i = 0; i < 5; ++i) if (ImGui::Selectable(kDR[i], i == digRangeIdx)) digRangeIdx = i;
-                ImGui::EndCombo();
-            }
-            popComboStyle();
-        }
-        // Oversample (Off/2x/4x) — cycling button keeps the "Oversample: xx" caption.
-        {
-            char osb[24]; std::snprintf(osb, sizeof(osb), "Oversample: %s", mqp::kOversampling[choiceIdx(kOversampling)]);
-            headerButton(dl, "dpos", 750, y0, 895, y1, osb, btnBg, pal().white, [&]{ cycleChoice(kOversampling); });
-        }
-        // Bypass
-        headerButton(dl, "dpbyp", 900, y0, 955, y1, values[kBypass] > 0.5f ? "BYPASSED" : "BYPASS",
-                     values[kBypass] > 0.5f ? IM_COL32(150, 60, 48, 255) : btnBg, pal().white,
-                     [&]{ toggleParam(kBypass); });
+        char os[32];
+        std::snprintf(os, sizeof(os), "Oversample: %s", mqp::kOversampling[choiceIdx(kOversampling)]);
+        if (rackButton(dl, "dpos", 710, 852, ht::rowTop, ht::rowBottom, os, 14.f)) cycleChoice(kOversampling);
     }
 
     //========================================================================
@@ -3037,7 +3098,22 @@ private:
         Tube::responseDb(full, hz, kTubeCurveN, tubeCurves_.total);
     }
 
-    void drawTube(ImDrawList* dl)
+    void drawTube(ImDrawList* dl, bool graphVisible)
+    {
+        const bool progIn = values[kParamTubeEqProgramIn] > 0.5f;
+        const bool midOn = values[kParamTubeEqMidEnabled] > 0.5f && values[kParamTubeEqMidIn] > 0.5f;
+        if (graphVisible)
+            drawTubeGraph(dl, progIn, midOn);
+
+        const float offset = graphVisible ? 0.f : kTubeGraphBand;
+        drawEdgeMeters(dl, TGY0 + 2.f, kTrimStrip[3] - offset);
+        const ImVec2 origin = dOrg();
+        panel.setOrigin(panel.P(0.f, -offset));
+        drawTubeRack(dl, progIn, midOn);
+        panel.setOrigin(origin);
+    }
+
+    void drawTubeGraph(ImDrawList* dl, bool progIn, bool midOn)
     {
         const float s = sc();
         // ---- response curve area ----
@@ -3047,8 +3123,9 @@ private:
         static const float kScaleR[5] = { 12.f, 24.f, 30.f, 60.f, 24.f };
         int scIdx = choiceIdx(kParamDisplayScaleMode);
         const float R = kScaleR[(scIdx < 0 || scIdx > 4) ? 1 : scIdx];
-        dl->AddRectFilled(panel.P(DGX0 - 3, TGY0 - 3), panel.P(DGX1 + 3, TGY1 + 3), IM_COL32(60, 52, 44, 255), 3.f * s);
-        dl->AddRectFilled(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), IM_COL32(20, 16, 13, 255));
+        namespace th = tubeTheme;
+        dl->AddRectFilled(panel.P(DGX0 - 3, TGY0 - 3), panel.P(DGX1 + 3, TGY1 + 3), th::plotFrame, 3.f * s);
+        dl->AddRectFilled(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), th::plotGround);
         dl->PushClipRect(panel.P(DGX0, TGY0), panel.P(DGX1, TGY1), true);
         auto ty = [&](float db) { float d = db < -R ? -R : (db > R ? R : db); return TGY0 + (0.5f - 0.5f * d / R) * (TGY1 - TGY0); };
 
@@ -3057,9 +3134,8 @@ private:
         for (int i = 0; i < nGrid; ++i)
         {
             const float x = DGX0 + flog((float)kGridF[i]) * (DGX1 - DGX0);
-            dl->AddLine(panel.P(x, TGY0), panel.P(x, TGY1), IM_COL32(48, 40, 32, 255), 1.f * s);
-            const int align = i == 0 ? -1 : (i == nGrid - 1 ? 1 : 0);
-            panel.text(dl, x + (float)(-align) * 3.f, TGY1 - 13, 8.5f, IM_COL32(150, 130, 104, 255), kGridFL[i], align);
+            dl->AddLine(panel.P(x, TGY0), panel.P(x, TGY1), th::plotGridFreq, 1.f * s);
+            frequencyLabel(dl, i, x, TGY1, th::plotFreqText);
         }
         // horizontal dB grid — step chosen from the range (JUCE drawVintageGrid).
         const float dbStep = R <= 12.f ? 3.f : (R <= 24.f ? 6.f : (R <= 30.f ? 10.f : 20.f));
@@ -3067,11 +3143,11 @@ private:
         {
             const float y = ty(db);
             const bool zero = std::abs(db) < 0.1f;
-            dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y), zero ? IM_COL32(80, 68, 54, 255) : IM_COL32(44, 37, 30, 255), 1.f * s);
+            dl->AddLine(panel.P(DGX0, y), panel.P(DGX1, y), zero ? th::plotZero : th::plotGridDb, 1.f * s);
             if (std::abs(db) > R - 0.1f)
                 continue;   // the frame's top and bottom: a label there is cut in half
             char b[8]; std::snprintf(b, sizeof(b), "%+d", (int)std::lround(db));
-            panel.text(dl, DGX0 + 5, y - 6.f, 10.f, IM_COL32(170, 150, 122, 255), zero ? "0" : b, -1);
+            panel.text(dl, DGX0 + 5, y - 6.f, 10.f, th::plotDbText, zero ? "0" : b, -1);
         }
 
         // live FFT analyzer overlay — reuses the committed spectrum bridge +
@@ -3084,58 +3160,64 @@ private:
         // Split the tube response into its section contributions (matching JUCE
         // TubeEQCurveDisplay's per-band curves): LF boost/atten in blue, HF
         // boost/atten in light-blue, MID in amber; combined in white on top.
-        const int N = kTubeCurveN;
-        refreshTubeCurves();
-        auto section = [&](ImU32 col, float thick, const float* db)
+        if (values[kBypass] > 0.5f)
         {
-            std::vector<ImVec2> pts; pts.reserve(N);
-            for (int i = 0; i < N; ++i)
+            dl->AddLine(panel.P(DGX0, ty(0.f)), panel.P(DGX1, ty(0.f)), th::curveTotal, 2.4f * s);
+        }
+        else
+        {
+            const int N = kTubeCurveN;
+            refreshTubeCurves();
+            auto section = [&](ImU32 col, float thick, const float* db)
             {
-                const float lx = (float)i / (N - 1);
-                pts.push_back(panel.P(DGX0 + lx * (DGX1 - DGX0), ty(db[i])));
-            }
-            dl->AddPolyline(pts.data(), (int)pts.size(), col, 0, thick * s);
-        };
-        const float lfB = values[kParamTubeEqLfBoostGain], lfA = values[kParamTubeEqLfAttenGain];
-        const float hfB = values[kParamTubeEqHfBoostGain], hfA = values[kParamTubeEqHfAttenGain];
-        // A unit with its IN switch off has no section curve: its knobs do nothing.
-        const bool  progIn = values[kParamTubeEqProgramIn] > 0.5f;
-        const bool  midOn = values[kParamTubeEqMidEnabled] > 0.5f && values[kParamTubeEqMidIn] > 0.5f;
-        const bool  midAny = values[kParamTubeEqMidLowPeak] > 0.01f || values[kParamTubeEqMidDip] > 0.01f
-                          || values[kParamTubeEqMidHighPeak] > 0.01f;
-        if (progIn && (lfB > 0.1f || lfA > 0.1f))
-            section(IM_COL32(96, 160, 200, 205), 1.6f, tubeCurves_.lf);
-        if (progIn && (hfB > 0.1f || hfA > 0.1f))
-            section(IM_COL32(130, 196, 224, 205), 1.6f, tubeCurves_.hf);
-        if (midOn && midAny)
-            section(IM_COL32(216, 168, 110, 205), 1.6f, tubeCurves_.mid);
-        section(IM_COL32(232, 228, 222, 255), 2.4f, tubeCurves_.total);
+                std::vector<ImVec2> pts; pts.reserve(N);
+                for (int i = 0; i < N; ++i)
+                {
+                    const float lx = (float)i / (N - 1);
+                    pts.push_back(panel.P(DGX0 + lx * (DGX1 - DGX0), ty(db[i])));
+                }
+                dl->AddPolyline(pts.data(), (int)pts.size(), col, 0, thick * s);
+            };
+            const float lfB = values[kParamTubeEqLfBoostGain], lfA = values[kParamTubeEqLfAttenGain];
+            const float hfB = values[kParamTubeEqHfBoostGain], hfA = values[kParamTubeEqHfAttenGain];
+            // A unit with its IN switch off has no section curve: its knobs do nothing.
+            const bool  midAny = values[kParamTubeEqMidLowPeak] > 0.01f || values[kParamTubeEqMidDip] > 0.01f
+                              || values[kParamTubeEqMidHighPeak] > 0.01f;
+            if (progIn && (lfB > 0.1f || lfA > 0.1f))
+                section(th::curveLow, 1.6f, tubeCurves_.lf);
+            if (progIn && (hfB > 0.1f || hfA > 0.1f))
+                section(th::curveHigh, 1.6f, tubeCurves_.hf);
+            if (midOn && midAny)
+                section(th::curveMid, 1.6f, tubeCurves_.mid);
+            section(th::curveTotal, 2.4f, tubeCurves_.total);
+        }
 
         dl->PopClipRect();
 
         // small READ-ONLY note (curve is DSP-driven; not draggable). Kept small,
         // top-centre so it clears the HUD toggles and the frozen badge.
-        panel.text(dl, 0.5f * (DGX0 + DGX1), TGY0 + 4.f, 8.5f, IM_COL32(120, 104, 84, 255), "READ-ONLY", 0, true);
+        panel.text(dl, 0.5f * (DGX0 + DGX1), TGY0 + 4.f, 8.5f, th::plotNote, "READ-ONLY", 0, true);
 
         // analyzer HUD toggles (top-left interior, clear of the dB label column).
-        const ImU32 hudDim = IM_COL32(48, 40, 32, 235);
-        headerButton(dl, "tbanlz", DGX0 + 34, TGY0 + 4, DGX0 + 96, TGY0 + 20, "ANLZ",
-                     tubeAnalyzer_ ? kGreenBtn : hudDim, pal().white, [&]{ tubeAnalyzer_ = !tubeAnalyzer_; });
+        headerButton(dl, "tbanlz", DGX0 + 34, TGY0 + 4, DGX0 + 96, TGY0 + 20, "ANALYZER",
+                     tubeAnalyzer_ ? kGreenBtn : th::hudOff, pal().white, [&]{ tubeAnalyzer_ = !tubeAnalyzer_; });
         headerButton(dl, "tbfrz", DGX0 + 100, TGY0 + 4, DGX0 + 168, TGY0 + 20, digFrozen_ ? "FROZEN" : "FREEZE",
-                     digFrozen_ ? IM_COL32(40, 110, 150, 255) : hudDim, pal().white, [&]{ toggleFreeze(); });
+                     digFrozen_ ? th::hudFrozen : th::hudOff, pal().white, [&]{ toggleFreeze(); });
+    }
 
-        // ---- control panel ----
-        // Two units, as the reference program EQ and mid-range EQ present them, one above
-        // the other in signal order, and a column for this plug-in's own trims. Controls
-        // carry their printed scales (rotary switches their positions, in CPS and KCS as on
-        // the units); the exact value shows in the bubble while a control is hovered.
+    void drawTubeRack(ImDrawList* dl, bool progIn, bool midOn)
+    {
         namespace th = tubeTheme;
-        const float PX0 = DGX0, PX1 = DGX1, GX = 806.f;          // GX: gain column seam
-        const float PY0 = 254.f, PYM = 470.f, PY1 = 664.f;       // PYM: seam between the units
-        dl->AddRectFilled(panel.P(PX0, PY0), panel.P(PX1, PY1), th::chassis, 5.f * s);
-        dl->AddRect(panel.P(PX0, PY0), panel.P(PX1, PY1), th::chassisEdge, 5.f * s, 0, 1.4f * s);
-        dl->AddLine(panel.P(PX0 + 8, PYM), panel.P(GX - 8, PYM), th::seam, 1.4f * s);
-        dl->AddLine(panel.P(GX, PY0 + 8), panel.P(GX, PY1 - 8), th::seam, 1.4f * s);
+        const float s = sc();
+        // ---- the two units ----
+        // Each unit is a rack faceplate laid out as the reference unit's face: the program EQ
+        // above, the mid-range EQ below, in signal order. This plug-in's own trims (input,
+        // drive, output) sit on a plain strip beside them. Controls carry their printed
+        // scales; the exact value shows in the bubble while a control is hovered.
+        tubePlate(dl, kProgramPlate);
+        tubePlate(dl, kMidPlate);
+        dl->AddRectFilled(panel.P(kTrimStrip[0], kTrimStrip[1]), panel.P(kTrimStrip[2], kTrimStrip[3]), th::strip, 3.f * s);
+        dl->AddRect(panel.P(kTrimStrip[0], kTrimStrip[1]), panel.P(kTrimStrip[2], kTrimStrip[3]), th::stripRim, 3.f * s, 0, 1.2f * s);
 
         static const char* const kSkirt10[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" };
         static const char* const kCps[]     = { "20", "30", "60", "100" };
@@ -3153,128 +3235,346 @@ private:
 
         // --- program EQ: low frequency, high frequency, high attenuation ---
         {
-            // IN, as on the unit: off takes the network out of the path and leaves the
-            // amplifier in, so the knobs and switches do nothing until it is back.
-            const bool progIn = values[kParamTubeEqProgramIn] > 0.5f;
-            const ImU32 leg = progIn ? th::legend : th::legendDim, num = progIn ? th::numeral : th::legendDim;
-            const float ky = 328.f, sy = 412.f;   // knob row, switch row
-            tubeToggle(dl, "tprgin", kTubeSideX - 28.f, sy - 12.f, kTubeSideX + 28.f, sy + 12.f, "IN", progIn, true,
-                       [this] { toggleParam(kParamTubeEqProgramIn); });
-            tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 110.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
-            tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 250.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
-            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 180.f, sy, kTubeSwitchR, "CPS", kCpsTyping, progIn);
-            panel.text(dl, 180.f, 446.f, kTubeLegendSize, leg, "LOW FREQUENCY", 0);
+            // The program amplifier remains in the path when its EQ network is out.
+            const ImU32 leg = progIn ? th::legend : th::legendDim;
+            const float ky = 310.f, sy = 404.f, legendY = 450.f;   // knob row, switch row, legends
+            // Two lines: at the legend size one line runs into the low boost's scale.
+            panel.text(dl, 135.f, 313.f, kTubeLegendSize, th::legend, "PROGRAM", 0, true);
+            panel.text(dl, 135.f, 333.f, kTubeLegendSize, th::legend, "EQUALIZER", 0, true);
+            tubeLamp(dl, 135.f, 380.f, values[kBypass] <= 0.5f);
+            panel.text(dl, 135.f, 397.f, kTubeLegendSize, th::legend, "POWER", 0, true);
 
-            tubeKnob(dl, "thb", kParamTubeEqHfBoostGain, 470.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
+            tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 255.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
+            tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 365.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
+            tubeSwitch(dl, "tlff", kParamTubeEqLfBoostFreq, 310.f, sy, kTubeSwitchR, "CPS", kCpsTyping, progIn);
+            panel.text(dl, 310.f, legendY, kTubeLegendSize, leg, "LOW FREQUENCY", 0);
+
             // Bandwidth runs 0 (sharp) to 10 (broad) on the units; the parameter is 0..1.
-            tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 380.f, sy, kTubeBwR, nullptr, kSkirt10, 11, 10.f, progIn);
-            panel.text(dl, 380.f - 64.f, sy + 20.f, kTubeNumeralSize, num, "SHARP", 0);
-            panel.text(dl, 380.f + 64.f, sy + 20.f, kTubeNumeralSize, num, "BROAD", 0);
-            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 545.f, sy, kTubeSwitchR, "KCS", kKcsTyping, progIn);
-            panel.text(dl, 380.f, 446.f, kTubeLegendSize, leg, "BANDWIDTH", 0);
-            panel.text(dl, 545.f, 446.f, kTubeLegendSize, leg, "HIGH FREQUENCY", 0);
+            tubeKnob(dl, "thbw", kParamTubeEqHfBoostBandwidth, 438.f, sy, kTubeBwR, nullptr, kSkirt10, 11, 10.f, progIn);
+            panel.text(dl, 438.f - 54.f, sy + 22.f, kTubeNumeralSize, leg, "SHARP", 0);
+            panel.text(dl, 438.f + 54.f, sy + 22.f, kTubeNumeralSize, leg, "BROAD", 0);
+            panel.text(dl, 438.f, legendY, kTubeLegendSize, leg, "BANDWIDTH", 0);
 
-            tubeKnob(dl, "tha", kParamTubeEqHfAttenGain, 630.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
-            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 742.f, ky + 8.f, kTubeSelR, "ATTEN SEL", kAttSelTyping, progIn);
+            tubeKnob(dl, "thb", kParamTubeEqHfBoostGain, 511.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
+            tubeKnob(dl, "tha", kParamTubeEqHfAttenGain, 621.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
+            tubeSwitch(dl, "thbf", kParamTubeEqHfBoostFreq, 566.f, sy, kTubeSwitchR, "KCS", kKcsTyping, progIn);
+            panel.text(dl, 566.f, legendY, kTubeLegendSize, leg, "HIGH FREQUENCY", 0);
+
+            tubeSwitch(dl, "thaf", kParamTubeEqHfAttenFreq, 709.f, 302.f, kTubeSelR, "ATTEN SEL", kAttSelTyping, progIn,
+                       0.f, TubeSwitchLook::arrowhead);
         }
 
         // --- mid-range EQ: low peak, dip, high peak ---
         {
-            // POWER puts the unit in the path or takes it out (out, it is as if it were not
-            // there). IN, as on the unit, takes its network out and leaves the amplifier in.
             const bool midPower = values[kParamTubeEqMidEnabled] > 0.5f;
-            const bool midOn = midPower && values[kParamTubeEqMidIn] > 0.5f;   // its controls act
-            const float y = 582.f;
-            panel.text(dl, kTubeSideX, y - 71.f, kTubeLegendSize, midPower ? th::legend : th::legendDim, "MID-RANGE", 0, true);
-            tubeToggle(dl, "tmidpw", kTubeSideX - 28.f, y - 46.f, kTubeSideX + 28.f, y - 22.f, "POWER", midPower, true,
-                       [this] { toggleParam(kParamTubeEqMidEnabled); });
-            tubeToggle(dl, "tmidin", kTubeSideX - 28.f, y - 12.f, kTubeSideX + 28.f, y + 12.f, "IN",
-                       values[kParamTubeEqMidIn] > 0.5f, midPower,
-                       [this] { toggleParam(kParamTubeEqMidIn); });
-            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 170.f, y, kTubeSwitchR, nullptr, kLowPkTyping, midOn);
-            tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 268.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
-            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 402.f, y, kTubeSwitchR, nullptr, kDipTyping, midOn, 42.f);
-            tubeKnob(dl, "tmd",  kParamTubeEqMidDip, 525.f, y, kTubeMainR, "DIP", kSkirt10, 11, 1.f, midOn);
-            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 634.f, y, kTubeSwitchR, nullptr, kHighPkTyping, midOn);
-            tubeKnob(dl, "tmhp", kParamTubeEqMidHighPeak, 738.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
+            const float y = 560.f;
+            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 144.f, y, kTubeSwitchR, nullptr, kLowPkTyping, midOn);
+            tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 248.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
+            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 367.f, y, kTubeSwitchR, nullptr, kDipTyping, midOn, 40.f);
+            tubeKnob(dl, "tmd",  kParamTubeEqMidDip, 480.f, y, kTubeMainR, "DIP", kSkirt10, 11, 1.f, midOn);
+            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 593.f, y, kTubeSwitchR, nullptr, kHighPkTyping, midOn);
+            tubeKnob(dl, "tmhp", kParamTubeEqMidHighPeak, 691.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
+            const ImU32 ink = midOn ? th::legend : th::legendDim;
+            panel.text(dl, 144.f, 603.f, 11.f, ink, "Hz", 0);
+            panel.text(dl, 367.f, 603.f, 11.f, ink, "Hz / kHz", 0);
+            panel.text(dl, 593.f, 603.f, 11.f, ink, "kHz", 0);
+            panel.text(dl, 0.5f * (kMidPlate[0] + kMidPlate[2]), 626.f, kTubeLegendSize,
+                       midPower ? th::legend : th::legendDim, "MID-RANGE EQUALIZER", 0, true);
         }
 
         // --- this plug-in's trims: input, drive, output ---
         {
             static const char* const kTrim[] = { "-12", "0", "+12" };
             static const char* const kDrive[] = { "0", "50", "100" };
-            const float cx = 0.5f * (GX + PX1);
-            tubeKnob(dl, "tin",  kParamTubeEqInputGain,  cx, 326.f, kTubeTrimR, "INPUT",  kTrim, 3);
-            tubeKnob(dl, "tdrv", kParamTubeEqTubeDrive,  cx, 458.f, kTubeTrimR, "DRIVE",  kDrive, 3, 100.f);
-            tubeKnob(dl, "tout", kParamTubeEqOutputGain, cx, 590.f, kTubeTrimR, "OUTPUT", kTrim, 3);
+            const float cx = 0.5f * (kTrimStrip[0] + kTrimStrip[2]);
+            tubeKnob(dl, "tin",  kParamTubeEqInputGain,  cx, 306.f, kTubeTrimR, "INPUT",  kTrim, 3, 1.f, true, TubeKnobLook::nub);
+            tubeKnob(dl, "tdrv", kParamTubeEqTubeDrive,  cx, 447.f, kTubeTrimR, "DRIVE",  kDrive, 3, 100.f, true, TubeKnobLook::nub);
+            tubeKnob(dl, "tout", kParamTubeEqOutputGain, cx, 588.f, kTubeTrimR, "OUTPUT", kTrim, 3, 1.f, true, TubeKnobLook::nub);
         }
     }
 
     // Labels printed around a control, one per position, spread across the knob's sweep.
     void tubeSkirt(ImDrawList* dl, float cx, float cy, float radius, const char* const* labels, int n,
-                   ImU32 col) const
+                   ImU32 col, bool continuous = false) const
     {
+        const float size = std::max(kTubeNumeralSize, 9.f / sc());
         for (int i = 0; i < n; ++i)
         {
             const float t = n > 1 ? (float)i / (float)(n - 1) : 0.5f;
-            const float a = (-135.f + 270.f * t) * 3.14159265f / 180.f;
+            const float a = tubeAngle(t);
             const float x = cx + std::sin(a) * radius, y = cy - std::cos(a) * radius;
-            panel.text(dl, x, y - 0.5f * kTubeNumeralSize, kTubeNumeralSize, col, labels[i], 0);
+            if (continuous && n == 11 && sc() < 0.85f && i % 2 != 0)
+                dl->AddLine(panel.P(x, y), panel.P(x - 3.f * std::sin(a), y + 3.f * std::cos(a)), col, sc());
+            else
+                panel.text(dl, x, y - 0.5f * size, size, col, labels[i], 0);
         }
+    }
+
+    // ---- Tube face: faceplates and control bodies ----
+    // The shared knob widget runs every gesture (drag, Shift fine, wheel, typed entry,
+    // reset) and the value bubble; the Tube face draws the bodies itself, in a draw-list
+    // channel under the widget, after the widget has taken this frame's input (so a body
+    // never lags its value and never covers the typed-entry field).
+
+    enum class TubeKnobLook { fluted, nub };
+    enum class TubeSwitchLook { lever, arrowhead };
+
+    static float tubeAngle(float t) { return (-135.f + 270.f * t) * 3.14159265f / 180.f; }
+
+    // Paint a circular bevel under a fixed upper-left light. Keep the rim's
+    // antialias coverage when tinting its vertices, including at small zoom.
+    static void tubeDisc(ImDrawList* dl, ImVec2 c, float r, ImU32 light, ImU32 dark)
+    {
+        const int first = dl->VtxBuffer.Size;
+        dl->AddCircleFilled(c, r, IM_COL32_WHITE, 40);
+        const ImVec2 reach(r * 0.55f, r * 0.82f);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, first, dl->VtxBuffer.Size,
+                                                      c - reach, c + reach, light, dark);
+    }
+
+    // A rack faceplate: rim, the lit top edge, rack-ear slots at both ends, a screw in each
+    // corner.
+    void tubePlate(ImDrawList* dl, const float* r)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 a = panel.P(r[0], r[1]), b = panel.P(r[2], r[3]);
+        dl->AddRectFilled(a, b, th::plate, 3.f * s);
+        dl->AddRectFilledMultiColor(a + ImVec2(s, s), b - ImVec2(s, s),
+                                    IM_COL32(231, 228, 203, 17), IM_COL32(231, 228, 203, 4),
+                                    IM_COL32(0, 0, 0, 31), IM_COL32(0, 0, 0, 12));
+        dl->AddLine(ImVec2(a.x + 3.f * s, a.y + 1.2f * s), ImVec2(b.x - 3.f * s, a.y + 1.2f * s), th::plateBevel, 1.2f * s);
+        dl->AddRect(a, b, th::plateRim, 3.f * s, 0, 1.4f * s);
+        const float h = r[3] - r[1];
+        for (float x : { r[0], r[2] })
+            for (float y : { r[1] + 0.3f * h, r[3] - 0.3f * h })
+                dl->AddRectFilled(panel.P(x - 9.f, y - 5.f), panel.P(x + 9.f, y + 5.f), th::rackEar, 5.f * s);
+        for (float x : { r[0] + 24.f, r[2] - 24.f })
+            for (float y : { r[1] + 20.f, r[3] - 20.f })
+                tubeScrew(dl, x, y);
+    }
+
+    void tubeScrew(ImDrawList* dl, float cx, float cy)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 c = panel.P(cx, cy);
+        const float r = 5.5f * s;
+        dl->AddCircleFilled(ImVec2(c.x + 0.8f * s, c.y + 1.2f * s), r, th::knobShadow, 20);
+        tubeDisc(dl, c, r, th::screwSlot, th::screwHead);
+        tubeDisc(dl, c, r * 0.83f, th::chromeLight, th::screwShade);
+        const float a = std::fmod(cx * 0.37f + cy * 0.11f, 3.14159265f);   // slots left at odd angles
+        const ImVec2 d(std::cos(a) * r * 0.78f, std::sin(a) * r * 0.78f);
+        dl->AddLine(ImVec2(c.x - d.x, c.y - d.y), ImVec2(c.x + d.x, c.y + d.y), th::screwSlot, 1.6f * s);
+    }
+
+    // The rack's master pilot lamp in a chrome bezel.
+    void tubeLamp(ImDrawList* dl, float cx, float cy, bool lit)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 c = panel.P(cx, cy);
+        if (lit)
+            dl->AddCircleFilled(c, 14.f * s, th::lampGlow, 40);
+        tubeDisc(dl, c, 10.8f * s, th::chromeLight, th::knobBody);
+        tubeDisc(dl, c, 8.6f * s, th::knobBody, th::chromeShade);
+        tubeDisc(dl, c, 7.6f * s, lit ? th::rubyLight : th::lampDark, lit ? th::rubyShade : th::knobBody);
+        if (lit)
+            tubeDisc(dl, c + ImVec2(0.6f * s, 1.2f * s), 4.7f * s, th::lampLit, th::rubyShade);
+        dl->AddCircleFilled(c - ImVec2(2.6f * s, 3.3f * s), 1.6f * s, lit ? th::lampHot : th::knobSheen, 16);
+    }
+
+    // A black fluted knob (boost, atten, peak, dip, bandwidth): the skirt, six flutes that
+    // turn with it, a domed cap, and a white line on the skirt at the value.
+    void tubeFluted(ImDrawList* dl, float cx, float cy, float r, float t)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 c = panel.P(cx, cy);
+        const float R = r * s, a = tubeAngle(t);
+        for (int i = 4; i > 0; --i)
+            dl->AddCircleFilled(c + ImVec2(1.4f, 2.f) * (s * i), R + 0.5f * s * i,
+                                IM_COL32(0, 0, 0, 18), 48);
+        dl->AddCircleFilled(c + ImVec2(1.6f * s, 2.6f * s), R, th::knobShadow, 48);
+        tubeDisc(dl, c, R, th::capLight, th::bakeliteDark);
+        // The sloped skirt catches a broad reflection at eleven o'clock.
+        // Its highlight stays on the chassis light as the grip turns.
+        constexpr int facets = 72;
+        const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+        dl->PrimReserve(facets * 3, facets * 3);
+        ImVec2 lastPoint;
+        ImU32 lastColour = 0;
+        for (int i = 0; i <= facets; ++i)
+        {
+            const float angle = (2.f * 3.14159265f) * (i % facets) / float(facets);
+            const ImVec2 normal(std::sin(angle), -std::cos(angle));
+            const float lit = std::max(0.f, -0.46f * normal.x - 0.89f * normal.y);
+            const float gloss = lit * lit * lit;
+            const int tone = 15 + int(38.f * lit + 125.f * gloss * gloss);
+            const ImU32 colour = IM_COL32(tone + 3, tone + 2, tone, 255);
+            const ImVec2 point = c + normal * (R - 0.7f * s);
+            if (i > 0)
+            {
+                dl->PrimVtx(c, uv, th::knobCap);
+                dl->PrimVtx(lastPoint, uv, lastColour);
+                dl->PrimVtx(point, uv, colour);
+            }
+            lastPoint = point;
+            lastColour = colour;
+        }
+        const ImVec2 top = c - ImVec2(0.8f * s, 1.8f * s);
+
+        // A lobed grip rises from a round skirt. Each facet turns with the
+        // control and reflects the same stationary light as the cap and rim.
+        auto gripPoint = [&](int i) {
+            const float angle = 2.f * 3.14159265f * float(i % facets) / facets;
+            const float radius = R * (0.74f + 0.050f * std::cos(6.f * angle));
+            return ImVec2(std::sin(a + angle) * radius, -std::cos(a + angle) * radius);
+        };
+        dl->PrimReserve(6 * facets, 4 * facets);
+        ImVec2 prev = gripPoint(0);
+        for (int i = 1; i <= facets; ++i)
+        {
+            const ImVec2 next = gripPoint(i);
+            const ImVec2 tangent = next - prev;
+            const float reflection = std::max(0.f, (0.82f * tangent.x - 0.57f * tangent.y)
+                                                     / std::hypot(tangent.x, tangent.y));
+            const int tone = 18 + int(67.f * reflection * reflection);
+            // Share the inner edge with the solid cap. Mesh primitives avoid
+            // antialiased seams where the neighbouring facets meet.
+            dl->PrimQuadUV(c + prev, c + next, top + next * 0.72f, top + prev * 0.72f,
+                           uv, uv, uv, uv, IM_COL32(tone + 2, tone + 1, tone, 255));
+            prev = next;
+        }
+        tubeDisc(dl, top, R * 0.61f, th::bakeliteDark, th::bakeliteLight);
+        tubeDisc(dl, top, R * 0.55f, th::bakeliteLight, th::bakeliteDark);
+        tubeDisc(dl, top, R * 0.495f, th::capLight, th::knobCap);
+        const ImVec2 d(std::sin(a), -std::cos(a));
+        dl->AddLine(c + d * (0.77f * R), c + d * (0.98f * R), th::pointer, 2.3f * s);
+    }
+
+    // A small round knob with a nub at its value: this plug-in's own trims.
+    void tubeNub(ImDrawList* dl, float cx, float cy, float r, float t)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 c = panel.P(cx, cy);
+        const float R = r * s, a = tubeAngle(t);
+        const ImVec2 d(std::sin(a), -std::cos(a)), n(-d.y, d.x);
+        dl->AddCircleFilled(ImVec2(c.x + 1.2f * s, c.y + 2.f * s), R, th::knobShadow, 40);
+        dl->AddTriangleFilled(ImVec2(c.x + d.x * R * 1.22f, c.y + d.y * R * 1.22f),
+                              ImVec2(c.x + d.x * R * 0.7f + n.x * R * 0.32f, c.y + d.y * R * 0.7f + n.y * R * 0.32f),
+                              ImVec2(c.x + d.x * R * 0.7f - n.x * R * 0.32f, c.y + d.y * R * 0.7f - n.y * R * 0.32f),
+                              th::knobBody);
+        tubeDisc(dl, c, R, th::chromeShade, th::bakeliteDark);
+        tubeDisc(dl, c, R * 0.86f, th::capLight, th::knobBody);
+        dl->AddLine(ImVec2(c.x + d.x * R * 0.35f, c.y + d.y * R * 0.35f),
+                    ImVec2(c.x + d.x * R * 1.1f, c.y + d.y * R * 1.1f), th::pointer, 2.f * s);
+    }
+
+    // A bar-shaped selector (the frequency switches): a black bar across a round hub, the end
+    // that points marked with a white line.
+    void tubeLever(ImDrawList* dl, float cx, float cy, float r, float t)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 c = panel.P(cx, cy);
+        const float R = r * s, a = tubeAngle(t);
+        const ImVec2 d(std::sin(a), -std::cos(a)), n(-d.y, d.x);
+        auto bar = [&](ImVec2 o, float front, float back, float half, ImU32 col)
+        {
+            dl->AddQuadFilled(ImVec2(o.x + d.x * front + n.x * half, o.y + d.y * front + n.y * half),
+                              ImVec2(o.x + d.x * front - n.x * half, o.y + d.y * front - n.y * half),
+                              ImVec2(o.x - d.x * back - n.x * half, o.y - d.y * back - n.y * half),
+                              ImVec2(o.x - d.x * back + n.x * half, o.y - d.y * back + n.y * half), col);
+        };
+        const ImVec2 shade(c.x + 1.5f * s, c.y + 2.5f * s);
+        dl->AddCircleFilled(shade, R * 0.62f, th::knobShadow, 32);
+        bar(shade, R * 1.14f, R * 0.95f, R * 0.36f, th::knobShadow);
+        tubeDisc(dl, c, R * 0.76f, th::chromeShade, th::knobBody);
+        bar(c, R * 1.14f, R * 0.95f, R * 0.36f, th::knobBody);
+        const int first = dl->VtxBuffer.Size;
+        bar(c - ImVec2(s, s), R * 1.09f, R * 0.91f, R * 0.30f, IM_COL32_WHITE);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, first, dl->VtxBuffer.Size,
+            c - ImVec2(R, R), c + ImVec2(R, R), th::bakeliteLight, th::knobCap);
+        dl->AddLine(ImVec2(c.x + d.x * R * 0.55f, c.y + d.y * R * 0.55f),
+                    ImVec2(c.x + d.x * R * 1.0f, c.y + d.y * R * 1.0f), th::pointer, 2.f * s);
+    }
+
+    // The attenuation select's knob: a round body drawn out to a point.
+    void tubeArrowhead(ImDrawList* dl, float cx, float cy, float r, float t)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 c = panel.P(cx, cy);
+        const float R = r * s, a = tubeAngle(t);
+        const ImVec2 d(std::sin(a), -std::cos(a)), n(-d.y, d.x);
+        auto head = [&](ImVec2 o, ImU32 col)
+        {
+            dl->AddTriangleFilled(ImVec2(o.x + d.x * R * 1.25f, o.y + d.y * R * 1.25f),
+                                  ImVec2(o.x + n.x * R * 0.62f - d.x * R * 0.05f, o.y + n.y * R * 0.62f - d.y * R * 0.05f),
+                                  ImVec2(o.x - n.x * R * 0.62f - d.x * R * 0.05f, o.y - n.y * R * 0.62f - d.y * R * 0.05f), col);
+            dl->AddCircleFilled(o, R * 0.72f, col, 32);
+        };
+        head(ImVec2(c.x + 1.2f * s, c.y + 2.f * s), th::knobShadow);
+        head(c, th::knobBody);
+        dl->AddCircleFilled(c, R * 0.46f, th::knobFlute, 28);
+        dl->AddCircleFilled(ImVec2(c.x - R * 0.12f, c.y - R * 0.14f), R * 0.28f, th::knobSheen, 20);
+        dl->AddLine(ImVec2(c.x + d.x * R * 0.5f, c.y + d.y * R * 0.5f),
+                    ImVec2(c.x + d.x * R * 1.15f, c.y + d.y * R * 1.15f), th::pointer, 1.8f * s);
     }
 
     // A continuous control with its printed scale. dispMul scales the value the bubble and
     // typed entry show (Bandwidth: 0..1 shown as 0..10; Drive: 0..1 shown in percent).
     void tubeKnob(ImDrawList* dl, const char* id, uint32_t pid, float cx, float cy, float r,
-                  const char* legend, const char* const* scale, int n, float dispMul = 1.f, bool active = true)
+                  const char* legend, const char* const* scale, int n, float dispMul = 1.f, bool active = true,
+                  TubeKnobLook look = TubeKnobLook::fluted)
     {
         namespace th = tubeTheme;
         const MqParam& mp = kMqParams[pid];
-        const float skirt = r + 14.f;
-        if (legend) panel.text(dl, cx, cy - skirt - 29.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
-        tubeSkirt(dl, cx, cy, skirt, scale, n, active ? th::numeral : th::legendDim);
+        const float skirt = r + kTubeScaleGap;
+        const ImU32 print = look == TubeKnobLook::nub ? th::stripText : (active ? th::legend : th::legendDim);
+        if (legend) panel.text(dl, cx, cy - skirt - 26.f, kTubeLegendSize, print, legend, 0, true);
+        tubeSkirt(dl, cx, cy, skirt, scale, n, print, true);
         const char* fmt = dispMul >= 100.f ? "%.0f" : "%.1f";
         const char* suffix = pid == kParamTubeEqTubeDrive ? "%" : (mp.unit[0] ? " dB" : "");
+        dl->ChannelsSplit(2);
+        dl->ChannelsSetCurrent(1);
         panel.knob(id, pid, mp.min, mp.max, cx, cy, r, values[pid], mp.def,
-                   false, true, fmt, suffix, th::knobFace, false, false, nullptr, false, dispMul, 0.f);
+                   false, false, fmt, suffix, 0, true, false, nullptr, false, dispMul, 0.f);
+        dl->ChannelsSetCurrent(0);
+        const float t = mp.max > mp.min ? (values[pid] - mp.min) / (mp.max - mp.min) : 0.f;
+        if (look == TubeKnobLook::nub) tubeNub(dl, cx, cy, r, t);
+        else                           tubeFluted(dl, cx, cy, r, t);
+        dl->ChannelsMerge();
     }
 
     // A rotary switch with its positions printed around it. The bubble shows the exact
     // frequency of the position it is on, and typing a printed position or a frequency
     // turns the switch (see parseTubeSwitch).
     void tubeSwitch(ImDrawList* dl, const char* id, uint32_t pid, float cx, float cy, float r,
-                    const char* legend, const TubeSwitchTyping& sw, bool active, float numeralRadius = 0.f)
+                    const char* legend, const TubeSwitchTyping& sw, bool active, float numeralRadius = 0.f,
+                    TubeSwitchLook look = TubeSwitchLook::lever)
     {
         namespace th = tubeTheme;
         const MqParam& mp = kMqParams[pid];
-        const float skirt = numeralRadius > 0.f ? numeralRadius : r + 15.f;
-        if (legend) panel.text(dl, cx, cy - skirt - 29.f, kTubeLegendSize, active ? th::legend : th::legendDim, legend, 0, true);
-        tubeSkirt(dl, cx, cy, skirt, sw.printed, sw.n, active ? th::numeral : th::legendDim);
+        const float skirt = numeralRadius > 0.f ? numeralRadius : r + 14.f;
+        const ImU32 print = active ? th::legend : th::legendDim;
+        if (legend) panel.text(dl, cx, cy - skirt - 26.f, kTubeLegendSize, print, legend, 0, true);
+        tubeSkirt(dl, cx, cy, skirt, sw.printed, sw.n, print);
         const char* label = mp.choices ? mp.choices[choiceIdx(pid)] : "";
+        dl->ChannelsSplit(2);
+        dl->ChannelsSetCurrent(1);
         panel.knob(id, pid, mp.min, mp.max, cx, cy, r, values[pid], mp.def,
-                   true, false, "%.0f", "", th::selectorFace, false, false, nullptr, false, 1.f, 0.f,
+                   true, false, "%.0f", "", 0, true, false, nullptr, false, 1.f, 0.f,
                    nullptr, false, label, false, 0.f, 0.f, false, false, 9.5f, false, false,
                    nullptr, nullptr, const_cast<TubeSwitchTyping*>(&sw), false, parseTubeSwitch);
+        dl->ChannelsSetCurrent(0);
+        const float t = mp.max > mp.min ? (values[pid] - mp.min) / (mp.max - mp.min) : 0.f;
+        if (look == TubeSwitchLook::arrowhead) tubeArrowhead(dl, cx, cy, r, t);
+        else                                   tubeLever(dl, cx, cy, r, t);
+        dl->ChannelsMerge();
     }
-
-    // A latching switch of the Tube face (IN, POWER): lit while on. `active` false dims its
-    // legend (a switch of a unit that is out of the path); it still switches.
-    template <class Fn>
-    void tubeToggle(ImDrawList* dl, const char* id, float x0, float y0, float x1, float y1,
-                    const char* label, bool on, bool active, Fn onClick)
-    {
-        namespace th = tubeTheme;
-        const ImVec2 b0 = panel.P(x0, y0), b1 = panel.P(x1, y1);
-        ImGui::SetCursorScreenPos(b0);
-        ImGui::InvisibleButton(id, ImVec2(b1.x - b0.x, b1.y - b0.y));
-        const bool hov = ImGui::IsItemHovered();
-        if (ImGui::IsItemClicked()) onClick();
-        dl->AddRectFilled(b0, b1, on ? th::lampOn : th::lampOff, 4.f * sc());
-        dl->AddRect(b0, b1, hov ? th::legend : th::chassisEdge, 4.f * sc(), 0, 1.2f * sc());
-        panel.text(dl, 0.5f * (x0 + x1), 0.5f * (y0 + y1 - kTubeNumeralSize), kTubeNumeralSize,
-                   active ? th::legend : th::legendDim, label, 0, true);
-    }
-
 
     template <class Fn>
     void headerButton(ImDrawList* dl, const char* id, float x0, float y0, float x1, float y1,
@@ -3385,39 +3685,6 @@ private:
         const float r = graphRangeDb();
         float d = db < -r ? -r : (db > r ? r : db);
         return 0.5f - 0.5f * (d / r);
-    }
-
-    void drawPresetPopup(ImDrawList* dl, float winW, float winH)
-    {
-        const int n = mqprog::kNumBritishPrograms;
-        const float top = kPresetY1 + 2.f;
-        const float bot = top + n * kPresetRowH + 6.f;
-        const ImVec2 p0 = panel.P(kPresetX0, top), p1 = panel.P(kPresetX1, bot);
-        dl->AddRectFilled(p0, p1, IM_COL32(24, 24, 26, 255), 3.f * sc());
-        dl->AddRect(p0, p1, IM_COL32(96, 100, 108, 235), 3.f * sc(), 0, 1.f * sc());
-
-        const ImVec2 m = ImGui::GetMousePos();
-        for (int i = 0; i < n; ++i)
-        {
-            const float ry0 = top + 3.f + i * kPresetRowH;
-            const ImVec2 r0 = panel.P(kPresetX0 + 2.f, ry0), r1 = panel.P(kPresetX1 - 2.f, ry0 + kPresetRowH);
-            const bool hov = m.x >= r0.x && m.x <= r1.x && m.y >= r0.y && m.y <= r1.y;
-            if (hov)              dl->AddRectFilled(r0, r1, IM_COL32(70, 90, 120, 255), 2.f * sc());
-            else if (i == currentPreset) dl->AddRectFilled(r0, r1, IM_COL32(48, 52, 58, 255), 2.f * sc());
-            panel.text(dl, kPresetX0 + 11.f, ry0 + 0.5f * kPresetRowH - 6.f, 12.f, IM_COL32(224, 224, 220, 255), mqprog::kBritishPrograms[i].name, -1);
-            if (hov && ImGui::IsMouseClicked(0)) { applyPreset(i); presetOpen = false; }
-        }
-
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) { presetOpen = false; return; }
-        if (ImGui::IsMouseClicked(0))
-        {
-            const ImVec2 mm = ImGui::GetMousePos();
-            const ImVec2 b0 = panel.P(kPresetX0, kPresetY0), b1 = panel.P(kPresetX1, kPresetY1);
-            const bool inPopup = mm.x >= p0.x && mm.x <= p1.x && mm.y >= p0.y && mm.y <= p1.y;
-            const bool inBox   = mm.x >= b0.x && mm.x <= b1.x && mm.y >= b0.y && mm.y <= b1.y;
-            if (!inPopup && !inBox) presetOpen = false;
-            (void)winW; (void)winH;
-        }
     }
 
     void drawCredits(ImDrawList* dl, float winW, float winH, bool blockAction)
@@ -3566,8 +3833,9 @@ private:
             const float lx = flog(kGridF[i]);
             const float x = GX0 + lx * (GX1 - GX0);
             dl->AddLine(panel.P(x, GY0), panel.P(x, GY1), IM_COL32(40, 43, 47, 255), 1.0f * sc());
+            // This shallow plot reserves the left edge for its five dB graduations.
             if (kGridF[i] == 100 || kGridF[i] == 1000 || kGridF[i] == 10000)
-                panel.text(dl, x, GY1 - 13, 8.5f, IM_COL32(120, 124, 130, 255), kGridFL[i], 0);
+                frequencyLabel(dl, i, x, GY1, IM_COL32(146, 150, 156, 255));
         }
         {
             const float R = graphRangeDb();
@@ -3579,9 +3847,9 @@ private:
                 dl->AddLine(panel.P(GX0, y), panel.P(GX1, y),
                             db == 0.f ? IM_COL32(64, 68, 74, 255) : IM_COL32(34, 36, 40, 255), 1.0f * sc());
                 char b[8]; std::snprintf(b, sizeof(b), "%+d", (int)db);
-                float ly = y - 6.f;
-                ly = ly < GY0 + 1.f ? GY0 + 1.f : (ly > GY1 - 13.f ? GY1 - 13.f : ly);
-                panel.text(dl, GX0 + 5, ly, 11.f, IM_COL32(150, 154, 160, 255), db == 0.f ? "0" : b, -1);
+                const float size = std::max(11.f, 8.f / sc());
+                const float ly = std::clamp(y - size * 0.5f, GY0 + 1.f, GY1 - size - 1.f);
+                panel.text(dl, GX0 + 5, ly, size, IM_COL32(150, 154, 160, 255), db == 0 ? "0" : b, -1);
             }
         }
 
@@ -3605,8 +3873,9 @@ private:
         dl->PopClipRect();
 
         // Vertical-scale selector, top-right of the graph.
-        ImGui::SetCursorScreenPos(panel.P(GX1 - 78, GY0 + 4));
-        ImGui::SetNextItemWidth(74.0f * sc());
+        const float rangeWidth = std::max(74.f * sc(), ImGui::CalcTextSize("+/-30 dB").x + 2.f * ImGui::GetStyle().FramePadding.x);
+        ImGui::SetCursorScreenPos(panel.P(GX1 - 4.f, GY0 + 4.f) - ImVec2(rangeWidth, 0.f));
+        ImGui::SetNextItemWidth(rangeWidth);
         ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(30, 32, 36, 210));
         ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(24, 24, 26, 255));
         ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(70, 90, 120, 255));
@@ -3909,10 +4178,6 @@ private:
 
         // MASTER
         const float mcx = 0.5f * (COL[5] + COL[6]);
-        panelButton(dl, "bypass", mcx - 40, cY(268), mcx + 40, cY(292),
-                    values[kBypass] > 0.5f ? "BYPASSED" : "BYPASS",
-                    values[kBypass] > 0.5f ? IM_COL32(150, 60, 48, 255) : IM_COL32(50, 50, 54, 255),
-                    [&]{ toggleParam(kBypass); });
         panelButton(dl, "autogain", mcx - 40, cY(300), mcx + 40, cY(324), "AUTO GAIN",
                     values[kAutoGain] > 0.5f ? kGreenBtn : IM_COL32(50, 50, 54, 255),
                     [&]{ toggleParam(kAutoGain); });
@@ -4298,12 +4563,15 @@ private:
     float meterTimer_ = 0.f;
     float values[kParamCount] = {};
     int currentPreset = -1;
-    bool showGraph = true;
+    bool britishGraphVisible_ = true;
+    bool tubeGraphVisible_ = true;
+    float lastDesignHeight_ = kDesignH;
+    float windowHeightScale_ = 1.f;
+    uint observedWindowHeight_ = 0;
     bool showCredits = false;
     bool creditsArmed = false;
     bool creditsActionPressOwned = false;
     float creditsScroll = 0.f;
-    bool presetOpen = false;
     bool showFft = true;
     int  graphRangeIdx = 2;
     int  digRangeIdx = 1;      // Digital plot range idx into {±12,±24,±30,±60,Warped}; default ±24
