@@ -388,6 +388,11 @@ private:
         eqpAmp.configure(internalRate, tubenet::kEqpAmp);
         meqAmp.configure(internalRate, tubenet::kMeqAmp);   // runs at twice internalRate
         tailLength = (osFactor > 1 ? 1 : 0) + midPad(osFactor);
+        // How the reference plays its networks at this host rate (tubenet::Voicing): its
+        // family, not the path's rate, decides.
+        eqpVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::program);
+        eqpOutVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::programOut);
+        meqVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::midrange);
         untilUpdate = 0;
     }
 
@@ -496,7 +501,8 @@ private:
         tubenet::Discrete d;
         if (eqpMoved && tubenet::buildEqp(eqpNow, ss))
         {
-            tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, d);
+            tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz,
+                            eqpNow.in ? eqpVoicing : eqpOutVoicing, d);
             if (eqpSwitched && ! first)
             {
                 eqpOld = eqpFilter;
@@ -509,7 +515,7 @@ private:
         {
             if (tubenet::buildMeq(meqNow, ss))
             {
-                tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, d);
+                tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, meqVoicing, d);
                 if (meqSwitched && ! first && ! meqEntering)
                 {
                     meqOld = meqFilter;
@@ -533,6 +539,7 @@ private:
 
     tubenet::NetworkFilter eqpFilter, meqFilter;
     tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
+    tubenet::Voicing eqpVoicing, eqpOutVoicing, meqVoicing;
     double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
     tubeamp::Amp eqpAmp;
     tubeamp::Amp2x meqAmp;
