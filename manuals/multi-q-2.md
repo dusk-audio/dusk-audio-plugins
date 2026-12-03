@@ -137,7 +137,7 @@ directly.
 - LF Boost: 6 at 60 Hz
 - LF Atten: 4
 - Drive: 30%
-- In **Signal Path**, select **Out of path** for the mid-range stage.
+- Mid-range POWER: off
 
 Boosting and attenuating the same low frequency is the classic passive-EQ
 move: the two curves interact to lift the fundamental while dipping the mud
@@ -253,22 +253,22 @@ at the right. Frequency switches are printed in CPS (Hz) and KCS (kHz).
 **Hide Graph** gives you a shorter rack view with both EQs and the level
 meters. **Show Graph** restores the response and analyzer display.
 
-- The red **Power** light on the program EQ faceplate serves both modules. Engaging
-  **Bypass** sends dry audio straight through, turns the light off, and shows
-  a flat response. Release **Bypass** to hear the same stage settings again.
-- **Signal Path** selects what each stage contributes. Both stages start in
-  **Equalizer** on a fresh instance. Switching away from Tube and back retains
-  the selected routing. Choose **Amplifier only** on the program stage to hear its
-  amplifier with the EQ network out of circuit. On the mid-range stage,
-  **Amplifier only** runs the network at rest and keeps its amplifier in the
-  path. **Out of path** removes the entire mid-range stage and saves its CPU.
-  The menu uses the existing host parameters for Program In, Mid In and
-  mid-range power, so saved sessions and automation recall the same path.
+- The red **POWER** light on the program EQ is lit while Multi-Q 2 processes.
+  Engaging **Bypass** sends dry audio straight through, turns the lights off,
+  and shows a flat response. Release **Bypass** to hear the same settings again.
+- **IN** (program EQ): in by default. Out takes the program EQ's network out
+  of the signal and leaves its amplifier in, so its knobs and switches do
+  nothing while it is out and the amplifier still colors the sound.
 - **LF Boost:** 0 to 10 at 20, 30, 60, or 100 Hz. **LF Atten:** 0 to 10 at
   the same frequency; running both is the point.
 - **HF Boost:** 0 to 10 at 3, 4, 5, 8, 10, 12, or 16 kHz with a Bandwidth
   from 0 (sharp) to 10 (broad), 0 to 1 in the host's parameter list.
   **HF Atten:** 0 to 10 at 5, 10, or 20 kHz (ATTEN SEL).
+- **POWER** (mid-range EQ): on by default; its red light is lit while it is
+  on. Off takes the whole mid-range EQ out of the path, amplifier included,
+  and saves its CPU.
+- **IN** (mid-range EQ): in by default. Out plays the mid-range network at
+  rest, as with every knob at 0; its amplifier stays in.
 - **Mid-range:** Low Peak (0.2 to 1 kHz), Dip (0.2 to 7 kHz, eleven
   positions), and High Peak (1.5 to 5 kHz), each 0 to 10.
 - **Drive:** 0 to 100%, default 30% (0 to 1 in the host's parameter list).

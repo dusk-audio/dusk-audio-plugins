@@ -70,57 +70,40 @@ void tubeSwitchTyping()
     }
 }
 
-// Drive the routing menu from every host state, including both parked mid
-// network settings. Compare the complete ordered sequence of host writes.
-void tubeRouting()
+// The units' IN switches and the mid-range unit's POWER, on the faceplates, from every host
+// state (both parked mid network settings included): one click writes that one parameter,
+// turned over, inside its own gesture (begin, write, end), and nothing else.
+void tubePlateSwitches()
 {
     dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
-    host.click(600.f, 61.f);
-    host.idle(3);
-    auto& ctx = *ImGui::GetCurrentContext();
-    ImGuiWindow* popup = ctx.OpenPopupStack.empty() ? nullptr : ctx.OpenPopupStack.back().Window;
-    const char* rows[] = {"Equalizer##program", "Amplifier only##program", "Equalizer##mid",
-                          "Amplifier only##mid", "Out of path"};
+    struct Switch { const char* name; float x, y; uint32_t parameter; };
+    const Switch switches[] = {
+        {"program IN", 205.f, 414.f, kParamTubeEqProgramIn},
+        {"mid-range IN", 108.f, 566.f, kParamTubeEqMidIn},
+        {"mid-range POWER", 784.f, 590.f, kParamTubeEqMidEnabled},
+    };
     int passed = 0;
-    for (int row = 0; popup && row < 5; ++row)
-    {
-        // Resolve the row using real hover, independent of the platform font.
-        const ImGuiID id = popup->GetID(rows[row]);
-        const float x = popup->Pos.x + popup->Size.x * 0.5f;
-        for (float y = popup->Pos.y + 2.f; y < popup->Pos.y + popup->Size.y; y += 3.f)
+    for (const Switch& sw : switches)
+        for (int state = 0; state < 8; ++state)
         {
-            host.move(x, y);
-            if (ctx.HoveredId != id) continue;
-            for (int state = 0; state < 8; ++state)
-            {
-                const bool program = (state & 1) != 0, midPower = (state & 2) != 0, midEq = (state & 4) != 0;
-                host.ui.parameter(kParamTubeEqProgramIn, program);
-                host.ui.parameter(kParamTubeEqMidEnabled, midPower);
-                host.ui.parameter(kParamTubeEqMidIn, midEq);
-                host.frame();
-                host.ui.hostEvents.clear();
-                host.press();
-                host.release();
-
-                dusktest::Values expected, actual;
-                if (row < 2 && program != (row == 0))
-                    expected.emplace_back(kParamTubeEqProgramIn, row == 0);
-                if (row == 2 || row == 3)
-                {
-                    if (midEq != (row == 2)) expected.emplace_back(kParamTubeEqMidIn, row == 2);
-                    if (!midPower) expected.emplace_back(kParamTubeEqMidEnabled, 1.f);
-                }
-                if (row == 4 && midPower) expected.emplace_back(kParamTubeEqMidEnabled, 0.f);
-                for (const auto& event : host.ui.hostEvents)
-                    if (event.kind == dusktest::HostEvent::Write)
-                        actual.emplace_back(event.parameter, event.value);
-                if (actual == expected) ++passed;
-                else std::printf("Tube routing mismatch: %s from host state %d\n", rows[row], state);
-            }
-            break;
+            const bool program = (state & 1) != 0, midPower = (state & 2) != 0, midEq = (state & 4) != 0;
+            host.ui.parameter(kParamTubeEqProgramIn, program);
+            host.ui.parameter(kParamTubeEqMidEnabled, midPower);
+            host.ui.parameter(kParamTubeEqMidIn, midEq);
+            host.frame();
+            host.ui.hostEvents.clear();
+            host.click(sw.x, sw.y);
+            host.frame();
+            const bool was = sw.parameter == kParamTubeEqProgramIn ? program
+                           : sw.parameter == kParamTubeEqMidIn ? midEq : midPower;
+            float value = -1.f;
+            if (host.eventsSince(0) == 3 && host.protocolOk(0) && host.lastWrite(0, sw.parameter, value)
+                && value == float(!was))
+                ++passed;
+            else
+                std::printf("Tube %s: wrong host writes from host state %d\n", sw.name, state);
         }
-    }
-    dusktest::guards(passed == 40, "Tube routing: " + std::to_string(passed) + "/40 host transitions");
+    dusktest::guards(passed == 24, "Tube faceplate switches: " + std::to_string(passed) + "/24 clicks from every host state");
 }
 
 void tubeMasterPower()
@@ -137,27 +120,35 @@ void tubeMasterPower()
             host.ui.hostEvents.clear();
             host.click(900.f, 61.f);
             host.frame();
-            int highlights = 0;
-            ImRect litBounds(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
+            // The program unit's lamp (left of the plates' middle) is lit while the plug-in
+            // runs; the mid-range unit's (right of it) only while that unit is powered too.
+            int programHighlights = 0, midHighlights = 0;
+            ImRect program(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX), mid(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
             for (const auto* list : ImGui::GetDrawData()->CmdLists)
                 for (const auto& vertex : list->VtxBuffer)
                     if (vertex.col == DAF::tubeTheme::lampHot)
                     {
-                        litBounds.Add(vertex.pos);
-                        ++highlights;
+                        if (vertex.pos.x < 436.f) { program.Add(vertex.pos); ++programHighlights; }
+                        else                      { mid.Add(vertex.pos); ++midHighlights; }
                     }
-            const bool oneFaceplateLamp = highlights > 0 && litBounds.Min.x > 100.f && litBounds.Max.x < 170.f
-                                       && litBounds.Min.y > 345.f && litBounds.Max.y < 415.f
-                                       && litBounds.GetWidth() < 8.f && litBounds.GetHeight() < 8.f;
+            auto oneLamp = [](const ImRect& r, int highlights, float x0, float x1, float y0, float y1) {
+                return highlights > 0 && r.Min.x > x0 && r.Max.x < x1 && r.Min.y > y0 && r.Max.y < y1
+                    && r.GetWidth() < 8.f && r.GetHeight() < 8.f;
+            };
+            const bool midPowered = (routing & 2) != 0;
+            const bool lamps = bypass ? programHighlights + midHighlights == 0
+                                      : oneLamp(program, programHighlights, 100.f, 170.f, 345.f, 415.f)
+                                        && (midPowered ? oneLamp(mid, midHighlights, 750.f, 815.f, 485.f, 555.f)
+                                                       : midHighlights == 0);
             float value = -1.f;
             // Three events, every write inside an open gesture on its own parameter: begin,
             // write and end on Bypass, in that order.
             if (host.eventsSince(0) == 3 && host.protocolOk(0) && host.lastWrite(0, kParamBypass, value)
-                && value == float(bypass) && (bypass ? highlights == 0 : oneFaceplateLamp))
+                && value == float(bypass) && lamps)
                 ++passed;
         }
     }
-    dusktest::guards(passed == 16, "Tube faceplate lamp and master bypass: " + std::to_string(passed) + "/16 routing and bypass states");
+    dusktest::guards(passed == 16, "Tube faceplate lamps and master bypass: " + std::to_string(passed) + "/16 routing and bypass states");
 }
 
 void masterBypassAcrossModes()
@@ -370,7 +361,7 @@ int main()
     tubeSwitchTyping();
     helpOverlayBlocksKeyboard();
     resetSizeWinsTheFrame();
-    tubeRouting();
+    tubePlateSwitches();
     tubeMasterPower();
     masterBypassAcrossModes();
     graphVisibility();
