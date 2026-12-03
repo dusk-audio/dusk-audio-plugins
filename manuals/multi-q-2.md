@@ -42,8 +42,9 @@ sounds different from the original's.
 3. Double-click an empty spot on the graph to grab the nearest spectrum peak
    with a band. Right-click a handle for shape, routing, and dynamics options.
    Alt-drag a handle to reset it.
-4. Toggle **BYPASS** in the header to A/B against the dry signal, and use the
-   **A**/**B** button for two full parameter banks you can flip between.
+4. Toggle **BYPASS** in the header to A/B against the dry signal. In Digital,
+   British, and Tube, the **A**/**B** button holds two full parameter banks you
+   can flip between.
 5. The analyzer runs by default. **PRE**/**POST** switches the tap;
    **FREEZE** holds the trace while you compare.
 

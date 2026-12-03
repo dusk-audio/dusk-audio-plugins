@@ -346,7 +346,7 @@ MC-2 ships with 13 factory presets, listed in the header in the order below. A f
 
 **Nothing compresses.** OPTO does nothing at PEAK REDUCTION 0, its default, and FET BLUE does not compress with no RATIO button lit. Check BYPASS in the mode row, METER OFF on the FET faces and IN on the BUS face: all three are the same bypass. With EXTERNAL KEY on, the key alone drives the detector: a sidechain input with nothing routed to it is silent, so nothing compresses. Only a host that gives MC-2 no sidechain input at all leaves the track driving it.
 
-**The face's output or makeup control does nothing.** AUTO MAKEUP is on and has taken over the level. Switch it off to set the level by hand.
+**The face's output or makeup control is dimmed and does not turn.** AUTO MAKEUP is on and has taken over the level. Switch it off to set the level by hand.
 
 **Lookahead does nothing.** The LOOKAHEAD TIME in SETTINGS works only in DIGITAL and MULTIBAND; the other modes ignore it by design.
 
