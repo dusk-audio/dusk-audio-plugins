@@ -158,7 +158,10 @@ level, and 0 is clean.
 - **Bypass:** Host-visible bypass, default off. It switches at once rather
   than crossfading: engaged, the input passes through unchanged and without
   latency; released, processing starts afresh, so for about the path's
-  latency (none to a few milliseconds) the output is silent.
+  latency (none to a few milliseconds) the output is silent. In bypass as in
+  every mode, a sample that is not audio (not a number, infinite, or of
+  magnitude 1024 or more, about +60.2 dBFS) plays as silence, so a fault
+  upstream cannot reach the rest of the chain or lock up the EQ.
 - **Master Gain:** -24 to +24 dB, default 0. Final output trim.
 - **Auto Gain:** Off by default. Estimates loudness compensation from the
   curve. Handy while auditioning; leave it off for prints you will match by

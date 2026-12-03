@@ -74,22 +74,33 @@ double rmsOver(const std::vector<float>& y, double sr, double fromSeconds, doubl
 }
 
 // A 1 kHz tone at -20 dBFS on both channels in 512-sample blocks, with `length` samples of
-// `bad` at 1 s on both channels. Every output sample must be finite, and 1.5 s after the burst
-// each channel must play at its level from before it. In place the host's buffers are both
-// input and output; out of place the output goes to buffers of its own, and the input buffers
-// must come back untouched.
+// `bad` at 1 s on both channels, and a valid sample just under the ceiling on each side of
+// them. Every output sample must be finite, and 1.5 s after the burst each channel must play at
+// its level from before it. The output must equal, bit for bit, that of a second instance fed
+// the same input with only the rejected samples already silenced: a guard that silenced more
+// (the whole block, or a neighbour under the ceiling) would show there. In place the host's
+// buffers are both input and output; out of place the output goes to buffers of its own, and
+// the input buffers must come back untouched.
 void character(double sr, int eqType, float tubeInputDb, float bad, int length, bool inPlace = true)
 {
-    Plugin plugin(sr, 512, [&](DAF_NAMESPACE::PluginExporter& p) {
+    auto setup = [&](DAF_NAMESPACE::PluginExporter& p) {
         p.setParameterValue(kParamEqType, (float)eqType);
         p.setParameterValue(kParamTubeEqInputGain, tubeInputDb);
-    });
+    };
+    Plugin plugin(sr, 512, setup), reference(sr, 512, setup);
     const int total = (int)(3.0 * sr);
     std::vector<float> l((size_t)total), r((size_t)total);
     for (int i = 0; i < total; ++i)
         l[(size_t)i] = r[(size_t)i] = (float)(0.1 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / sr));
     const int at = (int)sr + 100;
-    for (int i = 0; i < length; ++i) l[(size_t)(at + i)] = r[(size_t)(at + i)] = bad;
+    l[(size_t)(at - 1)] = r[(size_t)(at - 1)] = 1023.99f;                  // just under the ceiling
+    l[(size_t)(at + length)] = r[(size_t)(at + length)] = -1023.99f;
+    std::vector<float> refL(l), refR(r);
+    for (int i = 0; i < length; ++i)
+    {
+        l[(size_t)(at + i)] = r[(size_t)(at + i)] = bad;
+        refL[(size_t)(at + i)] = refR[(size_t)(at + i)] = 0.0f;              // the burst already silenced
+    }
     const std::vector<float> inL(l), inR(r);
     std::vector<float> outL(inPlace ? 0 : (size_t)total), outR(inPlace ? 0 : (size_t)total);
     for (int pos = 0; pos < total; pos += 512)
@@ -98,9 +109,20 @@ void character(double sr, int eqType, float tubeInputDb, float bad, int length, 
         float* const toL = inPlace ? &l[(size_t)pos] : &outL[(size_t)pos];
         float* const toR = inPlace ? &r[(size_t)pos] : &outR[(size_t)pos];
         plugin.run(&l[(size_t)pos], &r[(size_t)pos], toL, toR, n);
+        reference.run(&refL[(size_t)pos], &refR[(size_t)pos], &refL[(size_t)pos], &refR[(size_t)pos], n);
     }
     const std::vector<float>& yL = inPlace ? l : outL;
     const std::vector<float>& yR = inPlace ? r : outR;
+    check(std::memcmp(yL.data(), refL.data(), sizeof(float) * (size_t)total) == 0
+              && std::memcmp(yR.data(), refR.data(), sizeof(float) * (size_t)total) == 0,
+          "only the rejected samples are silenced: the output is the reference's, bit for bit");
+    // The samples just under the ceiling are audio and reach the output, ten times the tone's
+    // peak and more. The reference runs the same guard, so a lower threshold would silence them
+    // in both and pass the comparison above; it fails here.
+    float peakNear = 0.0f;
+    for (int i = at - 1; i < std::min(total, at + 4096); ++i)
+        peakNear = std::max(peakNear, std::max(std::abs(yL[(size_t)i]), std::abs(yR[(size_t)i])));
+    check(peakNear > 1.0f, "the samples just under the ceiling play");
     bool finite = true;
     for (int i = 0; i < total; ++i) finite = finite && std::isfinite(yL[(size_t)i]) && std::isfinite(yR[(size_t)i]);
     const double changeL = 20.0 * std::log10(rmsOver(yL, sr, 2.5, 3.0) / rmsOver(yL, sr, 0.5, 1.0));
@@ -110,7 +132,7 @@ void character(double sr, int eqType, float tubeInputDb, float bad, int length, 
                 kEqTypeNames[eqType], sr, (double)tubeInputDb, (double)bad, length, inPlace ? "in place    " : "out of place",
                 changeL, changeR, (int)finite);
     check(finite, "every output sample is finite");
-    check(recovered, "the character plays at its level again after the burst");
+    check(recovered, "the character plays at its level again after the burst and the samples just under the ceiling");
     // Byte compares: a NaN in the input never equals itself.
     if (!inPlace)
         check(std::memcmp(l.data(), inL.data(), sizeof(float) * (size_t)total) == 0
