@@ -1248,7 +1248,8 @@ public:
                          float biasAmount, float saturationDepth, float wowFlutterAmount,
                          bool noiseEnabled, float noiseAmount,
                          float* sharedWowFlutterMod, float calibrationLevel,
-                         EQStandard eqStandard, SignalPath signalPath, int headWidth)
+                         EQStandard eqStandard, SignalPath signalPath, int headWidth,
+                         float tapeMix = 1.0f)
     {
         if (signalPath == Thru) return input;
         // Near-silent input: zero it but DON'T early-return. Falling through advances the
@@ -1479,6 +1480,10 @@ public:
             // Repro. The old double-lowpass here over-darkened it (killed harmonic HF ->
             // THD collapsed), so the extra HF loss is dropped — the gap carries the diff.
             signal = playbackHead.process (signal, playbackGapWidth, static_cast<float> (speed));
+            // The Input tap already has the tape block's delay. Join the signals before
+            // their shared output stages so a monitor move needs no second deck renderer.
+            if (tapeMix < 1.0f)
+                signal = beforeTheTape + tapeMix * (signal - beforeTheTape);
         }
         else
         {
@@ -1489,8 +1494,7 @@ public:
             // stages ahead of the line, which do not run on the Input path: back on the tape
             // path its first 20 samples are that programme through the stages after the line,
             // and the stages ahead of the line, and those after it, go on from where they
-            // stopped. That is the rest of the transient of a switch from Input back to a tape
-            // path; keeping the tape block running on the Input path is a follow-up.
+            // stopped. The monitor fade brings the tape block back in under a rising gain.
             perChannelWowFlutter.delayOnly (signal);
             signal = beforeTheTape;
         }
@@ -1509,8 +1513,9 @@ public:
         if (processTape && noiseEnabled && noiseAmount > 0.001f)
         {
             // Both decks add constant idle hiss+hum (a modelled constant floor).
-            signal += (machine == Swiss) ? swissIdleNoise (noiseAmount)
-                                            : americanIdleNoise (noiseAmount);
+            const float noise = (machine == Swiss) ? swissIdleNoise (noiseAmount)
+                                                   : americanIdleNoise (noiseAmount);
+            signal += tapeMix * noise;
         }
 
         signal = static_cast<float> (dcBlocker.process (static_cast<double> (signal)));
@@ -2340,6 +2345,11 @@ private:
 class TapeMachineSettings
 {
 public:
+    // The lowpass is open (its output dropped) at and above this frequency. The DSP, the
+    // switcher's input delay and the tests all read this one value, so they cannot disagree
+    // about when the filter is engaged.
+    static constexpr float kLowpassOpenHz = 19000.0f;
+
     void setTapeMachine (int idx)  noexcept { pMachine.store (clampI (idx, 0, 1), std::memory_order_relaxed); }
     void setTapeSpeed   (int idx)  noexcept { pSpeed.store (clampI (idx, 0, 3), std::memory_order_relaxed); }
     void setTapeType    (int idx)  noexcept { pType.store (clampI (idx, 0, 3), std::memory_order_relaxed); }
@@ -2451,7 +2461,9 @@ public:
     // for the settings as they stand: the path empty, the smoothers at their targets, the
     // generators at their seeds; after a prepare() it does not allocate. reset() empties the
     // path and the meters and leaves the smoothers and the random generators where they are.
-    void prepare (double sampleRate, int maxBlockSize);
+    // The plugin's switcher enables the monitor fade. Direct core callers can still
+    // select a monitor tap without a transition.
+    void prepare (double sampleRate, int maxBlockSize, bool fadeMonitor = false);
     void restart() noexcept;
     void reset();
     void processBlock (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
@@ -2510,6 +2522,14 @@ private:
     // --- config ---
     double baseSampleRate = 44100.0;
     int    maxBlock = 512;
+    // Raised-cosine weights at the pinned oversampled rate, allocated in prepare().
+    // A negative position means the first processed block snaps to its requested tap.
+    std::vector<float> monitorRamp;
+    struct
+    {
+        int position = -1;
+        TapeCore::SignalPath tapePath = TapeCore::Repro;
+    } monitor;
     double maxOsRate = 176400.0;
     int    currentFactor = 4;
     double currentOsRate = 176400.0;

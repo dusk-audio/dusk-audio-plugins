@@ -106,7 +106,7 @@ static inline float autoCalBiasFromTypeSpeed (TapeCore::TapeType type, TapeCore:
 
 
 //==============================================================================
-void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
+void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize, bool fadeMonitor)
 {
     if (! std::isfinite (sampleRate) || sampleRate <= 0.0) sampleRate = 44100.0;
     if (maxBlockSize <= 0) maxBlockSize = 512;
@@ -125,6 +125,16 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
     sharedModArr.assign (osCap, 0.0f);
     outGainArr.assign   (osCap, 0.0f);
 
+    monitorRamp.clear();
+    if (fadeMonitor)
+    {
+        constexpr double kMonitorFadeSec = 0.045;
+        const int length = std::max (1, static_cast<int> (kMonitorFadeSec * sampleRate * factorFromChoice (0)));
+        monitorRamp.resize (static_cast<size_t> (length) + 1);
+        for (int i = 0; i <= length; ++i)
+            monitorRamp[static_cast<size_t> (i)] = static_cast<float> (0.5 - 0.5 * std::cos (3.14159265358979323846 * i / length));
+    }
+
     restart();
 }
 
@@ -137,6 +147,7 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
 // the size is unchanged; on an instance never prepared it would allocate it).
 void TapeMachineDSP::restart() noexcept
 {
+    monitor = {};
     currentFactor = factorFromChoice (pOversampling.load (std::memory_order_relaxed));
     currentOsRate = baseSampleRate * static_cast<double> (currentFactor);
     lastFactor    = currentFactor;
@@ -162,7 +173,7 @@ void TapeMachineDSP::restart() noexcept
     hpR.prepare (currentOsRate, hpFreq, 0.707f); hpR.setType (DuskSVF::Type::highpass); hpR.reset();
     lpL.prepare (currentOsRate, lpFreq, lpQ);   lpL.setType (DuskSVF::Type::lowpass);  lpL.reset();
     lpR.prepare (currentOsRate, lpFreq, lpQ);   lpR.setType (DuskSVF::Type::lowpass);  lpR.reset();
-    bypassLowpass = (lpFreq >= 19000.0f);
+    bypassLowpass = (lpFreq >= kLowpassOpenHz);
     lastHpFreq = hpFreq;
     lastLpFreq = lpFreq;
     lastLpQ    = lpQ;
@@ -344,6 +355,7 @@ void TapeMachineDSP::clearLevelFollowers() noexcept
 
 void TapeMachineDSP::reset()
 {
+    monitor = {};
     clearSignalState (false);
     vuStateL = vuStateR = inVuStateL = inVuStateR = 0.0f;
     inPeakStateL = inPeakStateR = 0.0f;
@@ -753,6 +765,26 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     if (nSamples <= 0) return;
     nCh = clampI (nCh, 1, 2);
 
+    // A block larger than the one prepare() sized the scratch buffers for (a host or a direct
+    // caller may deliver one) is worked through in pieces of the prepared size, as the
+    // switcher already does one level up. Every write below then stays inside its allocation.
+    // A block that fits is untouched: the plugin's own path still takes the same one reading
+    // and one clean-start decision as before, because the switcher hands it prepared-size
+    // pieces already. An oversized direct call reads the settings again for each piece,
+    // so a concurrent setter can take effect between pieces.
+    if (nSamples > maxBlock)
+    {
+        for (int done = 0; done < nSamples; )
+        {
+            const int n = std::min (nSamples - done, maxBlock);
+            const float* in[2] = { inputs[0] + done, nCh > 1 ? inputs[1] + done : inputs[0] + done };
+            float* out[2] = { outputs[0] + done, nCh > 1 ? outputs[1] + done : outputs[0] + done };
+            processBlock (in, out, nCh, n);
+            done += n;
+        }
+        return;
+    }
+
     // --- oversampling factor change (RT-safe reconfigure, no allocation) ------
     const int reqFactor = factorFromChoice (pOversampling.load (std::memory_order_relaxed));
     if (reqFactor != currentFactor)
@@ -853,6 +885,7 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // --- bypass: pure passthrough + sample-peak refresh -----------------------
     if (hardBypass)
     {
+        monitor = {};
         wasPassthrough = true;
         cleanSettleLeft = 0;            // whatever was settling is over: the way back starts clean
         cleanSettleRestartsLeft = 0;
@@ -894,6 +927,7 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // --- Thru: passthrough + VU (input == output) ----------------------------
     if (signalPath == TapeCore::Thru)
     {
+        monitor = {};
         wasPassthrough = true;
         cleanSettleLeft = 0;            // whatever was settling is over: the way back starts clean
         cleanSettleRestartsLeft = 0;
@@ -939,7 +973,11 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const float hpFreq = pHighpassHz.load (std::memory_order_relaxed);
     const float lpFreq = pLowpassHz.load (std::memory_order_relaxed);
     const float lpQ    = pLpQ.load (std::memory_order_relaxed);   // preset LP resonance (HP stays fixed 0.707)
-    bypassLowpass = (lpFreq >= 19000.0f);
+    // Open means the filter's output is dropped, not that the filter stops: it is still fed the
+    // programme below, so its state is current when it is moved down into the path (a move from
+    // the default 20 kHz to an engaged setting used to click, #428). The switcher's input delay
+    // reads the same kLowpassOpenHz.
+    bypassLowpass = (lpFreq >= kLowpassOpenHz);
     if (std::abs (hpFreq - lastHpFreq) > 0.01f || std::abs (lpFreq - lastLpFreq) > 0.01f
         || std::abs (lpQ - lastLpQ) > 0.0001f)
     {
@@ -1333,6 +1371,25 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const int factor = currentFactor;
     const int osN = nSamples * factor;
 
+    int monitorStart = 0, monitorStep = 0, monitorEnd = 0;
+    if (! monitorRamp.empty())
+    {
+        monitorEnd = static_cast<int> (monitorRamp.size()) - 1;
+        const int target = signalPath == TapeCore::Input ? 0 : monitorEnd;
+        if (signalPath != TapeCore::Input)
+            monitor.tapePath = signalPath;
+        if (monitor.position < 0)
+            monitor.position = target;
+        monitorStart = monitor.position;
+        if (monitorStart != target)
+        {
+            // Reversing automation changes only the direction, not the gain or the tape
+            // state. Both channels read the same ramp from the start of the block.
+            monitorStep = target > monitorStart ? 1 : -1;
+            monitor.position = std::clamp (monitorStart + monitorStep * osN, 0, monitorEnd);
+        }
+    }
+
     for (int n = 0; n < nSamples; ++n)
     {
         const float db = inGain.next();   // dB-domain ramp (see smoothing note above)
@@ -1394,6 +1451,22 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // input VU meters — post-input-gain, PRE-tape. Retained as a diagnostic separate from
     // the mean-abs VU integrator.
     float pkL = inPeakStateL, pkR = inPeakStateR;
+    const auto tapeSample = [&] (TapeCore& core, float s, int osIdx) noexcept
+    {
+        auto tap = signalPath;
+        float mix = 1.0f;
+        if (monitorStep != 0)
+        {
+            const auto position = static_cast<size_t> (std::clamp (monitorStart + monitorStep * osIdx, 0, monitorEnd));
+            mix = monitorRamp[position];
+            tap = position == 0 ? TapeCore::Input : monitor.tapePath;
+        }
+
+        const auto si = static_cast<size_t> (osIdx);
+        return core.processSample (s, machine, speed, type, biasArr[si],
+                                   satArr[si], wowFlutArr[si], noiseEnabled, noiseArr[si],
+                                   &sharedModArr[si], calibrationDb, eq, tap, headWidth, mix);
+    };
     {
         int osIdx = 0;
         for (int n = 0; n < nSamples; ++n)
@@ -1405,10 +1478,9 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
             {
                 const size_t si = static_cast<size_t> (osIdx);
                 s = hpL.process (s);
-                s = coreL.processSample (s, machine, speed, type, biasArr[si],
-                                         satArr[si], wowFlutArr[si], noiseEnabled, noiseArr[si],
-                                         &sharedModArr[si], calibrationDb, eq, signalPath, headWidth);
-                if (! bypassLowpass) s = lpL.process (s);
+                s = tapeSample (coreL, s, osIdx);
+                const float lowpassed = lpL.process (s);   // fed even while open, its output dropped
+                if (! bypassLowpass) s = lowpassed;
                 s *= outGainArr[si];
                 if (runL.running())
                     s += runL.next (tailDecay, tailSlope);
@@ -1431,10 +1503,9 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
             {
                 const size_t si = static_cast<size_t> (osIdx);
                 s = hpR.process (s);
-                s = coreR.processSample (s, machine, speed, type, biasArr[si],
-                                         satArr[si], wowFlutArr[si], noiseEnabled, noiseArr[si],
-                                         &sharedModArr[si], calibrationDb, eq, signalPath, headWidth);
-                if (! bypassLowpass) s = lpR.process (s);
+                s = tapeSample (coreR, s, osIdx);
+                const float lowpassed = lpR.process (s);   // fed even while open, its output dropped
+                if (! bypassLowpass) s = lowpassed;
                 s *= outGainArr[si];
                 if (runR.running())
                     s += runR.next (tailDecay, tailSlope);

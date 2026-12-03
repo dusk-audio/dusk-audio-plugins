@@ -27,7 +27,7 @@ void TapeMachineSwitcher::prepare (double sampleRate, int maxBlockSize)
     for (TapeMachineDSP& p : path)
     {
         p.copySettingsFrom (now);
-        p.prepare (sampleRate, maxBlock);
+        p.prepare (sampleRate, maxBlock, true);
     }
     startLevels();
     running.store (0, std::memory_order_relaxed);
@@ -263,14 +263,25 @@ void TapeMachineSwitcher::decide() noexcept
     readSettings();                     // the one reading
     readLevels();
     const bool through = asked.isPassthrough();
-    if (firstBlock)
-    {
-        // The first block starts on what is asked for; it is not a transition.
-        settleThrough (through);
-        firstBlock = false;
-    }
+
     wetAsked = ! through;
     const int runs = running.load (std::memory_order_relaxed);
+
+    if (firstBlock)
+    {
+        // The first block starts on the requested monitor and passthrough state.
+        settleThrough (through);
+        firstBlock = false;
+        if (! through && now.signalPath() != path[runs].signalPath() && isSwitch())
+        {
+            // Apply the deck and monitor together when both arrive before any audio.
+            // A deck or level change alone still takes the usual preset-switch path.
+            takeAll (runs);
+            path[runs].restart();
+            follow();
+            return;
+        }
+    }
 
     if (! wet)
     {
