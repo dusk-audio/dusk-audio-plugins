@@ -154,7 +154,7 @@ inline constexpr double kEqpAmpLowPassHz = 77339.9884;
 inline constexpr double kMeqAmpGain = 28.883889;
 inline constexpr double kMeqAmpLowPassHz = 44597.6425;
 
-// ---- amplifier of each unit, large signal (MultiQTube::Amp; fields as in AmpFit)
+// ---- amplifier of each unit, large signal (tubeamp::Amp in MultiQTubeAmp.hpp; fields as in AmpFit)
 inline constexpr AmpFit kEqpAmp {
     5,   // fluxHz
     0,   // phi0

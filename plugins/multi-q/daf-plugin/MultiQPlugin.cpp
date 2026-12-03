@@ -15,8 +15,10 @@
 #include "MultiQVersion.hpp"
 #include "MultiQDSP.hpp"
 #include "DuskDenormals.hpp"
+#include "DuskInputGuard.hpp"
 #include "util/CrashLog.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -77,7 +79,7 @@ public:
     {
         const StateGuard guard(stateMutex);
         // Read the live Match params (mirrors MultiQ::computeMatchCorrection).
-        auto f = [this](int i) { return values[i].load(std::memory_order_relaxed); };
+        auto f = [this](int i) { return param((uint32_t)i); };
         const float applyAmount = f(kParamMatchApply) / 100.0f;      // -1..+1
         const float smoothing   = f(kParamMatchSmoothing);          // semitones
         const bool  limitBoost  = f(kParamMatchLimitBoost) > 0.5f;
@@ -363,7 +365,8 @@ protected:
         const duskaudio::ScopedFlushDenormals noDenormals;
         if (frames == 0) return;
 
-        // Hard bypass: pass input through.
+        // Hard bypass: pass the input through, under the same input ceiling as the
+        // DSP (DuskInputGuard.hpp), so a sample that is not audio is silence here too.
         // Bounded by activeChannels: a mono AU instance only owns outputs[0], and
         // touching outputs[1] there writes past the host's buffer list.
         if (values[kParamBypass].load(std::memory_order_relaxed) > 0.5f)
@@ -374,8 +377,7 @@ protected:
                 setLatency(0);
             }
             for (int c = 0; c < activeChannels; ++c)
-                if (outputs[c] != inputs[c])
-                    std::memcpy(outputs[c], inputs[c], sizeof(float) * frames);
+                duskaudio::copyWithoutNonAudio(inputs[c], outputs[c], (int)frames);
             dsp.interrupted();   // what the DSP holds is stale when processing resumes
             return;
         }
@@ -408,10 +410,18 @@ private:
         dsp.matchProcessor().deserialize(matchStateStr);
     }
 
+    // A parameter's value, held to its declared range. A host need not keep values in range (an
+    // LV2 host's control ports, for one; DAF drops only non-finite values), and one block of a
+    // Tube input gain of 800 dB overflowed the Tube path and left it silent for good.
+    float param(uint32_t i) const noexcept
+    {
+        return std::clamp(values[i].load(std::memory_order_relaxed), kMqParams[i].min, kMqParams[i].max);
+    }
+
     // Snapshot the atomic value cache into the core's per-block Params struct.
     void fillParams(MultiQDSP::Params& p) const
     {
-        auto f  = [this](int i) { return values[i].load(std::memory_order_relaxed); };
+        auto f  = [this](int i) { return param((uint32_t)i); };
         auto bl = [&](int i)    { return f(i) > 0.5f; };
         auto ci = [&](int i)    { return (int)std::lround(f(i)); };
         auto lut = [](const float* a, int n, int i)

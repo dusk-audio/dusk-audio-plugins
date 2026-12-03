@@ -8,6 +8,7 @@
 // below alongside Match EQ and the master-bus utilities.
 
 #include "MultiQDSP.hpp"
+#include "../../shared-daf/dsp/DuskInputGuard.hpp"
 #include <cmath>
 
 namespace duskaudio
@@ -541,7 +542,17 @@ void MultiQDSP::process(const float* const* inputs, float* const* outputs,
 {
     if (numSamples <= 0 || numChannels <= 0) return;
 
-    // Input peak tap: read BEFORE processing (outputs may alias inputs in place).
+    // The input ceiling (DuskInputGuard.hpp), ahead of every tap and character: a sample that
+    // is not audio (non-finite, or at or above +60.2 dBFS) becomes silence, and nothing under
+    // the ceiling changes. Unguarded, one sample near 1e38 silenced the Tube character for good
+    // (at +12 dB input gain), and left the British character 26.6 dB louder 1.5 s later. The
+    // guarded block goes into the outputs and is processed there in place, which every path
+    // below supports.
+    for (int c = 0; c < (numChannels > 1 ? 2 : 1); ++c)
+        copyWithoutNonAudio(inputs[c], outputs[c], numSamples);
+    inputs = outputs;
+
+    // Input peak tap: read BEFORE processing (outputs alias inputs from here on).
     captureInputPeak(inputs, numChannels, numSamples);
 
     // Match EQ: apply any pending UI learn/clear requests, then feed the learning

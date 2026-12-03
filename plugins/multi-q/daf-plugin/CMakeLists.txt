@@ -152,6 +152,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_definitions(MultiQLatencyTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQLatency COMMAND MultiQLatencyTest)
 
+    # A sample that is not audio is silence in every character and in the hard
+    # bypass, and leaves nothing behind (shared-daf/dsp/DuskInputGuard.hpp).
+    add_executable(MultiQInputGuardTest
+        tests/MultiQInputGuardTest.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp
+        "${DAF_PATH}/daf/src/DafPlugin.cpp")
+    target_link_libraries(MultiQInputGuardTest PRIVATE multi-q-2 Threads::Threads)
+    target_compile_definitions(MultiQInputGuardTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
+    add_test(NAME MultiQInputGuard COMMAND MultiQInputGuardTest)
+
     # Match: a learned correction's latency is known at activation, matches
     # what plays, survives restarts, and falls to 0 only after a clear fades.
     add_executable(MultiQMatchLatencyTest

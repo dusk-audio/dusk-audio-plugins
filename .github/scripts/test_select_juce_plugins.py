@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shared cores and headers (the Chord Analyzer model and its snapshot header,
-the Spectrum Analyzer core and its FFT, Multi-Comp 2's input guard) must keep
+the Spectrum Analyzer core and its FFT, the shared input guard) must keep
 compiling the desktop adapters that build them."""
 import unittest
 
@@ -29,6 +29,10 @@ class JuceSelection(unittest.TestCase):
         self.assertEqual(targets, ["SpectrumAnalyzer"])
 
     def test_shared_input_guard_selects_the_juce_multi_comp(self):
+        targets, _ = select(["plugins/shared-daf/dsp/DuskInputGuard.hpp"])
+        self.assertEqual(targets, ["MultiComp"])
+
+    def test_multi_comp_input_forward_selects_the_juce_multi_comp(self):
         targets, _ = select(["plugins/multi-comp/core/MultiCompInput.hpp"])
         self.assertEqual(targets, ["MultiComp"])
 

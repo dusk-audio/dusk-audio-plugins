@@ -74,6 +74,25 @@ namespace
         constexpr ImU32 green = IM_COL32(76, 103, 48, 255);
         constexpr ImU32 greenDark = IM_COL32(39, 57, 24, 255);
         constexpr ImU32 greenEdge = IM_COL32(103, 132, 75, 255);
+        // BYPASSED: lit red, a warning that the whole rack is out (green means engaged).
+        constexpr ImU32 red = IM_COL32(150, 60, 48, 255);
+        constexpr ImU32 redEdge = IM_COL32(190, 96, 80, 255);
+        // The header band, its lit top bevel (falling off to the right and down), and the
+        // nameplate's black face and rim.
+        constexpr ImU32 band = IM_COL32(14, 14, 15, 255);
+        constexpr ImU32 bevelTopLeft = IM_COL32(205, 203, 197, 255);
+        constexpr ImU32 bevelTopRight = IM_COL32(155, 154, 151, 255);
+        constexpr ImU32 bevelBottomRight = IM_COL32(91, 91, 91, 255);
+        constexpr ImU32 bevelBottomLeft = IM_COL32(118, 118, 116, 255);
+        constexpr ImU32 nameplateTopLeft = IM_COL32(37, 37, 38, 255);
+        constexpr ImU32 nameplateTopRight = IM_COL32(29, 29, 30, 255);
+        constexpr ImU32 nameplateBottomRight = IM_COL32(16, 16, 17, 255);
+        constexpr ImU32 nameplateBottomLeft = IM_COL32(19, 19, 20, 255);
+        constexpr ImU32 nameplateRim = IM_COL32(185, 184, 180, 220);
+        // ImGui's own navigation cursor, hidden on controls that draw their own focus mark.
+        constexpr ImU32 noNavCursor = IM_COL32(0, 0, 0, 0);
+        // Header type: the mode tabs, every button and menu, and the version, one size (design px).
+        constexpr float textSize = 16.f;
         constexpr float tabWidth = 92.f, tabGap = 4.f, rowTop = 48.f, rowBottom = 74.f;
     }
 
@@ -217,8 +236,9 @@ namespace
         }
     }
 
-    // Both modules share the program EQ's grey-green enamel and cream silkscreen.
-    // The red pilot in the header shows whether the whole rack is processing audio.
+    // Both modules share the program EQ's grey-green enamel and cream silkscreen. The red
+    // pilot on the program EQ shows whether the plug-in is processing audio; the mid-range
+    // EQ's, whether that unit is powered.
     namespace tubeTheme
     {
         // faceplates
@@ -226,6 +246,11 @@ namespace
         constexpr ImU32 plateRim     = IM_COL32(40, 48, 50, 255);    // plate outline
         constexpr ImU32 plateBevel   = IM_COL32(104, 118, 121, 255); // the lit top edge
         constexpr ImU32 rackEar      = IM_COL32(26, 26, 25, 255);    // rack-ear slots
+        // the enamel's sheen: lit at the top left, falling into shade at the bottom right
+        constexpr ImU32 sheenTopLeft     = IM_COL32(231, 228, 203, 17);
+        constexpr ImU32 sheenTopRight    = IM_COL32(231, 228, 203, 4);
+        constexpr ImU32 sheenBottomRight = IM_COL32(0, 0, 0, 31);
+        constexpr ImU32 sheenBottomLeft  = IM_COL32(0, 0, 0, 12);
         constexpr ImU32 screwHead    = IM_COL32(150, 153, 152, 255);
         constexpr ImU32 screwShade   = IM_COL32(84, 88, 88, 255);
         constexpr ImU32 screwSlot    = IM_COL32(44, 46, 46, 255);
@@ -244,8 +269,12 @@ namespace
         constexpr ImU32 knobCap      = IM_COL32(25, 25, 27, 255);
         constexpr ImU32 knobSheen    = IM_COL32(255, 255, 255, 30);
         constexpr ImU32 knobShadow   = IM_COL32(0, 0, 0, 80);        // cast down and right
+        constexpr ImU32 knobPenumbra = IM_COL32(0, 0, 0, 18);        // the soft rings round it
         constexpr ImU32 pointer      = IM_COL32(236, 232, 220, 255); // white line at the value
+        constexpr ImU32 chrome       = IM_COL32(205, 207, 210, 255); // toggle lever and nut
         constexpr ImU32 chromeShade  = IM_COL32(106, 109, 113, 255);
+        constexpr ImU32 hover        = IM_COL32(236, 232, 220, 110); // ring round a hovered toggle
+        constexpr ImU32 focus        = IM_COL32(237, 232, 207, 255); // and round a keyboard-focused one
         constexpr ImU32 lampLit      = IM_COL32(232, 38, 34, 255);   // pilot lamp: unit on
         constexpr ImU32 lampHot      = IM_COL32(255, 190, 180, 255); // its bright core
         constexpr ImU32 lampGlow     = IM_COL32(232, 38, 34, 56);
@@ -416,11 +445,15 @@ protected:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ImVec2(winW, winH));
+        // No keyboard navigation under an overlay: an arrow key or Tab there would move the focus
+        // and show the cursor at the start of the next frame, ahead of the activation check, so a
+        // Space in that frame would work the control under the card (see the end of the frame).
         ImGui::Begin("MultiQ2", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                     ImGuiWindowFlags_NoBackground);
+                     ImGuiWindowFlags_NoBackground |
+                     (showCredits || showHelpOverlay_ ? ImGuiWindowFlags_NoNavInputs : 0));
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ImVec2(winW, winH), IM_COL32(30, 30, 33, 255)); // chassis fills window
@@ -453,7 +486,11 @@ protected:
 
         // Keyboard shortcuts (parity with JUCE MultiQEditor::keyPressed) + the
         // '?' help overlay. Handled last so it sees this frame's mode/selection.
-        handleKeyboardShortcuts();
+        // None under the credits card, nor in the frame it closes: its keys are its own
+        // (Escape closes it), and a shortcut would work the face unseen beneath it (Down
+        // lowered the selected Digital band's gain, B toggled the bypass).
+        if (!showCredits && !creditsWasOpen)
+            handleKeyboardShortcuts();
         if (showHelpOverlay_)
             drawHelpOverlay(dl, winW, winH);
         // Keyboard navigation reaches the face past the pointer block: with an overlay up, Space
@@ -693,17 +730,21 @@ private:
     //========================================================================
     // Shared rack header. Hosts, presets and clicks all drive the same EQ Type.
     //========================================================================
+    // Lit green means engaged; `warning` lights it red instead (BYPASSED).
     bool rackButton(ImDrawList* dl, const char* id, float left, float right,
                     float top, float bottom, const char* label, float textSize,
-                    bool lit = false, bool modeTab = false)
+                    bool lit = false, bool modeTab = false, bool warning = false)
     {
         namespace ht = headerTheme;
         const ImVec2 a = panel.P(left, top), b = panel.P(right, bottom);
         ImGui::SetCursorScreenPos(a);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, ht::noNavCursor);   // its focus mark is drawn below
         const bool clicked = ImGui::InvisibleButton(id, b - a, ImGuiButtonFlags_EnableNav);
+        ImGui::PopStyleColor();
         const bool hot = ImGui::IsItemHovered();
-        dl->AddRectFilled(a, b, ImGui::GetColorU32(lit ? ht::greenDark : hot ? ht::raised : ht::well), 2.f * sc());
-        dl->AddRect(a, b, ImGui::GetColorU32(lit ? ht::greenEdge : ht::edge), 2.f * sc(), 0, sc());
+        const ImU32 litFill = warning ? ht::red : ht::greenDark, litEdge = warning ? ht::redEdge : ht::greenEdge;
+        dl->AddRectFilled(a, b, ImGui::GetColorU32(lit ? litFill : hot ? ht::raised : ht::well), 2.f * sc());
+        dl->AddRect(a, b, ImGui::GetColorU32(lit ? litEdge : ht::edge), 2.f * sc(), 0, sc());
         if (lit && modeTab)
             dl->AddRectFilled(panel.P(left + 2.f, bottom - 2.f), panel.P(right - 2.f, bottom), ht::green);
         if (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)
@@ -741,18 +782,31 @@ private:
         namespace ht = headerTheme;
         const float s = sc();
         const float top = panel.P(0, 0).y;
-        dl->AddRectFilled(ImVec2(0, top), ImVec2(winW, top + 80.f * s), IM_COL32(14, 14, 15, 255));
+        dl->AddRectFilled(ImVec2(0, top), ImVec2(winW, top + 80.f * s), ht::band);
         dl->AddRectFilledMultiColor(ImVec2(0, top), ImVec2(winW, top + 4.f * s),
-                                    IM_COL32(205, 203, 197, 255), IM_COL32(155, 154, 151, 255),
-                                    IM_COL32(91, 91, 91, 255), IM_COL32(118, 118, 116, 255));
+                                    ht::bevelTopLeft, ht::bevelTopRight, ht::bevelBottomRight, ht::bevelBottomLeft);
         dl->AddLine(ImVec2(0, top + 43.f * s), ImVec2(winW, top + 43.f * s), ht::edge, s);
         const ImVec2 plate = panel.P(16, 6), end = panel.P(193, 38);
-        dl->AddRectFilledMultiColor(plate, end, IM_COL32(37, 37, 38, 255), IM_COL32(29, 29, 30, 255),
-                                   IM_COL32(16, 16, 17, 255), IM_COL32(19, 19, 20, 255));
-        dl->AddRect(plate, end, IM_COL32(185, 184, 180, 220), 3.5f * s, 0, s);
+        dl->AddRectFilledMultiColor(plate, end, ht::nameplateTopLeft, ht::nameplateTopRight,
+                                    ht::nameplateBottomRight, ht::nameplateBottomLeft);
+        dl->AddRect(plate, end, ht::nameplateRim, 3.5f * s, 0, s);
         dl->AddLine(panel.P(24, 35), panel.P(185, 35), ht::greenEdge, s);
-        panel.text(dl, 25, 8, 23.f, ht::ink, "MULTI-Q 2", -1, true);
-        panel.text(dl, 184, 15, 12.f, ht::dim, "v" MQ2_VERSION_STRING, 1);
+        // The title, and the version on its line: bottom-aligned with it (line boxes ending at 31)
+        // and right-aligned at 184 in the nameplate. A wider fallback face (DejaVu Sans Bold, on a
+        // Linux without Liberation) does not fit both at their sizes, so the title then steps down
+        // to the next baked size; the version keeps its 16 px. Past that the version gives way to
+        // the right rather than run into the title.
+        auto designWidth = [&](float size, const char* text) {
+            const float px = size * s;
+            return panel.pickFont(px)->CalcTextSizeA(px, FLT_MAX, 0.f, text).x / s;
+        };
+        const char* const title = "MULTI-Q 2";
+        const char* const version = "v" MQ2_VERSION_STRING;
+        const float versionWidth = designWidth(ht::textSize, version);
+        const float titleSize = 25.f + designWidth(23.f, title) + 5.f + versionWidth <= 184.f ? 23.f : 20.f;
+        panel.text(dl, 25, 31.f - titleSize, titleSize, ht::ink, title, -1, true);
+        panel.text(dl, std::max(184.f - versionWidth, 25.f + designWidth(titleSize, title) + 5.f), 15,
+                   ht::textSize, ht::dim, version, -1);
         panel.text(dl, 944, 10, 21.f, ht::ink, "DUSK AUDIO", 1, true);
         ImGui::SetCursorScreenPos(plate);
         if (ImGui::InvisibleButton("titlecredits", end - plate))
@@ -769,18 +823,18 @@ private:
             char id[16];
             std::snprintf(id, sizeof(id), "char%d", i);
             if (rackButton(dl, id, left, left + ht::tabWidth, ht::rowTop, ht::rowBottom,
-                           kCharLabels[i], 16.f, mode == i, true) && mode != i)
+                           kCharLabels[i], ht::textSize, mode == i, true) && mode != i)
                 setParamNotify(kParamEqType, static_cast<float>(i));
         }
 
         pushComboStyle(s);
-        ImGui::PushFont(panel.pickFont(14.f * s));
+        ImGui::PushFont(panel.pickFont(ht::textSize * s));
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 2.f * s);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                             ImVec2(7.f * s, std::max(0.f, (26.f * s - ImGui::GetFontSize()) * 0.5f)));
         if (mode != kMatchModeIndex)
         {
-            if (rackButton(dl, "compare", 202, 238, 9, 35, abIsA_ ? "A" : "B", 14.f, abIsA_)) toggleAB();
+            if (rackButton(dl, "compare", 202, 238, 9, 35, abIsA_ ? "A" : "B", ht::textSize, abIsA_)) toggleAB();
             ImGui::SetItemTooltip("Switch A/B comparison bank");
             if (mode == kDigitalModeIndex)
                 drawFactoryMenu("##dppreset", mqprog::kDigitalPrograms, digPreset_, true, [this](int i){ applyDigitalPreset(i); });
@@ -794,7 +848,7 @@ private:
             const float left = mode == kMatchModeIndex ? 202.f : 481.f;
             const bool waitingForMatch = mode == kMatchModeIndex && !matchHasCorrection();
             ImGui::BeginDisabled(waitingForMatch);
-            if (rackButton(dl, "xfer2dig", left, left + 146.f, 9, 35, "TRANSFER TO DIGITAL", 13.f))
+            if (rackButton(dl, "xfer2dig", left, left + 180.f, 9, 35, "TRANSFER TO DIGITAL", ht::textSize))
                 transferCurrentEQToDigital();
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
@@ -804,16 +858,15 @@ private:
         if (mode == kTubeModeIndex || mode == kBritishModeIndex)
         {
             bool& visible = mode == kTubeModeIndex ? tubeGraphVisible_ : britishGraphVisible_;
-            if (rackButton(dl, "hidegraph", 636, 753, 9, 35, visible ? "HIDE GRAPH" : "SHOW GRAPH", 13.f))
+            if (rackButton(dl, "hidegraph", 668, 785, 9, 35, visible ? "HIDE GRAPH" : "SHOW GRAPH", ht::textSize))
                 visible = !visible;
         }
 
         if (mode == kDigitalModeIndex) drawDigitalHeader(dl);
         if (mode == kBritishModeIndex) drawBritishHeader(dl);
-        if (mode == kTubeModeIndex) drawTubeRouting(dl);
         const bool bypass = values[kBypass] > 0.5f;
-        if (rackButton(dl, "rackbypass", 858, 944, ht::rowTop, ht::rowBottom,
-                       bypass ? "BYPASSED" : "BYPASS", 14.f, bypass)) toggleParam(kBypass);
+        if (rackButton(dl, "rackbypass", 852, 944, ht::rowTop, ht::rowBottom,
+                       bypass ? "BYPASSED" : "BYPASS", ht::textSize, bypass, false, true)) toggleParam(kBypass);
         ImGui::PopStyleVar(2);
         ImGui::PopFont();
         popComboStyle();
@@ -824,14 +877,14 @@ private:
         namespace ht = headerTheme;
         char os[32];
         std::snprintf(os, sizeof(os), "Oversample: %s", mqp::kOversampling[choiceIdx(kOversampling)]);
-        if (rackButton(dl, "os", 405, 548, ht::rowTop, ht::rowBottom, os, 14.f)) cycleParam(kOversampling, 3);
+        if (rackButton(dl, "os", 405, 548, ht::rowTop, ht::rowBottom, os, ht::textSize)) cycleParam(kOversampling, 3);
         const bool brown = values[kEqType] < 0.5f;
-        if (rackButton(dl, "eqtype", 554, 642, ht::rowTop, ht::rowBottom, brown ? "BROWN" : "BLACK", 14.f))
+        if (rackButton(dl, "eqtype", 554, 642, ht::rowTop, ht::rowBottom, brown ? "BROWN" : "BLACK", ht::textSize))
             cycleParam(kEqType, 2);
-        if (rackButton(dl, "fft", 648, 740, ht::rowTop, ht::rowBottom, showFft ? "FFT ON" : "FFT OFF", 14.f, showFft))
+        if (rackButton(dl, "fft", 648, 740, ht::rowTop, ht::rowBottom, showFft ? "FFT ON" : "FFT OFF", ht::textSize, showFft))
             showFft = !showFft;
-        if (rackButton(dl, "prepost", 746, 852, ht::rowTop, ht::rowBottom,
-                       values[kSpectrumPrePost] > 0.5f ? "FFT PRE" : "FFT POST", 14.f))
+        if (rackButton(dl, "prepost", 746, 846, ht::rowTop, ht::rowBottom,
+                       values[kSpectrumPrePost] > 0.5f ? "FFT PRE" : "FFT POST", ht::textSize))
             toggleParam(kSpectrumPrePost);
     }
 
@@ -2733,47 +2786,6 @@ private:
         pushUiPresets();
     }
 
-    // A single editor for the two stages. Taking the mid unit out leaves its
-    // network selection parked, as it is in existing sessions and automation.
-    void drawTubeRouting(ImDrawList* dl)
-    {
-        const bool programIn = values[kParamTubeEqProgramIn] > 0.5f;
-        const bool midPower = values[kParamTubeEqMidEnabled] > 0.5f;
-        const bool midIn = values[kParamTubeEqMidIn] > 0.5f;
-        char path[48];
-        std::snprintf(path, sizeof(path), "%s  /  %s", programIn ? "Program EQ" : "Program amp",
-                      !midPower ? "Mid out" : midIn ? "Mid EQ" : "Mid amp");
-        panel.text(dl, 510, 54, 13.f, headerTheme::dim, "SIGNAL PATH", 1, true);
-        ImGui::SetCursorScreenPos(panel.P(518, headerTheme::rowTop));
-        ImGui::SetNextItemWidth(252.f * sc());
-        if (!ImGui::BeginCombo("##tuberouting", path, ImGuiComboFlags_HeightLarge))
-            return;
-
-        constexpr auto stayOpen = ImGuiSelectableFlags_DontClosePopups;
-        ImGui::TextDisabled("PROGRAM STAGE");
-        if (ImGui::Selectable("Equalizer##program", programIn, stayOpen) && !programIn)
-            setParamNotify(kParamTubeEqProgramIn, 1.f);
-        if (ImGui::Selectable("Amplifier only##program", !programIn, stayOpen) && programIn)
-            setParamNotify(kParamTubeEqProgramIn, 0.f);
-        ImGui::Separator();
-        ImGui::TextDisabled("MID-RANGE STAGE");
-        auto selectMid = [&](const char* label, bool network) {
-            if (ImGui::Selectable(label, midPower && midIn == network, stayOpen))
-            {
-                // Set the network first when inserting a previously parked stage.
-                if (midIn != network)
-                    setParamNotify(kParamTubeEqMidIn, network ? 1.f : 0.f);
-                if (!midPower)
-                    setParamNotify(kParamTubeEqMidEnabled, 1.f);
-            }
-        };
-        selectMid("Equalizer##mid", true);
-        selectMid("Amplifier only##mid", false);
-        if (ImGui::Selectable("Out of path", !midPower, stayOpen) && midPower)
-            setParamNotify(kParamTubeEqMidEnabled, 0.f);
-        ImGui::EndCombo();
-    }
-
     //========================================================================
     // Digital processing controls share the mode row with the tabs.
     //========================================================================
@@ -2781,7 +2793,7 @@ private:
     {
         namespace ht = headerTheme;
         const bool autoGain = values[kAutoGain] > 0.5f;
-        if (rackButton(dl, "dpautog", 403, 496, ht::rowTop, ht::rowBottom, "AUTO GAIN", 14.f, autoGain))
+        if (rackButton(dl, "dpautog", 403, 496, ht::rowTop, ht::rowBottom, "AUTO GAIN", ht::textSize, autoGain))
             toggleParam(kAutoGain);
 
         ImGui::SetCursorScreenPos(panel.P(501, ht::rowTop));
@@ -2805,7 +2817,7 @@ private:
         }
         char os[32];
         std::snprintf(os, sizeof(os), "Oversample: %s", mqp::kOversampling[choiceIdx(kOversampling)]);
-        if (rackButton(dl, "dpos", 710, 852, ht::rowTop, ht::rowBottom, os, 14.f)) cycleChoice(kOversampling);
+        if (rackButton(dl, "dpos", 710, 846, ht::rowTop, ht::rowBottom, os, ht::textSize)) cycleChoice(kOversampling);
     }
 
     //========================================================================
@@ -3243,6 +3255,9 @@ private:
             panel.text(dl, 135.f, 333.f, kTubeLegendSize, th::legend, "EQUALIZER", 0, true);
             tubeLamp(dl, 135.f, 380.f, values[kBypass] <= 0.5f);
             panel.text(dl, 135.f, 397.f, kTubeLegendSize, th::legend, "POWER", 0, true);
+            // IN, as on the unit: off takes the network out of the path and leaves the
+            // amplifier in, so the knobs and switches do nothing until it is back.
+            tubeToggle(dl, "tprgin", 205.f, 414.f, "IN", progIn, true, [this] { toggleParam(kParamTubeEqProgramIn); });
 
             tubeKnob(dl, "tlfb", kParamTubeEqLfBoostGain, 255.f, ky, kTubeMainR, "BOOST", kSkirt10, 11, 1.f, progIn);
             tubeKnob(dl, "tlfa", kParamTubeEqLfAttenGain, 365.f, ky, kTubeMainR, "ATTEN", kSkirt10, 11, 1.f, progIn);
@@ -3266,19 +3281,26 @@ private:
 
         // --- mid-range EQ: low peak, dip, high peak ---
         {
+            // IN, as on the unit, takes its network out and leaves the amplifier in. POWER puts
+            // the whole unit in the path or takes it out (out, it is as if it were not there);
+            // its lamp shows it, as the unit's does.
             const bool midPower = values[kParamTubeEqMidEnabled] > 0.5f;
             const float y = 560.f;
-            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 144.f, y, kTubeSwitchR, nullptr, kLowPkTyping, midOn);
-            tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 248.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
-            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 367.f, y, kTubeSwitchR, nullptr, kDipTyping, midOn, 40.f);
-            tubeKnob(dl, "tmd",  kParamTubeEqMidDip, 480.f, y, kTubeMainR, "DIP", kSkirt10, 11, 1.f, midOn);
-            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 593.f, y, kTubeSwitchR, nullptr, kHighPkTyping, midOn);
+            tubeToggle(dl, "tmidin", 108.f, 566.f, "IN", values[kParamTubeEqMidIn] > 0.5f, midPower,
+                       [this] { toggleParam(kParamTubeEqMidIn); });
+            tubeSwitch(dl, "tmlf", kParamTubeEqMidLowFreq, 180.f, y, kTubeSwitchR, nullptr, kLowPkTyping, midOn);
+            tubeKnob(dl, "tmlp", kParamTubeEqMidLowPeak, 282.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
+            tubeSwitch(dl, "tmdf", kParamTubeEqMidDipFreq, 395.f, y, kTubeSwitchR, nullptr, kDipTyping, midOn, 40.f);
+            tubeKnob(dl, "tmd",  kParamTubeEqMidDip, 501.f, y, kTubeMainR, "DIP", kSkirt10, 11, 1.f, midOn);
+            tubeSwitch(dl, "tmhf", kParamTubeEqMidHighFreq, 596.f, y, kTubeSwitchR, nullptr, kHighPkTyping, midOn);
             tubeKnob(dl, "tmhp", kParamTubeEqMidHighPeak, 691.f, y, kTubeMainR, "PEAK", kSkirt10, 11, 1.f, midOn);
+            tubeLamp(dl, 784.f, 520.f, midPower && values[kBypass] <= 0.5f);
+            tubeToggle(dl, "tmidpw", 784.f, 590.f, "POWER", midPower, true, [this] { toggleParam(kParamTubeEqMidEnabled); });
             const ImU32 ink = midOn ? th::legend : th::legendDim;
-            panel.text(dl, 144.f, 603.f, 11.f, ink, "Hz", 0);
-            panel.text(dl, 367.f, 603.f, 11.f, ink, "Hz / kHz", 0);
-            panel.text(dl, 593.f, 603.f, 11.f, ink, "kHz", 0);
-            panel.text(dl, 0.5f * (kMidPlate[0] + kMidPlate[2]), 626.f, kTubeLegendSize,
+            panel.text(dl, 180.f, 603.f, kTubeLegendSize, ink, "Hz", 0);
+            panel.text(dl, 395.f, 603.f, kTubeLegendSize, ink, "Hz / kHz", 0);
+            panel.text(dl, 596.f, 603.f, kTubeLegendSize, ink, "kHz", 0);
+            panel.text(dl, 0.5f * (kMidPlate[0] + kMidPlate[2]), 630.f, kTubeLegendSize,
                        midPower ? th::legend : th::legendDim, "MID-RANGE EQUALIZER", 0, true);
         }
 
@@ -3321,12 +3343,12 @@ private:
 
     static float tubeAngle(float t) { return (-135.f + 270.f * t) * 3.14159265f / 180.f; }
 
-    // Paint a circular bevel under a fixed upper-left light. Keep the rim's
-    // antialias coverage when tinting its vertices, including at small zoom.
-    static void tubeDisc(ImDrawList* dl, ImVec2 c, float r, ImU32 light, ImU32 dark)
+    // Paint a circular bevel under a fixed upper-left light (six segments: a hex nut). Keep
+    // the rim's antialias coverage when tinting its vertices, including at small zoom.
+    static void tubeDisc(ImDrawList* dl, ImVec2 c, float r, ImU32 light, ImU32 dark, int segments = 40)
     {
         const int first = dl->VtxBuffer.Size;
-        dl->AddCircleFilled(c, r, IM_COL32_WHITE, 40);
+        dl->AddCircleFilled(c, r, IM_COL32_WHITE, segments);
         const ImVec2 reach(r * 0.55f, r * 0.82f);
         ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, first, dl->VtxBuffer.Size,
                                                       c - reach, c + reach, light, dark);
@@ -3341,8 +3363,7 @@ private:
         const ImVec2 a = panel.P(r[0], r[1]), b = panel.P(r[2], r[3]);
         dl->AddRectFilled(a, b, th::plate, 3.f * s);
         dl->AddRectFilledMultiColor(a + ImVec2(s, s), b - ImVec2(s, s),
-                                    IM_COL32(231, 228, 203, 17), IM_COL32(231, 228, 203, 4),
-                                    IM_COL32(0, 0, 0, 31), IM_COL32(0, 0, 0, 12));
+                                    th::sheenTopLeft, th::sheenTopRight, th::sheenBottomRight, th::sheenBottomLeft);
         dl->AddLine(ImVec2(a.x + 3.f * s, a.y + 1.2f * s), ImVec2(b.x - 3.f * s, a.y + 1.2f * s), th::plateBevel, 1.2f * s);
         dl->AddRect(a, b, th::plateRim, 3.f * s, 0, 1.4f * s);
         const float h = r[3] - r[1];
@@ -3368,7 +3389,7 @@ private:
         dl->AddLine(ImVec2(c.x - d.x, c.y - d.y), ImVec2(c.x + d.x, c.y + d.y), th::screwSlot, 1.6f * s);
     }
 
-    // The rack's master pilot lamp in a chrome bezel.
+    // A pilot lamp in a chrome bezel: lit while its unit runs.
     void tubeLamp(ImDrawList* dl, float cx, float cy, bool lit)
     {
         namespace th = tubeTheme;
@@ -3393,8 +3414,7 @@ private:
         const ImVec2 c = panel.P(cx, cy);
         const float R = r * s, a = tubeAngle(t);
         for (int i = 4; i > 0; --i)
-            dl->AddCircleFilled(c + ImVec2(1.4f, 2.f) * (s * i), R + 0.5f * s * i,
-                                IM_COL32(0, 0, 0, 18), 48);
+            dl->AddCircleFilled(c + ImVec2(1.4f, 2.f) * (s * i), R + 0.5f * s * i, th::knobPenumbra, 48);
         dl->AddCircleFilled(c + ImVec2(1.6f * s, 2.6f * s), R, th::knobShadow, 48);
         tubeDisc(dl, c, R, th::capLight, th::bakeliteDark);
         // The sloped skirt catches a broad reflection at eleven o'clock.
@@ -3574,6 +3594,39 @@ private:
         if (look == TubeSwitchLook::arrowhead) tubeArrowhead(dl, cx, cy, r, t);
         else                                   tubeLever(dl, cx, cy, r, t);
         dl->ChannelsMerge();
+    }
+
+    // A chrome bat-handle toggle (the units' IN switches, the mid-range unit's POWER): lever
+    // up is on. `active` false dims its legend (a switch of a unit that is out); it still
+    // switches.
+    template <class Fn>
+    void tubeToggle(ImDrawList* dl, const char* id, float cx, float cy, const char* label, bool on, bool active, Fn onClick)
+    {
+        namespace th = tubeTheme;
+        const float s = sc();
+        const ImVec2 b0 = panel.P(cx - 14.f, cy - 26.f), b1 = panel.P(cx + 14.f, cy + 26.f);
+        ImGui::SetCursorScreenPos(b0);
+        // The pointer turns it over on press, as a toggle does; keyboard navigation reaches it
+        // (Space or Enter turns it over), as it reached the menu these switches replaced. Its
+        // focus ring is drawn below, in place of ImGui's cursor.
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, headerTheme::noNavCursor);
+        const bool turned = ImGui::InvisibleButton(id, b1 - b0, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_PressedOnClick);
+        ImGui::PopStyleColor();
+        if (turned) onClick();
+        const bool hov = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+        const ImVec2 c = panel.P(cx, cy);
+        const ImVec2 tip(c.x, c.y + (on ? -19.f : 19.f) * s);
+        const ImVec2 shade(1.f * s, 1.6f * s);   // cast down and right, as every part's
+        dl->AddCircleFilled(c + shade, 9.f * s, th::knobShadow, 6);
+        tubeDisc(dl, c, 9.f * s, th::chrome, th::chromeShade, 6);              // hex nut
+        tubeDisc(dl, c, 5.5f * s, th::chromeLight, th::chromeShade);
+        dl->AddLine(c + shade, tip + shade, th::knobShadow, 5.f * s);
+        dl->AddLine(c, tip, th::chromeShade, 5.f * s);                         // lever
+        dl->AddLine(ImVec2(c.x - 0.8f * s, c.y), ImVec2(tip.x - 0.8f * s, tip.y), th::chrome, 2.4f * s);
+        tubeDisc(dl, tip, 3.8f * s, th::chromeLight, th::chromeShade);         // its rounded end
+        if (hov || focused) dl->AddCircle(c, 13.f * s, focused ? th::focus : th::hover, 24, (focused ? 1.6f : 1.2f) * s);
+        if (label) panel.text(dl, cx, cy - 44.f, kTubeLegendSize, active ? th::legend : th::legendDim, label, 0, true);
     }
 
     template <class Fn>

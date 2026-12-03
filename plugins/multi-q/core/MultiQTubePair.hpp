@@ -39,12 +39,13 @@ inline Pair operator*(Pair a, Pair b) noexcept { return Pair(vmulq_f64(a.v, b.v)
 inline Pair operator/(Pair a, Pair b) noexcept { return Pair(vdivq_f64(a.v, b.v)); }
 inline Pair operator-(Pair a) noexcept { return Pair(vnegq_f64(a.v)); }
 inline Pair mulAdd(Pair a, Pair b, Pair c) noexcept { return Pair(vfmaq_f64(c.v, a.v, b.v)); }
-// fmax / fmin semantics (a NaN lane loses to a number), as the scalar step's std::fmax / fmin.
+// fmax / fmin semantics (a NaN lane loses to a number), as the scalar step's std::fmax / fmin;
+// the lane reductions too (vmaxvq_f64 would return the NaN where std::fmax returns the number).
 inline Pair vmax(Pair a, Pair b) noexcept { return Pair(vmaxnmq_f64(a.v, b.v)); }
 inline Pair vmin(Pair a, Pair b) noexcept { return Pair(vminnmq_f64(a.v, b.v)); }
 inline Pair vsqrt(Pair a) noexcept { return Pair(vsqrtq_f64(a.v)); }
-inline double maxLane(Pair a) noexcept { return vmaxvq_f64(a.v); }
-inline double maxAbs(Pair a) noexcept { return vmaxvq_f64(vabsq_f64(a.v)); }
+inline double maxLane(Pair a) noexcept { return vmaxnmvq_f64(a.v); }
+inline double maxAbs(Pair a) noexcept { return vmaxnmvq_f64(vabsq_f64(a.v)); }
 #else
 struct Pair
 {
