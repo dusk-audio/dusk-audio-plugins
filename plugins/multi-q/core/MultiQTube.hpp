@@ -348,9 +348,16 @@ private:
 
     // Samples at the path's rate the midrange amplifier's 2x stage needs on top of its own
     // delay to come to a whole number of host samples.
-    static int midPad(int factor) noexcept
+    static constexpr int midPad(int factor) noexcept
     {
         return (factor - tubeamp::Amp2x::kDelay % factor) % factor;
+    }
+
+    // Samples the tail line delays the path by at a rate factor: the one oversampled sample
+    // that completes the oversampler's round trip, and the midrange stage's padding.
+    static constexpr int tailFor(int factor) noexcept
+    {
+        return (factor > 1 ? 1 : 0) + midPad(factor);
     }
 
     int factorForMode(int mode) const noexcept
@@ -368,7 +375,12 @@ private:
         fadeStep = 1.0 / (internalRate * kSwitchFadeSeconds);
         eqpAmp.configure(internalRate, tubenet::kEqpAmp);
         meqAmp.configure(internalRate, tubenet::kMeqAmp);   // runs at twice internalRate
-        tailLength = (osFactor > 1 ? 1 : 0) + midPad(osFactor);
+        // The line reads `tailLength` samples back from the one just written: a tail as long as
+        // the line would read that sample itself, with no delay. Every factor the path runs at
+        // (factorForMode: 1, 2 or 4) has to fit.
+        static_assert(tailFor(1) < kTailCap && tailFor(2) < kTailCap && tailFor(4) < kTailCap,
+                      "the tail line must be longer than the longest tail");
+        tailLength = tailFor(osFactor);
         untilUpdate = 0;
     }
 
