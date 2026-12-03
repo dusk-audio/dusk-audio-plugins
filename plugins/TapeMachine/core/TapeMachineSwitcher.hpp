@@ -23,8 +23,11 @@ namespace duskaudio
 // A switch is:
 //   - a change of machine, speed or calibration;
 //   - with Gain Link on, Input dropping by more than kInputDropDb in one block.
-// Everything else a host or a preset sets (tape type, EQ standard, a signal path other than
-// Thru, head width, other moves of Input, Output, bias, the filters, the reproduce EQ, ...)
+// Input <-> Repro/Sync is a monitor fade inside a path (#429). It can start or turn around
+// while the incoming deck is fading in, without restarting a path that is already audible.
+// Repro <-> Sync still selects the head directly. Thru uses the passthrough fade below.
+// Everything else a host or a preset sets (tape type, EQ standard, head width, other moves of
+// Input, Output, bias, the filters, the reproduce EQ, ...)
 // goes to the running path as it always did and is smoothed there.
 //
 // Gain Link off is the exception that shapes the rest. Unlinked, Input and Output are a
@@ -135,7 +138,8 @@ namespace duskaudio
 // path is given what is asked for; it passes the input on and keeps the meters, as a single
 // path does, while the delayed input goes out. Settings made meanwhile reach it there, and
 // the path restarted on the way back starts on all of them.
-// The first block after prepare() or reset() is not a transition: it starts on what is asked.
+// The first block after prepare() or reset() starts on the requested monitor and passthrough
+// state, including a deck change that comes with a new monitor selection.
 //
 // The latency reported is the paths', in every state.
 //
@@ -144,8 +148,8 @@ namespace duskaudio
 //     before it is restarted, or reset.
 //   - A path never sees a change of the deck in running programme, nor, with Gain Link on, a
 //     drop of Input beyond kInputDropDb: those are switches, and its clean start for them
-//     cannot fire. With Gain Link off a drop of Input reaches a path that takes what is
-//     set, and a kept one that is on its way, and can.
+//     cannot fire. With Gain Link off a drop of Input reaches a path that takes what is set,
+//     and a kept one that is on its way, and can.
 //
 // A block larger than the one prepared for is worked through in pieces of the prepared size,
 // and the wait above counts those pieces.
@@ -170,7 +174,8 @@ public:
     // than the two can come to (the lowpass at its lowest frequency and Q), for the size of
     // the delay line.
     static constexpr double kSlowAmericanSec = 0.000021, kPathDelayMostSec = 0.00035;
-    static constexpr float  kLowpassOpenHz = 19000.0f;
+    // The DSP's threshold, so the filter's engagement and the input delay cannot disagree.
+    static constexpr float  kLowpassOpenHz = TapeMachineDSP::kLowpassOpenHz;
     // By how much a path on these settings is later than the latency it reports, in seconds,
     // and for tests the delay of the input that is in step with it, in samples.
     static double pathDelaySec (const TapeMachineSettings& of) noexcept;

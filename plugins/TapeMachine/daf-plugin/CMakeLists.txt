@@ -55,6 +55,8 @@ dusk_daf_add_ui_drag_test(tapemachine-2 72 330)   # INPUT knob
 dusk_daf_add_resize_test(tapemachine-2)
 dusk_daf_add_clap_preset_test(tapemachine-2)
 
+option(DUSK_TAPEMACHINE_ASAN "Build the TapeMachine 2 oversized-block regression with AddressSanitizer" OFF)
+
 if(NOT CMAKE_CROSSCOMPILING)
     # LocalAAStage (the anti-aliasing stage around the soft limiter and the shaper)
     # skips the FIR sum on its zero-stuffed phases. The test holds that shortcut to
@@ -101,6 +103,27 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
     target_compile_features(TapeMachine2RestartTest PRIVATE cxx_std_17)
     add_test(NAME TapeMachine2Restart COMMAND TapeMachine2RestartTest)
+
+    # A direct core call with a block larger than the prepared one used to write past the
+    # scratch buffers (#430). The core splits it into prepared-size pieces; the test holds that
+    # to the same samples rendered in pieces, after a clean start, reset() and restart().
+    # -DDUSK_TAPEMACHINE_ASAN=ON builds this target with AddressSanitizer, so the old write is
+    # a hard failure rather than a quiet corruption.
+    add_executable(TapeMachine2OversizeBlockTest
+        ../core/tests/OversizeBlockTest.cpp
+        ../core/TapeMachineDSP.cpp)
+    target_include_directories(TapeMachine2OversizeBlockTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
+    target_compile_features(TapeMachine2OversizeBlockTest PRIVATE cxx_std_17)
+    add_test(NAME TapeMachine2OversizeBlock COMMAND TapeMachine2OversizeBlockTest)
+    if(DUSK_TAPEMACHINE_ASAN)
+        if(MSVC)
+            message(FATAL_ERROR "DUSK_TAPEMACHINE_ASAN is not supported with MSVC")
+        endif()
+        target_compile_options(TapeMachine2OversizeBlockTest PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+        target_link_options(TapeMachine2OversizeBlockTest PRIVATE -fsanitize=address)
+    endif()
 
     # The switcher: one path while nothing is switched (bit for bit), and at a switch of the
     # deck the old path and a new one mixed along a raised cosine, then the new one alone.
