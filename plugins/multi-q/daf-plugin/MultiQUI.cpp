@@ -313,7 +313,11 @@ namespace
         return true;
     }
     // Tube type scale (baked sizes, see kFontSizes): legends and captions, printed scales.
-    constexpr float kTubeLegendSize  = 13.f;
+    // Sized for legibility, not looks, so neither may shrink. The owner's floor asks for legends
+    // of 16 px and up on screen at the smallest window; these are design px, and at the 0.6
+    // minimum scale a 16 px legend shows at 9.6 px, under that floor (a plugin-wide question
+    // left open for the owner).
+    constexpr float kTubeLegendSize  = 16.f;
     constexpr float kTubeNumeralSize = 13.f;
     // Tube control sizes (radius, design px), by importance.
     constexpr float kTubeMainR    = 30.f;   // boost, atten, peak and dip: fluted knobs
@@ -3234,7 +3238,9 @@ private:
             // The program amplifier remains in the path when its EQ network is out.
             const ImU32 leg = progIn ? th::legend : th::legendDim;
             const float ky = 310.f, sy = 404.f, legendY = 450.f;   // knob row, switch row, legends
-            panel.text(dl, 135.f, 323.f, kTubeLegendSize, th::legend, "PROGRAM EQUALIZER", 0, true);
+            // Two lines: at the legend size one line runs into the low boost's scale.
+            panel.text(dl, 135.f, 313.f, kTubeLegendSize, th::legend, "PROGRAM", 0, true);
+            panel.text(dl, 135.f, 333.f, kTubeLegendSize, th::legend, "EQUALIZER", 0, true);
             tubeLamp(dl, 135.f, 380.f, values[kBypass] <= 0.5f);
             panel.text(dl, 135.f, 397.f, kTubeLegendSize, th::legend, "POWER", 0, true);
 
@@ -3272,7 +3278,7 @@ private:
             panel.text(dl, 144.f, 603.f, 11.f, ink, "Hz", 0);
             panel.text(dl, 367.f, 603.f, 11.f, ink, "Hz / kHz", 0);
             panel.text(dl, 593.f, 603.f, 11.f, ink, "kHz", 0);
-            panel.text(dl, 0.5f * (kMidPlate[0] + kMidPlate[2]), 626.f, kTubeNumeralSize,
+            panel.text(dl, 0.5f * (kMidPlate[0] + kMidPlate[2]), 626.f, kTubeLegendSize,
                        midPower ? th::legend : th::legendDim, "MID-RANGE EQUALIZER", 0, true);
         }
 
