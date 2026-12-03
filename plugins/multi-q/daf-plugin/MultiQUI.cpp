@@ -486,7 +486,11 @@ protected:
 
         // Keyboard shortcuts (parity with JUCE MultiQEditor::keyPressed) + the
         // '?' help overlay. Handled last so it sees this frame's mode/selection.
-        handleKeyboardShortcuts();
+        // None under the credits card, nor in the frame it closes: its keys are its own
+        // (Escape closes it), and a shortcut would work the face unseen beneath it (Down
+        // lowered the selected Digital band's gain, B toggled the bypass).
+        if (!showCredits && !creditsWasOpen)
+            handleKeyboardShortcuts();
         if (showHelpOverlay_)
             drawHelpOverlay(dl, winW, winH);
         // Keyboard navigation reaches the face past the pointer block: with an overlay up, Space

@@ -110,7 +110,8 @@ void tubePlateSwitches()
 // replaced. Tab from the header's BYPASS walks the face until each switch holds the navigation
 // focus (a control that navigation skips is never reached; setting the focus by hand would not
 // tell, since activation does not check the flag). There Space turns it off and Enter on again,
-// each in one gesture, and ImGui's own cursor is not drawn round it (the switch draws its ring).
+// each in one gesture. The focus shows as the switch's own ring, and ImGui's cursor is drawn
+// neither round the switch nor round the header's BYPASS (which draws its own focus mark).
 void tubePlateSwitchesByKeyboard()
 {
     dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
@@ -122,12 +123,22 @@ void tubePlateSwitchesByKeyboard()
         {"tmidin", kParamTubeEqMidIn, 108.f, 566.f},
         {"tmidpw", kParamTubeEqMidEnabled, 784.f, 590.f},
     };
+    auto countNear = [](ImU32 colour, auto&& near) {
+        int n = 0;
+        for (const auto* list : ImGui::GetDrawData()->CmdLists)
+            for (const auto& vertex : list->VtxBuffer)
+                if (vertex.col == colour && near(vertex.pos)) ++n;
+        return n;
+    };
     int passed = 0;
     for (const Switch& sw : switches)
     {
         ImGui::SetFocusID(window->GetID("rackbypass"), window);
         ctx.NavCursorVisible = true;
         host.frame();
+        const ImU32 imguiCursor = ImGui::GetColorU32(ImGuiCol_NavCursor);
+        const int headerCursor = countNear(imguiCursor, [](ImVec2 p) {
+            return p.x > 844.f && p.x < 952.f && p.y > 40.f && p.y < 82.f; });   // round BYPASS
         const ImGuiID target = window->GetID(sw.id);
         bool reached = false;
         for (int step = 0; step < 400 && !reached; ++step)
@@ -136,12 +147,11 @@ void tubePlateSwitchesByKeyboard()
             reached = ctx.NavId == target;
         }
         host.frame();
-        const ImU32 imguiCursor = ImGui::GetColorU32(ImGuiCol_NavCursor);
-        int cursorVertices = 0;
-        for (const auto* list : ImGui::GetDrawData()->CmdLists)
-            for (const auto& vertex : list->VtxBuffer)
-                if (vertex.col == imguiCursor && std::abs(vertex.pos.x - sw.x) < 24.f && std::abs(vertex.pos.y - sw.y) < 36.f)
-                    ++cursorVertices;
+        const int cursorVertices = countNear(imguiCursor, [&](ImVec2 p) {
+            return std::abs(p.x - sw.x) < 24.f && std::abs(p.y - sw.y) < 36.f; });
+        const int ringVertices = countNear(DAF::tubeTheme::focus, [&](ImVec2 p) {
+            const float dx = p.x - sw.x, dy = p.y - sw.y;
+            return dx * dx + dy * dy > 10.f * 10.f && dx * dx + dy * dy < 16.f * 16.f; });   // the 13 px ring
         auto turns = [&](ImGuiKey key, float to) {
             host.ui.hostEvents.clear();
             host.key(key);
@@ -150,45 +160,70 @@ void tubePlateSwitchesByKeyboard()
         };
         const bool space = reached && turns(ImGuiKey_Space, 0.f);
         const bool enter = space && turns(ImGuiKey_Enter, 1.f);
-        if (reached && cursorVertices == 0 && space && enter)
+        if (headerCursor == 0 && reached && cursorVertices == 0 && ringVertices > 0 && space && enter)
             ++passed;
         else
-            std::printf("Tube switch %s: reached by Tab %d, ImGui cursor vertices %d, Space %d, Enter %d\n",
-                        sw.id, (int)reached, cursorVertices, (int)space, (int)enter);
+            std::printf("Tube switch %s: ImGui cursor round BYPASS %d, reached by Tab %d, ImGui cursor vertices %d, "
+                        "ring vertices %d, Space %d, Enter %d\n", sw.id, headerCursor, (int)reached, cursorVertices,
+                        ringVertices, (int)space, (int)enter);
     }
-    dusktest::guards(passed == 3, "Tube faceplate switches by keyboard: " + std::to_string(passed) + "/3 reached by Tab, turned by Space and Enter");
+    dusktest::guards(passed == 3, "Tube faceplate switches by keyboard: " + std::to_string(passed)
+                     + "/3 reached by Tab, focus ring shown, turned by Space and Enter");
 }
 
-// Under the credits card the keyboard reaches nothing beneath it. An arrow key moved the focus
-// and showed the cursor at the start of the next frame, ahead of the activation check, so a
-// Space pressed in that frame worked the control under the card (BYPASS, or a Tube switch).
-void creditsBlockKeyboardNavigation()
+// Under the credits card the keyboard reaches nothing beneath it, in every mode. An arrow key
+// moved the navigation focus and showed the cursor at the start of the next frame, ahead of the
+// activation check, so a Space pressed in that frame worked the control under the card (BYPASS,
+// a Tube switch); and the shortcuts ran under it (Down lowered the selected Digital band's gain,
+// B toggled the bypass). Each key, then Space in the frame it lands, with BYPASS focused before
+// the card opened: no host event, no activation, no navigation cursor, no popup.
+void creditsBlockKeyboard()
 {
-    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
-    ImGuiWindow* window = ImGui::FindWindowByName("MultiQ2");
-    ImGuiIO& io = ImGui::GetIO();
-    int writes = 0;
-    for (ImGuiKey arrow : {ImGuiKey_DownArrow, ImGuiKey_UpArrow, ImGuiKey_RightArrow, ImGuiKey_LeftArrow, ImGuiKey_Tab})
+    int writes = 0, activations = 0, cursors = 0, popups = 0, closed = 0;
+    const ImGuiKey keys[] = {ImGuiKey_DownArrow, ImGuiKey_UpArrow, ImGuiKey_RightArrow, ImGuiKey_LeftArrow,
+                             ImGuiKey_Tab, ImGuiKey_B, ImGuiKey_D, ImGuiKey_E, ImGuiKey_S, ImGuiKey_A,
+                             ImGuiKey_Delete, ImGuiKey_1};
+    for (int mode = 0; mode != 4; ++mode)
     {
-        ImGui::SetFocusID(window->GetID("rackbypass"), window);
-        ImGui::GetCurrentContext()->NavCursorVisible = true;
-        host.frame();
-        host.click(100.f, 22.f);                     // the nameplate opens the credits card
-        host.frame();
-        host.ui.hostEvents.clear();
-        io.AddKeyEvent(arrow, true);
-        host.frame();
-        io.AddKeyEvent(arrow, false);
-        io.AddKeyEvent(ImGuiKey_Space, true);        // in the frame the move lands
-        host.frame();
-        io.AddKeyEvent(ImGuiKey_Space, false);
-        host.frame();
-        writes += host.eventsSince(0);
-        host.key(ImGuiKey_Escape);                   // closes the card
-        host.frame();
+        dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, float(mode)}});
+        ImGuiWindow* window = ImGui::FindWindowByName("MultiQ2");
+        ImGuiContext& ctx = *ImGui::GetCurrentContext();
+        ImGuiIO& io = ImGui::GetIO();
+        for (ImGuiKey key : keys)
+        {
+            ImGui::SetFocusID(window->GetID("rackbypass"), window);
+            ctx.NavCursorVisible = true;
+            host.frame();
+            host.click(100.f, 22.f);                 // the nameplate opens the credits card
+            host.frame();
+            host.ui.hostEvents.clear();
+            io.AddKeyEvent(key, true);
+            host.frame();
+            activations += ctx.NavActivateId != 0;
+            cursors += ImGui::GetIO().NavVisible;   // as this frame's navigation left it, before the editor hides the cursor
+            io.AddKeyEvent(key, false);
+            io.AddKeyEvent(ImGuiKey_Space, true);    // in the frame the key lands
+            host.frame();
+            activations += ctx.NavActivateId != 0;
+            cursors += ImGui::GetIO().NavVisible;   // as this frame's navigation left it, before the editor hides the cursor
+            io.AddKeyEvent(ImGuiKey_Space, false);
+            host.frame();
+            popups += !ctx.OpenPopupStack.empty();
+            writes += host.eventsSince(0);
+            host.key(ImGuiKey_Escape);               // closes the card
+            host.frame();
+            host.ui.hostEvents.clear();
+            host.key(ImGuiKey_B);                    // and the shortcuts are back
+            closed += host.eventsSince(0) == 3;
+            host.key(ImGuiKey_B);
+        }
     }
-    dusktest::guards(writes == 0, "Credits card: arrow keys and Tab, then Space, reach nothing beneath it (" +
-                     std::to_string(writes) + " host events)");
+    const int cases = 4 * (int)(sizeof(keys) / sizeof(keys[0]));
+    dusktest::guards(writes == 0 && activations == 0 && cursors == 0 && popups == 0 && closed == cases,
+                     "Credits card, every mode: " + std::to_string(writes) + " host events, " + std::to_string(activations)
+                     + " activations, " + std::to_string(cursors) + " cursors, " + std::to_string(popups)
+                     + " popups under it; B works again after Escape in " + std::to_string(closed) + "/"
+                     + std::to_string(cases));
 }
 
 void tubeMasterPower()
@@ -448,7 +483,7 @@ int main()
     resetSizeWinsTheFrame();
     tubePlateSwitches();
     tubePlateSwitchesByKeyboard();
-    creditsBlockKeyboardNavigation();
+    creditsBlockKeyboard();
     tubeMasterPower();
     masterBypassAcrossModes();
     graphVisibility();
