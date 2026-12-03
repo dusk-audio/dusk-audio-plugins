@@ -2,8 +2,10 @@
 #include "ChordAnalyzerText.hpp"
 #include <string_view>
 #include <algorithm>
+#include <array>
 #include <utility>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 
 namespace duskaudio::chord
@@ -48,6 +50,44 @@ namespace
     {
         return text.substr(0, prefix.size()) == prefix;
     }
+
+    constexpr int kNaturalPitch[7] = {0, 2, 4, 5, 7, 9, 11};   // C D E F G A B
+    constexpr char kLetterNames[] = "CDEFGAB";
+    // The letter of each key's tonic, by key root (see the rules in the header):
+    // C Db D Eb E F Gb G Ab A Bb B major, C C# D Eb E F F# G G# A Bb B minor.
+    constexpr int kMajorTonicLetter[12] = {0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6};
+    constexpr int kMinorTonicLetter[12] = {0, 0, 1, 2, 2, 3, 3, 4, 4, 5, 6, 6};
+    // Letters from a chord's root to a tone its shape does not spell, by
+    // semitones, as the added-tone labels name it: b9 9 #9 are seconds, 3 a
+    // third, 11 #11 fourths, 5 a fifth, b13 13 sixths, b7 maj7 sevenths.
+    constexpr int kAddedToneLetters[12] = {0, 1, 1, 1, 2, 3, 3, 4, 5, 5, 6, 6};
+    // The names noteToName and pitchClassToName write: every black key a sharp.
+    constexpr NoteSpelling kSharpSpelling[12] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 0}, {3, 0},
+                                                 {3, 1}, {4, 0}, {4, 1}, {5, 0}, {5, 1}, {6, 0}};
+
+    int pitchClassOf(int note) noexcept { return ((note % 12) + 12) % 12; }
+    // The pitch class written on a letter: the accidental is whatever reaches it.
+    NoteSpelling onLetter(int letter, int pitchClass) noexcept
+    {
+        const int up = pitchClassOf(pitchClass - kNaturalPitch[letter]);
+        return {letter, up > 6 ? up - 12 : up};
+    }
+    // A white key's natural. The double-accidental and Cb/Fb/E#/B# fallbacks
+    // only ever meet white keys (the sweep in test_chord_theory_text checks every
+    // key); a black key keeps the spelling it came with.
+    NoteSpelling whiteKeySpelling(int pitchClass, NoteSpelling otherwise) noexcept
+    {
+        for (int letter = 0; letter < 7; ++letter)
+            if (kNaturalPitch[letter] == pitchClassOf(pitchClass))
+                return {letter, 0};
+        return otherwise;
+    }
+    // Written octave: the octave of the letter's natural, so Cb4 is MIDI 59.
+    int writtenOctave(int midiNote, NoteSpelling spelling) noexcept
+    {
+        const int natural = midiNote - spelling.accidental;
+        return (natural >= 0 ? natural / 12 : -((11 - natural) / 12)) - 1;
+    }
 }
 
 //==============================================================================
@@ -67,11 +107,17 @@ ChordDescription ChordAnalyzerText::analyze(const std::vector<int>& midiNotes)
     const ChordFacts facts = analyzeFacts(midiNotes.data(), static_cast<int>(midiNotes.size()));
 
     static_cast<ChordFacts&>(result) = facts;
+    spellNotes(result);
+
+    // Each pitch class on its own, for the branches that name no chord.
+    const auto written = [this](int pitchClass) { return spelledPitchName(spellPitchClass(pitchClass)); };
 
     if (midiNotes.size() == 1)
     {
         // Single note - just show the note name
-        result.name = noteToName(midiNotes[0]);
+        result.name = rules == TheoryRules::KeyAware
+                    ? spelledNoteName(result.midiNotes[0], result.noteSpellings[0])
+                    : noteToName(midiNotes[0]);
         result.romanNumeral = "-";
         return result;
     }
@@ -111,37 +157,50 @@ ChordDescription ChordAnalyzerText::analyze(const std::vector<int>& midiNotes)
                                                        result.midiNotes.end());
                 interval = (*range.first == *range.second) ? "unison" : "octave";
             }
+            else if (rules == TheoryRules::KeyAware)
+            {
+                // Named from the written letters: Eb+F# is an augmented second.
+                interval = spelledIntervalName(spellPitchClass(result.bassNote), spellPitchClass(upper));
+            }
             else
             {
                 interval = intervalName(((upper - result.bassNote) + 12) % 12);
             }
 
-            result.name = pitchClassToName(result.bassNote) + "+" + pitchClassToName(upper)
-                        + " (" + interval + ")";
+            result.name = written(result.bassNote) + "+" + written(upper) + " (" + interval + ")";
             result.romanNumeral = "-";
             return result;
         }
 
         // No known chord shape fits these notes
-        result.name = pitchClassToName(result.rootNote) + "?";
+        result.name = written(result.rootNote) + "?";
         result.romanNumeral = "?";
         return result;
     }
 
     // Build chord name. Any sounding tone the matched pattern does not account
     // for is spelled out instead of dropped, so C E G F# reads "Cadd#11" and
-    // not "C" (issue #235).
-    result.name = pitchClassToName(result.rootNote)
+    // not "C" (issue #235). Key-aware, the name is the readable form of the
+    // root the notes are spelled from: the bVI of Db major is written A.
+    const NoteSpelling root = readableName(spellChordRoot(result.rootNote, result.quality), result.rootNote);
+    result.name = spelledPitchName(root)
                 + qualityToSuffix(result.quality)
                 + describeAddedTones(facts.patternIndex, facts.intervals);
 
     // Slash notation for any bass note other than the root. This covers the
     // classic inversions and also an upper-structure bass such as the #11,
-    // which calculateInversion cannot number but must still be shown.
+    // which calculateInversion cannot number but must still be shown. It is
+    // spelled up from the name's root, readable too: D#/G for D# F## A# over F##.
     if (result.slashBass)
-        result.extensions = "/" + pitchClassToName(result.bassNote);
+        result.extensions = "/" + spelledPitchName(readableName(
+            spellChordTone(root, result.rootNote, result.bassNote, facts.patternIndex), result.bassNote));
 
-    result.romanNumeral = buildRomanNumeral(result.rootNote, result.quality);
+    // Key-aware: the numeral states the chord's place in the key, as its notes
+    // spell it, also where the name takes a readable white key (the bVI of Db
+    // major, written A, reads bVI).
+    result.romanNumeral = rules == TheoryRules::KeyAware
+                        ? romanFor(romanDegree(result.rootNote, result.quality), result.quality)
+                        : buildRomanNumeral(result.rootNote, result.quality);
     result.function = getHarmonicFunction(result.rootNote, result.quality);
 
     return result;
@@ -177,6 +236,86 @@ namespace
             mask = static_cast<std::uint16_t>(mask | (1u << (((midiNotes[i] % 12) + 12) % 12)));
         return mask;
     }
+
+    // The sounding intervals a code's mask holds above its root, as pitch classes.
+    std::uint16_t chordPitchMask(int root, int intervalMask) noexcept
+    {
+        std::uint16_t pitchMask = static_cast<std::uint16_t>(1u << root);
+        for (int bit = 0; bit < kLabelMaskBits; ++bit)
+            if ((intervalMask & (1 << bit)) != 0)
+                pitchMask = static_cast<std::uint16_t>(pitchMask | (1u << ((root + bit + 1) % 12)));
+        return pitchMask;
+    }
+    // The mask of sounding intervals above the root, as both codecs store it.
+    int intervalMaskOf(std::uint16_t pitchMask, int root) noexcept
+    {
+        int intervalMask = 0;
+        for (int pc = 0; pc < 12; ++pc)
+        {
+            if ((pitchMask & (1u << pc)) == 0)
+                continue;
+            const int interval = ((pc - root) + 12) % 12;
+            if (interval != 0)
+                intervalMask |= (1 << (interval - 1));
+        }
+        return intervalMask;
+    }
+}
+
+template<class Label>
+void ChordAnalyzerText::appendChordBody(Label& label, int patternIndex, std::uint32_t intervals) noexcept
+{
+    const auto& pattern = chordPatterns[static_cast<std::size_t>(patternIndex)];
+    label.append(qualitySuffix(pattern.quality));
+    const char* extras[13];
+    const int count = addedToneLabels(patternIndex, intervals, extras);
+    if (count == 0)
+        return;
+    const bool add = !pattern.omitsFifth && count == 1 && pattern.intervals.size() <= 3;
+    label.append(add ? "add" : "(");
+    for (int i = 0; i < count; ++i)
+    {
+        if (i) label.append(",");
+        label.append(extras[i]);
+    }
+    if (!add) label.append(")");
+}
+
+int ChordAnalyzerText::bodyPitches(std::string_view body, std::size_t patternIndex) noexcept
+{
+    const std::string_view suffix = qualitySuffix(chordPatterns[patternIndex].quality);
+    if (!startsWith(body, suffix)) return -1;
+    const auto extra = body.substr(suffix.size());
+    auto pitches = kPatternMasks[patternIndex].pitches;
+    const auto addTension = [&pitches](std::string_view token)
+    {
+        for (int interval = 1; interval < 12; ++interval)
+            if (token == tensionLabel(interval))
+            {
+                pitches = static_cast<std::uint16_t>(pitches | (1u << interval));
+                return true;
+            }
+        return false;
+    };
+    bool valid = true;
+    if (!extra.empty())
+    {
+        if (startsWith(extra, "add")) valid = addTension(extra.substr(3));
+        else if (extra.front() == '(' && extra.back() == ')')
+        {
+            auto remaining = extra.substr(1, extra.size() - 2);
+            while (!remaining.empty())
+            {
+                const auto comma = remaining.find(',');
+                const auto token = remaining.substr(0, comma);
+                if (token != "no5") valid = addTension(token) && valid;
+                if (comma == std::string_view::npos) break;
+                remaining.remove_prefix(comma + 1);
+            }
+        }
+        else valid = false;
+    }
+    return valid ? pitches : -1;
 }
 
 int ChordAnalyzerText::encodeLabel(const ChordFacts& chord, const int* notes, int numNotes, bool showInversions) noexcept
@@ -224,23 +363,12 @@ int ChordAnalyzerText::encodeLabel(const ChordFacts& chord, const int* notes, in
         return kLabelDyadBase + (bass * 12 + upper) * 2 + (unison ? 1 : 0);
     }
 
-    int intervalMask = 0;
-    for (int pc = 0; pc < 12; ++pc)
-    {
-        if ((pitchMask & (1u << pc)) == 0)
-            continue;
-
-        const int interval = ((pc - root) + 12) % 12;
-        if (interval != 0)
-            intervalMask |= (1 << (interval - 1));
-    }
-
     // Bass interval 0 means "no slash", which is also how a toggled-off Show
     // Inversions reads: the editor drops the suffix, so the code must too.
     const int bassInterval = (showInversions && chord.slashBass)
                                  ? ((bass - root) + 12) % 12 : 0;
 
-    return kLabelChordBase + (root * 12 + bassInterval) * kLabelMaskCount + intervalMask;
+    return kLabelChordBase + (root * 12 + bassInterval) * kLabelMaskCount + intervalMaskOf(pitchMask, root);
 }
 
 std::string ChordAnalyzerText::decodeLabel(int code)
@@ -283,28 +411,13 @@ bool ChordAnalyzerText::formatLabel(int code, char* text, std::size_t capacity) 
         const int intervalMask = payload % kLabelMaskCount;
         payload /= kLabelMaskCount;
         const int bassInterval = payload % 12, root = payload / 12;
-        std::uint16_t pitchMask = static_cast<std::uint16_t>(1u << root);
-        for (int bit = 0; bit < kLabelMaskBits; ++bit)
-            if ((intervalMask & (1 << bit)) != 0)
-                pitchMask = static_cast<std::uint16_t>(pitchMask | (1u << ((root + bit + 1) % 12)));
-        const auto intervals = intervalsFrom(pitchMask, root);
+        const auto intervals = intervalsFrom(chordPitchMask(root, intervalMask), root);
         const int patternIndex = matchPattern(intervals);
         label.append(pitchName(root));
         if (patternIndex < 0) label.append("?");
         else
         {
-            const auto& pattern = chordPatterns[static_cast<std::size_t>(patternIndex)];
-            label.append(qualitySuffix(pattern.quality));
-            const char* extras[13];
-            const int count = addedToneLabels(patternIndex, intervals, extras);
-            if (count != 0)
-            {
-                const bool add = !pattern.omitsFifth && count == 1 && pattern.intervals.size() <= 3;
-                label.append(add ? "add" : "(");
-                for (int i = 0; i < count; ++i)
-                {if (i) label.append(","); label.append(extras[i]);}
-                if (!add) label.append(")");
-            }
+            appendChordBody(label, patternIndex, intervals);
             if (bassInterval != 0)
             {label.append("/"); label.append(pitchName((root + bassInterval) % 12));}
         }
@@ -362,39 +475,8 @@ int ChordAnalyzerText::labelToCode(std::string_view source) noexcept
 
     for (std::size_t pattern = 0; pattern < chordPatterns.size(); ++pattern)
     {
-        const std::string_view suffix = qualitySuffix(chordPatterns[pattern].quality);
-        if (!startsWith(body, suffix)) continue;
-        const auto extra = body.substr(suffix.size());
-        auto pitches = kPatternMasks[pattern].pitches;
-        const auto addTension = [&pitches](std::string_view token)
-        {
-            for (int interval = 1; interval < 12; ++interval)
-                if (token == tensionLabel(interval))
-                {
-                    pitches = static_cast<std::uint16_t>(pitches | (1u << interval));
-                    return true;
-                }
-            return false;
-        };
-        bool valid = true;
-        if (!extra.empty())
-        {
-            if (startsWith(extra, "add")) valid = addTension(extra.substr(3));
-            else if (extra.front() == '(' && extra.back() == ')')
-            {
-                auto remaining = extra.substr(1, extra.size() - 2);
-                while (!remaining.empty())
-                {
-                    const auto comma = remaining.find(',');
-                    const auto token = remaining.substr(0, comma);
-                    if (token != "no5") valid = addTension(token) && valid;
-                    if (comma == std::string_view::npos) break;
-                    remaining.remove_prefix(comma + 1);
-                }
-            }
-            else valid = false;
-        }
-        if (!valid) continue;
+        const int pitches = bodyPitches(body, pattern);
+        if (pitches < 0) continue;
         const int code = kLabelChordBase + (root * 12 + bassInterval) * kLabelMaskCount + (pitches >> 1);
         // Reuse the authoritative decoder to reject ambiguous suffix matches,
         // malformed extras and spellings it could never have emitted.
@@ -404,10 +486,244 @@ int ChordAnalyzerText::labelToCode(std::string_view source) noexcept
 }
 
 //==============================================================================
+// Chord Analyzer 2's host label (layout in ChordAnalyzerText.hpp): the same
+// blocks as the label above, each name widened by its spelling bit.
+namespace
+{
+    constexpr int kSpelledSingleBase  = 1;                                    // 128 notes x 2 spellings
+    constexpr int kSpelledDyadBase    = kSpelledSingleBase + 128 * 2;         // 12 x 12 x unison x 2 x 2
+    constexpr int kSpelledUnknownBase = kSpelledDyadBase + 12 * 12 * 2 * 4;   // 12 roots x 2
+    constexpr int kSpelledChordBase   = kSpelledUnknownBase + 12 * 2;         // root, bass, mask
+
+    static_assert(kSpelledChordBase + 12 * 2 * 12 * 2 * kLabelMaskCount - 1
+                      == ChordAnalyzerText::maxSpelledLabelCode,
+                  "maxSpelledLabelCode must match the spelled label layout");
+    static_assert(ChordAnalyzerText::maxSpelledLabelCode < (1 << 24),
+                  "every code must be exact in a float, as AU and LV2 carry it");
+
+    // The two names of each pitch class: [0] the sharp name, [1] the other name
+    // with at most one accidental, or the sharp name again where there is none.
+    constexpr NoteSpelling kNames[12][2] = {
+        {{0, 0}, {6, 1}},  {{0, 1}, {1, -1}}, {{1, 0}, {1, 0}},  {{1, 1}, {2, -1}},
+        {{2, 0}, {3, -1}}, {{3, 0}, {2, 1}},  {{3, 1}, {4, -1}}, {{4, 0}, {4, 0}},
+        {{4, 1}, {5, -1}}, {{5, 0}, {5, 0}},  {{5, 1}, {6, -1}}, {{6, 0}, {0, -1}}};
+
+    bool sameName(NoteSpelling a, NoteSpelling b) noexcept
+    {
+        return a.letter == b.letter && a.accidental == b.accidental;
+    }
+    int spellingBit(int pitchClass, NoteSpelling spelling) noexcept
+    {
+        const auto& names = kNames[pitchClass];
+        return !sameName(names[0], names[1]) && sameName(spelling, names[1]) ? 1 : 0;
+    }
+    void appendName(LabelBuffer& label, NoteSpelling spelling) noexcept
+    {
+        const char name[3] = {kLetterNames[spelling.letter],
+                              spelling.accidental == 0 ? '\0' : spelling.accidental > 0 ? '#' : 'b', '\0'};
+        label.append(name);
+    }
+    // The written name at the start of text: a letter and at most one sharp or
+    // flat, which is always one of its pitch class's two names.
+    bool readName(std::string_view text, int& pitchClass, int& bit, std::size_t& length) noexcept
+    {
+        const auto letter = text.empty() ? std::string_view::npos : std::string_view("CDEFGAB").find(text[0]);
+        if (letter == std::string_view::npos) return false;
+        const int accidental = text.size() > 1 && text[1] == '#' ? 1 : text.size() > 1 && text[1] == 'b' ? -1 : 0;
+        const NoteSpelling spelling{static_cast<int>(letter), accidental};
+        pitchClass = pitchClassOf(kNaturalPitch[letter] + accidental);
+        bit = sameName(spelling, kNames[pitchClass][0]) ? 0 : 1;
+        length = accidental == 0 ? 1 : 2;
+        return true;
+    }
+}
+
+int ChordAnalyzerText::encodeSpelledLabel(const ChordDescription& chord, bool showInversions) noexcept
+{
+    // The same branches as encodeLabel, and so as analyze(). A single note, an
+    // interval or an unnamed group writes each pitch class as its notes do (all
+    // notes of one pitch class alike, on their own); a named chord below takes
+    // its root and bass from the name.
+    const auto& notes = chord.midiNotes;
+    if (notes.empty())
+        return kLabelNone;
+    const bool spelled = chord.noteSpellings.size() == notes.size();
+    const auto bitOf = [&](int pitchClass) noexcept
+    {
+        for (std::size_t i = 0; spelled && i < notes.size(); ++i)
+            if (pitchClassOf(notes[i]) == pitchClass)
+                return spellingBit(pitchClass, chord.noteSpellings[i]);
+        return 0;
+    };
+
+    if (notes.size() == 1)
+        return kSpelledSingleBase + std::clamp(notes[0], 0, 127) * 2 + bitOf(pitchClassOf(notes[0]));
+
+    const std::uint16_t pitchMask = pitchMaskOf(notes.data(), static_cast<int>(notes.size()));
+    const int bass = pitchClassOf(chord.bassNote);
+    const int root = pitchClassOf(chord.rootNote);
+
+    if (! chord.isValid)
+    {
+        const int distinctPitches = countPitchClasses(pitchMask);
+        if (distinctPitches > 2)
+            return kSpelledUnknownBase + root * 2 + bitOf(root);
+
+        int upper = bass;
+        for (int pc = 0; pc < 12; ++pc)
+            if (pc != bass && (pitchMask & (1u << pc)) != 0)
+            {
+                upper = pc;
+                break;
+            }
+        bool unison = false;
+        if (distinctPitches < 2)
+        {
+            const auto range = std::minmax_element(notes.begin(), notes.end());
+            unison = (*range.first == *range.second);
+        }
+        return kSpelledDyadBase + (((bass * 12 + upper) * 2 + (unison ? 1 : 0)) * 2 + bitOf(bass)) * 2 + bitOf(upper);
+    }
+
+    // A named chord's root takes its notes' bit: the name writes the root its
+    // notes spell or, for a double sharp or flat, that pitch's white key, the
+    // first name either way. Its slash bass takes the bit its name writes, which
+    // can differ from its notes': the bVI of Db major over its third is A/C#,
+    // with Db in the bass.
+    const auto nameBit = [](std::string_view name) noexcept
+    {
+        int pitchClass = 0, bit = 0;
+        std::size_t length = 0;
+        return readName(name, pitchClass, bit, length) ? bit : 0;
+    };
+    const int bassInterval = (showInversions && chord.slashBass) ? pitchClassOf(bass - root) : 0;
+    const int bassBit = bassInterval != 0 && chord.extensions.size() > 1
+                      ? nameBit(std::string_view(chord.extensions).substr(1)) : 0;
+    return kSpelledChordBase + (((root * 2 + bitOf(root)) * 12 + bassInterval) * 2 + bassBit) * kLabelMaskCount
+         + intervalMaskOf(pitchMask, root);
+}
+
+std::string ChordAnalyzerText::decodeSpelledLabel(int code)
+{
+    char text[labelTextCapacity];
+    return formatSpelledLabel(code, text, sizeof(text)) ? std::string(text) : std::string("-");
+}
+
+bool ChordAnalyzerText::formatSpelledLabel(int code, char* text, std::size_t capacity) noexcept
+{
+    LabelBuffer label;
+    if (code <= kLabelNone || code > maxSpelledLabelCode)
+        label.append("-");
+    else if (code < kSpelledDyadBase)
+    {
+        const int payload = code - kSpelledSingleBase, note = payload / 2;
+        const NoteSpelling spelling = kNames[note % 12][payload % 2];
+        appendName(label, spelling);
+        char octave[8];
+        const auto result = std::to_chars(octave, octave + sizeof(octave), writtenOctave(note, spelling));
+        label.append({octave, static_cast<std::size_t>(result.ptr - octave)});
+    }
+    else if (code < kSpelledUnknownBase)
+    {
+        int payload = code - kSpelledDyadBase;
+        const int upperBit = payload % 2;
+        payload /= 2;
+        const int bassBit = payload % 2;
+        payload /= 2;
+        const bool unison = (payload % 2) != 0;
+        payload /= 2;
+        const int bass = payload / 12, upper = payload % 12;
+        appendName(label, kNames[bass][bassBit]); label.append("+"); appendName(label, kNames[upper][upperBit]);
+        label.append(" (");
+        // Named from the written letters, as the key-aware display names it.
+        label.append(bass == upper ? (unison ? "unison" : "octave")
+                                   : spelledIntervalName(kNames[bass][bassBit], kNames[upper][upperBit]));
+        label.append(")");
+    }
+    else if (code < kSpelledChordBase)
+    {
+        const int payload = code - kSpelledUnknownBase;
+        appendName(label, kNames[payload / 2][payload % 2]); label.append("?");
+    }
+    else
+    {
+        int payload = code - kSpelledChordBase;
+        const int intervalMask = payload % kLabelMaskCount;
+        payload /= kLabelMaskCount;
+        const int bassBit = payload % 2;
+        payload /= 2;
+        const int bassInterval = payload % 12;
+        payload /= 12;
+        const int rootBit = payload % 2, root = payload / 2;
+        const auto intervals = intervalsFrom(chordPitchMask(root, intervalMask), root);
+        const int patternIndex = matchPattern(intervals);
+        appendName(label, kNames[root][rootBit]);
+        if (patternIndex < 0) label.append("?");
+        else
+        {
+            appendChordBody(label, patternIndex, intervals);
+            if (bassInterval != 0)
+            {label.append("/"); appendName(label, kNames[(root + bassInterval) % 12][bassBit]);}
+        }
+    }
+    return label.copyTo(text, capacity);
+}
+
+// As labelToCode: a canonical representative with the same text, -1 for text
+// no code writes. Names may be written either way a pitch class allows.
+int ChordAnalyzerText::spelledLabelToCode(std::string_view source) noexcept
+{
+    const auto text = trimAscii(source);
+    char buffer[labelTextCapacity];
+    const auto matches = [&](int code) noexcept {
+        return formatSpelledLabel(code, buffer, sizeof(buffer)) && text == buffer;
+    };
+    if (text == "-") return kLabelNone;
+
+    int root = -1, rootBit = 0;
+    std::size_t rootLength = 0;
+    if (!readName(text, root, rootBit, rootLength)) return -1;
+
+    for (int note = root; note < 128; note += 12)
+        if (matches(kSpelledSingleBase + note * 2 + rootBit)) return kSpelledSingleBase + note * 2 + rootBit;
+
+    if (text.find('+') != std::string_view::npos)
+    {
+        for (int code = kSpelledDyadBase; code < kSpelledUnknownBase; ++code)
+            if (matches(code)) return code;
+        return -1;
+    }
+    if (text.substr(rootLength) == "?") return kSpelledUnknownBase + root * 2 + rootBit;
+
+    int bassInterval = 0, bassBit = 0;
+    const auto slash = text.rfind('/');
+    if (slash != std::string_view::npos)
+    {
+        int bass = -1;
+        std::size_t bassLength = 0;
+        const auto bassText = text.substr(slash + 1);
+        if (!readName(bassText, bass, bassBit, bassLength) || bassLength != bassText.size()) return -1;
+        bassInterval = pitchClassOf(bass - root);
+    }
+    const auto body = text.substr(rootLength, slash == std::string_view::npos ? slash : slash - rootLength);
+
+    for (std::size_t pattern = 0; pattern < chordPatterns.size(); ++pattern)
+    {
+        const int pitches = bodyPitches(body, pattern);
+        if (pitches < 0) continue;
+        const int code = kSpelledChordBase + (((root * 2 + rootBit) * 12 + bassInterval) * 2 + bassBit) * kLabelMaskCount
+                       + (pitches >> 1);
+        // The decoder is the authority, as in labelToCode.
+        if (matches(code)) return code;
+    }
+    return -1;
+}
+
+//==============================================================================
 
 std::string ChordAnalyzerText::getKeyName() const
 {
-    return pitchClassToName(keyRoot) + (minorKey ? " Minor" : " Major");
+    return spelledPitchName(spellPitchClass(keyRoot)) + (minorKey ? " Minor" : " Major");
 }
 
 //==============================================================================
@@ -549,11 +865,13 @@ std::string ChordAnalyzerText::degreeToRoman(int degree, bool uppercase) const
 
 std::string ChordAnalyzerText::buildRomanNumeral(int chordRoot, ChordQuality quality) const
 {
-    int degree = getScaleDegree(chordRoot);
-    std::string accidental = getAccidental(chordRoot);
+    return getAccidental(chordRoot) + degreeToRoman(getScaleDegree(chordRoot), romanUppercase(quality))
+         + romanSuffix(quality);
+}
 
-    // Determine if uppercase (major quality) or lowercase (minor quality)
-    bool uppercase = true;
+bool ChordAnalyzerText::romanUppercase(ChordQuality quality) noexcept
+{
+    // Lower case for a minor or diminished chord, upper case otherwise.
     switch (quality)
     {
         case ChordQuality::Minor:
@@ -566,65 +884,36 @@ std::string ChordAnalyzerText::buildRomanNumeral(int chordRoot, ChordQuality qua
         case ChordQuality::Diminished:
         case ChordQuality::Diminished7:
         case ChordQuality::HalfDiminished7:
-            uppercase = false;
-            break;
+            return false;
         default:
-            uppercase = true;
-            break;
+            return true;
     }
+}
 
-    std::string numeral = accidental + degreeToRoman(degree, uppercase);
-
-    // Add quality suffix
+std::string ChordAnalyzerText::romanSuffix(ChordQuality quality)
+{
     switch (quality)
     {
-        case ChordQuality::Diminished:
-            numeral += std::string("\xC2\xB0");  // degree sign
-            break;
-        case ChordQuality::Augmented:
-            numeral += "+";
-            break;
-        case ChordQuality::Dominant7:
-            numeral += "7";
-            break;
-        case ChordQuality::Major7:
-            numeral += "M7";
-            break;
-        case ChordQuality::Minor7:
-            numeral += "7";
-            break;
-        case ChordQuality::HalfDiminished7:
-            numeral += std::string("\xC3\xB8") + "7";  // slashed o
-            break;
-        case ChordQuality::Diminished7:
-            numeral += std::string("\xC2\xB0") + "7";
-            break;
-        case ChordQuality::Sus2:
-            numeral += "sus2";
-            break;
-        case ChordQuality::Sus4:
-            numeral += "sus4";
-            break;
+        case ChordQuality::Diminished:      return "\xC2\xB0";          // degree sign
+        case ChordQuality::Augmented:       return "+";
+        case ChordQuality::Dominant7:       return "7";
+        case ChordQuality::Major7:          return "M7";
+        case ChordQuality::Minor7:          return "7";
+        case ChordQuality::HalfDiminished7: return "\xC3\xB8" "7";      // slashed o
+        case ChordQuality::Diminished7:     return "\xC2\xB0" "7";
+        case ChordQuality::Sus2:            return "sus2";
+        case ChordQuality::Sus4:            return "sus4";
         case ChordQuality::Major9:
         case ChordQuality::Minor9:
-        case ChordQuality::Dominant9:
-            numeral += "9";
-            break;
+        case ChordQuality::Dominant9:       return "9";
         case ChordQuality::Major11:
         case ChordQuality::Minor11:
-        case ChordQuality::Dominant11:
-            numeral += "11";
-            break;
+        case ChordQuality::Dominant11:      return "11";
         case ChordQuality::Major13:
         case ChordQuality::Minor13:
-        case ChordQuality::Dominant13:
-            numeral += "13";
-            break;
-        default:
-            break;
+        case ChordQuality::Dominant13:      return "13";
+        default:                            return {};
     }
-
-    return numeral;
 }
 
 //==============================================================================
@@ -674,13 +963,231 @@ std::string ChordAnalyzerText::getSpellingForKey(int pitchClass) const
 }
 
 //==============================================================================
+// Spelling: the rules are in the header. Under the original rules every one of
+// these writes the sharp name, which is what noteToName and pitchClassToName
+// always wrote.
+
+bool ChordAnalyzerText::inKey(int pitchClass) const noexcept
+{
+    // The scale, plus a minor key's raised seventh: its V and V-i cadence use it.
+    return ! isChromatic(pitchClass) || (minorKey && pitchClassOf(pitchClass - keyRoot) == 11);
+}
+
+NoteSpelling ChordAnalyzerText::numeralSpelling(int pitchClass) const noexcept
+{
+    // The letter of the Roman numeral's degree, with whatever accidental reaches
+    // the pitch: the signature's own, moved by the numeral's sharp or flat.
+    const int pc = pitchClassOf(pitchClass);
+    const int tonicLetter = (minorKey ? kMinorTonicLetter : kMajorTonicLetter)[pitchClassOf(keyRoot)];
+    return onLetter((tonicLetter + getScaleDegree(pc) - 1) % 7, pc);
+}
+
+NoteSpelling ChordAnalyzerText::spellPitchClass(int pitchClass) const noexcept
+{
+    const int pc = pitchClassOf(pitchClass);
+    if (rules != TheoryRules::KeyAware)
+        return kSharpSpelling[pc];
+
+    const NoteSpelling numeral = numeralSpelling(pc);
+    const bool whiteKeyAccidental = (numeral.accidental < 0 && (numeral.letter == 0 || numeral.letter == 3))
+                                 || (numeral.accidental > 0 && (numeral.letter == 2 || numeral.letter == 6));
+    if (std::abs(numeral.accidental) < 2 && (inKey(pc) || ! whiteKeyAccidental))
+        return numeral;
+
+    // Not readable on its own: a double accidental (B double flat, the bVI of Db
+    // major), or a Cb, Fb, E# or B# the key does not use. Every such name is a
+    // white key, so the plain name is its natural.
+    return whiteKeySpelling(pc, numeral);
+}
+
+NoteSpelling ChordAnalyzerText::spellChordTone(NoteSpelling root, int rootPitchClass, int pitchClass,
+                                               int patternIndex) const noexcept
+{
+    const int pc = pitchClassOf(pitchClass);
+    if (rules != TheoryRules::KeyAware)
+        return kSharpSpelling[pc];
+
+    // The tone's letter is the chord degree it is: a third two letters up, a
+    // fifth four, and so on, by the matched shape's own reading of the interval
+    // (three semitones are the third of Cm7 but the #9 of C7#9). A tone the
+    // shape does not spell is read as the added tone the name lists.
+    const int interval = pitchClassOf(pc - rootPitchClass);
+    const int degree = patternIndex >= 0 && patternIndex < static_cast<int>(kPatternMasks.size())
+                     ? kPatternMasks[static_cast<std::size_t>(patternIndex)].degrees[interval] : -1;
+    const int letters = degree >= 0 ? (2 * degree) % 7 : kAddedToneLetters[interval];
+    const NoteSpelling tone = onLetter((root.letter + letters) % 7, pc);
+
+    // Double sharps and flats are written (G# minor's V is D# F## A#); a tone
+    // past them, which only an added tone on a doubly altered root could reach,
+    // takes its name in the key.
+    return std::abs(tone.accidental) <= 2 ? tone : spellPitchClass(pc);
+}
+
+NoteSpelling ChordAnalyzerText::spellChordRoot(int pitchClass, ChordQuality quality) const noexcept
+{
+    const int pc = pitchClassOf(pitchClass);
+    if (rules != TheoryRules::KeyAware)
+        return kSharpSpelling[pc];
+
+    // The letter of the chord's degree, with whatever accidental reaches the
+    // pitch: the signature's own, moved by the numeral's sharp or flat. Cb, Fb,
+    // E# and B# and the double accidentals included: the bVI of Db major is Bbb,
+    // its notes Bbb Db Fb; readableName gives the name.
+    const int tonicLetter = (minorKey ? kMinorTonicLetter : kMajorTonicLetter)[pitchClassOf(keyRoot)];
+    return onLetter((tonicLetter + romanDegree(pc, quality).degree - 1) % 7, pc);
+}
+
+NoteSpelling ChordAnalyzerText::readableName(NoteSpelling written, int pitchClass) const noexcept
+{
+    // A name never takes a double sharp or flat. Each one a root or a slash bass
+    // can need lands on a white key, written plain; a black key, which no key
+    // signature here can produce for them, would take its name in the key.
+    if (std::abs(written.accidental) < 2)
+        return written;
+    const NoteSpelling white = whiteKeySpelling(pitchClass, NoteSpelling{-1, 0});
+    return white.letter >= 0 ? white : spellPitchClass(pitchClass);
+}
+
+std::string ChordAnalyzerText::romanFor(RomanDegree place, ChordQuality quality) const
+{
+    // The key-aware numeral: the chord's degree in the key, its sharp or flat,
+    // and the quality marks buildRomanNumeral writes (the same text, wherever the
+    // two rule sets give a chord the same place).
+    return std::string(static_cast<std::size_t>(std::abs(place.alteration)), place.alteration < 0 ? 'b' : '#')
+         + degreeToRoman(place.degree, romanUppercase(quality)) + romanSuffix(quality);
+}
+
+std::string ChordAnalyzerText::suggestionNumeral(const SuggestionSeed& seed) const
+{
+    // A secondary dominant (V/V) or an augmented sixth (It+6) names a relation
+    // rather than its root's degree, so it keeps its numeral.
+    const std::string_view numeral = seed.romanNumeral;
+    if (rules != TheoryRules::KeyAware || numeral.find('/') != std::string_view::npos
+        || numeral.substr(0, 2) == "It")
+        return std::string(numeral);
+
+    // Otherwise the tile's numeral is the display's for the chord it names, so
+    // the two never read differently (bVIM7, as the display writes a major
+    // seventh, where the seed says bVI maj7).
+    return romanFor(romanDegree(seed.rootNote, seed.quality), seed.quality);
+}
+
+void ChordAnalyzerText::spellNotes(ChordDescription& chord) const
+{
+    chord.noteSpellings.clear();
+    chord.noteSpellings.reserve(chord.midiNotes.size());
+
+    // In a named chord each note is a chord tone, spelled up from the root as
+    // the chord's degree spells it; otherwise it stands alone.
+    const bool named = chord.patternIndex >= 0;
+    const NoteSpelling root = named ? spellChordRoot(chord.rootNote, chord.quality) : NoteSpelling{};
+    for (int note : chord.midiNotes)
+        chord.noteSpellings.push_back(named ? spellChordTone(root, chord.rootNote, note, chord.patternIndex)
+                                            : spellPitchClass(note));
+}
+
+const char* ChordAnalyzerText::spelledIntervalName(NoteSpelling lower, NoteSpelling upper) noexcept
+{
+    // The interval's number counts letters; its quality compares its semitones
+    // with the major or perfect interval of that number. A unison raised is
+    // augmented; one lowered reads as an octave diminished (C# up to C).
+    static constexpr int majorOrPerfect[7] = {0, 2, 4, 5, 7, 9, 11};
+    static constexpr const char* names[8][7] = {
+        // semitones from the major or perfect size: -3 to +3
+        {nullptr, nullptr, nullptr, nullptr, "A1", "AA1", nullptr},
+        {"dd2", "d2", "m2", "M2", "A2", "AA2", nullptr},
+        {"dd3", "d3", "m3", "M3", "A3", "AA3", nullptr},
+        {nullptr, "dd4", "d4", "P4", "A4", "AA4", nullptr},
+        {nullptr, "dd5", "d5", "P5", "A5", "AA5", nullptr},
+        {"dd6", "d6", "m6", "M6", "A6", "AA6", nullptr},
+        {"dd7", "d7", "m7", "M7", "A7", "AA7", nullptr},
+        {nullptr, "dd8", "d8", nullptr, nullptr, nullptr, nullptr}};
+    const int steps = ((upper.letter - lower.letter) % 7 + 7) % 7;
+    const int semitones = pitchClassOf(kNaturalPitch[upper.letter] + upper.accidental
+                                       - kNaturalPitch[lower.letter] - lower.accidental);
+    int difference = semitones - majorOrPerfect[steps];
+    if (difference > 6) difference -= 12;
+    if (difference < -6) difference += 12;
+    const int number = steps == 0 && difference < 0 ? 7 : steps;   // the octave row
+    const char* name = difference >= -3 && difference <= 3 ? names[number][difference + 3] : nullptr;
+    return name != nullptr ? name : intervalName(semitones);
+}
+
+std::string ChordAnalyzerText::spelledPitchName(NoteSpelling spelling)
+{
+    std::string name(1, kLetterNames[((spelling.letter % 7) + 7) % 7]);
+    name.append(static_cast<std::size_t>(std::abs(spelling.accidental)), spelling.accidental > 0 ? '#' : 'b');
+    return name;
+}
+
+std::string ChordAnalyzerText::spelledNoteName(int midiNote, NoteSpelling spelling)
+{
+    return spelledPitchName(spelling) + std::to_string(writtenOctave(midiNote, spelling));
+}
+
+int ChordAnalyzerText::staffStep(int midiNote, NoteSpelling spelling) noexcept
+{
+    return writtenOctave(midiNote, spelling) * 7 + spelling.letter;
+}
+
+//==============================================================================
+// The editor's labels and tiles.
+
+std::string ChordAnalyzerText::displayLabel(const ChordDescription& chord, bool showInversions)
+{
+    return showInversions && chord.slashBass ? chord.name + chord.extensions : chord.name;
+}
+
+std::vector<ChordSuggestionText> ChordAnalyzerText::fitSuggestions(const std::vector<ChordSuggestionText>& all,
+                                                                   std::size_t slots)
+{
+    if (all.size() <= slots)
+        return all;
+
+    // How many of each level to show: one for every level present while the
+    // slots last, then the rest to the earlier levels first. Without the
+    // reserved slot, a major tonic's basic and intermediate chords filled all
+    // six tiles and All (+ Advanced) changed nothing there.
+    constexpr std::size_t levels = static_cast<std::size_t>(SuggestionCategory::Advanced) + 1;
+    std::array<std::size_t, levels> present{}, shown{};
+    for (const auto& s : all)
+        ++present[static_cast<std::size_t>(s.category)];
+    std::size_t left = slots;
+    for (std::size_t level = 0; level < levels && left > 0; ++level)
+        if (present[level] > 0)
+        {
+            shown[level] = 1;
+            --left;
+        }
+    for (std::size_t level = 0; level < levels; ++level)
+    {
+        const std::size_t more = std::min(present[level] - shown[level], left);
+        shown[level] += more;
+        left -= more;
+    }
+
+    std::vector<ChordSuggestionText> tiles;
+    tiles.reserve(slots);
+    std::array<std::size_t, levels> taken{};
+    for (const auto& s : all)
+        if (taken[static_cast<std::size_t>(s.category)]++ < shown[static_cast<std::size_t>(s.category)])
+            tiles.push_back(s);
+    return tiles;
+}
+
+//==============================================================================
 // Suggestion naming from the numeric core's bounded seeds.
 
 std::string ChordAnalyzerText::spellSeed(const SuggestionSeed& seed) const
 {
     std::string name;
 
-    switch (seed.spelling)
+    // Key-aware: a suggestion names its chord as the display would if it were
+    // played, so its root agrees with its numeral. The original rules spell
+    // each seed by its own fixed choice.
+    if (rules == TheoryRules::KeyAware)
+        name = spelledPitchName(readableName(spellChordRoot(seed.rootNote, seed.quality), seed.rootNote));
+    else switch (seed.spelling)
     {
         case RootSpelling::KeyAware: name = getSpellingForKey(seed.rootNote);        break;
         case RootSpelling::Flat:     name = pitchClassToName(seed.rootNote, true);   break;
@@ -701,8 +1208,7 @@ std::vector<ChordSuggestionText> ChordAnalyzerText::getSuggestions(const ChordFa
         return suggestions;
 
     SuggestionSeed seeds[maxSuggestions];
-    const int count = collectSuggestions(seeds, maxSuggestions,
-                                         getScaleDegree(currentChord.rootNote),
+    const int count = collectSuggestions(seeds, maxSuggestions, currentChord.rootNote,
                                          currentChord.quality, maxLevel);
 
     suggestions.reserve(static_cast<size_t>(count));
@@ -710,7 +1216,7 @@ std::vector<ChordSuggestionText> ChordAnalyzerText::getSuggestions(const ChordFa
     for (int i = 0; i < count; ++i)
     {
         ChordSuggestionText s;
-        s.romanNumeral = seeds[i].romanNumeral;
+        s.romanNumeral = suggestionNumeral(seeds[i]);
         s.chordName    = spellSeed(seeds[i]);
         s.category     = seeds[i].category;
         s.reason       = seeds[i].reason;

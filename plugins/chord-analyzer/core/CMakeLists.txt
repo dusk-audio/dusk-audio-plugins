@@ -54,6 +54,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(ChordHistoryTest PRIVATE ChordAnalyzerText)
     add_test(NAME ChordHistory COMMAND ChordHistoryTest)
 
+    # Chord Analyzer 2's key-aware theory, through the runtime both products use,
+    # and the text layer behind its editor.
+    add_executable(ChordTheoryTest ../tests/test_chord_theory.cpp)
+    target_link_libraries(ChordTheoryTest PRIVATE ChordAnalyzerRuntime)
+    add_test(NAME ChordTheory COMMAND ChordTheoryTest)
+    set_tests_properties(ChordTheory PROPERTIES TIMEOUT 60)
+
+    add_executable(ChordTheoryTextTest ../tests/test_chord_theory_text.cpp)
+    target_link_libraries(ChordTheoryTextTest PRIVATE ChordAnalyzerText)
+    add_test(NAME ChordTheoryText COMMAND ChordTheoryTextTest)
+    set_tests_properties(ChordTheoryText PROPERTIES TIMEOUT 60)
+
     add_executable(ChordMidiExportTest ../tests/test_chord_midi_export.cpp)
     target_link_libraries(ChordMidiExportTest PRIVATE ChordMidiExport Threads::Threads)
     add_test(NAME ChordMidiExport COMMAND ChordMidiExportTest)

@@ -87,7 +87,8 @@ private:
     mutable std::mutex modelMutex;
     std::condition_variable wake;
     bool closing = false;
-    ChordAnalyzerText analyzer;
+    // Chord Analyzer 2 names and labels by the key-aware rules (ChordAnalyzerText.hpp).
+    ChordAnalyzerText analyzer{TheoryRules::KeyAware};
     ChordHistory history;
     ChordRecorder recorder;
     AnalyzerView model;

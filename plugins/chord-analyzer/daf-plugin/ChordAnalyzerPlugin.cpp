@@ -53,8 +53,8 @@ protected:
         p.ranges.max = spec.maximum;
         p.ranges.def = spec.initial;
         p.hints = spec.output ? kParameterIsOutput : kParameterIsAutomatable;
-        // A 295k-step indexed AU parameter is rejected by some hosts. Retain
-        // the encoded label as a continuous parameter carrying integer codes.
+        // A million-step indexed AU parameter is rejected by some hosts. Keep
+        // the encoded label a continuous parameter carrying integer codes.
         if (index != PARAM_DETECTED_CHORD) p.hints |= kParameterIsInteger;
         if (spec.boolean) p.hints |= kParameterIsBoolean;
         const auto labels = parameterChoices(index);
@@ -76,8 +76,10 @@ protected:
     {
         if (text && capacity) text[0] = '\0';
         if (!hasCustomParameterText(index) || !std::isfinite(value) || value < 0
-            || value > ChordAnalyzerText::maxLabelCode) return false;
-        return ChordAnalyzerText::formatLabel(static_cast<int>(std::nearbyint(value)), text, capacity);
+            || value > ChordAnalyzerText::maxSpelledLabelCode) return false;
+        // The code carries the written names, so the host reads the chord as
+        // the display spells it in the key.
+        return ChordAnalyzerText::formatSpelledLabel(static_cast<int>(std::nearbyint(value)), text, capacity);
     }
 
     bool getParameterValueFromText(uint32_t index, const char* text, float& value) const override
@@ -86,7 +88,7 @@ protected:
         std::size_t length = 0;
         while (length < ChordAnalyzerText::labelTextCapacity && text[length]) ++length;
         if (length == ChordAnalyzerText::labelTextCapacity) return false;
-        const int parsed = ChordAnalyzerText::labelToCode({text, length});
+        const int parsed = ChordAnalyzerText::spelledLabelToCode({text, length});
         if (parsed < 0) return false;
         value = static_cast<float>(parsed);
         return true;
