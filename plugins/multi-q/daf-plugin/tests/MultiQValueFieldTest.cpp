@@ -70,10 +70,216 @@ void tubeSwitchTyping()
     }
 }
 
+// Drive the routing menu from every host state, including both parked mid
+// network settings. Compare the complete ordered sequence of host writes.
+void tubeRouting()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
+    host.click(600.f, 61.f);
+    host.idle(3);
+    auto& ctx = *ImGui::GetCurrentContext();
+    ImGuiWindow* popup = ctx.OpenPopupStack.empty() ? nullptr : ctx.OpenPopupStack.back().Window;
+    const char* rows[] = {"Equalizer##program", "Amplifier only##program", "Equalizer##mid",
+                          "Amplifier only##mid", "Out of path"};
+    int passed = 0;
+    for (int row = 0; popup && row < 5; ++row)
+    {
+        // Resolve the row using real hover, independent of the platform font.
+        const ImGuiID id = popup->GetID(rows[row]);
+        const float x = popup->Pos.x + popup->Size.x * 0.5f;
+        for (float y = popup->Pos.y + 2.f; y < popup->Pos.y + popup->Size.y; y += 3.f)
+        {
+            host.move(x, y);
+            if (ctx.HoveredId != id) continue;
+            for (int state = 0; state < 8; ++state)
+            {
+                const bool program = (state & 1) != 0, midPower = (state & 2) != 0, midEq = (state & 4) != 0;
+                host.ui.parameter(kParamTubeEqProgramIn, program);
+                host.ui.parameter(kParamTubeEqMidEnabled, midPower);
+                host.ui.parameter(kParamTubeEqMidIn, midEq);
+                host.frame();
+                host.ui.hostEvents.clear();
+                host.press();
+                host.release();
+
+                dusktest::Values expected, actual;
+                if (row < 2 && program != (row == 0))
+                    expected.emplace_back(kParamTubeEqProgramIn, row == 0);
+                if (row == 2 || row == 3)
+                {
+                    if (midEq != (row == 2)) expected.emplace_back(kParamTubeEqMidIn, row == 2);
+                    if (!midPower) expected.emplace_back(kParamTubeEqMidEnabled, 1.f);
+                }
+                if (row == 4 && midPower) expected.emplace_back(kParamTubeEqMidEnabled, 0.f);
+                for (const auto& event : host.ui.hostEvents)
+                    if (event.kind == dusktest::HostEvent::Write)
+                        actual.emplace_back(event.parameter, event.value);
+                if (actual == expected) ++passed;
+                else std::printf("Tube routing mismatch: %s from host state %d\n", rows[row], state);
+            }
+            break;
+        }
+    }
+    dusktest::guards(passed == 40, "Tube routing: " + std::to_string(passed) + "/40 host transitions");
+}
+
+void tubeMasterPower()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
+    int passed = 0;
+    for (int routing = 0; routing < 8; ++routing)
+    {
+        host.ui.parameter(kParamTubeEqProgramIn, (routing & 1) != 0);
+        host.ui.parameter(kParamTubeEqMidEnabled, (routing & 2) != 0);
+        host.ui.parameter(kParamTubeEqMidIn, (routing & 4) != 0);
+        for (bool bypass : {true, false})
+        {
+            host.ui.hostEvents.clear();
+            host.click(900.f, 61.f);
+            host.frame();
+            int highlights = 0;
+            ImRect litBounds(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
+            for (const auto* list : ImGui::GetDrawData()->CmdLists)
+                for (const auto& vertex : list->VtxBuffer)
+                    if (vertex.col == DAF::tubeTheme::lampHot)
+                    {
+                        litBounds.Add(vertex.pos);
+                        ++highlights;
+                    }
+            const bool oneFaceplateLamp = highlights > 0 && litBounds.Min.x > 100.f && litBounds.Max.x < 170.f
+                                       && litBounds.Min.y > 345.f && litBounds.Max.y < 415.f
+                                       && litBounds.GetWidth() < 8.f && litBounds.GetHeight() < 8.f;
+            float value = -1.f;
+            if (host.eventsSince(0) == 3 && host.lastWrite(0, kParamBypass, value) && value == float(bypass)
+                && (bypass ? highlights == 0 : oneFaceplateLamp))
+                ++passed;
+        }
+    }
+    dusktest::guards(passed == 16, "Tube faceplate lamp and master bypass: " + std::to_string(passed) + "/16 routing and bypass states");
+}
+
+void masterBypassAcrossModes()
+{
+    int passed = 0;
+    for (int mode = 0; mode != 4; ++mode)
+    {
+        dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, float(mode)}});
+        for (bool bypass : {true, false})
+        {
+            host.ui.hostEvents.clear();
+            host.click(900.f, 61.f);
+            float value = -1.f;
+            if (host.eventsSince(0) == 3 && host.lastWrite(0, kParamBypass, value) && value == float(bypass))
+                ++passed;
+        }
+    }
+    dusktest::guards(passed == 8, "Header bypass: " + std::to_string(passed) + "/8 mode and bypass states");
+}
+
+// Read the graph's clipped draw commands, then service the editor's actual
+// host resize request. This exercises the toolbar and the repositioned knobs.
+void graphVisibility()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
+    auto hasPlot = [](float width, float height) {
+        for (const auto* list : ImGui::GetDrawData()->CmdLists)
+            for (const auto& cmd : list->CmdBuffer)
+                if (cmd.ElemCount && std::abs(cmd.ClipRect.z - cmd.ClipRect.x - width) < 0.1f
+                                  && std::abs(cmd.ClipRect.w - cmd.ClipRect.y - height) < 0.1f)
+                    return true;
+        return false;
+    };
+    auto acceptHeight = [&](uint expected) {
+        if (host.ui.sizeRequests.size() != 1) return false;
+        const auto request = host.ui.sizeRequests.back();
+        host.ui.sizeRequests.clear();
+        host.ui.width = request.width;
+        host.ui.height = request.height;
+        host.io().DisplaySize = ImVec2((float)request.width, (float)request.height);
+        host.frame();
+        return request.width == 960 && request.height == expected;
+    };
+    bool ok = hasPlot(872, 126);
+    host.click(697, 22);  // Tube Hide Graph
+    ok &= acceptHeight(544);
+    ok &= !hasPlot(872, 126);
+    host.drag(255, 174, 0, -20); // LF Boost, in the reclaimed graph band
+    bool boostMoved = false;
+    for (const auto& event : host.ui.hostEvents)
+        if (event.kind == dusktest::HostEvent::Write && event.parameter == kParamTubeEqLfBoostGain && event.value > 0)
+            boostMoved = true;
+    ok &= boostMoved;
+    host.ui.hostEvents.clear();
+
+    host.ui.parameter(kParamEqType, 2.f); host.frame();
+    ok &= acceptHeight(680);
+    ok &= hasPlot(942, 116); // hiding Tube left British open
+    host.click(697, 22);    // British Hide Graph
+    ok &= acceptHeight(556);
+    ok &= !hasPlot(942, 116);
+    host.ui.parameter(kParamEqType, 3.f); host.frame();
+    ok &= acceptHeight(544);
+    ok &= !hasPlot(872, 126); // Tube remembered the earlier click
+    host.click(697, 22);
+    ok &= acceptHeight(680);
+    ok &= hasPlot(872, 126);
+    host.ui.parameter(kParamEqType, 2.f); host.frame();
+    ok &= acceptHeight(556);
+    ok &= !hasPlot(942, 116);
+    host.click(697, 22);
+    ok &= acceptHeight(680);
+    ok &= hasPlot(942, 116);
+    ok &= host.ui.hostEvents.empty();
+    dusktest::guards(ok, "British and Tube independently hide, resize, edit and restore their graphs");
+}
+
+// The hardware faces and Digital all expose the same four tab hit targets.
+void modeTabs()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT, {});
+    int passed = 0;
+    for (int from = 0; from < 4; ++from)
+        for (int to = 0; to < 4; ++to)
+        {
+            host.ui.parameter(kParamEqType, float(from));
+            host.frame();
+            host.ui.hostEvents.clear();
+            const float x = 20.f + 96.f * to; // just inside each tab at the rack's left edge
+            host.move(x, 61.f);
+            char id[16];
+            std::snprintf(id, sizeof(id), "char%d", to);
+            const bool tab = ImGui::GetCurrentContext()->HoveredId == ImGui::FindWindowByName("MultiQ2")->GetID(id);
+            host.click(x, 61.f);
+            const auto& events = host.ui.hostEvents;
+            using Event = dusktest::HostEvent;
+            const bool change = events.size() == 3 &&
+                events[0].kind == Event::Begin && events[1].kind == Event::Write && events[2].kind == Event::End &&
+                events[0].parameter == kParamEqType && events[1].parameter == kParamEqType &&
+                events[2].parameter == kParamEqType && events[1].value == float(to);
+            if (tab && (from == to ? events.empty() : change)) ++passed;
+        }
+    dusktest::guards(passed == 16, "Fixed mode tabs: " + std::to_string(passed) + "/16 source and destination pairs");
+}
+
+void minimumRackSize()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT, {});
+    host.drag(float(host.ui.width) - 5, float(host.ui.height) - 5, -600, -450);
+    const auto size = host.ui.sizeRequests.empty() ? DAF::UI::SizeRequest{} : host.ui.sizeRequests.back();
+    dusktest::guards(size.width == 576 && size.height == 408,
+                     "Resize grip reaches the 60% face: " + std::to_string(size.width) + " x " + std::to_string(size.height));
+}
+
 int main()
 {
     dusktest::isolateHome(MULTIQ_UI_TEST_HOME);
     tubeSwitchTyping();
+    tubeRouting();
+    tubeMasterPower();
+    masterBypassAcrossModes();
+    graphVisibility();
+    modeTabs();
+    minimumRackSize();
     using dusktest::ValueFieldKnob;
 
     // Digital (the default character): the detail panel of the selected band
