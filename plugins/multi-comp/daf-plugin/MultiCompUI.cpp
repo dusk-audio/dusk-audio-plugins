@@ -988,7 +988,7 @@ protected:
         if (!kEmbedded)
             duskdaf::drawSupportersOverlay(panel, dl, kDesignW, kDesignH, showSupporters,
                                            "Multi-Comp 2", MULTICOMP2_VERSION_STRING,
-                                           &supporters);
+                                           &supporters, /*byline=*/"");
 
         // The design size is the minimum. With the drawer open the grip is the drawer's (drawSettingsDrawer).
         duskdaf::ResizeGripState grip;
@@ -1130,9 +1130,34 @@ private:
             || multiCompGetExternalSidechainActive(instance) > 0.5f;
     }
 
-    bool modernManualOutputAvailable() const
+    bool manualOutputAvailable() const
     {
         return values[P_AUTO_MAKEUP] <= 0.5f || externalKeyInUse();
+    }
+
+    // Drop the actual knob ID when automation disables it during a drag. The frame's
+    // gesture sweep closes its host edit even when the pointer has left the dial.
+    void inactiveKnob(const char* id, float x, float y, float radius, const char* reason)
+    {
+        panel.cancelValueEditFor(id);
+        ImGui::PushID(id);
+        ImGui::SetCursorScreenPos(panel.P(x - radius, y - radius));
+        ImGui::BeginDisabled();
+        const float diameter = 2.f * radius * panel.scale();
+        ImGui::InvisibleButton("inactive", ImVec2(diameter, diameter));
+        ImGui::EndDisabled();
+        if (reason && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", reason);
+        ImGui::PopID();
+    }
+
+    static void dimKnob(ImDrawList* dl, int firstVertex)
+    {
+        for (int i = firstVertex; i < dl->VtxBuffer.Size; ++i)
+        {
+            ImU32& colour = dl->VtxBuffer[i].col;
+            colour = colourWithAlpha(colour, 0.40f * ((colour >> IM_COL32_A_SHIFT) & 255u) / 255.f);
+        }
     }
 
     void clearPresetSelection(bool atDefaults)
@@ -2137,14 +2162,21 @@ private:
         // in the same frame. The active-only bubble exposes shift-fine values.
         optoKnobSplitter.Split(dl, 2);
         optoKnobSplitter.SetCurrentChannel(dl, 1);
-        beginTrackedControl(p, id, true);
-        panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
-                   values[p], hostDefaultValue(p), false, false, format, suffix,
-                   0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
-                   nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
-                   &knobHostToPlain, &knobPlainToHost, this,
-                   multicompp::ui_detail::optoKnobUsesPlainDomainDrag(p));
-        endTrackedControl();
+        const bool available = p != P_OPTO_GAIN || manualOutputAvailable();
+        const int firstVertex = dl->VtxBuffer.Size;
+        if (available)
+        {
+            beginTrackedControl(p, id, true);
+            panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
+                       values[p], hostDefaultValue(p), false, false, format, suffix,
+                       0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
+                       nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
+                       &knobHostToPlain, &knobPlainToHost, this,
+                       multicompp::ui_detail::optoKnobUsesPlainDomainDrag(p));
+            endTrackedControl();
+        }
+        else
+            inactiveKnob(id, x, y, radius, "Auto Makeup controls the output gain.");
         optoKnobSplitter.SetCurrentChannel(dl, 0);
 
         const float plain = plainValueForHost(p, values[p]);
@@ -2286,6 +2318,7 @@ private:
         panel.text(dl, x, y + radius + multicompp::ui_detail::OptoFaceplateLayout::legendDrop, 20.0f,
                    kOptoInk, label, 0, true);
         optoKnobSplitter.Merge(dl);
+        if (!available) dimKnob(dl, firstVertex);
     }
 
     void optoModeSwitch(ImDrawList* dl, float x, float y)
@@ -2600,16 +2633,23 @@ private:
         fetKnobSplitter.SetCurrentChannel(dl, 1);
         const bool timingDial = multicompp::fetTimingUsesDialReadout(p);
         const bool atSlo = sloDetent && multicompp::ui_detail::fetAttackAtSlo(plainValueForHost(p, values[p]));
-        beginTrackedControl(p, id, true);
-        panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
-                   values[p], hostDefaultValue(p), false, false, format, suffix,
-                   0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
-                   atSlo ? multicompp::kFetSloText : nullptr,
-                   false, 0.0f, 0.0f, false, true, 9.5f, true, false,
-                   timingDial ? &fetTimingHostToDial : &knobHostToPlain,
-                   timingDial ? &fetTimingDialToHost : &knobPlainToHost,
-                   this, true, sloDetent ? &fetSloAttackParseText : nullptr);
-        endTrackedControl();
+        const bool available = p != P_FET_OUT || manualOutputAvailable();
+        const int firstVertex = dl->VtxBuffer.Size;
+        if (available)
+        {
+            beginTrackedControl(p, id, true);
+            panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
+                       values[p], hostDefaultValue(p), false, false, format, suffix,
+                       0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
+                       atSlo ? multicompp::kFetSloText : nullptr,
+                       false, 0.0f, 0.0f, false, true, 9.5f, true, false,
+                       timingDial ? &fetTimingHostToDial : &knobHostToPlain,
+                       timingDial ? &fetTimingDialToHost : &knobPlainToHost,
+                       this, true, sloDetent ? &fetSloAttackParseText : nullptr);
+            endTrackedControl();
+        }
+        else
+            inactiveKnob(id, x, y, radius, "Auto Makeup controls the output gain.");
         fetKnobSplitter.SetCurrentChannel(dl, 0);
 
         const float plain = plainValueForHost(p, values[p]);
@@ -2746,6 +2786,7 @@ private:
                    gainScale ? 20.0f : 16.0f,
                    FetTheme::knobLegend, label, 0, true);
         fetKnobSplitter.Merge(dl);
+        if (!available) dimKnob(dl, firstVertex);
     }
 
     // The legend and its travel marks at the readability floor (16 px).
@@ -3198,13 +3239,20 @@ private:
         const bool dragInDisplay = toDisplay == &knobHostToPlain;
         vcaKnobSplitter.Split(dl, 2);
         vcaKnobSplitter.SetCurrentChannel(dl, 1);
-        beginTrackedControl(p, id, true);
-        panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
-                   values[p], hostDefaultValue(p), false, false, format, suffix,
-                   0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
-                   nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
-                   toDisplay, fromDisplay, this, dragInDisplay);
-        endTrackedControl();
+        const bool available = p != P_VCA_OUT || manualOutputAvailable();
+        const int firstVertex = dl->VtxBuffer.Size;
+        if (available)
+        {
+            beginTrackedControl(p, id, true);
+            panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
+                       values[p], hostDefaultValue(p), false, false, format, suffix,
+                       0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
+                       nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
+                       toDisplay, fromDisplay, this, dragInDisplay);
+            endTrackedControl();
+        }
+        else
+            inactiveKnob(id, x, y, radius, "Auto Makeup controls the output gain.");
         vcaKnobSplitter.SetCurrentChannel(dl, 0);
 
         const float hostMinV = hostMinimum(p);
@@ -3280,6 +3328,7 @@ private:
                     ImVec2(center.x + pointer.x * capR * 0.97f, center.y + pointer.y * capR * 0.97f),
                     VcaTheme::pointer, 2.6f * scale);
         vcaKnobSplitter.Merge(dl);
+        if (!available) dimKnob(dl, firstVertex);
     }
 
     void drawVcaMeterButtons(ImDrawList* dl)
@@ -3428,13 +3477,20 @@ private:
         const char* choiceText = p == P_BUS_ATTACK ? multicompp::kBusAttack[choice]
             : p == P_BUS_RELEASE ? multicompp::kBusRelease[choice]
             : p == P_BUS_RATIO ? multicompp::kBusRatios[choice] : nullptr;
-        beginTrackedControl(p, id, true);
-        panel.knob(id, p, lo, hi, x, y, radius, values[p], hostDefaultValue(p),
-                   discrete, false, discrete ? "%.0f" : "%.1f", suffix,
-                   0, true, false, nullptr, false, 1.0f, 0.0f, label, !discrete,
-                   choiceText, false, 0.0f, 0.0f, false, true, 10.0f, true, false,
-                   &knobHostToPlain, &knobPlainToHost, this, !discrete);
-        endTrackedControl();
+        const bool available = p != P_BUS_MAKEUP || manualOutputAvailable();
+        const int firstVertex = dl->VtxBuffer.Size;
+        if (available)
+        {
+            beginTrackedControl(p, id, true);
+            panel.knob(id, p, lo, hi, x, y, radius, values[p], hostDefaultValue(p),
+                       discrete, false, discrete ? "%.0f" : "%.1f", suffix,
+                       0, true, false, nullptr, false, 1.0f, 0.0f, label, !discrete,
+                       choiceText, false, 0.0f, 0.0f, false, true, 10.0f, true, false,
+                       &knobHostToPlain, &knobPlainToHost, this, !discrete);
+            endTrackedControl();
+        }
+        else
+            inactiveKnob(id, x, y, radius, "Auto Makeup controls the output gain.");
         // These are switches. Offer their actual timing/ratio labels instead of
         // a numeric editor that would interpret a typed value as an enum index.
         if (discrete)
@@ -3504,9 +3560,14 @@ private:
         {
             char readout[40];
             std::snprintf(readout, sizeof(readout), "%.1f%s", plainValueForHost(p, values[p]), suffix);
-            panel.text(dl, x, y + Layout::readoutDrop, 17.0f, BusTheme::knobLegend, readout, 0, true);
+            // Highlight the end stop and the true value together when a session exceeds the printed scale.
+            constexpr ImU32 offScale = IM_COL32(255, 204, 126, 255);
+            const ImVec2 stop = panel.P(x + Layout::dotRadius * std::sin(a), y - Layout::dotRadius * std::cos(a));
+            dl->AddCircle(stop, 4.6f * s, offScale, 16, 1.5f * s);
+            panel.text(dl, x, y + Layout::readoutDrop, 17.0f, offScale, readout, 0, true);
         }
         busKnobSplitter.Merge(dl);
+        if (!available) dimKnob(dl, firstVertex);
     }
 
     void busButton(ImDrawList* dl, const char* id, uint32_t p, float x, float y,
@@ -3796,18 +3857,7 @@ private:
         studioVcaKnob(dl, "sv_rel", P_SVCA_RELEASE, Layout::thresholdX, row2, r, "RELEASE", releaseMarks, 5);
         studioVcaKnob(dl, "sv_out", P_SVCA_OUT, Layout::makeupX, row1, r, "MAKE UP GAIN", makeupMarks, 5);
         studioVcaKnob(dl, "sv_mix", P_MIX, Layout::makeupX, row2, Layout::mixRadius, "DRY/WET", mixMarks, 2);
-        // The legends at 16, one line each, level across a row.
-        const auto legend = [&](float x, float y, const char* text) {
-            panel.text(dl, x, y + Layout::legendDrop, 16.0f, StudioVcaTheme::ink, text, 0, true);
-        };
-        legend(Layout::ratioX, row1, "RATIO");
-        legend(Layout::thresholdX, row1, "THRESHOLD");
-        legend(Layout::makeupX, row1, "MAKE UP GAIN");
-        legend(Layout::inputX, row2, "INPUT");
-        legend(Layout::ratioX, row2, "ATTACK");
-        legend(Layout::thresholdX, row2, "RELEASE");
-        legend(Layout::makeupX, row2, "DRY/WET");
-        legend(Layout::grX, row2, "GAIN REDUCTION");
+        panel.text(dl, Layout::grX, row2 + Layout::legendDrop, 16.f, StudioVcaTheme::ink, "GAIN REDUCTION", 0, true);
 
         studioVcaLamp(dl, "sv_auto", P_SVCA_AUTO, Layout::lampX, Layout::lampY);
         // Two lines, as the reference prints it: on one the legend ran into RELEASE's numerals.
@@ -3885,12 +3935,19 @@ private:
         studioVcaReadout(p, plainValueForHost(p, values[p]), readout, sizeof(readout));
         studioVcaKnobSplitter.Split(dl, 2);
         studioVcaKnobSplitter.SetCurrentChannel(dl, 1);
-        beginTrackedControl(p, id, true);
-        panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius, values[p], hostDefaultValue(p),
-                   false, false, "%.3f", "", 0, true, false, nullptr, false, 1.0f, 0.0f, name, true,
-                   readout, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
-                   &studioVcaHostToDial, &studioVcaDialToHost, this, true, &studioVcaParseText);
-        endTrackedControl();
+        const bool available = p != P_SVCA_OUT || manualOutputAvailable();
+        const int firstVertex = dl->VtxBuffer.Size;
+        if (available)
+        {
+            beginTrackedControl(p, id, true);
+            panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius, values[p], hostDefaultValue(p),
+                       false, false, "%.3f", "", 0, true, false, nullptr, false, 1.0f, 0.0f, name, true,
+                       readout, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
+                       &studioVcaHostToDial, &studioVcaDialToHost, this, true, &studioVcaParseText);
+            endTrackedControl();
+        }
+        else
+            inactiveKnob(id, x, y, radius, "Auto Makeup controls the output gain.");
         studioVcaKnobSplitter.SetCurrentChannel(dl, 0);
         const float s = panel.scale();
         const ImVec2 c = panel.P(x, y);
@@ -3917,7 +3974,10 @@ private:
         const float angle = duskdaf::DuskPanel::knobAngle(
             multicompp::ui_detail::studioVcaDialPosition(p, plainValueForHost(p, values[p])));
         studioVcaGripBar(dl, c, r, ImVec2(std::sin(angle), -std::cos(angle)), s);
+        panel.text(dl, x, y + multicompp::ui_detail::StudioVcaFaceplateLayout::legendDrop,
+                   16.f, StudioVcaTheme::ink, name, 0, true);
         studioVcaKnobSplitter.Merge(dl);
+        if (!available) dimKnob(dl, firstVertex);
     }
 
     // The Studio VCA face's light: a unit vector toward the upper right (screen axes, y down).
@@ -4569,22 +4629,18 @@ private:
         const float opacity = applicable ? 1.0f : 0.4f;
         // Drawn before the widget, so a typed-value editor it opens lands on top.
         drawMetallicKnob(dl, x, y, r, hi > lo ? (values[p] - lo) / (hi - lo) : 0.0f, opacity);
-        if (!applicable) ImGui::BeginDisabled();
-        // The selected band's knobs reuse their captions. Give each parameter
-        // its own active ID so a disappearing band cannot redirect a held drag.
         ImGui::PushID(static_cast<int>(p));
-        beginTrackedControl(p, id, applicable);
-        // Made inapplicable while held (Auto Makeup or the external key switched by automation), the knob is not
-        // submitted this frame: ImGui drops an active item it no longer sees, while a disabled one stays active,
-        // and writing, as long as the pointer is off it; its gesture closes with the frame (finishTrackedEdits).
-        const bool heldWhileInapplicable = !applicable && trackedEditsOpen[p] && trackedEditOwners[p] == drawingTrackedId;
-        if (!heldWhileInapplicable)
+        if (applicable)
+        {
+            beginTrackedControl(p, id, true);
             panel.knob(id, p, lo, hi, x, y, r, values[p], hostDefaultValue(p), false, false, "%.2f", suffix, 0, true,
                        false, nullptr, false, 1.0f, 0.0f, nullptr, false, nullptr, true, 0.0f, 0.0f, false, false, 9.5f,
                        false, false, &knobHostToPlain, &knobPlainToHost, this);
-        endTrackedControl();
+            endTrackedControl();
+        }
+        else
+            inactiveKnob(id, x, y, r, p == P_DIG_OUT || p == P_MB_OUT ? "Auto Makeup controls the output gain." : nullptr);
         ImGui::PopID();
-        if (!applicable) ImGui::EndDisabled();
         textCentred(dl, x, nameCentreY, nameSize, colourWithAlpha(nameColour, opacity * static_cast<float>(
                         (nameColour >> IM_COL32_A_SHIFT) & 0xFFu) / 255.0f), name, true);
         char text[48];
@@ -4875,7 +4931,7 @@ private:
         knobAt("dig_rel", P_DIG_RELEASE, 4, row1, "RELEASE", 0, " ms", true);
         knobAt("dig_look", P_DIG_LOOK, 0, row2, "LOOKAHEAD", 1, " ms", true);
         knobAt("dig_mix", P_DIG_MIX, 1, row2, "MIX", 0, " %", true);
-        knobAt("dig_out", P_DIG_OUT, 2, row2, "OUTPUT", 1, " dB", modernManualOutputAvailable());
+        knobAt("dig_out", P_DIG_OUT, 2, row2, "OUTPUT", 1, " dB", manualOutputAvailable());
         illuminatedToggle(dl, "##dig_adapt", P_DIG_ADAPT, column(3) - 40.0f, row2 - 15.0f, column(4) + 40.0f,
                           row2 + 15.0f, "ADAPTIVE RELEASE");
     }
@@ -5188,7 +5244,7 @@ private:
         knobAt("mb_att", base + 2, 0.5f, row1, "ATTACK", 1, " ms", true);
         knobAt("mb_rel", base + 3, 1.5f, row1, "RELEASE", 0, " ms", true);
         knobAt("mb_makeup", base + 4, -1.0f, row2, "MAKE-UP", 1, " dB", true);
-        knobAt("mb_out", P_MB_OUT, 0.0f, row2, "OUTPUT", 1, " dB", modernManualOutputAvailable());
+        knobAt("mb_out", P_MB_OUT, 0.0f, row2, "OUTPUT", 1, " dB", manualOutputAvailable());
         knobAt("mb_mix", P_MB_MIX, 1.0f, row2, "MIX", 0, "%", true);
     }
 

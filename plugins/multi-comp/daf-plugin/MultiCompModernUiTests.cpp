@@ -362,6 +362,18 @@ void editorClosedMidDrag()
     }
 }
 
+namespace layout = multicompp::ui_detail;
+constexpr Control outputControls[] = {
+    {0, pid(ParamId::OptoGain), layout::OptoFaceplateLayout::gainX, layout::OptoFaceplateLayout::dialY},
+    {1, pid(ParamId::FetOutput), layout::FetFaceplateLayout::blackOutputX, layout::FetFaceplateLayout::dialY},
+    {2, pid(ParamId::VcaOutput), layout::VcaFaceplateLayout::outputX, layout::VcaFaceplateLayout::knobY},
+    {3, pid(ParamId::BusMakeup), layout::BusFaceplateLayout::col2, layout::BusFaceplateLayout::row1Y},
+    {4, pid(ParamId::FetOutput), layout::FetFaceplateLayout::blueOutputX, layout::FetFaceplateLayout::dialY},
+    {5, pid(ParamId::StudioVcaOutput), layout::StudioVcaFaceplateLayout::makeupX, layout::StudioVcaFaceplateLayout::row1Y},
+    {6, pid(ParamId::DigitalOutput), Modern::d(2), Modern::dRow2},
+    {7, pid(ParamId::MbOutput), Modern::m(0), Modern::mRow2}
+};
+
 void hiddenControls()
 {
     // Host automation can hide the selected band while its threshold is held.
@@ -373,11 +385,9 @@ void hiddenControls()
                 h.count(h.ui.gestures, band(0, 0), 0), h.writes(band(1, 0)));
     check(h.balanced(band(0, 0)) && h.writes(band(1, 0)) == 0,
           "hiding selected band closes gesture without editing replacement band");
-    for (int mode : {6, 7})
+    for (const auto& [mode, p, x, y] : outputControls)
     {
         Host out(mode);
-        const uint32_t p = pid(mode == 6 ? ParamId::DigitalOutput : ParamId::MbOutput);
-        const float x = mode == 6 ? Modern::d(2) : Modern::m(0.0f), y = mode == 6 ? Modern::dRow2 : Modern::mRow2;
         out.hold(x, y); const int before = out.writes(p);
         out.ui.parameter(pid(ParamId::AutoMakeup), 1);
         out.frame(x, y - 25, true); out.frame(x, y - 30, true); out.frame(x, y - 30); out.frame();
@@ -417,7 +427,7 @@ void vcaPullScFirstValue()
 
 void outputAccess()
 {
-    for (int mode : {6, 7}) for (int automatic : {0, 1}) for (int request : {0, 1})
+    for (const auto& [mode, p, x, y] : outputControls) for (int automatic : {0, 1}) for (int request : {0, 1})
         for (int connected : {-1, 0, 1})
         {
             Host h(mode); const bool active = connected > 0;
@@ -426,10 +436,9 @@ void outputAccess()
             h.ui.parameter(pid(ParamId::AutoMakeup), static_cast<float>(automatic));
             h.ui.parameter(pid(ParamId::ExternalSidechain), static_cast<float>(request));
             h.frame();
-            const uint32_t p = pid(mode == 6 ? ParamId::DigitalOutput : ParamId::MbOutput);
             const bool external = request != 0 && (connected < 0 || active);
             const bool editable = !automatic || external;
-            h.drag(mode == 6 ? Modern::d(2) : Modern::m(0.0f), mode == 6 ? Modern::dRow2 : Modern::mRow2);
+            h.drag(x, y);
             const bool ok = editable ? h.writes(p) > 0 && h.balanced(p)
                                      : h.writes(p) == 0 && h.ui.gestures.empty();
             std::printf("output mode=%d auto=%d request=%d connection=%d editable=%d writes=%d\n",

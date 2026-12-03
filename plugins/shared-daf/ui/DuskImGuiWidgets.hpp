@@ -139,6 +139,8 @@ public:
         return labelFont != nullptr ? labelFont : ImGui::GetFont();
     }
 
+    // Reposition a group of controls, including its labels and input targets.
+    void setOrigin(ImVec2 origin) noexcept { org = origin; }
     ImVec2 P(float x, float y) const noexcept { return ImVec2(org.x + x * s, org.y + y * s); }
 
     void text(ImDrawList* dl, float x, float y, float size, ImU32 col,
@@ -341,6 +343,11 @@ public:
         startValueEdit(id, seed);
     }
     bool isEditingValue(const char* id) const noexcept { return valueEditId_ == id; }
+    void cancelValueEditFor(const char* id) noexcept
+    {
+        if (valueEditPendingId_ == id) valueEditPendingId_.clear();
+        if (valueEditId_ == id) closeValueEdit();
+    }
     void cancelValueEdit() noexcept
     {
         valueEditId_.clear();

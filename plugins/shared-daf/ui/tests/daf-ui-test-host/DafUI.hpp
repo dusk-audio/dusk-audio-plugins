@@ -69,7 +69,9 @@ public:
     double getScaleFactor() const noexcept { return 1.0; }
     double getSampleRate() const noexcept { return 48000.0; }
     void* getPluginInstancePointer() const noexcept { return nullptr; }   // a UI out of the plugin's process
-    void setSize(uint, uint) {}
+    struct SizeRequest { uint width, height; };
+    std::vector<SizeRequest> sizeRequests;
+    void setSize(uint w, uint h) { sizeRequests.push_back({w, h}); }
     void setGeometryConstraints(uint, uint, bool = false, bool = false, bool = true) {}
     bool setCursor(MouseCursor) { return true; }
     void repaint() {}
