@@ -50,6 +50,8 @@ on:
       - 'plugins/shared-daf/dsp/DuskFilters.hpp'
       - 'plugins/shared-daf/dsp/DuskSeqLock.hpp'
       - 'plugins/shared-daf/dsp/DuskFft.hpp'
+      # The input guard of #426, which the JUCE Multi-Comp includes too.
+      - 'plugins/shared-daf/dsp/DuskInputGuard.hpp'
       # The JUCE plugins themselves. Their own PRs were equally unbuilt, and
       # these paths are narrow enough that DAF-only work does not trigger them.
       - 'plugins/4k-eq/**'
@@ -90,7 +92,7 @@ on:
       - 'plugins/chord-analyzer/core/**'
       # The Spectrum Analyzer core is compiled straight into its JUCE plugin.
       - 'plugins/spectrum-analyzer/core/**'
-      # Multi-Comp 2's input guard, which the JUCE Multi-Comp includes too (#426).
+      # Multi-Comp's name for the input guard above, which forwards to it.
       - 'plugins/multi-comp/core/MultiCompInput.hpp'
   workflow_dispatch:
 

@@ -24,6 +24,7 @@
 
 #include "../SafeFloat.h"
 #include "../../shared-daf/dsp/DuskDenormals.hpp"
+#include "../../shared-daf/dsp/DuskInputGuard.hpp"
 #include "../../shared-daf/dsp/DuskOversampler.hpp"
 #include "MultiQOversamplerDelay.hpp"
 #include "MultiQTubeAmp.hpp"
@@ -230,11 +231,12 @@ public:
         float phases[kChannels][4];
         for (int i = 0; i < numSamples; ++i)
         {
+            // The input ceiling (DuskInputGuard.hpp): a sample that is not audio is silence. One
+            // finite sample near 1e38, at +12 dB input gain, overflowed the oversampler and left
+            // the networks' state NaN behind the amplifiers' clamps, which turn it into a finite,
+            // silent output that the check below never sees: the path played nothing from then on.
             for (int ch = 0; ch < chans; ++ch)
-            {
-                const float in = channelData[ch][i];
-                oversamplers[static_cast<size_t>(ch)].upsampleSample(safeIsFinite(in) ? in * inGain : 0.0f, phases[ch]);
-            }
+                oversamplers[static_cast<size_t>(ch)].upsampleSample(audioOrSilence(channelData[ch][i]) * inGain, phases[ch]);
             for (int ph = 0; ph < osFactor; ++ph)
             {
                 if (untilUpdate <= 0)

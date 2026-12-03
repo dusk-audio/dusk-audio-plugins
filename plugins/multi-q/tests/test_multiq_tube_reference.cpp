@@ -16,7 +16,8 @@
 // It also checks what the model promises on its own: Drive 0 is a linear path; a knob
 // jump, a switch turn and a Drive jump leave no step in the audio; a frequency switch on
 // a sharp resonance does not burst; the mid section leaves the path when it is off; with
-// a unit's IN switch off its knobs do nothing, and turning IN leaves no step.
+// a unit's IN switch off its knobs do nothing, and turning IN leaves no step; a sample
+// that is not audio leaves nothing behind.
 
 #include "../core/MultiQTube.hpp"
 #include "../core/MultiQTubeTransfer.hpp"
@@ -512,6 +513,66 @@ void limitHoldsPastTheClamp()
           "an amplifier holds its output past its input limit");
 }
 
+// A sample that is not audio (non-finite, or at or above the input ceiling of DuskInputGuard.hpp,
+// +60.2 dBFS) is silence for that sample and leaves nothing behind. One finite sample near 1e38,
+// at +12 dB input gain, once overflowed the oversampler and left the networks' state NaN behind
+// the amplifiers' clamps, which made the output a finite silence: the path played nothing from
+// then on, and its own non-finite check never fired. A 1 kHz tone at -20 dBFS with a burst at 1 s
+// must play at its level again 1.5 s later (unguarded, 5 of these cases did not: -24 to -37 dB,
+// or +637 dB while a 3e38 impulse rang down at Drive 0), and every output sample must be finite.
+// Loud input under the ceiling plays, and must not latch either.
+void badInputLeavesNothingBehind()
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    struct Case { double rate; float bad; int length; float drive; float inputDb; };
+    const Case cases[] = {
+        { 48000.0, 1.0e38f, 1, 0.3f, 0.0f },
+        { 48000.0, 1.0e38f, 1, 0.3f, 12.0f },
+        { 48000.0, 2.0e38f, 8, 0.3f, 0.0f },
+        { 48000.0, 5.0e37f, 4, 0.3f, 12.0f },
+        { 96000.0, 3.0e38f, 1, 0.0f, 0.0f },
+        { 96000.0, 1.0e38f, 1, 0.3f, 12.0f },
+        { 44100.0, 2048.0f, 64, 1.0f, 12.0f },
+        { 44100.0, 1000.0f, 64, 1.0f, 12.0f },   // under the ceiling: it plays
+        { 48000.0, nan, 1, 0.3f, 0.0f },
+        { 48000.0, inf, 1, 0.3f, 0.0f },
+        { 48000.0, -inf, 8, 0.3f, 12.0f },
+    };
+    for (const Case& c : cases)
+    {
+        MultiQTube tube;
+        tube.prepare(c.rate, 256, 2);
+        MultiQTube::Parameters p;
+        p.tubeDrive = c.drive;
+        p.inputGain = c.inputDb;
+        tube.setParameters(p);
+        auto x = tone(1000.0, -20.0, c.rate, 3.0);
+        const size_t at = static_cast<size_t>(c.rate) + 100;
+        for (int i = 0; i < c.length; ++i)
+            x[at + static_cast<size_t>(i)] = c.bad;
+        const auto y = render(tube, x);
+        bool finite = true;
+        for (const float v : y)
+            finite = finite && std::isfinite(v);
+        auto rmsOver = [&](double fromSeconds, double toSeconds)
+        {
+            const size_t from = static_cast<size_t>(fromSeconds * c.rate), to = static_cast<size_t>(toSeconds * c.rate);
+            double sum = 0.0;
+            for (size_t i = from; i < to; ++i)
+                sum += static_cast<double>(y[i]) * static_cast<double>(y[i]);
+            return std::sqrt(sum / static_cast<double>(to - from));
+        };
+        const double changeDb = 20.0 * std::log10(rmsOver(2.5, 3.0) / rmsOver(0.5, 1.0));
+        const bool ok = finite && std::abs(changeDb) <= 0.1;
+        if (! ok)
+            std::printf("  %.0f Hz, %g x%d, drive %.1f, input %+.0f dB: level %+.2f dB 1.5 s after, output finite %d\n",
+                        c.rate, static_cast<double>(c.bad), c.length, static_cast<double>(c.drive),
+                        static_cast<double>(c.inputDb), changeDb, static_cast<int>(finite));
+        check(ok, "a sample that is not audio leaves nothing behind");
+    }
+}
+
 // Low-passed noise for measuring a delay: its correlation peak is broad enough to interpolate.
 std::vector<float> delayNoise(double rate)
 {
@@ -908,6 +969,7 @@ int main()
     fluxDecaysAtDriveZero();
     driveToZeroAfterOverloadDoesNotStep();
     limitHoldsPastTheClamp();
+    badInputLeavesNothingBehind();
     reportedDelayIsThePathsOwn();
     transferReadsTheNetworks();
     transferSweeps();

@@ -15,6 +15,7 @@
 #include "MultiQVersion.hpp"
 #include "MultiQDSP.hpp"
 #include "DuskDenormals.hpp"
+#include "DuskInputGuard.hpp"
 #include "util/CrashLog.hpp"
 
 #include <atomic>
@@ -363,7 +364,8 @@ protected:
         const duskaudio::ScopedFlushDenormals noDenormals;
         if (frames == 0) return;
 
-        // Hard bypass: pass input through.
+        // Hard bypass: pass the input through, under the same input ceiling as the
+        // DSP (DuskInputGuard.hpp), so a sample that is not audio is silence here too.
         // Bounded by activeChannels: a mono AU instance only owns outputs[0], and
         // touching outputs[1] there writes past the host's buffer list.
         if (values[kParamBypass].load(std::memory_order_relaxed) > 0.5f)
@@ -374,8 +376,7 @@ protected:
                 setLatency(0);
             }
             for (int c = 0; c < activeChannels; ++c)
-                if (outputs[c] != inputs[c])
-                    std::memcpy(outputs[c], inputs[c], sizeof(float) * frames);
+                duskaudio::copyWithoutNonAudio(inputs[c], outputs[c], (int)frames);
             dsp.interrupted();   // what the DSP holds is stale when processing resumes
             return;
         }
