@@ -157,6 +157,30 @@ double delayOf(const std::vector<float>& x, const std::vector<float>& y, double 
     return best + (denom != 0.0 ? 0.5 * (cm - cp) / denom : 0.0);
 }
 
+// Delay of the Tube render with Oversampling off, anchored on the core's own render of the
+// same stimulus (the plug-in's Tube defaults are the core's): the delay the core reports, a
+// whole number of samples that test_multiq_tube_reference holds to the core's rendered delay
+// against its two networks alone, plus however many whole samples the plug-in's render lags or
+// leads the core's (delayOf resolves an offset of under half a sample as none; two renders of
+// the same core differ by whole samples if at all). Measured against the input instead, the
+// networks' own phase (about half a sample at 96 kHz with the mid section in, a whole one at
+// 192 kHz, as reportedDelayIsThePathsOwn notes) can put the reading between two integers,
+// where a report one sample off passes as well as the right one.
+double tubeOffDelay(double sr, const std::vector<float>& rendered)
+{
+    duskaudio::MultiQTube core;
+    core.prepare(sr, 256, 2);
+    core.setOversampling(0);
+    core.setParameters(duskaudio::MultiQTube::Parameters());
+    std::vector<float> l = stimulus(sr), r = l;
+    for (size_t pos = 0; pos < l.size(); pos += 256)
+    {
+        float* ch[2] = {l.data() + pos, r.data() + pos};
+        core.process(ch, 2, (int)std::min<size_t>(256, l.size() - pos));
+    }
+    return core.oversamplingDelay(0) + delayOf(l, rendered, sr) - delayOf(rendered, l, sr);
+}
+
 void latencyMatchesRender(double sr, const char* name, Settings s)
 {
     Settings reference = s;
@@ -165,32 +189,27 @@ void latencyMatchesRender(double sr, const char* name, Settings s)
     const Render ref = render(sr, reference);
     const Render out = render(sr, s);
     // The Tube character never runs below 88.2 kHz: at 44.1 and 48 kHz its path is
-    // oversampled twice even with Oversampling off, so the reference render carries that
-    // delay itself. At every rate its midrange amplifier also runs at twice the path's rate,
-    // and that stage's delay is in the reference render too. It is measured against the
-    // input and must be what the reference reports.
-    const bool builtInOversampling = s.eqType == Tube && sr < 80000.0;
-    const bool tubeOwnDelay = s.eqType == Tube;
-    const double refDelay = tubeOwnDelay ? delayOf(stimulus(sr), ref.left, sr) : 0.0;
-    // Where the oversampling is the setting's (80 kHz and up), the render is held against the
-    // 1x render plus what the 1x render reports, so the amplifiers' phase stays out of it.
-    const double base = builtInOversampling ? refDelay : tubeOwnDelay ? static_cast<double>(ref.atActivation) : 0.0;
-    const double delay = base + delayOf(ref.left, out.left, sr);
+    // oversampled twice even with Oversampling off. At every rate its midrange amplifier also
+    // runs at twice the path's rate. So its render with Oversampling off has a delay of its
+    // own, which it must report to the sample (tubeOffDelay); the other characters have none.
+    const bool tube = s.eqType == Tube;
+    const bool builtInOversampling = tube && sr < 80000.0;
+    const double refDelay = tube ? tubeOffDelay(sr, ref.left) : 0.0;
+    const double delay = refDelay + delayOf(ref.left, out.left, sr);
     std::printf("  sr=%.0f %-22s latency at activation %3d, after a run %3d; rendered delay %7.3f samples\n",
                 sr, name, out.atActivation, out.afterRun, delay);
-    if (tubeOwnDelay)
-        check(std::abs(ref.atActivation - refDelay) <= 0.6 && ref.afterRun == ref.atActivation,
+    if (tube)
+        check(std::abs(ref.atActivation - refDelay) <= 0.1 && ref.afterRun == ref.atActivation,
               builtInOversampling ? "Tube with oversampling off reports the delay of its built-in 2x path"
                                   : "Tube with oversampling off reports the delay of its midrange amplifier's 2x stage",
               ref.atActivation, refDelay);
     else
         check(ref.atActivation == 0 && ref.afterRun == 0, "no oversampling and no limiter report no latency",
               ref.atActivation, 0.0);
-    // The Tube path renders a whole number of samples (its oversampler's round trip plus
-    // one oversampled sample), so against its own 1x render it is held to a tenth of a
-    // sample. Where its reference render is measured against the input instead, the
-    // amplifiers' own phase is in the measurement too.
-    const double tolerance = (s.eqType == Tube && ! builtInOversampling) ? 0.1 : 0.6;
+    // The Tube path renders a whole number of samples (its oversampler's round trip plus one
+    // oversampled sample, its midrange stage padded to whole samples), so it is held to a
+    // tenth of a sample: a report one sample off fails at every rate.
+    const double tolerance = tube ? 0.1 : 0.6;
     check(std::abs(out.atActivation - delay) <= tolerance, "the latency read at activation is the rendered delay",
           out.atActivation, delay);
     check(out.afterRun == out.atActivation, "processing with unchanged settings keeps the latency (no restart)",

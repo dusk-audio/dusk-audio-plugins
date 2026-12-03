@@ -504,7 +504,12 @@ void limitHoldsPastTheClamp()
     };
     const double held = peakAt(-4.0), past = peakAt(6.0);
     std::printf("amplifier input limit: output peak %.3f at -4 dBFS, %.3f at +6 dBFS\n", held, past);
-    check(std::isfinite(held) && past <= held * std::pow(10.0, 1.0 / 20.0), "an amplifier holds its output past its input limit");
+    // Held means the same peak, within 1 dB either way, from an output that is there at all: the
+    // limit puts it near 1.1, so under half of that is a path that collapsed, which a one-sided
+    // "no louder" bound would pass along with silence.
+    const double ratioDb = 20.0 * std::log10(past / held);
+    check(std::isfinite(held) && std::isfinite(past) && held > 0.5 && std::abs(ratioDb) <= 1.0,
+          "an amplifier holds its output past its input limit");
 }
 
 // Low-passed noise for measuring a delay: its correlation peak is broad enough to interpolate.
