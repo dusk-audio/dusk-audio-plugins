@@ -30,6 +30,22 @@ public:
         head = count = 0;
         entries = {};
     }
+    // Replaces every chord with respellChord(chord), in order: for names that
+    // depend on a setting, such as key-aware spelling, so the strip reads like
+    // the chord display after the setting changes. respellChord must name a
+    // chord from its notes alone, as analyze() does in the current key (which
+    // can also pick another root for a diminished seventh), so chords that
+    // differ in notes keep differing and neighbouring chips stay distinct.
+    template<class Respell>
+    void respell(Respell&& respellChord)
+    {
+        const auto start = (head + entries.size() - count) % entries.size();
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            auto& entry = entries[(start + i) % entries.size()];
+            entry = respellChord(static_cast<const Chord&>(entry));
+        }
+    }
     std::vector<Chord> snapshot() const
     {
         std::vector<Chord> out;

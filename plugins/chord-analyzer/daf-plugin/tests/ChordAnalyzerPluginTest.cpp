@@ -98,29 +98,31 @@ void hostText(PluginExporter& host)
         check(host.hasCustomParameterText(id) == (id == PARAM_DETECTED_CHORD), "only the encoded chord output overrides host text");
     char text[ChordAnalyzerText::labelTextCapacity];
     float parsed = -99;
-    check(host.getParameterValueText(PARAM_DETECTED_CHORD, 61, text, sizeof(text)) && std::strcmp(text, "C4") == 0,
+    check(host.getParameterValueText(PARAM_DETECTED_CHORD, 121, text, sizeof(text)) && std::strcmp(text, "C4") == 0,
           "host formats an encoded single note as its label");
     check(host.getParameterValueFromText(PARAM_DETECTED_CHORD, " C7(#11)/E ", parsed)
         && host.getParameterValueText(PARAM_DETECTED_CHORD, parsed, text, sizeof(text)) && std::strcmp(text, "C7(#11)/E") == 0,
           "host parses and formats a complete tension/slash label");
-    check(host.getParameterValueText(PARAM_DETECTED_CHORD, 61.25f, text, sizeof(text)) && std::strcmp(text, "C4") == 0
-        && host.getParameterValueText(PARAM_DETECTED_CHORD, 61.75f, text, sizeof(text)) && std::strcmp(text, "C#4") == 0
-        && host.getParameterValueText(PARAM_DETECTED_CHORD, 60.5f, text, sizeof(text)) && std::strcmp(text, "B3") == 0
-        && host.getParameterValueText(PARAM_DETECTED_CHORD, 61.5f, text, sizeof(text)) && std::strcmp(text, "C#4") == 0,
-        "continuous-domain probes retain the shipping nearest-even label rounding");
+    // Single notes take two codes each, one per spelling: 121 is C4, 122 the
+    // same key written B#3, 120 the B below written Cb4.
+    check(host.getParameterValueText(PARAM_DETECTED_CHORD, 121.25f, text, sizeof(text)) && std::strcmp(text, "C4") == 0
+        && host.getParameterValueText(PARAM_DETECTED_CHORD, 121.75f, text, sizeof(text)) && std::strcmp(text, "B#3") == 0
+        && host.getParameterValueText(PARAM_DETECTED_CHORD, 120.5f, text, sizeof(text)) && std::strcmp(text, "Cb4") == 0
+        && host.getParameterValueText(PARAM_DETECTED_CHORD, 121.5f, text, sizeof(text)) && std::strcmp(text, "B#3") == 0,
+        "continuous-domain probes round to the nearest code, ties to even");
     parsed = -99;
     check(!host.getParameterValueFromText(PARAM_DETECTED_CHORD, "Cgarbage", parsed) && parsed == -99
         && !direct.getParameterValueFromText(PARAM_DETECTED_CHORD, nullptr, parsed) && parsed == -99,
         "failed host parsing preserves the output and handles null text");
     std::array<char, ChordAnalyzerText::labelTextCapacity + 1> longText; longText.fill('C'); longText.back() = '\0';
     check(!host.getParameterValueFromText(PARAM_DETECTED_CHORD, longText.data(), parsed), "host parser rejects overlong input");
-    for (float value : {-1.0f, static_cast<float>(ChordAnalyzerText::maxLabelCode + 1),
+    for (float value : {-1.0f, static_cast<float>(ChordAnalyzerText::maxSpelledLabelCode + 1),
                         std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
         check(!host.getParameterValueText(PARAM_DETECTED_CHORD, value, text, sizeof(text)), "invalid host label values reject conversion");
-    check(!direct.getParameterValueText(PARAM_DETECTED_CHORD, 61, nullptr, 8)
-        && !direct.getParameterValueText(PARAM_DETECTED_CHORD, 61, text, 0), "host text handles missing destinations");
+    check(!direct.getParameterValueText(PARAM_DETECTED_CHORD, 121, nullptr, 8)
+        && !direct.getParameterValueText(PARAM_DETECTED_CHORD, 121, text, 0), "host text handles missing destinations");
     char small[3] = {'!', '!', '!'};
-    check(!host.getParameterValueText(PARAM_DETECTED_CHORD, 61, small, 2) && small[0] == '\0' && small[2] == '!',
+    check(!host.getParameterValueText(PARAM_DETECTED_CHORD, 121, small, 2) && small[0] == '\0' && small[2] == '!',
           "host text never returns a truncated label or writes past capacity");
     ChordAllocationProbe::allocationCalls = 0;
     ChordAllocationProbe::watchAllocations = true;
@@ -137,7 +139,7 @@ void hostText(PluginExporter& host)
             ChordAllocationProbe::watchAllocations = true;
             for (unsigned i = 0; i < 2500; ++i)
             {
-                const auto code = static_cast<float>((i * 11773 + worker * 11939) % (ChordAnalyzerText::maxLabelCode + 1));
+                const auto code = static_cast<float>((i * 47093 + worker * 11939) % (ChordAnalyzerText::maxSpelledLabelCode + 1));
                 float value = -1;
                 if (!host.getParameterValueText(PARAM_DETECTED_CHORD, code, first, sizeof(first))
                     || !host.getParameterValueFromText(PARAM_DETECTED_CHORD, first, value)
@@ -156,7 +158,7 @@ void metadataAndParameters(PluginExporter& host)
     check(host.getParameterCount() == 10, "five retained inputs and five detection outputs");
     const std::array<const char*, 10> ids {{"keyRoot", "keyMode", "suggestionLevel", "showInversions",
         "respectSustain", "detectedRoot", "detectedQuality", "detectedBass", "detectedInversion", "detectedChord"}};
-    const std::array<float, 10> maxima {{11, 1, 2, 1, 1, 12, 33, 12, 8, 295340}};
+    const std::array<float, 10> maxima {{11, 1, 2, 1, 1, 12, 33, 12, 8, 1181080}};
     const std::array<float, 10> defaults {{0, 0, 2, 1, 1, 0, 0, 0, 0, 0}};
     for (unsigned i = 0; i < ids.size(); ++i)
     {
@@ -219,7 +221,7 @@ void midiAndLifecycle(PluginExporter& host, Sink& sink)
     check(host.getParameterValue(PARAM_DETECTED_ROOT) == 1 && host.getParameterValue(PARAM_DETECTED_QUALITY) == 1
           && host.getParameterValue(PARAM_DETECTED_BASS) == 1 && host.getParameterValue(PARAM_DETECTED_INVERSION) == 1,
           "all four detected facts reach host outputs");
-    check(ChordAnalyzerText::decodeLabel(static_cast<int>(host.getParameterValue(PARAM_DETECTED_CHORD))) == "C",
+    check(ChordAnalyzerText::decodeSpelledLabel(static_cast<int>(host.getParameterValue(PARAM_DETECTED_CHORD))) == "C",
           "retained encoded chord label reaches host output");
 
     // A full output buffer must stop forwarding attempts, while the observer
@@ -301,7 +303,7 @@ void recordingAndOverflow(PluginExporter& host, Sink& sink)
     auto model = rt.view();
     check(model.history.size() == 32 && !model.recording && model.recordedEvents == 64,
           "newest 32 history and completed recording published together");
-    ChordAnalyzerText expected;
+    ChordAnalyzerText expected{TheoryRules::KeyAware};   // the runtime's rules
     expected.setKey(3, true);
     for (unsigned i = 0; i < model.history.size(); ++i)
     {
@@ -318,6 +320,54 @@ void recordingAndOverflow(PluginExporter& host, Sink& sink)
     host.setTimePosition(position);
     block(host, sink, nullptr, 0, 64);
     check(rt.view().tempoBPM == 120.0, "missing transport tempo falls back instead of retaining stale BPM");
+}
+
+// The host reads Detected Chord as the display spells it: Bb/D in F major,
+// through the plugin's own value-to-text callback.
+void spelledHostText(PluginExporter& host, Sink& sink)
+{
+    auto& rt = runtime(host);
+    host.setParameterValue(PARAM_KEY_ROOT, 5); host.setParameterValue(PARAM_KEY_MODE, 0);
+    const std::array<MidiEvent, 4> chord {{event(0xb0, 120, 0), event(0x90, 50, 100),
+        event(0x90, 58, 100), event(0x90, 65, 100)}};
+    sink.clear(); block(host, sink, chord.data(), chord.size()); rt.flush();
+    char text[ChordAnalyzerText::labelTextCapacity];
+    float parsed = -1;
+    check(host.getParameterValueText(PARAM_DETECTED_CHORD, host.getParameterValue(PARAM_DETECTED_CHORD), text, sizeof(text))
+          && std::strcmp(text, "Bb/D") == 0 && rt.view().chord.name == "Bb" && rt.view().chord.extensions == "/D",
+          "the host reads Bb/D in F major, as the display does");
+    check(host.getParameterValueFromText(PARAM_DETECTED_CHORD, "Bb/D", parsed)
+          && parsed == host.getParameterValue(PARAM_DETECTED_CHORD), "the written name parses back to the published code");
+
+    // Readable name, numeral by place: Db major's bVI (B double flat) is written
+    // A, on the display, on its tile and for the host, and its numeral stays bVI;
+    // a diminished seventh leading to ii is the raised first degree (C#dim7 in C
+    // major, #i°7), as in every key.
+    host.setParameterValue(PARAM_SUGGESTION_LEVEL, 2);   // All (+ Advanced): the tonic's bVI tile
+    const auto playIn = [&](int key, std::initializer_list<int> notes)
+    {
+        host.setParameterValue(PARAM_KEY_ROOT, static_cast<float>(key));
+        std::vector<MidiEvent> events{event(0xb0, 120, 0)};
+        for (int note : notes) events.push_back(event(0x90, static_cast<std::uint8_t>(note), 100));
+        sink.clear(); block(host, sink, events.data(), static_cast<unsigned>(events.size())); rt.flush();
+        return host.getParameterValueText(PARAM_DETECTED_CHORD, host.getParameterValue(PARAM_DETECTED_CHORD), text, sizeof(text));
+    };
+    const auto offers = [&](const char* numeral, const char* name)
+    {
+        const auto view = rt.view();
+        for (const auto& s : view.suggestions)
+            if (s.romanNumeral == numeral && s.chordName == name) return true;
+        return false;
+    };
+    check(playIn(1, {49, 53, 56}) && std::strcmp(text, "Db") == 0 && offers("bVI", "A"),
+          "Db major's tonic offers its bVI, written A, as bVI");
+    check(playIn(1, {57, 61, 64}) && std::strcmp(text, "A") == 0 && rt.view().chord.romanNumeral == "bVI",
+          "Db major's bVI is written A and read bVI");
+    check(playIn(0, {49, 52, 55, 58}) && std::strcmp(text, "C#dim7") == 0
+          && rt.view().chord.romanNumeral == "#i\xC2\xB0" "7", "C#dim7 in C major reads #i dim7");
+    const std::array<MidiEvent, 1> release {{event(0xb0, 120, 0)}};
+    sink.clear(); block(host, sink, release.data(), release.size());
+    host.setParameterValue(PARAM_KEY_ROOT, 0); rt.flush();
 }
 
 void backgroundWorker(PluginExporter& host, Sink& sink)
@@ -390,7 +440,7 @@ void concurrentPublication(PluginExporter& host, Sink& sink)
     std::atomic<bool> started{false}, finished{false};
     unsigned reads = 0, mismatches = 0;
     std::thread reader([&] {
-        ChordAnalyzerText oracle;
+        ChordAnalyzerText oracle{TheoryRules::KeyAware};   // the runtime's rules
         started.store(true, std::memory_order_release);
         do
         {
@@ -440,6 +490,7 @@ int main()
     host.activate();
     midiAndLifecycle(host, sink);
     recordingAndOverflow(host, sink);
+    spelledHostText(host, sink);
     backgroundWorker(host, sink);
     activeRecordingReprepare(host, sink);
     completeState(host, sink);
