@@ -452,6 +452,15 @@ protected:
         handleKeyboardShortcuts();
         if (showHelpOverlay_)
             drawHelpOverlay(dl, winW, winH);
+        // Keyboard navigation reaches the face past the pointer block: with an overlay up, Space
+        // or Enter would still activate a focused control (the header's BYPASS among them), and
+        // a disabled item would not stop it (ImGui's nav activation does not test the flag).
+        // ImGui activates only under a visible nav cursor, so it is hidden while an overlay is up.
+        // Set here, after the overlay opens, it holds from the next frame's input on, the key that
+        // closes the overlay included, and stays hidden after it until navigation (an arrow or
+        // Tab) shows it again.
+        if (showCredits || showHelpOverlay_)
+            ImGui::SetNavCursorVisible(false);
 
         // Own resize grip, submitted LAST so it wins ImGui's hover race (over the
         // preset popup, the credits card and the '?' overlay alike) and paints over
@@ -494,11 +503,21 @@ protected:
             lastDesignHeight_ = nextDesignH;
             const uint minH = static_cast<uint>(std::lround(kMinHeight * nextDesignH / kDesignH));
             setGeometryConstraints(kMinWidth, minH, false);
-            setSize(static_cast<uint>(winW),
-                    std::max(minH, static_cast<uint>(std::lround(windowHeightScale_ * nextDesignH))));
+            if (!resetSizePending_)
+                setSize(static_cast<uint>(winW),
+                        std::max(minH, static_cast<uint>(std::lround(windowHeightScale_ * nextDesignH))));
         }
-        else if (grip.resized)
+        else if (grip.resized && !resetSizePending_)
             setSize(grip.width, grip.height);
+        // Ctrl+0 (handleKeyboardShortcuts) asks for the default size of this frame's layout.
+        // It is the frame's only size request: a layout change or a grip drag in the same
+        // frame would otherwise follow it and undo the reset.
+        if (resetSizePending_)
+        {
+            resetSizePending_ = false;
+            setSize(DAF_UI_DEFAULT_WIDTH,
+                    static_cast<uint>(std::lround(DAF_UI_DEFAULT_HEIGHT * nextDesignH / kDesignH)));
+        }
     }
 
     // Control-area vertical remap (see FourKEQUI): maps a design Y in the
@@ -524,7 +543,7 @@ protected:
         if (io.WantTextInput) return;
         auto pressed = [](ImGuiKey k) { return ImGui::IsKeyPressed(k, false); };
 
-        // Overlay up: any key dismisses it (and swallows this frame's input).
+        // Overlay up: any key dismisses it, and no shortcut acts on that key.
         if (showHelpOverlay_)
         {
             for (ImGuiKey k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k = (ImGuiKey)(k + 1))
@@ -542,8 +561,8 @@ protected:
         if (pressed(ImGuiKey_F)) { toggleFreeze(); return; }
         if (io.KeyCtrl && pressed(ImGuiKey_0))
         {
-            const float layoutHeight = designHeight(choiceIdx(kParamEqType));
-            setSize(DAF_UI_DEFAULT_WIDTH, static_cast<uint>(std::lround(DAF_UI_DEFAULT_HEIGHT * layoutHeight / kDesignH)));
+            // Resolved after ImGui::End() with the layout and grip requests (see onImGuiDisplay).
+            resetSizePending_ = true;
             return;
         }
 
@@ -662,6 +681,7 @@ protected:
 
 private:
     bool showHelpOverlay_ = false;
+    bool resetSizePending_ = false;   // Ctrl+0 asked for the default size this frame
     static constexpr int kFftSize = 2048;
     const auto& pal() const { return panel.palette(); }
     float sc() const { return panel.scale(); }

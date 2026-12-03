@@ -150,8 +150,10 @@ void tubeMasterPower()
                                        && litBounds.Min.y > 345.f && litBounds.Max.y < 415.f
                                        && litBounds.GetWidth() < 8.f && litBounds.GetHeight() < 8.f;
             float value = -1.f;
-            if (host.eventsSince(0) == 3 && host.lastWrite(0, kParamBypass, value) && value == float(bypass)
-                && (bypass ? highlights == 0 : oneFaceplateLamp))
+            // Three events, every write inside an open gesture on its own parameter: begin,
+            // write and end on Bypass, in that order.
+            if (host.eventsSince(0) == 3 && host.protocolOk(0) && host.lastWrite(0, kParamBypass, value)
+                && value == float(bypass) && (bypass ? highlights == 0 : oneFaceplateLamp))
                 ++passed;
         }
     }
@@ -169,7 +171,8 @@ void masterBypassAcrossModes()
             host.ui.hostEvents.clear();
             host.click(900.f, 61.f);
             float value = -1.f;
-            if (host.eventsSince(0) == 3 && host.lastWrite(0, kParamBypass, value) && value == float(bypass))
+            if (host.eventsSince(0) == 3 && host.protocolOk(0) && host.lastWrite(0, kParamBypass, value)
+                && value == float(bypass))
                 ++passed;
         }
     }
@@ -270,10 +273,103 @@ void minimumRackSize()
                      "Resize grip reaches the 60% face: " + std::to_string(size.width) + " x " + std::to_string(size.height));
 }
 
+// The '?' overlay covers the face for the keyboard as well as the pointer. With the header's
+// BYPASS focused by keyboard navigation, Space toggles it; with the overlay up, the Space that
+// closes the overlay reaches nothing beneath it; once it is closed, Space works the button again.
+void helpOverlayBlocksKeyboard()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {});
+    ImGuiWindow* window = ImGui::FindWindowByName("MultiQ2");
+    const ImGuiID bypassId = window->GetID("rackbypass");
+    auto focusBypass = [&] {
+        ImGui::SetFocusID(bypassId, window);                    // where Tab or the arrows leave it
+        ImGui::GetCurrentContext()->NavCursorVisible = true;    // with the cursor shown
+        host.frame();
+    };
+    auto spaceToggles = [&](float to) {
+        host.ui.hostEvents.clear();
+        host.key(ImGuiKey_Space);
+        float value = -1.f;
+        return host.eventsSince(0) == 3 && host.protocolOk(0) && host.lastWrite(0, kParamBypass, value) && value == to;
+    };
+    focusBypass();
+    const bool keyboardWorks = spaceToggles(1.f) && spaceToggles(0.f);
+
+    host.modifier(ImGuiMod_Shift, true);
+    host.key(ImGuiKey_Slash);                                   // '?' opens the overlay
+    host.modifier(ImGuiMod_Shift, false);
+    host.ui.hostEvents.clear();
+    host.key(ImGuiKey_Space);                                   // closes it, and nothing else
+    const bool blocked = host.eventsSince(0) == 0;
+    host.key(ImGuiKey_Space);                                   // the cursor stays hidden after it
+    const bool staysHidden = host.eventsSince(0) == 0;
+    host.key(ImGuiKey_Tab);                                     // until navigation brings it back
+    const bool shownByTab = ImGui::GetCurrentContext()->NavCursorVisible;
+
+    focusBypass();
+    const bool worksAfter = spaceToggles(1.f);
+    dusktest::guards(keyboardWorks && blocked && staysHidden && shownByTab && worksAfter,
+                     std::string("Help overlay: Space on a focused BYPASS ") + (keyboardWorks ? "toggles it" : "does NOT toggle it")
+                     + ", under the overlay " + (blocked ? "reaches nothing" : "STILL TOGGLES IT")
+                     + ", after it closes " + (staysHidden ? "reaches nothing" : "TOGGLES IT")
+                     + " until Tab " + (shownByTab ? "shows the cursor" : "does NOT show the cursor")
+                     + ", and on BYPASS " + (worksAfter ? "toggles it again" : "does NOT toggle it"));
+}
+
+// Ctrl+0 asks for the default size of the layout the frame ends on, and that is the frame's only
+// size request. A layout change in the same frame (here the character, with Tube's graph hidden)
+// used to request its own size after the reset and undo it.
+void resetSizeWinsTheFrame()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
+    auto accept = [&] {
+        if (host.ui.sizeRequests.empty()) return;
+        const auto request = host.ui.sizeRequests.back();
+        host.ui.sizeRequests.clear();
+        host.ui.width = request.width;
+        host.ui.height = request.height;
+        host.io().DisplaySize = ImVec2((float) request.width, (float) request.height);
+        host.idle(2);
+    };
+    host.click(697, 22);                                        // Tube Hide Graph: 960 x 544
+    accept();
+    host.drag(float(host.ui.width) - 5, float(host.ui.height) - 5, 240, 136);   // grow the window with the grip
+    accept();
+    const auto zoomed = std::to_string(host.ui.width) + " x " + std::to_string(host.ui.height);
+    // io.KeyCtrl: ImGui swaps Cmd and Ctrl on macOS (AddKeyEvent), so there it is Cmd+0.
+    const ImGuiKey ctrl = host.io().ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+    auto resetWithCharacter = [&](float character) {
+        host.modifier(ctrl, true);
+        host.ui.parameter(kParamEqType, character);             // lands in the same frame as the 0
+        host.key(ImGuiKey_0);
+        host.modifier(ctrl, false);
+        const auto requests = host.ui.sizeRequests;
+        accept();
+        return requests;
+    };
+    const auto toDigital = resetWithCharacter(0.f);             // the full layout: 960 x 680
+    host.drag(float(host.ui.width) - 5, float(host.ui.height) - 5, 240, 170);
+    accept();
+    const auto toTube = resetWithCharacter(3.f);                // Tube's graph still hidden: 960 x 544
+    auto only = [](const std::vector<DAF::UI::SizeRequest>& r, uint w, uint h) {
+        return r.size() == 1 && r[0].width == w && r[0].height == h;
+    };
+    auto describe = [](const std::vector<DAF::UI::SizeRequest>& r) {
+        std::string s;
+        for (const auto& q : r) s += " " + std::to_string(q.width) + " x " + std::to_string(q.height);
+        return s.empty() ? std::string(" none") : s;
+    };
+    dusktest::guards(only(toDigital, 960, 680) && only(toTube, 960, 544),
+                     "Ctrl+0 with a layout change in the frame (from " + zoomed + "): requests" + describe(toDigital)
+                     + " to Digital (960 x 680 alone),"+ describe(toTube) + " to Tube (960 x 544 alone)");
+}
+
 int main()
 {
     dusktest::isolateHome(MULTIQ_UI_TEST_HOME);
     tubeSwitchTyping();
+    helpOverlayBlocksKeyboard();
+    resetSizeWinsTheFrame();
     tubeRouting();
     tubeMasterPower();
     masterBypassAcrossModes();
