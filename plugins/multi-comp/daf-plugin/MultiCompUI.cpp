@@ -990,7 +990,7 @@ protected:
         if (!kEmbedded)
             duskdaf::drawSupportersOverlay(panel, dl, kDesignW, kDesignH, showSupporters,
                                            "Multi-Comp 2", MULTICOMP2_VERSION_STRING,
-                                           &supporters, /*byline=*/"");
+                                           &supporters);
 
         // The design size is the minimum. With the drawer open the grip is the drawer's (drawSettingsDrawer).
         duskdaf::ResizeGripState grip;
