@@ -1,7 +1,7 @@
 ---
 slug: tapemachine-2
-version: 1.0.13
-last_updated: 2026-11-20
+version: 1.0.14
+last_updated: 2026-12-03
 tagline: tracking and mastering tape color in one processor
 ---
 
