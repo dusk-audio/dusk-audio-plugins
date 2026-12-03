@@ -106,15 +106,16 @@ void character(double sr, int eqType, float tubeInputDb, float bad, int length, 
     const double changeL = 20.0 * std::log10(rmsOver(yL, sr, 2.5, 3.0) / rmsOver(yL, sr, 0.5, 1.0));
     const double changeR = 20.0 * std::log10(rmsOver(yR, sr, 2.5, 3.0) / rmsOver(yR, sr, 0.5, 1.0));
     const bool recovered = std::abs(changeL) <= 0.1 && std::abs(changeR) <= 0.1;
-    // Byte compares: a NaN in the input never equals itself.
-    const bool inputKept = inPlace || (std::memcmp(l.data(), inL.data(), sizeof(float) * (size_t)total) == 0
-                                       && std::memcmp(r.data(), inR.data(), sizeof(float) * (size_t)total) == 0);
     std::printf("  %-7s %6.0f Hz, input %+3.0f dB, %-6g x%-2d, %s: level 1.5 s after %+7.2f / %+7.2f dB, output finite %d\n",
                 kEqTypeNames[eqType], sr, (double)tubeInputDb, (double)bad, length, inPlace ? "in place    " : "out of place",
                 changeL, changeR, (int)finite);
     check(finite, "every output sample is finite");
     check(recovered, "the character plays at its level again after the burst");
-    check(inputKept, "the host's input buffers are left alone");
+    // Byte compares: a NaN in the input never equals itself.
+    if (!inPlace)
+        check(std::memcmp(l.data(), inL.data(), sizeof(float) * (size_t)total) == 0
+                  && std::memcmp(r.data(), inR.data(), sizeof(float) * (size_t)total) == 0,
+              "the host's input buffers are left alone");
 }
 
 // A value outside a parameter's range plays as the range's end. A host need not keep values in
@@ -190,7 +191,7 @@ int main()
             for (float bad : {1.0e38f, nan, inf})
                 character(sr, eqType, 0.0f, bad, 8);
             // Out of place the guard's copy into the outputs is what each character reads.
-            for (float bad : {1.0e38f, nan})
+            for (float bad : {1.0e38f, nan, inf})
                 character(sr, eqType, 0.0f, bad, 8, false);
         }
         // The Tube cases that latched: one sample, a short burst, and input gain in front.

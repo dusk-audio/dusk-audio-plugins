@@ -89,6 +89,8 @@ namespace
         constexpr ImU32 nameplateBottomRight = IM_COL32(16, 16, 17, 255);
         constexpr ImU32 nameplateBottomLeft = IM_COL32(19, 19, 20, 255);
         constexpr ImU32 nameplateRim = IM_COL32(185, 184, 180, 220);
+        // ImGui's own navigation cursor, hidden on controls that draw their own focus mark.
+        constexpr ImU32 noNavCursor = IM_COL32(0, 0, 0, 0);
         // Header type: the mode tabs, every button and menu, and the version, one size (design px).
         constexpr float textSize = 16.f;
         constexpr float tabWidth = 92.f, tabGap = 4.f, rowTop = 48.f, rowBottom = 74.f;
@@ -443,11 +445,15 @@ protected:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ImVec2(winW, winH));
+        // No keyboard navigation under an overlay: an arrow key or Tab there would move the focus
+        // and show the cursor at the start of the next frame, ahead of the activation check, so a
+        // Space in that frame would work the control under the card (see the end of the frame).
         ImGui::Begin("MultiQ2", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                     ImGuiWindowFlags_NoBackground);
+                     ImGuiWindowFlags_NoBackground |
+                     (showCredits || showHelpOverlay_ ? ImGuiWindowFlags_NoNavInputs : 0));
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ImVec2(winW, winH), IM_COL32(30, 30, 33, 255)); // chassis fills window
@@ -728,7 +734,9 @@ private:
         namespace ht = headerTheme;
         const ImVec2 a = panel.P(left, top), b = panel.P(right, bottom);
         ImGui::SetCursorScreenPos(a);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, ht::noNavCursor);   // its focus mark is drawn below
         const bool clicked = ImGui::InvisibleButton(id, b - a, ImGuiButtonFlags_EnableNav);
+        ImGui::PopStyleColor();
         const bool hot = ImGui::IsItemHovered();
         const ImU32 litFill = warning ? ht::red : ht::greenDark, litEdge = warning ? ht::redEdge : ht::greenEdge;
         dl->AddRectFilled(a, b, ImGui::GetColorU32(lit ? litFill : hot ? ht::raised : ht::well), 2.f * sc());
@@ -779,18 +787,22 @@ private:
                                     ht::nameplateBottomRight, ht::nameplateBottomLeft);
         dl->AddRect(plate, end, ht::nameplateRim, 3.5f * s, 0, s);
         dl->AddLine(panel.P(24, 35), panel.P(185, 35), ht::greenEdge, s);
-        panel.text(dl, 25, 8, 23.f, ht::ink, "MULTI-Q 2", -1, true);
-        // On the title's baseline (8 + 23 = 15 + 16), right-aligned in the nameplate, but never
-        // closer than 5 px to the title: a wider fallback face (DejaVu Sans Bold, on a Linux
-        // without Liberation) would run the two together.
+        // The title, and the version on its line: bottom-aligned with it (line boxes ending at 31)
+        // and right-aligned at 184 in the nameplate. A wider fallback face (DejaVu Sans Bold, on a
+        // Linux without Liberation) does not fit both at their sizes, so the title then steps down
+        // to the next baked size; the version keeps its 16 px. Past that the version gives way to
+        // the right rather than run into the title.
         auto designWidth = [&](float size, const char* text) {
             const float px = size * s;
             return panel.pickFont(px)->CalcTextSizeA(px, FLT_MAX, 0.f, text).x / s;
         };
+        const char* const title = "MULTI-Q 2";
         const char* const version = "v" MQ2_VERSION_STRING;
-        const float versionLeft = std::max(184.f - designWidth(ht::textSize, version),
-                                           25.f + designWidth(23.f, "MULTI-Q 2") + 5.f);
-        panel.text(dl, versionLeft, 15, ht::textSize, ht::dim, version, -1);
+        const float versionWidth = designWidth(ht::textSize, version);
+        const float titleSize = 25.f + designWidth(23.f, title) + 5.f + versionWidth <= 184.f ? 23.f : 20.f;
+        panel.text(dl, 25, 31.f - titleSize, titleSize, ht::ink, title, -1, true);
+        panel.text(dl, std::max(184.f - versionWidth, 25.f + designWidth(titleSize, title) + 5.f), 15,
+                   ht::textSize, ht::dim, version, -1);
         panel.text(dl, 944, 10, 21.f, ht::ink, "DUSK AUDIO", 1, true);
         ImGui::SetCursorScreenPos(plate);
         if (ImGui::InvisibleButton("titlecredits", end - plate))
@@ -3591,9 +3603,12 @@ private:
         const ImVec2 b0 = panel.P(cx - 14.f, cy - 26.f), b1 = panel.P(cx + 14.f, cy + 26.f);
         ImGui::SetCursorScreenPos(b0);
         // The pointer turns it over on press, as a toggle does; keyboard navigation reaches it
-        // (Space or Enter turns it over), as it reached the menu these switches replaced.
-        if (ImGui::InvisibleButton(id, b1 - b0, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_PressedOnClick))
-            onClick();
+        // (Space or Enter turns it over), as it reached the menu these switches replaced. Its
+        // focus ring is drawn below, in place of ImGui's cursor.
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, headerTheme::noNavCursor);
+        const bool turned = ImGui::InvisibleButton(id, b1 - b0, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_PressedOnClick);
+        ImGui::PopStyleColor();
+        if (turned) onClick();
         const bool hov = ImGui::IsItemHovered();
         const bool focused = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
         const ImVec2 c = panel.P(cx, cy);
