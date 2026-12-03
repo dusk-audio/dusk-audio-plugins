@@ -74,6 +74,18 @@ namespace
         constexpr ImU32 green = IM_COL32(76, 103, 48, 255);
         constexpr ImU32 greenDark = IM_COL32(39, 57, 24, 255);
         constexpr ImU32 greenEdge = IM_COL32(103, 132, 75, 255);
+        // The header band, its lit top bevel (falling off to the right and down), and the
+        // nameplate's black face and rim.
+        constexpr ImU32 band = IM_COL32(14, 14, 15, 255);
+        constexpr ImU32 bevelTopLeft = IM_COL32(205, 203, 197, 255);
+        constexpr ImU32 bevelTopRight = IM_COL32(155, 154, 151, 255);
+        constexpr ImU32 bevelBottomRight = IM_COL32(91, 91, 91, 255);
+        constexpr ImU32 bevelBottomLeft = IM_COL32(118, 118, 116, 255);
+        constexpr ImU32 nameplateTopLeft = IM_COL32(37, 37, 38, 255);
+        constexpr ImU32 nameplateTopRight = IM_COL32(29, 29, 30, 255);
+        constexpr ImU32 nameplateBottomRight = IM_COL32(16, 16, 17, 255);
+        constexpr ImU32 nameplateBottomLeft = IM_COL32(19, 19, 20, 255);
+        constexpr ImU32 nameplateRim = IM_COL32(185, 184, 180, 220);
         constexpr float tabWidth = 92.f, tabGap = 4.f, rowTop = 48.f, rowBottom = 74.f;
     }
 
@@ -226,6 +238,11 @@ namespace
         constexpr ImU32 plateRim     = IM_COL32(40, 48, 50, 255);    // plate outline
         constexpr ImU32 plateBevel   = IM_COL32(104, 118, 121, 255); // the lit top edge
         constexpr ImU32 rackEar      = IM_COL32(26, 26, 25, 255);    // rack-ear slots
+        // the enamel's sheen: lit at the top left, falling into shade at the bottom right
+        constexpr ImU32 sheenTopLeft     = IM_COL32(231, 228, 203, 17);
+        constexpr ImU32 sheenTopRight    = IM_COL32(231, 228, 203, 4);
+        constexpr ImU32 sheenBottomRight = IM_COL32(0, 0, 0, 31);
+        constexpr ImU32 sheenBottomLeft  = IM_COL32(0, 0, 0, 12);
         constexpr ImU32 screwHead    = IM_COL32(150, 153, 152, 255);
         constexpr ImU32 screwShade   = IM_COL32(84, 88, 88, 255);
         constexpr ImU32 screwSlot    = IM_COL32(44, 46, 46, 255);
@@ -244,6 +261,7 @@ namespace
         constexpr ImU32 knobCap      = IM_COL32(25, 25, 27, 255);
         constexpr ImU32 knobSheen    = IM_COL32(255, 255, 255, 30);
         constexpr ImU32 knobShadow   = IM_COL32(0, 0, 0, 80);        // cast down and right
+        constexpr ImU32 knobPenumbra = IM_COL32(0, 0, 0, 18);        // the soft rings round it
         constexpr ImU32 pointer      = IM_COL32(236, 232, 220, 255); // white line at the value
         constexpr ImU32 chromeShade  = IM_COL32(106, 109, 113, 255);
         constexpr ImU32 lampLit      = IM_COL32(232, 38, 34, 255);   // pilot lamp: unit on
@@ -741,15 +759,14 @@ private:
         namespace ht = headerTheme;
         const float s = sc();
         const float top = panel.P(0, 0).y;
-        dl->AddRectFilled(ImVec2(0, top), ImVec2(winW, top + 80.f * s), IM_COL32(14, 14, 15, 255));
+        dl->AddRectFilled(ImVec2(0, top), ImVec2(winW, top + 80.f * s), ht::band);
         dl->AddRectFilledMultiColor(ImVec2(0, top), ImVec2(winW, top + 4.f * s),
-                                    IM_COL32(205, 203, 197, 255), IM_COL32(155, 154, 151, 255),
-                                    IM_COL32(91, 91, 91, 255), IM_COL32(118, 118, 116, 255));
+                                    ht::bevelTopLeft, ht::bevelTopRight, ht::bevelBottomRight, ht::bevelBottomLeft);
         dl->AddLine(ImVec2(0, top + 43.f * s), ImVec2(winW, top + 43.f * s), ht::edge, s);
         const ImVec2 plate = panel.P(16, 6), end = panel.P(193, 38);
-        dl->AddRectFilledMultiColor(plate, end, IM_COL32(37, 37, 38, 255), IM_COL32(29, 29, 30, 255),
-                                   IM_COL32(16, 16, 17, 255), IM_COL32(19, 19, 20, 255));
-        dl->AddRect(plate, end, IM_COL32(185, 184, 180, 220), 3.5f * s, 0, s);
+        dl->AddRectFilledMultiColor(plate, end, ht::nameplateTopLeft, ht::nameplateTopRight,
+                                    ht::nameplateBottomRight, ht::nameplateBottomLeft);
+        dl->AddRect(plate, end, ht::nameplateRim, 3.5f * s, 0, s);
         dl->AddLine(panel.P(24, 35), panel.P(185, 35), ht::greenEdge, s);
         panel.text(dl, 25, 8, 23.f, ht::ink, "MULTI-Q 2", -1, true);
         panel.text(dl, 184, 15, 12.f, ht::dim, "v" MQ2_VERSION_STRING, 1);
@@ -3341,8 +3358,7 @@ private:
         const ImVec2 a = panel.P(r[0], r[1]), b = panel.P(r[2], r[3]);
         dl->AddRectFilled(a, b, th::plate, 3.f * s);
         dl->AddRectFilledMultiColor(a + ImVec2(s, s), b - ImVec2(s, s),
-                                    IM_COL32(231, 228, 203, 17), IM_COL32(231, 228, 203, 4),
-                                    IM_COL32(0, 0, 0, 31), IM_COL32(0, 0, 0, 12));
+                                    th::sheenTopLeft, th::sheenTopRight, th::sheenBottomRight, th::sheenBottomLeft);
         dl->AddLine(ImVec2(a.x + 3.f * s, a.y + 1.2f * s), ImVec2(b.x - 3.f * s, a.y + 1.2f * s), th::plateBevel, 1.2f * s);
         dl->AddRect(a, b, th::plateRim, 3.f * s, 0, 1.4f * s);
         const float h = r[3] - r[1];
@@ -3393,8 +3409,7 @@ private:
         const ImVec2 c = panel.P(cx, cy);
         const float R = r * s, a = tubeAngle(t);
         for (int i = 4; i > 0; --i)
-            dl->AddCircleFilled(c + ImVec2(1.4f, 2.f) * (s * i), R + 0.5f * s * i,
-                                IM_COL32(0, 0, 0, 18), 48);
+            dl->AddCircleFilled(c + ImVec2(1.4f, 2.f) * (s * i), R + 0.5f * s * i, th::knobPenumbra, 48);
         dl->AddCircleFilled(c + ImVec2(1.6f * s, 2.6f * s), R, th::knobShadow, 48);
         tubeDisc(dl, c, R, th::capLight, th::bakeliteDark);
         // The sloped skirt catches a broad reflection at eleven o'clock.

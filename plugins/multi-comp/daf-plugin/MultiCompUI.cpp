@@ -3439,6 +3439,7 @@ private:
         static constexpr ImU32 capFace = IM_COL32(165, 169, 164, 255);
         static constexpr ImU32 pointer = IM_COL32(20, 23, 21, 255);
         static constexpr ImU32 knobLegend = IM_COL32(239, 240, 236, 255);
+        static constexpr ImU32 offScale = IM_COL32(255, 204, 126, 255);     // a session value past the printed scale
         // The IN and FADE buttons: well, frame, lamp, lens and caption
         static constexpr ImU32 buttonWell = IM_COL32(18, 20, 18, 255);
         static constexpr ImU32 buttonEdge = IM_COL32(107, 110, 104, 255);
@@ -3565,10 +3566,9 @@ private:
             char readout[40];
             std::snprintf(readout, sizeof(readout), "%.1f%s", plainValueForHost(p, values[p]), suffix);
             // Highlight the end stop and the true value together when a session exceeds the printed scale.
-            constexpr ImU32 offScale = IM_COL32(255, 204, 126, 255);
             const ImVec2 stop = panel.P(x + Layout::dotRadius * std::sin(a), y - Layout::dotRadius * std::cos(a));
-            dl->AddCircle(stop, 4.6f * s, offScale, 16, 1.5f * s);
-            panel.text(dl, x, y + Layout::readoutDrop, 17.0f, offScale, readout, 0, true);
+            dl->AddCircle(stop, 4.6f * s, BusTheme::offScale, 16, 1.5f * s);
+            panel.text(dl, x, y + Layout::readoutDrop, 17.0f, BusTheme::offScale, readout, 0, true);
         }
         busKnobSplitter.Merge(dl);
         if (!available) dimKnob(dl, firstVertex);
