@@ -10,7 +10,8 @@
 //
 // The model, with v the level the amplifier works at, in order:
 //
-//   core    p = one-pole low-pass of v (above its corner: v integrated, i.e. the flux)
+//   core    p = one-pole low-pass of v + t (y2 - v), y2 the second stage's output before the
+//           bias term (above its corner, about a hertz: integrated, i.e. the flux)
 //           x = v G(p + p0) / G(p0), G one of two laws:
 //             (1 + fa u^2) / (1 + fb u^2 + fc u^6)
 //             1 + (k2 u + k4 u^3) / (1 + (u/qo)^2)^2 + (k3 u^2 + k5 u^4) / (1 + (u/qp)^2)^1.5
@@ -22,7 +23,14 @@
 //   out     one-pole high-pass of y
 //
 // The core's gain moves with the flux, so the transformer's distortion rises toward low
-// frequencies; its odd part makes the second harmonic, a quarter cycle off the valve's. The
+// frequencies; its odd part makes the second harmonic, a quarter cycle off the valve's. The flux
+// leaks at the unit's own low-frequency corner (about a hertz, as each reference unit's response
+// and the onset of its distortion measure), so the harmonics it makes sit where the reference's
+// do (the third in or against the phase of the fundamental's cube, the second a quarter cycle
+// off), and a tone's first cycle leaves an offset that adds second harmonic for about half a
+// second. The program unit's flux also takes part of what its stages add (t): the DC its valve's
+// curvature rectifies offsets the core, and from about +12 dBFS that turns its second harmonic
+// down and over (20 Hz to 200 Hz), as on the reference. The
 // program unit's core is the polynomial law: k2 and k3 are its distortion at everyday levels,
 // k4 and k5 speed the second and third harmonics up as the core is driven; past qo the second
 // falls away and past qp the third grows 1 dB/dB while the low end expands, as the reference's
@@ -118,6 +126,7 @@ public:
         fit = f;
         hpCoeff = pole(f.highPassHz);
         fluxCoeff = pole(f.fluxHz);
+        fluxTapCoeff = fluxCoeff * f.fluxTap;
         cathodeCoeff = f.cathodeHz > 0.0 ? pole(f.cathodeHz) : 1.0;
         chargeCoeff = 1.0 - std::exp(-f.kc / rate);
         leakCoeff = 1.0 - std::exp(-f.kd / rate);
@@ -161,8 +170,8 @@ public:
         // they held is gone by the time Drive comes back up.
         const Pair v = vmin(vmax(x * Pair(drive), Pair(-kLimit)), Pair(kLimit));
         // The core's gain follows the flux as it stood before this sample, refreshed every
-        // other sample: the flux (a 5 Hz low-pass of the signal) moves by a few parts in ten
-        // thousand per sample, so the gain it sets moves less than that, and the square root
+        // other sample: the flux (a low-pass at about a hertz) moves slowly enough that the gain
+        // it sets moves by a few parts in ten thousand per sample up to +12 dBFS, and the square root
         // and the division stay off the path from this sample's input to its output.
         if ((refresh ^= 1) != 0)
             gain = coreGain(flux + Pair(fit.phi0)) * Pair(coreNorm);
@@ -189,6 +198,9 @@ public:
             Pair y = s;
             if (maxAbs(s) > stage2Start)
                 y = s - ramp(s - Pair(f.t2p), f.w2p, invW2p) + ramp(-s - Pair(f.t2n), f.w2n, invW2n);
+            // The flux also takes fluxTap of what the stages added, DC included (0 for a unit
+            // whose core sees only its input: the flux is then what it was).
+            flux += Pair(fluxTapCoeff) * (y - v);
             if (grid)
             {
                 y += Pair(1.0 - f.r) * cathode;
@@ -229,7 +241,7 @@ private:
 
     static constexpr double kLimit = 256.0;   // +48 dBFS
     tubenet::AmpFit fit {};
-    double hpCoeff = 0.0, fluxCoeff = 0.0, cathodeCoeff = 1.0, chargeCoeff = 0.0, leakCoeff = 0.0;
+    double hpCoeff = 0.0, fluxCoeff = 0.0, fluxTapCoeff = 0.0, cathodeCoeff = 1.0, chargeCoeff = 0.0, leakCoeff = 0.0;
     double invQp2 = 0.0, invQo2 = 0.0, invWp = 0.0, invWn = 0.0, invWs = 0.0, invW2p = 0.0, invW2n = 0.0;
     double coreNorm = 1.0, stage1Start = 0.0, stage2Start = 0.0;
     bool polyCore = false, grid = true;

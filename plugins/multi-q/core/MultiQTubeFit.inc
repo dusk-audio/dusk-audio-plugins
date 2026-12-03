@@ -156,27 +156,27 @@ inline constexpr double kMeqAmpLowPassHz = 44597.6425;
 
 // ---- amplifier of each unit, large signal (MultiQTube::Amp; fields as in AmpFit)
 inline constexpr AmpFit kEqpAmp {
-    5,   // fluxHz
+    1.5,   // fluxHz
     0,   // phi0
     0,   // fa
     0,   // fb
     0,   // fc
-    0.0158171959,   // k2
-    0.205756064,   // k3
-    4.95042229,   // k4
-    39.473481,   // k5
-    0.159854362,   // qp
-    0.130569963,   // qo
-    6.47043818,   // tp
-    6.05222471,   // wp
-    6.03412291,   // tn
-    8.10733361,   // wn
+    0.0492081216,   // k2
+    1.8321462,   // k3
+    186.018232,   // k4
+    4832.56517,   // k5
+    0.0465289132,   // qp
+    0.0392515769,   // qo
+    6.31364529,   // tp
+    6.00379633,   // wp
+    6.07398977,   // tn
+    7.13263736,   // wn
     10,   // c1
     1,   // s1
     0.1,   // ws
     -0.00019998422,   // a2
     -0.000950622955,   // a3
-    1.43497425e-05,   // a5
+    1.59150844e-05,   // a5
     30,   // t2p
     1,   // w2p
     30,   // t2n
@@ -186,13 +186,14 @@ inline constexpr AmpFit kEqpAmp {
     1,   // r
     0,   // cathodeHz
     0.9,   // highPassHz
+    0.807503003,   // fluxTap
 };
 inline constexpr AmpFit kMeqAmp {
-    3.64437433,   // fluxHz
+    1.15,   // fluxHz
     0,   // phi0
-    9.20749307,   // fa
-    10.4098639,   // fb
-    24.935057,   // fc
+    92.4680454,   // fa
+    104.543089,   // fb
+    25255.8038,   // fc
     0,   // k2
     0,   // k3
     0,   // k4
@@ -218,4 +219,5 @@ inline constexpr AmpFit kMeqAmp {
     0.792111927,   // r
     198.330955,   // cathodeHz
     1.15,   // highPassHz
+    0,   // fluxTap
 };
