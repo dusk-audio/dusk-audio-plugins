@@ -272,6 +272,7 @@ namespace
         constexpr ImU32 chrome       = IM_COL32(205, 207, 210, 255); // toggle lever and nut
         constexpr ImU32 chromeShade  = IM_COL32(106, 109, 113, 255);
         constexpr ImU32 hover        = IM_COL32(236, 232, 220, 110); // ring round a hovered toggle
+        constexpr ImU32 focus        = IM_COL32(237, 232, 207, 255); // and round a keyboard-focused one
         constexpr ImU32 lampLit      = IM_COL32(232, 38, 34, 255);   // pilot lamp: unit on
         constexpr ImU32 lampHot      = IM_COL32(255, 190, 180, 255); // its bright core
         constexpr ImU32 lampGlow     = IM_COL32(232, 38, 34, 56);
@@ -779,8 +780,17 @@ private:
         dl->AddRect(plate, end, ht::nameplateRim, 3.5f * s, 0, s);
         dl->AddLine(panel.P(24, 35), panel.P(185, 35), ht::greenEdge, s);
         panel.text(dl, 25, 8, 23.f, ht::ink, "MULTI-Q 2", -1, true);
-        // On the title's baseline: 8 + 23 = 15 + 16.
-        panel.text(dl, 184, 15, ht::textSize, ht::dim, "v" MQ2_VERSION_STRING, 1);
+        // On the title's baseline (8 + 23 = 15 + 16), right-aligned in the nameplate, but never
+        // closer than 5 px to the title: a wider fallback face (DejaVu Sans Bold, on a Linux
+        // without Liberation) would run the two together.
+        auto designWidth = [&](float size, const char* text) {
+            const float px = size * s;
+            return panel.pickFont(px)->CalcTextSizeA(px, FLT_MAX, 0.f, text).x / s;
+        };
+        const char* const version = "v" MQ2_VERSION_STRING;
+        const float versionLeft = std::max(184.f - designWidth(ht::textSize, version),
+                                           25.f + designWidth(23.f, "MULTI-Q 2") + 5.f);
+        panel.text(dl, versionLeft, 15, ht::textSize, ht::dim, version, -1);
         panel.text(dl, 944, 10, 21.f, ht::ink, "DUSK AUDIO", 1, true);
         ImGui::SetCursorScreenPos(plate);
         if (ImGui::InvisibleButton("titlecredits", end - plate))
@@ -3580,9 +3590,12 @@ private:
         const float s = sc();
         const ImVec2 b0 = panel.P(cx - 14.f, cy - 26.f), b1 = panel.P(cx + 14.f, cy + 26.f);
         ImGui::SetCursorScreenPos(b0);
-        ImGui::InvisibleButton(id, b1 - b0);
+        // The pointer turns it over on press, as a toggle does; keyboard navigation reaches it
+        // (Space or Enter turns it over), as it reached the menu these switches replaced.
+        if (ImGui::InvisibleButton(id, b1 - b0, ImGuiButtonFlags_EnableNav | ImGuiButtonFlags_PressedOnClick))
+            onClick();
         const bool hov = ImGui::IsItemHovered();
-        if (ImGui::IsItemClicked()) onClick();
+        const bool focused = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
         const ImVec2 c = panel.P(cx, cy);
         const ImVec2 tip(c.x, c.y + (on ? -19.f : 19.f) * s);
         const ImVec2 shade(1.f * s, 1.6f * s);   // cast down and right, as every part's
@@ -3593,7 +3606,7 @@ private:
         dl->AddLine(c, tip, th::chromeShade, 5.f * s);                         // lever
         dl->AddLine(ImVec2(c.x - 0.8f * s, c.y), ImVec2(tip.x - 0.8f * s, tip.y), th::chrome, 2.4f * s);
         tubeDisc(dl, tip, 3.8f * s, th::chromeLight, th::chromeShade);         // its rounded end
-        if (hov) dl->AddCircle(c, 13.f * s, th::hover, 24, 1.2f * s);
+        if (hov || focused) dl->AddCircle(c, 13.f * s, focused ? th::focus : th::hover, 24, (focused ? 1.6f : 1.2f) * s);
         if (label) panel.text(dl, cx, cy - 44.f, kTubeLegendSize, active ? th::legend : th::legendDim, label, 0, true);
     }
 

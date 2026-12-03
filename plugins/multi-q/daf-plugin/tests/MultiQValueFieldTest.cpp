@@ -106,6 +106,35 @@ void tubePlateSwitches()
     dusktest::guards(passed == 24, "Tube faceplate switches: " + std::to_string(passed) + "/24 clicks from every host state");
 }
 
+// Keyboard navigation reaches the same three switches, as it reached the routing menu they
+// replaced: focused, with the cursor shown, Space turns one over in one gesture (off from its
+// default on, then on again).
+void tubePlateSwitchesByKeyboard()
+{
+    dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
+    ImGuiWindow* window = ImGui::FindWindowByName("MultiQ2");
+    struct Switch { const char* id; uint32_t parameter; };
+    const Switch switches[] = {
+        {"tprgin", kParamTubeEqProgramIn}, {"tmidin", kParamTubeEqMidIn}, {"tmidpw", kParamTubeEqMidEnabled},
+    };
+    int passed = 0;
+    for (const Switch& sw : switches)
+        for (float to : {0.f, 1.f})
+        {
+            ImGui::SetFocusID(window->GetID(sw.id), window);
+            ImGui::GetCurrentContext()->NavCursorVisible = true;
+            host.frame();
+            host.ui.hostEvents.clear();
+            host.key(ImGuiKey_Space);
+            float value = -1.f;
+            if (host.eventsSince(0) == 3 && host.protocolOk(0) && host.lastWrite(0, sw.parameter, value) && value == to)
+                ++passed;
+            else
+                std::printf("Tube switch %s: Space did not turn it %s in one gesture\n", sw.id, to > 0.5f ? "on" : "off");
+        }
+    dusktest::guards(passed == 6, "Tube faceplate switches by keyboard: " + std::to_string(passed) + "/6 Space presses");
+}
+
 void tubeMasterPower()
 {
     dusktest::EditorHost<DAF::MultiQUI> host(960, 680, {{kParamEqType, 3.f}});
@@ -362,6 +391,7 @@ int main()
     helpOverlayBlocksKeyboard();
     resetSizeWinsTheFrame();
     tubePlateSwitches();
+    tubePlateSwitchesByKeyboard();
     tubeMasterPower();
     masterBypassAcrossModes();
     graphVisibility();

@@ -72,10 +72,12 @@ double rmsOver(const std::vector<float>& y, double sr, double fromSeconds, doubl
     return std::sqrt(sum / (double)(to - from));
 }
 
-// A 1 kHz tone at -20 dBFS on both channels, processed in place in 512-sample blocks, with
-// `length` samples of `bad` at 1 s on both channels. Every output sample must be finite, and
-// 1.5 s after the burst each channel must play at its level from before it.
-void character(double sr, int eqType, float tubeInputDb, float bad, int length)
+// A 1 kHz tone at -20 dBFS on both channels in 512-sample blocks, with `length` samples of
+// `bad` at 1 s on both channels. Every output sample must be finite, and 1.5 s after the burst
+// each channel must play at its level from before it. In place the host's buffers are both
+// input and output; out of place the output goes to buffers of its own, and the input buffers
+// must come back untouched.
+void character(double sr, int eqType, float tubeInputDb, float bad, int length, bool inPlace = true)
 {
     Plugin plugin(sr, 512, [&](DAF_NAMESPACE::PluginExporter& p) {
         p.setParameterValue(kParamEqType, (float)eqType);
@@ -87,20 +89,31 @@ void character(double sr, int eqType, float tubeInputDb, float bad, int length)
         l[(size_t)i] = r[(size_t)i] = (float)(0.1 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / sr));
     const int at = (int)sr + 100;
     for (int i = 0; i < length; ++i) l[(size_t)(at + i)] = r[(size_t)(at + i)] = bad;
+    const std::vector<float> inL(l), inR(r);
+    std::vector<float> outL(inPlace ? 0 : (size_t)total), outR(inPlace ? 0 : (size_t)total);
     for (int pos = 0; pos < total; pos += 512)
     {
         const int n = std::min(512, total - pos);
-        plugin.run(&l[(size_t)pos], &r[(size_t)pos], &l[(size_t)pos], &r[(size_t)pos], n);
+        float* const toL = inPlace ? &l[(size_t)pos] : &outL[(size_t)pos];
+        float* const toR = inPlace ? &r[(size_t)pos] : &outR[(size_t)pos];
+        plugin.run(&l[(size_t)pos], &r[(size_t)pos], toL, toR, n);
     }
+    const std::vector<float>& yL = inPlace ? l : outL;
+    const std::vector<float>& yR = inPlace ? r : outR;
     bool finite = true;
-    for (int i = 0; i < total; ++i) finite = finite && std::isfinite(l[(size_t)i]) && std::isfinite(r[(size_t)i]);
-    const double changeL = 20.0 * std::log10(rmsOver(l, sr, 2.5, 3.0) / rmsOver(l, sr, 0.5, 1.0));
-    const double changeR = 20.0 * std::log10(rmsOver(r, sr, 2.5, 3.0) / rmsOver(r, sr, 0.5, 1.0));
+    for (int i = 0; i < total; ++i) finite = finite && std::isfinite(yL[(size_t)i]) && std::isfinite(yR[(size_t)i]);
+    const double changeL = 20.0 * std::log10(rmsOver(yL, sr, 2.5, 3.0) / rmsOver(yL, sr, 0.5, 1.0));
+    const double changeR = 20.0 * std::log10(rmsOver(yR, sr, 2.5, 3.0) / rmsOver(yR, sr, 0.5, 1.0));
     const bool recovered = std::abs(changeL) <= 0.1 && std::abs(changeR) <= 0.1;
-    std::printf("  %-7s %6.0f Hz, input %+3.0f dB, %-6g x%-2d: level 1.5 s after %+7.2f / %+7.2f dB, output finite %d\n",
-                kEqTypeNames[eqType], sr, (double)tubeInputDb, (double)bad, length, changeL, changeR, (int)finite);
+    // Byte compares: a NaN in the input never equals itself.
+    const bool inputKept = inPlace || (std::memcmp(l.data(), inL.data(), sizeof(float) * (size_t)total) == 0
+                                       && std::memcmp(r.data(), inR.data(), sizeof(float) * (size_t)total) == 0);
+    std::printf("  %-7s %6.0f Hz, input %+3.0f dB, %-6g x%-2d, %s: level 1.5 s after %+7.2f / %+7.2f dB, output finite %d\n",
+                kEqTypeNames[eqType], sr, (double)tubeInputDb, (double)bad, length, inPlace ? "in place    " : "out of place",
+                changeL, changeR, (int)finite);
     check(finite, "every output sample is finite");
     check(recovered, "the character plays at its level again after the burst");
+    check(inputKept, "the host's input buffers are left alone");
 }
 
 // In the hard bypass the output is the input with every sample that is not audio silenced,
@@ -142,8 +155,13 @@ int main()
     for (double sr : {48000.0, 96000.0})
     {
         for (int eqType : {Digital, Match, British, Tube})
+        {
             for (float bad : {1.0e38f, nan, inf})
                 character(sr, eqType, 0.0f, bad, 8);
+            // Out of place the guard's copy into the outputs is what each character reads.
+            for (float bad : {1.0e38f, nan})
+                character(sr, eqType, 0.0f, bad, 8, false);
+        }
         // The Tube cases that latched: one sample, a short burst, and input gain in front.
         character(sr, Tube, 0.0f, 3.0e38f, 1);
         character(sr, Tube, 12.0f, 1.0e38f, 1);
