@@ -214,6 +214,6 @@ endif()
 # meters are read straight off the live DSP through MultiQAccess.hpp rather than
 # published to the host, so the harness correctly reports that it would pass
 # vacuously.
-dusk_daf_add_ui_drag_test(multi-q-2 323 618)   # Digital-mode GAIN knob
+dusk_daf_add_ui_drag_test(multi-q-2 284 618)   # Digital-mode GAIN knob, design coordinates of the 960 x 680 default (no letterbox)
 dusk_daf_add_resize_test(multi-q-2)
 dusk_daf_add_clap_preset_test(multi-q-2)
