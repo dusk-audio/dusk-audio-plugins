@@ -125,7 +125,7 @@ protected:
         // host restores every parameter value; matching the restored values back to a preset
         // recovers the selection. It also keeps the selection through a BYPASS toggle (no
         // sound parameter changes) and clears it once an edit diverges from every preset.
-        if (index < kParamVuL && index != kParamBypass)
+        if (!tmIsOutputParameter(index) && index != kParamBypass)
             syncPresetSelection();
     }
 
@@ -246,7 +246,7 @@ private:
         duskdaf::scanUserPresets(
             configDir(), ".tmpreset", userPresets,
             [](const std::filesystem::path& path, UserPreset& preset) {
-                for (uint32_t i = 0; i < kParamVuL; ++i)
+                for (uint32_t i = 0; i < kParamCount; ++i)
                     preset.vals[i] = kTmParams[i].def;
                 std::ifstream input(path);
                 std::string line;
@@ -262,8 +262,8 @@ private:
                     }
                     const float value = static_cast<float>(
                         std::atof(line.c_str() + equals + 1));
-                    for (uint32_t i = 0; i < kParamVuL; ++i)
-                        if (key == kTmParams[i].id)
+                    for (uint32_t i = 0; i < kParamCount; ++i)
+                        if (!tmIsOutputParameter(i) && key == kTmParams[i].id)
                         {
                             preset.vals[i] = value;
                             break;
@@ -280,8 +280,8 @@ private:
         const auto saved = duskdaf::writeUserPreset(
             configDir(), ".tmpreset", rawName,
             [this](std::ostream& output) {
-                for (uint32_t i = 0; i < kParamVuL; ++i)
-                    if (i != kParamBypass)
+                for (uint32_t i = 0; i < kParamCount; ++i)
+                    if (i != kParamBypass && !tmIsOutputParameter(i))
                         output << kTmParams[i].id << '=' << values[i] << '\n';
             }, true); // This editor retains its existing Save-as-replace behavior.
         if (!saved)
@@ -301,8 +301,8 @@ private:
         // incomplete or legacy file loads to the exact values its cached identity records —
         // otherwise a missing key would keep the current value and deriveUserPreset() could
         // never match. BYPASS is left alone (never saved, and not part of preset identity).
-        for (uint32_t i = 0; i < kParamVuL; ++i)
-            if (i != kParamBypass) setP(i, kTmParams[i].def);
+        for (uint32_t i = 0; i < kParamCount; ++i)
+            if (i != kParamBypass && !tmIsOutputParameter(i)) setP(i, kTmParams[i].def);
         std::string line;
         while (std::getline(f, line))
         {
@@ -311,8 +311,8 @@ private:
             const std::string key = line.substr(0, eq);
             if (key == "name") continue;
             const float v = (float) std::atof(line.c_str() + eq + 1);
-            for (uint32_t i = 0; i < kParamVuL; ++i)
-                if (key == kTmParams[i].id) { setP(i, v); break; }
+            for (uint32_t i = 0; i < kParamCount; ++i)
+                if (!tmIsOutputParameter(i) && key == kTmParams[i].id) { setP(i, v); break; }
         }
         currentPreset = -1;
         currentUserName = name;
@@ -339,7 +339,7 @@ private:
             // Oversampling and the front-panel toggles it leaves alone must not disqualify.
             tmApplyPreset(idx, [&](uint32_t id, float v)
             {
-                if (ok && id < kParamVuL && id != kParamBypass && !paramMatches(id, v)) ok = false;
+                if (ok && !tmIsOutputParameter(id) && id != kParamBypass && !paramMatches(id, v)) ok = false;
             });
             if (ok) return idx;
         }
@@ -354,8 +354,8 @@ private:
             // Skip BYPASS (not saved) and OVERSAMPLING: the latter is a hidden,
             // non-automatable param the host need not restore on reload, so it must not be
             // part of preset identity — matching deriveFactoryPreset(), which skips it too.
-            for (uint32_t id = 0; id < kParamVuL && ok; ++id)
-                if (id != kParamBypass && id != kParamOversampling
+            for (uint32_t id = 0; id < kParamCount && ok; ++id)
+                if (id != kParamBypass && id != kParamOversampling && !tmIsOutputParameter(id)
                     && !paramMatches(id, userPresets[i].vals[id])) ok = false;
             if (ok) return (int) i;
         }
@@ -448,9 +448,9 @@ private:
     void initDefaults()
     {
         currentPreset = -1;
-        for (uint32_t i = 0; i < kParamVuL; ++i)
+        for (uint32_t i = 0; i < kParamCount; ++i)
         {
-            if (i == kParamBypass) continue;   // don't fight host bypass on Init
+            if (i == kParamBypass || tmIsOutputParameter(i)) continue;   // don't fight host bypass on Init
             const float d = kTmParams[i].def;
             values[i] = d;
             editParameter(i, true); setParameterValue(i, d); editParameter(i, false);
@@ -1201,7 +1201,7 @@ private:
     // A user preset caches its saved parameter values (indexed by param id, meters
     // excluded) so the active selection can be re-derived from the current values after a
     // project reload — see syncPresetSelection().
-    struct UserPreset { std::string name, path; float vals[kParamVuL]; };
+    struct UserPreset { std::string name, path; float vals[kParamCount]; };
     std::vector<UserPreset> userPresets;
     char    saveBuf[64] = {};
     bool    saveFailed = false;   // last SAVE wrote nothing; dialog stays open

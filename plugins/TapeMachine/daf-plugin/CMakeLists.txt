@@ -132,6 +132,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         ../core/TapeMachineDSP.cpp
         ../core/TapeMachineSwitcher.cpp)
     target_include_directories(TapeMachine2SwitcherTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
     target_compile_features(TapeMachine2SwitcherTest PRIVATE cxx_std_17)

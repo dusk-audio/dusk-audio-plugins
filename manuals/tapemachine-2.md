@@ -82,12 +82,10 @@ installed for old-session compatibility.
 - **Output** ranges from -12 to +12 dB.
 - **Gain Link** ties Output to Input: Output is always the exact opposite of
   Input (Input +6 dB gives Output -6 dB), and moving either knob moves the other.
-  The gain you add going in is taken off coming out. The level change that
-  remains is what the tape itself does: driven hard by a loud source, tape
-  compresses and the result comes out lower, by several dB on the hottest
-  presets; a few settings come out a little louder than they go in. Nothing
-  measures or rides the level. Loading a preset sets its own Output value for
-  use with the link off.
+  The gain you add going in is taken off coming out. Tape compression can
+  still lower the level, especially on the hottest presets. Factory presets
+  have their own playback calibration; Gain Link does not ride the level.
+  Loading a preset also sets its Output value for use with the link off.
 
 ### Tape character
 
@@ -202,22 +200,17 @@ level compensation. Turn it off for independent input and output gains.
 compressing. Gain Link removes the gain you added, not the compression. Turn the
 link off and raise Output if you want to make it up.
 
-**A preset change takes a moment to arrive.** Changing the machine, the speed or
-the calibration, or (with Gain Link on) dropping Input by more than 6 dB at
-once, is a short morph: for about 60 ms the old setting and the new one both
+**A preset change takes a moment to arrive.** Changing the machine, the speed,
+the tape type or the calibration, or dropping Input by more than 2 dB at once
+with Gain Link on, is a short morph: for about 60 ms the old and new settings both
 play, as on the tape machines this plugin is modelled on. There is no cut and no
 burst; between two very different presets the level can dip a few dB while both
 play. The morph starts one to three processing blocks after the change, so that
 a whole preset arrives together; a change made while a morph is running waits
-for that morph to end first. With Gain Link off, Input and Output are plain
-level controls at any size of step: they act at once and are not morphed. A drop
-of Input by more than 6 dB at once then restarts the tape path over a couple of
-milliseconds, as before, and a second such drop within a tenth of a second
-follows the knob smoothly instead. The same goes for a preset loaded while Gain
-Link is off: if it lowers Input by more than 6 dB, the old setting is cut over a
-couple of milliseconds. If the preset also changes the machine, the speed or
-the calibration, or turns Gain Link on in the same moment as it lowers Input,
-the morph to the new setting follows that cut.
+for that morph to end first. With Gain Link off, Input and Output move smoothly
+without restarting the tape path. If only Input drops sharply when the deck is
+switched and the old levels were steady, the outgoing deck holds those levels
+while the new setting fades in.
 
 **Bypass and Thru take a moment.** Switching Bypass or the Thru path on or off
 is a short morph too, of about 45 ms, as on the tape machines this plugin is
