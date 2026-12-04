@@ -22,13 +22,23 @@
 // For every factory program, a session as 1.0.13 and as 1.0.0 saved it (the latter with the
 // framework's section markers and bypass symbol from before its rename) restores the parameters it
 // does not name to their defaults and every other parameter to its saved value, and a 1.0.14 session
-// restores all of them:
-//   * CLAP (Linux and macOS): the values the host reads; a 1.0.13 state, and a 1.0.0 one on program 0,
-//     plays the same samples as the same state naming the missing parameters at their defaults;
+// restores all of them. Each session is saved on the program twice:
+//   * as the program left it, right after it was picked;
+//   * with every value it names moved afterwards (movedValues()), away from the value the program
+//     sets (the default for bypass and oversampling, which no program sets) and from the default as
+//     well wherever the parameter has a third value. A saved value the restore does not apply stays
+//     at the program's, which only these sessions tell apart from the saved one. A switch the program
+//     sets away from its default can only move back to the default; the session as the program left
+//     it is the one that shows such a switch set to its default as if the session did not name it.
+// What is held, per format:
+//   * CLAP (Linux and macOS): the values the host reads; a 1.0.13 session, and a 1.0.0 one on
+//     program 0, as the program left it plays the same samples as the same state naming the missing
+//     parameters at their defaults (with every value moved the plugin is bypassed, where the missing
+//     parameters have no say in what it plays);
 //   * VST3 (Linux and macOS): the values the plugin saves again and those the host reads, on an
 //     instance whose every value was away from its default before;
 //   * AU (macOS), with the class info Logic keeps: the values, and a factory preset the host loads,
-//     afterwards or into a new instance, sets its calibration.
+//     after a 1.0.13 session as the program left it or into a new instance, sets its calibration.
 //
 //   TapeMachine2SessionRecallTest clap|vst3|au <plugin binary>
 //
@@ -160,9 +170,61 @@ std::string name(const int program)
     return std::string(kTmPresets[program].name) + " (program " + std::to_string(program) + ")";
 }
 
-std::string what(const SavedBy by, const int program, const uint32_t index)
+// What a session saved on a factory program names: the values the program set, saved right after it
+// was picked, or every one of them moved afterwards (movedValues()).
+enum class Edit { none, moved };
+
+const char* label(const Edit edit)
 {
-    return name(program) + ", " + label(by) + " session: " + kTmParams[index].id
+    return edit == Edit::none ? "as the program left it" : "with every value moved";
+}
+
+// A choice or switch moved off `from`: the nearest other value that is not the default either, the
+// lower one first; the default when that is the only other value.
+float movedChoice(const TmParam& param, const float from)
+{
+    for (float distance = 1.0f; distance <= param.max - param.min; distance += 1.0f)
+        for (const float to : { from - distance, from + distance })
+            if (to >= param.min && to <= param.max && to != param.def)
+                return to;
+    return param.def;
+}
+
+// A knob turned off `from`: an eighth of its range towards the far end of the range, or two eighths
+// when one would land near the default.
+float movedKnob(const TmParam& param, const float from)
+{
+    const float eighth = (param.max - param.min) / 8.0f;
+    const float step = from <= (param.min + param.max) / 2.0f ? eighth : -eighth;
+    return std::fabs(from + step - param.def) >= eighth / 2.0f ? from + step : from + 2.0f * step;
+}
+
+// The values of a session saved on factory program `program` after every parameter was moved off the
+// value the program left it at.
+std::vector<float> movedValues(const int program)
+{
+    const std::vector<float> loaded = programValues(program);
+    std::vector<float> moved(loaded);
+    for (uint32_t i = 0; i < kParamCount; ++i)
+    {
+        if (tmIsOutputParameter(i))
+            continue;
+        const TmParam& param = kTmParams[i];
+        moved[i] = param.kind == 'c' || param.kind == 'b' ? movedChoice(param, loaded[i]) : movedKnob(param, loaded[i]);
+        check(moved[i] != loaded[i] && moved[i] >= param.min && moved[i] <= param.max,
+              name(program) + ": " + param.id + " must move to another value in its range");
+    }
+    return moved;
+}
+
+std::vector<float> savedValues(const int program, const Edit edit)
+{
+    return edit == Edit::none ? programValues(program) : movedValues(program);
+}
+
+std::string what(const SavedBy by, const Edit edit, const int program, const uint32_t index)
+{
+    return name(program) + ", " + label(by) + " session " + label(edit) + ": " + kTmParams[index].id
          + (names(by, index) ? " must take its saved value" : " must take its default");
 }
 
@@ -348,40 +410,40 @@ int runClap(const char* const path)
     int programsWithCalibration = 0;
     for (int program = 0; program < kNumTmPresets; ++program)
     {
-        std::vector<float> values = programValues(program);
-        // Model a user edit so the host readback detects a fallback to either the program or the default.
-        constexpr float kSavedInputGain = 4.0f;
-        check(kSavedInputGain != values[kParamInputGain] && kSavedInputGain != kTmParams[kParamInputGain].def,
-              name(program) + ": the saved input gain must differ from the program and default");
-        values[kParamInputGain] = kSavedInputGain;
-        programsWithCalibration += anyAddedIn1014NonZero(values) ? 1 : 0;
+        programsWithCalibration += anyAddedIn1014NonZero(programValues(program)) ? 1 : 0;
 
-        for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
+        for (const Edit edit : { Edit::none, Edit::moved })
         {
-            const std::vector<float> expected = restoredValues(by, values);
-            ClapInstance session;
-            if (! session.open(library, textState(by, program, values)))
+            const std::vector<float> values = savedValues(program, edit);
+            for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
             {
-                check(false, name(program) + ": a " + label(by) + " state must load");
-                continue;
-            }
-            for (uint32_t i = 0; i < kParamCount; ++i)
-                if (! tmIsOutputParameter(i))
-                    check(session.value(i) == expected[i], what(by, program, i));
-
-            // the missing parameters at their defaults play as the same state naming them so
-            if (by == SavedBy::v1_0_13 || (by == SavedBy::v1_0_0 && program == 0))
-            {
-                ClapInstance named;
-                if (! named.open(library, textState(SavedBy::v1_0_14, program, expected)))
+                const std::vector<float> expected = restoredValues(by, values);
+                ClapInstance session;
+                if (! session.open(library, textState(by, program, values)))
                 {
-                    check(false, name(program) + ": a state naming every parameter must load");
+                    check(false, name(program) + ": a " + label(by) + " state " + label(edit) + " must load");
                     continue;
                 }
-                const std::vector<float> a = session.render(), b = named.render();
-                check(! a.empty() && a == b,
-                      name(program) + ", " + label(by)
-                          + " session: must play as the same state naming the missing parameters at their defaults");
+                for (uint32_t i = 0; i < kParamCount; ++i)
+                    if (! tmIsOutputParameter(i))
+                        check(session.value(i) == expected[i], what(by, edit, program, i));
+
+                // the missing parameters at their defaults play as the same state naming them so; as the
+                // program left it only, since with every value moved the plugin is bypassed, where the
+                // missing parameters have no say in what it plays
+                if (edit == Edit::none && (by == SavedBy::v1_0_13 || (by == SavedBy::v1_0_0 && program == 0)))
+                {
+                    ClapInstance named;
+                    if (! named.open(library, textState(SavedBy::v1_0_14, program, expected)))
+                    {
+                        check(false, name(program) + ": a state naming every parameter must load");
+                        continue;
+                    }
+                    const std::vector<float> a = session.render(), b = named.render();
+                    check(! a.empty() && a == b,
+                          name(program) + ", " + label(by) + " session " + label(edit)
+                              + ": must play as the same state naming the missing parameters at their defaults");
+                }
             }
         }
     }
@@ -599,26 +661,31 @@ int runVst3(const char* const path)
 
     for (int program = 0; program < kNumTmPresets; ++program)
     {
-        const std::vector<float> values = programValues(program);
-
-        for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
+        for (const Edit edit : { Edit::none, Edit::moved })
         {
-            const std::vector<float> expected = restoredValues(by, values);
-            Vst3Instance session;
-            if (! session.create(module) || ! session.load(beforeState) || ! session.load(textState(by, program, values)))
+            const std::vector<float> values = savedValues(program, edit);
+            for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
             {
-                check(false, name(program) + ": a " + label(by) + " state must load");
-                continue;
-            }
-            const std::map<std::string, float> plugin = session.saved();
-            for (uint32_t i = 0; i < kParamCount; ++i)
-            {
-                if (tmIsOutputParameter(i))
+                const std::vector<float> expected = restoredValues(by, values);
+                Vst3Instance session;
+                if (! session.create(module) || ! session.load(beforeState)
+                    || ! session.load(textState(by, program, values)))
+                {
+                    check(false, name(program) + ": a " + label(by) + " state " + label(edit) + " must load");
                     continue;
-                const auto it = plugin.find(symbol(SavedBy::v1_0_14, i));
-                check(it != plugin.end() && closeTo(it->second, expected[i]), what(by, program, i) + " in the plugin");
-                if (i != kParamBypass)
-                    check(closeTo(session.hostValue(i), expected[i]), what(by, program, i) + " in what the host reads");
+                }
+                const std::map<std::string, float> plugin = session.saved();
+                for (uint32_t i = 0; i < kParamCount; ++i)
+                {
+                    if (tmIsOutputParameter(i))
+                        continue;
+                    const auto it = plugin.find(symbol(SavedBy::v1_0_14, i));
+                    check(it != plugin.end() && closeTo(it->second, expected[i]),
+                          what(by, edit, program, i) + " in the plugin");
+                    if (i != kParamBypass)
+                        check(closeTo(session.hostValue(i), expected[i]),
+                              what(by, edit, program, i) + " in what the host reads");
+                }
             }
         }
     }
@@ -729,37 +796,40 @@ int runAu(const char* const path)
 
     for (int program = 0; program < kNumTmPresets; ++program)
     {
-        const std::vector<float> values = programValues(program);
-
         // saved on this factory preset from the host's menu
-        for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
+        for (const Edit edit : { Edit::none, Edit::moved })
         {
-            const std::vector<float> expected = restoredValues(by, values);
-            AuUnit session(component);
-            if (! session.load(by, program, values))
+            const std::vector<float> values = savedValues(program, edit);
+            for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
             {
-                check(false, name(program) + ": a " + label(by) + " AU class info must load");
-                continue;
-            }
-            for (uint32_t i = 0; i < kParamCount; ++i)
-                if (! tmIsOutputParameter(i))
-                    check(session.value(i) == expected[i], what(by, program, i));
-
-            // the host then picks another factory preset: its calibration applies
-            if (by == SavedBy::v1_0_13)
-            {
-                const int next = (program + 1) % kNumTmPresets;
-                const std::vector<float> nextValues = programValues(next);
-                check(session.pickFactoryPreset(next), name(next) + ": a factory preset must load after a restore");
+                const std::vector<float> expected = restoredValues(by, values);
+                AuUnit session(component);
+                if (! session.load(by, program, values))
+                {
+                    check(false, name(program) + ": a " + label(by) + " AU class info " + label(edit) + " must load");
+                    continue;
+                }
                 for (uint32_t i = 0; i < kParamCount; ++i)
                     if (! tmIsOutputParameter(i))
-                        check(session.value(i) == nextValues[i],
-                              name(next) + ": " + kTmParams[i].id
-                                  + " must take the factory preset's value when the host loads it after a restore");
+                        check(session.value(i) == expected[i], what(by, edit, program, i));
+
+                // the host then picks another factory preset: its calibration applies
+                if (edit == Edit::none && by == SavedBy::v1_0_13)
+                {
+                    const int next = (program + 1) % kNumTmPresets;
+                    const std::vector<float> nextValues = programValues(next);
+                    check(session.pickFactoryPreset(next), name(next) + ": a factory preset must load after a restore");
+                    for (uint32_t i = 0; i < kParamCount; ++i)
+                        if (! tmIsOutputParameter(i))
+                            check(session.value(i) == nextValues[i],
+                                  name(next) + ": " + kTmParams[i].id
+                                      + " must take the factory preset's value when the host loads it after a restore");
+                }
             }
         }
 
         // a factory preset the host loads into a new instance
+        const std::vector<float> values = programValues(program);
         AuUnit fresh(component);
         if (! fresh.pickFactoryPreset(program))
         {
