@@ -168,7 +168,15 @@ void checkBassVoicing()
     float maxDifference = 0.0f;
     // The detector has settled on a bass-dominated input by the second half.
     for (auto i = smallBlocks.size() / 2; i < smallBlocks.size(); ++i)
-        maxDifference = std::max (maxDifference, std::abs (smallBlocks[i] - largeBlocks[i]));
+    {
+        const float smallSample = smallBlocks[i], largeSample = largeBlocks[i];
+        if (! std::isfinite (smallSample) || ! std::isfinite (largeSample))
+        {
+            hold ("bass voicing", false, "settled 32- and 512-sample renders must be finite");
+            return;
+        }
+        maxDifference = std::max (maxDifference, std::abs (smallSample - largeSample));
+    }
     hold ("bass voicing", maxDifference < 1.0e-5f,
           "settled 32- and 512-sample renders agree after the harmonic contour takes over");
 }
