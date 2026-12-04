@@ -348,7 +348,12 @@ int runClap(const char* const path)
     int programsWithCalibration = 0;
     for (int program = 0; program < kNumTmPresets; ++program)
     {
-        const std::vector<float> values = programValues(program);
+        std::vector<float> values = programValues(program);
+        // Model a user edit so the host readback detects a fallback to either the program or the default.
+        constexpr float kSavedInputGain = 4.0f;
+        check(kSavedInputGain != values[kParamInputGain] && kSavedInputGain != kTmParams[kParamInputGain].def,
+              name(program) + ": the saved input gain must differ from the program and default");
+        values[kParamInputGain] = kSavedInputGain;
         programsWithCalibration += anyAddedIn1014NonZero(values) ? 1 : 0;
 
         for (const SavedBy by : { SavedBy::v1_0_13, SavedBy::v1_0_0, SavedBy::v1_0_14 })
