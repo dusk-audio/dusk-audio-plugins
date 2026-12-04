@@ -18,6 +18,7 @@
 // The default window fits the 960x680 face. Host-supplied sizes scale it uniformly.
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 #include "MultiQParams.hpp"
 #include "MultiQVersion.hpp"
 #include "MultiQProgramPresets.hpp"  // Digital factory presets (header dropdown)
@@ -365,11 +366,11 @@ namespace
     constexpr float kTubeGraphBand = kProgramPlate[1] - TGY0;
 }
 
-class MultiQUI : public UI, public duskdaf::ParamHost
+class MultiQUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     MultiQUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         for (uint32_t i = 0; i < kParamCount; ++i)
             values[i] = kMqParams[i].def;
@@ -394,6 +395,56 @@ public:
     void setParam(uint32_t idx, float v) override { setParameterValue(idx, v); }
 
 protected:
+    // The mirror, the meters, the dynamics and limiter gain, solo, the Match state and
+    // the analysers' latest samples.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+       #if DAF_PLUGIN_WANT_DIRECT_ACCESS
+        void* const inst = getPluginInstancePointer();
+        if (inst == nullptr)
+            return hash.value;
+        if (multiQGetInputPeakL != nullptr)
+            hash.add(multiQGetInputPeakL(inst)).add(multiQGetInputPeakR(inst))
+                .add(multiQGetOutputPeakL(inst)).add(multiQGetOutputPeakR(inst));
+        if (multiQGetLimiterGR != nullptr)
+            hash.add(multiQGetLimiterGR(inst));
+        if (multiQGetBandDynGain != nullptr)
+            for (int b = 0; b < 8; ++b)
+                hash.add(multiQGetBandDynGain(inst, b));
+        if (multiQGetSoloBand != nullptr)
+            hash.add(multiQGetSoloBand(inst));
+        if (multiQGetSoloDelta != nullptr)
+            hash.add(multiQGetSoloDelta(inst));
+        if (multiQMatchIsLearning != nullptr)
+            hash.add(multiQMatchIsLearning(inst));
+        if (multiQMatchFrameCount != nullptr)
+            hash.add(multiQMatchFrameCount(inst));
+        if (multiQMatchHasCurrent != nullptr)
+            hash.add(multiQMatchHasCurrent(inst));
+        if (multiQMatchHasReference != nullptr)
+            hash.add(multiQMatchHasReference(inst));
+        if (multiQMatchHasCorrection != nullptr)
+            hash.add(multiQMatchHasCorrection(inst));
+        float recent[256];
+        if (multiQGetInputSpectrum != nullptr)
+            if (const auto* ring = multiQGetInputSpectrum(inst))
+            {
+                ring->snapshot(recent, 256);
+                hash.bytes(recent, sizeof(recent));
+            }
+        if (multiQGetOutputSpectrum != nullptr)
+            if (const auto* ring = multiQGetOutputSpectrum(inst))
+            {
+                ring->snapshot(recent, 256);
+                hash.bytes(recent, sizeof(recent));
+            }
+       #endif
+        return hash.value;
+    }
+
     void parameterChanged(uint32_t index, float value) override
     {
         if (index >= kParamCount) return;

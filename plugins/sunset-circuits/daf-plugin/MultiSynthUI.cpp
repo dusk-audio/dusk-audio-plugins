@@ -15,6 +15,7 @@
 // MultiSynthAccess bridge with output-param fallback for split LV2 UIs.
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 
 #include "MultiSynthAccess.hpp"
 #include "MultiSynthParams.hpp"
@@ -109,7 +110,7 @@ namespace
     static_assert(kNumModDstLabels == msynth::kNumModDests,   "kModDst vs msynth::ModDest");
 }
 
-class MultiSynthUI : public UI, public duskdaf::ParamHost
+class MultiSynthUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     //--- duskdaf::ParamHost -----------------------------------------------------
@@ -142,7 +143,7 @@ public:
     void setParam(uint32_t idx, float v) override { setParameterValue(idx, v); }
 
     MultiSynthUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         for (uint32_t i = 0; i < kNumCoreParams; ++i)
             defaults[i] = values[i] = kParamDefs[i].def;
@@ -238,6 +239,32 @@ public:
     }
 
 protected:
+    // The mirror, the output meter, the arpeggiator step, the held notes, the wheels
+    // and the MIDI program signal.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+       #if DAF_PLUGIN_WANT_DIRECT_ACCESS
+        if (void* const inst = getPluginInstancePointer())
+        {
+            if (multiSynthGetOutLevelL != nullptr && multiSynthGetOutLevelR != nullptr)
+                hash.add(multiSynthGetOutLevelL(inst)).add(multiSynthGetOutLevelR(inst));
+            if (multiSynthGetMidiProgramSignal != nullptr)
+                hash.add(multiSynthGetMidiProgramSignal(inst));
+        }
+       #endif
+        hash.add(liveStep());
+        if (msynth::MultiSynthDSP* const d = dspAccess())
+        {
+            uint64_t heldLo = 0, heldHi = 0;
+            d->getHeldNotes(heldLo, heldHi);
+            hash.add(heldLo).add(heldHi).add(d->getPitchBend()).add(d->getModWheel());
+        }
+        return hash.value;
+    }
+
     void parameterChanged(uint32_t index, float value) override
     {
         if (index < kParamCount)

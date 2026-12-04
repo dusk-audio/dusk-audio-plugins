@@ -13,6 +13,7 @@
 // pre/post spectrum is drawn behind it.
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 #include "FourKEQAccess.hpp"
 #include "FourKEQParams.hpp"
 #include "FourKEQDSP.hpp"
@@ -255,11 +256,11 @@ namespace
     }
 }
 
-class FourKEQUI : public UI, public duskdaf::ParamHost
+class FourKEQUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     FourKEQUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         supportersOverlay.setActionLink("Open crash log folder",
                                         [] { DuskCrashLog::openLogFolder(); });
@@ -286,6 +287,31 @@ public:
     void setParam(uint32_t idx, float v) override { setParameterValue(idx, v); }
 
 protected:
+    // The mirror, the peak meters and the analyser's latest samples.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+       #if DAF_PLUGIN_WANT_DIRECT_ACCESS
+        if (void* inst = getPluginInstancePointer())
+        {
+            if (fourKEQGetInputPeakL != nullptr)
+                hash.add(fourKEQGetInputPeakL(inst)).add(fourKEQGetInputPeakR(inst))
+                    .add(fourKEQGetOutputPeakL(inst)).add(fourKEQGetOutputPeakR(inst));
+            const bool pre = values[kSpectrumPrePost] > 0.5f;
+            if ((pre ? fourKEQGetPreSpectrum : fourKEQGetPostSpectrum) != nullptr)
+                if (const auto* ring = pre ? fourKEQGetPreSpectrum(inst) : fourKEQGetPostSpectrum(inst))
+                {
+                    float recent[256];
+                    ring->snapshot(recent, 256);
+                    hash.bytes(recent, sizeof(recent));
+                }
+        }
+       #endif
+        return hash.value;
+    }
+
     void parameterChanged(uint32_t index, float value) override
     {
         if (index >= kParamCount) return;

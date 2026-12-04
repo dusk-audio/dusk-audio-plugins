@@ -39,6 +39,7 @@
 // stay reachable to a host as automation targets and through saved state.
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 #include "DuskVerbAccess.hpp"
 #include "DuskVerbEditorIdentity.hpp"
 #include "DuskVerbTonalCorrection.hpp"
@@ -299,7 +300,7 @@ namespace
 
 } // namespace
 
-class DuskVerbUI : public UI, public duskdaf::ParamHost
+class DuskVerbUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     //--- duskdaf::ParamHost ---------------------------------------------------
@@ -317,7 +318,7 @@ public:
     }
 
     DuskVerbUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         for (int i = 0; i < duskverb::kNumParams; ++i)
             values_[i] = duskverb::knobDefault(duskverb::paramDesc(i));
@@ -361,6 +362,31 @@ public:
     }
 
 protected:
+    // The mirror, the state revision, the level rails, the tail history and the CPU
+    // readout at the tenth of a percent it is printed at.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values_)
+            hash.add(value);
+        void* const instance = getPluginInstancePointer();
+        if (duskVerbStateRevision != nullptr)
+            hash.add(duskVerbStateRevision(instance));
+        for (float (*level)(void*) noexcept : { duskVerbGetInputLevelL, duskVerbGetInputLevelR,
+                                                duskVerbGetOutputLevelL, duskVerbGetOutputLevelR })
+            if (level != nullptr)
+                hash.add(level(instance));
+        if (duskVerbGetCpuLoad != nullptr)
+            hash.add(std::lround(duskVerbGetCpuLoad(instance) * 1000.0f));
+        if (duskVerbGetTailHistory != nullptr)
+        {
+            float tail[kTailFrames];
+            const int frames = duskVerbGetTailHistory(instance, tail, kTailFrames);
+            hash.add(frames).bytes(tail, sizeof(float) * static_cast<std::size_t>(std::max(0, frames)));
+        }
+        return hash.value;
+    }
+
     //--- host -> UI -----------------------------------------------------------
     void parameterChanged(uint32_t index, float value) override
     {

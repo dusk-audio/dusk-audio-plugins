@@ -6,6 +6,7 @@
 // All rendering is custom ImDrawList work in a 900x340 design space.
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 #include "TapeEchoAccess.hpp"
 #include "TapeEchoDSP.hpp"
 #include "TapeEchoParams.hpp"
@@ -55,7 +56,7 @@ namespace
 
 }
 
-class TapeEchoUI : public UI, public duskdaf::ParamHost
+class TapeEchoUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     //--- duskdaf::ParamHost: forward the shared widgets' edits to the host ------
@@ -115,7 +116,7 @@ public:
     }
 
     TapeEchoUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         supportersOverlay.setActionLink("Open crash log folder",
                                         [] { DuskCrashLog::openLogFolder(); });
@@ -178,6 +179,26 @@ public:
     }
 
 protected:
+    // The mirror, the record meter and the sync readout's range warning.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+       #if DAF_PLUGIN_WANT_DIRECT_ACCESS
+        if (void* const inst = getPluginInstancePointer())
+        {
+            if (tapeEchoGetRecordVuLevel != nullptr)
+                hash.add(tapeEchoGetRecordVuLevel(inst));
+            if (tapeEchoGetRecordPeakLevel != nullptr)
+                hash.add(tapeEchoGetRecordPeakLevel(inst));
+            if (tapeEchoGetSyncNoteOutOfRange != nullptr)
+                hash.add(tapeEchoGetSyncNoteOutOfRange(inst));
+        }
+       #endif
+        return hash.value;
+    }
+
     void parameterChanged(uint32_t index, float value) override
     {
         if (index >= kParamCount)

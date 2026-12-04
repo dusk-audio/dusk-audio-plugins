@@ -652,6 +652,7 @@ inline unsigned multibandShownBands(const bool enabled[4]) noexcept
 #include "MultiCompVintageMeter.hpp"
 #include "DuskSupportersOverlay.hpp"
 #include "DuskUserPresetStore.hpp"
+#include "DuskRestingEditor.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -814,11 +815,11 @@ void gradientCircle(ImDrawList* dl, ImVec2 c, float r, ImVec2 p0, ImVec2 p1, ImU
 }
 }
 
-class MultiCompUI final : public UI, public duskdaf::ParamHost
+class MultiCompUI final : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     MultiCompUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         for (int i = 0; i < multicompp::kTotalParamCount; i = multicompp::nextControlParameter(i))
             values[static_cast<size_t>(i)] = multicompp::resolveParameter(i,
@@ -932,7 +933,42 @@ protected:
     {
         seedParameterMirror();
         refreshCrossoverMirror();
-        repaint();
+    }
+
+    // The mirror and every meter reading the faces draw from the plugin.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+        void* const instance = getPluginInstancePointer();
+        if (instance == nullptr)
+            return hash.value;
+        const auto read = [&hash, instance](float (*getter)(void*) noexcept)
+        {
+            if (getter != nullptr) hash.add(getter(instance));
+        };
+        read(multiCompGetGainReduction);
+        read(multiCompGetInputLevel);
+        read(multiCompGetOutputLevel);
+        read(multiCompGetOutputVuLevel);
+        read(multiCompGetExternalSidechainActive);
+        read(multiCompGetGainReductionNeedle);
+        read(multiCompGetVcaGainReductionNeedle);
+        read(multiCompGetStudioVcaInputLevel);
+        read(multiCompGetStudioVcaOutputLevel);
+        read(multiCompGetBusFadePosition);
+        read(multiCompGetBusMeterReading);
+        if (multiCompGetBandGainReduction != nullptr)
+            for (int band = 0; band < 4; ++band)
+                hash.add(multiCompGetBandGainReduction(instance, band));
+        if (multiCompGetInputChannelLevel != nullptr && multiCompGetOutputChannelLevel != nullptr)
+            for (int channel = 0; channel < 2; ++channel)
+                hash.add(multiCompGetInputChannelLevel(instance, channel))
+                    .add(multiCompGetOutputChannelLevel(instance, channel));
+        if (multiCompGetHostFaces != nullptr)
+            hash.add(multiCompGetHostFaces(instance));
+        return hash.value;
     }
 
     void onImGuiDisplay() override

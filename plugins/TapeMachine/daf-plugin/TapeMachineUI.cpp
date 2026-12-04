@@ -9,6 +9,7 @@
 // ASCII (the atlas font lacks some Unicode glyphs).
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 #include "TapeMachineAccess.hpp"
 #include "TapeMachineParams.hpp"
 #include "TapeMachinePresets.hpp"
@@ -49,7 +50,7 @@ namespace {
     constexpr ImU32 kColRed      = IM_COL32(190, 55, 40, 255);
 }
 
-class TapeMachineUI : public UI, public duskdaf::ParamHost
+class TapeMachineUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     // GAIN LINK is a MIRROR: the OUTPUT knob shows the opposed input (-input) and its
@@ -79,7 +80,7 @@ public:
     }
 
     TapeMachineUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         for (uint32_t i = 0; i < kParamCount; ++i)
             values[i] = kTmParams[i].def;
@@ -116,6 +117,24 @@ public:
     }
 
 protected:
+    // The mirror and both pairs of VU readings.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+       #if DAF_PLUGIN_WANT_DIRECT_ACCESS
+        if (void* const inst = getPluginInstancePointer())
+        {
+            if (tapeMachineGetVuL != nullptr)
+                hash.add(tapeMachineGetVuL(inst)).add(tapeMachineGetVuR(inst));
+            if (tapeMachineGetInVuL != nullptr)
+                hash.add(tapeMachineGetInVuL(inst)).add(tapeMachineGetInVuR(inst));
+        }
+       #endif
+        return hash.value;
+    }
+
     void parameterChanged(uint32_t index, float value) override
     {
         if (index >= kParamCount) return;
