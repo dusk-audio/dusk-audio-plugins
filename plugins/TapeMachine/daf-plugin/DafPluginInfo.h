@@ -40,6 +40,15 @@
 #define DAF_PLUGIN_WANT_LATENCY  1
 #define DAF_PLUGIN_WANT_PROGRAMS 1
 #define DAF_PLUGIN_WANT_STATE    0
+// A session saved before a parameter existed does not name it. Reopened, that parameter takes
+// its default instead of the value the saved program sets. The calibration parameters added in
+// 1.0.14 (playbackTrim, sustain*) are neutral at 0, so a 1.0.13 session keeps its sound. Those
+// added in 1.0.1 (level*Trim, lpQ, prog*Trim, reproSubBell) are neutral at their defaults too
+// (lpQ 0.707 is the Q 1.0.0 had), so a 1.0.0 session no longer takes the saved program's values
+// for them, as it had since 1.0.1: Big 456 Master's (program 0) in every CLAP session and in VST3
+// ones saved without the host's program menu. A new parameter must default to how the plugin played
+// before it existed. tests/TapeMachineSessionRecallTest.cpp holds it.
+#define DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE 1
 
 #define DAF_PLUGIN_CLAP_FEATURES   "audio-effect", "distortion", "filter", "stereo"
 #define DAF_PLUGIN_LV2_CATEGORY    "lv2:DistortionPlugin"
