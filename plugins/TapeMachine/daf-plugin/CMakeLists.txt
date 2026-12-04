@@ -55,6 +55,36 @@ dusk_daf_add_ui_drag_test(tapemachine-2 72 330)   # INPUT knob
 dusk_daf_add_resize_test(tapemachine-2)
 dusk_daf_add_clap_preset_test(tapemachine-2)
 
+# A session saved before a parameter existed reopens with that parameter at its default, which
+# plays as the build that saved it did (the calibration parameters added in 1.0.1 and 1.0.14); a
+# 1.0.14 session and a factory preset loaded by the host keep the calibration
+# (DAF_PLUGIN_DEFAULT_MISSING_PARAMETERS_ON_RESTORE, DafPluginInfo.h). Through the built CLAP and
+# VST3 and, on macOS, the built AU, which the test dlopen()s.
+if(NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
+    enable_testing()
+    add_executable(TapeMachine2SessionRecallTest tests/TapeMachineSessionRecallTest.cpp)
+    target_include_directories(TapeMachine2SessionRecallTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${DAF_PATH}/daf/src")
+    target_compile_features(TapeMachine2SessionRecallTest PRIVATE cxx_std_17)
+    target_link_libraries(TapeMachine2SessionRecallTest PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(TapeMachine2SessionRecallTest tapemachine-2-clap tapemachine-2-vst3)
+    add_test(NAME TapeMachine2SessionRecallClap
+             COMMAND TapeMachine2SessionRecallTest clap "$<TARGET_FILE:tapemachine-2-clap>")
+    set_tests_properties(TapeMachine2SessionRecallClap PROPERTIES TIMEOUT 300)
+    add_test(NAME TapeMachine2SessionRecallVst3
+             COMMAND TapeMachine2SessionRecallTest vst3 "$<TARGET_FILE:tapemachine-2-vst3>")
+    set_tests_properties(TapeMachine2SessionRecallVst3 PROPERTIES TIMEOUT 300)
+    if(APPLE)
+        target_link_libraries(TapeMachine2SessionRecallTest PRIVATE
+            "-framework AudioToolbox" "-framework CoreFoundation")
+        add_dependencies(TapeMachine2SessionRecallTest tapemachine-2-au)
+        add_test(NAME TapeMachine2SessionRecallAu
+                 COMMAND TapeMachine2SessionRecallTest au "$<TARGET_FILE:tapemachine-2-au>")
+        set_tests_properties(TapeMachine2SessionRecallAu PROPERTIES TIMEOUT 300)
+    endif()
+endif()
+
 option(DUSK_TAPEMACHINE_ASAN "Build the TapeMachine 2 oversized-block regression with AddressSanitizer" OFF)
 
 if(NOT CMAKE_CROSSCOMPILING)
