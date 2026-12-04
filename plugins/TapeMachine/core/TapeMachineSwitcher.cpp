@@ -27,7 +27,7 @@ void TapeMachineSwitcher::prepare (double sampleRate, int maxBlockSize)
     for (TapeMachineDSP& p : path)
     {
         p.copySettingsFrom (now);
-        p.prepare (sampleRate, maxBlock, true);
+        p.prepare (sampleRate, maxBlock, TapeMachineDSP::Transitions::Switcher);
     }
     startLevels();
     running.store (0, std::memory_order_relaxed);
@@ -144,13 +144,14 @@ bool TapeMachineSwitcher::isInputDrop() const noexcept
 // `now` against what the newest path is on.
 bool TapeMachineSwitcher::isSwitch() const noexcept
 {
-    return now.topologyKey() != runningKey || isInputDrop();
+    return now.topologyKey() != runningKey || now.tapeType() != runningTapeType || isInputDrop();
 }
 
 // The newest path has been given `now`: that is what later readings are compared with.
 void TapeMachineSwitcher::follow() noexcept
 {
     runningKey = now.topologyKey();
+    runningTapeType = now.tapeType();
     runningInputDb = now.inputGainDb();
     runningDelaySec = pathDelaySec (now);
 }
@@ -168,22 +169,25 @@ void TapeMachineSwitcher::startLevels() noexcept
     kept[0] = kept[1] = oldSound[0] = oldSound[1] = false;
 }
 
-// This block's reading against the last one. A level that arrives in this block has not
-// stood: a path that is first kept in it is on its way, and takes that level and what
-// follows, as it did before there was this rule. From here on it stands. The host sets it
-// before the block, so it is in effect for all of this block: this block is the first of the
-// kStandBlocks it has stood by the start of the block kStandBlocks later (processBlock counts
-// it), as its samples are the first of kStandSec. A level moved kStandBlocks - 1 blocks
-// before the block a path is first kept in has not stood; kStandBlocks before, it has
-// (SwitcherTest's "one block short of standing" and "the levels had stood" hold the edge).
+// Compare the level controls to the previous block. The block in which a level arrives
+// counts toward how long it has stood, since the host sets it before that block renders.
 void TapeMachineSwitcher::readLevels() noexcept
 {
-    if (now.inputGainDb() != askedInputDb || now.outputGainDb() != askedOutputDb || now.isGainLinked() != askedLinked)
+    const float input = now.inputGainDb(), output = now.outputGainDb();
+    const bool linked = now.isGainLinked();
+    const bool outputOrLinkChanged = output != askedOutputDb || linked != askedLinked;
+    const bool levelsChanged = input != askedInputDb || outputOrLinkChanged;
+    const bool largeUnlinkedDrop = ! fading && ! askedLinked && ! outputOrLinkChanged
+                                && askedInputDb - input > TapeMachineDSP::kLargeInputDropDb;
+    // If the deck is switched in this block, the old pair is still usable even
+    // though a large Input-only drop just arrived (#396). This applies to the outgoing
+    // path of a new fade; an already-incoming path can still take parts of a later change.
+    levelsStood = stoodSamples >= standSamples && stoodBlocks >= kStandBlocks && (! levelsChanged || largeUnlinkedDrop);
+    if (levelsChanged)
         stoodSamples = stoodBlocks = 0;
-    levelsStood = stoodSamples >= standSamples && stoodBlocks >= kStandBlocks;
-    askedInputDb = now.inputGainDb();
-    askedOutputDb = now.outputGainDb();
-    askedLinked = now.isGainLinked();
+    askedInputDb = input;
+    askedOutputDb = output;
+    askedLinked = linked;
 }
 
 // A path takes everything that is set, and is not kept.

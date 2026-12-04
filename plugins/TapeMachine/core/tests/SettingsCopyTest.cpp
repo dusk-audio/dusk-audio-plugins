@@ -41,34 +41,40 @@ void hold (const std::string& what, bool ok, const char* reading)
 // A third of a second of a wide chord. Its three partials under 500 Hz peak at -7 dBFS
 // together, above the -12 dBFS anchor that the programme trims engage from. The right
 // channel is lower and without the top partial, so that crosstalk has something to carry.
-std::vector<float> render (TapeMachineDSP& dsp)
+std::vector<float> render (TapeMachineDSP& dsp, bool bassOnly = false, int block = 64)
 {
     const double rate = 48000.0;
-    const int block = 64, blocks = 250;
+    constexpr int frames = 16384;
     static constexpr double freqs[6] = { 55.0, 110.0, 440.0, 1200.0, 3300.0, 9000.0 };
+    const int partials = bassOnly ? 3 : 6;
+    const int rightPartials = bassOnly ? 3 : 5;
     dsp.prepare (rate, block);
-    std::vector<float> out (static_cast<size_t> (2 * block * blocks));
+    std::vector<float> out (2 * frames);
     std::vector<float> inL (block), inR (block), outL (block), outR (block);
-    for (int b = 0; b < blocks; ++b)
+    for (int start = 0; start < frames; start += block)
     {
         for (int i = 0; i < block; ++i)
         {
-            const double t = static_cast<double> (b * block + i) / rate;
+            const double t = static_cast<double> (start + i) / rate;
             double all = 0.0, noTop = 0.0;
-            for (int k = 0; k < 6; ++k)
+            for (int k = 0; k < partials; ++k)
             {
                 const double v = std::sin (6.283185307179586 * freqs[k] * t);
                 all += v;
-                if (k < 5) noTop += v;
+                if (k < rightPartials) noTop += v;
             }
-            inL[static_cast<size_t> (i)] = static_cast<float> (0.9 * all / 6.0);
-            inR[static_cast<size_t> (i)] = static_cast<float> (0.55 * noTop / 5.0);
+            inL[static_cast<size_t> (i)] = static_cast<float> (0.9 * all / partials);
+            inR[static_cast<size_t> (i)] = static_cast<float> (0.55 * noTop / rightPartials);
         }
         const float* ins[2] = { inL.data(), inR.data() };
         float* outs[2] = { outL.data(), outR.data() };
         dsp.processBlock (ins, outs, 2, block);
-        std::memcpy (out.data() + static_cast<size_t> (2 * b * block), outL.data(), sizeof (float) * static_cast<size_t> (block));
-        std::memcpy (out.data() + static_cast<size_t> ((2 * b + 1) * block), outR.data(), sizeof (float) * static_cast<size_t> (block));
+        for (int i = 0; i < block; ++i)
+        {
+            const auto j = static_cast<size_t> (2 * (start + i));
+            out[j] = outL[static_cast<size_t> (i)];
+            out[j + 1] = outR[static_cast<size_t> (i)];
+        }
     }
     return out;
 }
@@ -89,13 +95,13 @@ bool finiteAndNotSilent (const std::vector<float>& a)
 }
 
 // A through a holder into B.
-std::vector<float> renderCopyOf (const TapeMachineDSP& a)
+std::vector<float> renderCopyOf (const TapeMachineDSP& a, bool bassOnly = false)
 {
     TapeMachineSettings holder;
     holder.copySettingsFrom (a);
     TapeMachineDSP b;
     b.copySettingsFrom (holder);
-    return render (b);
+    return render (b, bassOnly);
 }
 
 void american (TapeMachineDSP& d) { d.setTapeMachine (1); }
@@ -121,12 +127,14 @@ void sameSettings (const char* name, const TapeMachineDSP& a, const TapeMachineD
 
 // `needs` is what the setting needs around it to be heard, where it needs something; `set`
 // is the setting itself.
-void live (const char* name, const Setup& needs, const Setup& set)
+void live (const char* name, const Setup& needs, const Setup& set, bool bassOnly = false)
 {
     TapeMachineDSP a, without;
     needs (a); set (a);
     needs (without);
-    const std::vector<float> ofA = render (a), ofCopy = renderCopyOf (a), ofWithout = render (without);
+    const auto ofA = render (a, bassOnly);
+    const auto ofCopy = renderCopyOf (a, bassOnly);
+    const auto ofWithout = render (without, bassOnly);
     hold (name, finiteAndNotSilent (ofA), "the render with the setting is finite and not silent");
     hold (name, ! same (ofA, ofWithout), "the setting changes the render (or this case holds nothing)");
     hold (name, same (ofA, ofCopy), "the copy renders the same bits");
@@ -139,6 +147,30 @@ void storedOnly (const char* name, const Setup& set)
     set (a);
     hold (name, same (render (a), render (without)), "stored only: no effect on the render (if it has one now, give it a case)");
     sameSettings (name, a, without);
+}
+
+void checkBassVoicing()
+{
+    TapeMachineDSP small, large;
+    small.setInputGainDb (6.0f);
+    small.setWow (0.0f);
+    small.setFlutter (0.0f);
+    small.setLevelHmfTrim (-4.0f);
+    small.setProgHmfTrim (-8.0f);
+    small.setProgHfTrim (-8.0f);
+    small.setProgLfTrim (15.0f);
+    small.setSustainPresence (-3.0f);
+    small.setSustainAir (-4.0f);
+    large.copySettingsFrom (small);
+
+    const auto smallBlocks = render (small, true, 32);
+    const auto largeBlocks = render (large, true, 512);
+    float maxDifference = 0.0f;
+    // The detector has settled on a bass-dominated input by the second half.
+    for (auto i = smallBlocks.size() / 2; i < smallBlocks.size(); ++i)
+        maxDifference = std::max (maxDifference, std::abs (smallBlocks[i] - largeBlocks[i]));
+    hold ("bass voicing", maxDifference < 1.0e-5f,
+          "settled 32- and 512-sample renders agree after the harmonic contour takes over");
 }
 } // namespace
 
@@ -177,6 +209,11 @@ int main (int argc, char** argv)
     live ("setProgHmfTrim", nothing, [] (TapeMachineDSP& d) { d.setProgHmfTrim (-8.0f); });
     live ("setProgHfTrim", nothing, [] (TapeMachineDSP& d) { d.setProgHfTrim (-8.0f); });
     live ("setProgLfTrim", nothing, [] (TapeMachineDSP& d) { d.setProgLfTrim (8.0f); });
+    live ("setPlaybackTrim", nothing, [] (TapeMachineDSP& d) { d.setPlaybackTrim (2.0f); });
+    live ("setSustainPresence", nothing, [] (TapeMachineDSP& d) { d.setSustainPresence (-4.0f); }, true);
+    live ("setSustainUpperMid", nothing, [] (TapeMachineDSP& d) { d.setSustainUpperMid (4.0f); }, true);
+    live ("setSustainAir", nothing, [] (TapeMachineDSP& d) { d.setSustainAir (-4.0f); }, true);
+    checkBassVoicing();
     live ("setBypass", nothing, [] (TapeMachineDSP& d) { d.setBypass (true); });
 
     storedOnly ("setSaturation", [] (TapeMachineDSP& d) { d.setSaturation (60.0f); });

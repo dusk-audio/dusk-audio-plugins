@@ -7,10 +7,9 @@
 // calibration, head width, drive, and reproduce-EQ settings.
 //
 // Gain link (Auto Compensation) is ON for every preset: driving the tape via Input
-// adds saturation while the output gain takes the same amount off again, so the level
-// that comes out is the input's give or take what the tape does to it. Each preset also stores an
-// Output trim for unlinked operation; Gain Link deliberately ignores it so preset
-// changes cannot alter the linked gain-stage level.
+// adds saturation while the linked output gain takes the same amount off again.
+// Playback calibration sets the deck's repro level independently of the gain pair.
+// Each preset also stores an Output trim for unlinked operation.
 
 #pragma once
 
@@ -61,9 +60,7 @@ struct TmPreset
                     // Sunbaked Cassette carries NEITHER: its 78% over-bias + high cal put the
                     // operating flux below the -12 anchor, so the above-anchor factor is 0 and
                     // the mechanism cannot engage (see the in-table note on that row).
-    float reproSubBell = 0.0f; // per-preset repro sub-bell (31 Hz Q2.5, dB). Fills the American-30
-                    // head-bump's narrow LF dip WITHOUT lifting 50 Hz (a shelf would). Exact bypass
-                    // at 0 in the DSP => byte-identical everywhere it is 0. Only GP9 Drum Bus is nonzero.
+    float reproSubBell = 0.0f; // per-preset repro sub-bell (31 Hz Q2.5, dB), bypassed at 0 dB.
     float progLfTrim = 0.0f; // hidden PROGRAM-BAND deep-sub bloom restore (33 Hz low-shelf, dB; EAR-GREEN).
                     // Adds the reference decks' deep-sub program thickening (measured ref pink-minus-sweep
                     // ~+5 dB @25 Hz @15 IPS) that mine lacked. Keyed off the 500 Hz program envelope =>
@@ -76,70 +73,58 @@ struct TmPreset
                     //   Big 456 Master +18, Thick Saturation +19, Old Tape +20.5 (7.5 IPS).
                     // Zero on: Jazz Vision Master, Clean 900 Master, GP9 Drum Bus, Hi-Fi Shine,
                     //   Jazz Warmth, Vocal Presence, Sunbaked Cassette.
+    float playbackTrim = 0.0f; // reference playback level, independent of the Input/Output gain pair
+    float sustainPresence = 0.0f, sustainUpperMid = 0.0f, sustainAir = 0.0f; // LF-driven harmonic contour (dB)
 };
 
 // Preset field order:
 //   name, category, machine, speed, type, eq, cal, path, head,
 //   inGain, autoCal, bias, hp, lp, wow, flutter, noise,
-//   reproLf, reproLmf, reproHmf, reproHf, outTrim, [crosstalk, levelHmfTrim, levelHfTrim, lpQ, progHmfTrim, progHfTrim, reproSubBell, progLfTrim]
-// The trailing fields default to false/0/0/0.707/0/0/0. Level trims are multiplied by the DSP's existing
-// above-anchor factor, hence are exactly neutral at the -12 dBFS calibration anchor. lpQ only
-// deviates from 0.707 on lo-fi presets that model the reference's LP-cliff head resonance. progHmf/HfTrim
-// are keyed off a 500 Hz PROGRAM-band envelope (Phase C), neutral on the -12 dBFS THD/sweep stimuli.
+//   reproLf, reproLmf, reproHmf, reproHf, outTrim, [crosstalk, levelHmfTrim, levelHfTrim, lpQ, progHmfTrim, progHfTrim, reproSubBell, progLfTrim,
+//   playbackTrim, sustainPresence, sustainUpperMid, sustainAir]
+// Level and program trims engage above the -12 dBFS calibration anchor. lpQ models
+// the resonance before a lo-fi lowpass cutoff. Sustain trims shape upper harmonics
+// when LF dominates, leaving the voicing of broadband material to the other EQs.
 static constexpr TmPreset kTmPresets[] =
 {
     // Input gain controls drive while the reproduce-EQ bands shape the calibrated
     // response. Higher calibration levels saturate more, and drive-linked HF
     // compensation keeps hot presets balanced.
     // ---- American: mixdown / mastering (2-bus glue) --------------------
-    { "Big 456 Master", "American Master", 1, 1, 0, 0, 0, 0, 1, 2.7f, true, 50.f, 20.f, 20000.f, 2.f, 1.f, 65.6f, 0.7f, 0.5f, -0.5f, 2.1f, 0.f, true, 0.0f, 0.0f, 0.707f, 0.0f, 0.0f, 0.0f, 18.0f },
+    { "Big 456 Master", "American Master", 1, 1, 0, 0, 0, 0, 1, 2.7f, true, 50.f, 20.f, 20000.f, 2.f, 1.f, 65.6f, 0.7f, 0.5f, -0.5f, 2.1f, 0.f, true, 0.0f, 0.0f, 0.707f, 0.0f, 0.0f, 0.0f, 18.0f, -0.78f, 0.0f, 0.1f, 0.0f },
     { "Nice 456 Master", "American Master", 1, 2, 0, 0, 0, 0, 1, 2.6f, true, 50.f, 20.f, 20000.f, 1.f, 1.f, 62.1f, 1.1f, 0.4f, -3.f, 0.7f, 0.f, true, 0.0f, 0.0f, 0.707f, 0.0f, -5.0f, 0.0f, 5.0f },
     { "Jazz Vision Master", "American Master", 1, 1, 0, 0, 0, 0, 1, -4.9f, true, 50.f, 20.f, 20000.f, 1.f, 1.f, 29.5f, -0.7f, 1.f, -1.1f, 6.9f, -0.3f, true },
     { "Clean 900 Master", "American Master", 1, 1, 2, 1, 2, 0, 1, -12.f, true, 50.f, 20.f, 20000.f, 1.f, 1.f, 0.f, -2.3f, -0.2f, 4.5f, 4.7f, 0.f },
 
     // ---- American: colour / character ----------------------------------
-    { "Fat 456 Master", "American Color", 1, 1, 0, 0, 0, 1, 1, 2.7f, true, 50.f, 45.f, 20000.f, 3.f, 2.f, 62.0f, 4.0f, 2.8f, 2.f, -0.3f, -0.5f, true, 0.0f, 0.0f, 0.707f, 0.0f, 0.0f, 0.0f, 9.0f },
-    { "GP9 Drum Bus", "American Color", 1, 2, 1, 0, 1, 0, 2, 6.8f, true, 50.f, 20.f, 20000.f, 3.f, 2.f, 44.9f, 2.5f, -0.6f, -3.6f, -0.1f, 1.8f, false, 0.0f, -10.0f, 0.707f, 0.0f, 0.0f, 1.0f },
-    { "Bass Bump", "American Color", 1, 1, 3, 0, 3, 0, 1, 7.8f, false, 72.f, 20.f, 20000.f, 3.f, 2.f, 96.7f, -0.5f, 0.4f, 0.6f, 1.6f, -1.0f, false, 0.0f, 0.0f, 0.707f, 0.0f, -6.0f, 0.0f, 16.5f },
-    { "Bright & Sizzly", "American Color", 1, 0, 1, 0, 0, 0, 0, -10.2f, false, 26.f, 20.f, 19000.f, 5.f, 3.f, 18.1f, -3.1f, 0.3f, -0.f, 0.8f, -0.7f, false, 0.0f, -3.0f, 0.707f, 0.0f, -3.0f, 0.0f, 15.0f },
+    { "Fat 456 Master", "American Color", 1, 1, 0, 0, 0, 1, 1, 2.7f, true, 50.f, 45.f, 20000.f, 3.f, 2.f, 62.0f, 4.0f, 2.8f, 2.f, -0.3f, -0.5f, true, 0.0f, 0.0f, 0.707f, 0.0f, 0.0f, 0.0f, 9.0f, -0.55f, -0.5f, 1.1f, -0.4f },
+    { "GP9 Drum Bus", "American Color", 1, 2, 1, 0, 1, 0, 2, 6.8f, true, 50.f, 20.f, 20000.f, 3.f, 2.f, 53.9f, 1.3f, -0.15f, -2.65f, 0.4f, 1.8f, false, 0.0f, -10.0f, 0.707f, 0.0f, 0.0f, 2.2f, 0.0f, 2.35f, -2.9f, 0.5f, -0.7f },
+    { "Bass Bump", "American Color", 1, 1, 3, 0, 3, 0, 1, 7.8f, false, 72.f, 20.f, 20000.f, 3.f, 2.f, 87.1f, -0.5f, 0.4f, 0.6f, 1.6f, -1.0f, false, 0.0f, 0.0f, 0.707f, 0.0f, -6.0f, 0.0f, 16.5f, -1.44f, 0.0f, -0.8f, -1.2f },
+    { "Bright & Sizzly", "American Color", 1, 0, 1, 0, 0, 0, 0, -10.2f, false, 26.f, 28.f, 19000.f, 5.f, 3.f, 16.7f, -2.1f, -0.32f, 0.49f, 0.12f, -0.7f, false, 0.0f, -3.0f, 0.707f, 0.0f, -3.0f, 0.43f, 15.0f, 0.0f, -0.7f, -0.5f, 0.5f },
 
     // ---- Swiss: mix / tracking ----------------------------------------
-    { "Classic Rock Crisp", "Swiss Mix", 0, 1, 3, 0, 1, 0, 1, 0.0f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 2.6f, -0.3f, 0.2f, -0.9f, 0.5f, 0.4f, false, 0.0f, 0.0f, 0.707f, -1.0f, -6.0f, 0.0f, 7.0f },
-    { "Modern Rock", "Swiss Mix", 0, 1, 0, 0, 1, 0, 1, 5.0f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 4.0f, -0.2f, 0.2f, -1.f, 1.2f, 0.9f, false, 0.0f, 0.0f, 0.707f, -2.0f, -8.0f, 0.0f, 8.0f },
-    // progHmf/HfTrim -14/-14 (Phase C): mine is uniformly +6 dB too bright on sustained program
-    // (6.3-16 kHz); the program-band-keyed cut closes it (sustHF 6.12 -> 0.38) while THD stays
-    // byte-identical (the 1 kHz tone is below the prog envelope's -12 anchor). Phase B reproHf=8.7 kept.
-    // outTrim 1.5 -> 2.53: the HF cut removed ~1.46 dB broadband on loud program (pink loud-region
-    // dRMS), so this unlinked makeup restores loud-region loudness parity (Cat1 dRMS -1.03 -> 0.0).
-    // outTrim is a post-tape LINEAR gain (THD %/FR/alias invariant; it scales unlinked output).
-    { "Drum Bus", "Swiss Mix", 0, 1, 1, 0, 1, 1, 1, 10.9f, false, 62.f, 20.f, 20000.f, 0.f, 0.f, 0.f, -1.7f, 0.4f, -0.4f, 8.7f, 2.53f, false, 0.0f, 0.0f, 0.707f, -14.0f, -14.0f, 0.0f, 17.5f },
-    { "Hi-Fi Shine", "Swiss Mix", 0, 2, 1, 0, 1, 0, 1, 5.1f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 0.f, 0.6f, 0.3f, -0.8f, 5.5f, 0.3f },
-    { "Lush Film", "Swiss Mix", 0, 1, 2, 0, 0, 1, 1, 3.1f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 0.f, -1.7f, 0.5f, -0.8f, 1.f, 0.9f, false, 0.0f, 0.0f, 0.707f, 0.0f, -5.0f, 0.0f, 5.5f },
+    { "Classic Rock Crisp", "Swiss Mix", 0, 1, 3, 0, 1, 0, 1, 0.0f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 2.9f, -0.3f, 0.2f, -0.9f, 0.5f, 0.4f, false, 0.0f, 0.0f, 0.707f, -1.0f, -6.0f, 0.0f, 7.0f, 0.38f },
+    { "Modern Rock", "Swiss Mix", 0, 1, 0, 0, 1, 0, 1, 5.0f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 4.5f, -0.2f, 0.2f, -1.f, 1.2f, 0.9f, false, 0.0f, 0.0f, 0.707f, -2.0f, -8.0f, 0.0f, 8.0f, 0.8f, 2.0f, -2.6f, -1.7f },
+    { "Drum Bus", "Swiss Mix", 0, 1, 1, 0, 1, 1, 1, 10.9f, false, 62.f, 20.f, 20000.f, 0.f, 0.f, 0.f, -1.7f, 0.4f, -0.4f, 8.7f, 2.53f, false, 0.0f, 0.0f, 0.707f, -14.0f, -14.0f, -0.3f, 17.5f, 1.66f, -8.2f, 1.0f, -1.9f },
+    { "Hi-Fi Shine", "Swiss Mix", 0, 2, 1, 0, 1, 0, 1, 5.1f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 0.f, 0.6f, 0.3f, -0.8f, 5.5f, 0.3f, false, 0.0f, 0.0f, 0.707f, 0.0f, 0.0f, 0.0f, 0.0f, 0.46f, -2.2f, 1.4f, -0.2f },
+    { "Lush Film", "Swiss Mix", 0, 1, 2, 0, 0, 1, 1, 3.1f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 0.f, -1.7f, 0.5f, -0.8f, 1.f, 0.9f, false, 0.0f, 0.0f, 0.707f, 0.0f, -5.0f, 0.0f, 5.5f, 0.95f, 1.3f, -1.4f, -0.7f },
     { "Jazz Warmth", "Swiss Mix", 0, 2, 2, 0, 0, 0, 1, -9.1f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 0.f, 0.6f, 0.4f, 0.2f, -0.6f, 0.f },
 
     // ---- Swiss: character / saturation --------------------------------
-    { "Thick Saturation", "Swiss Color", 0, 1, 1, 0, 3, 1, 1, 2.2f, false, 40.f, 20.f, 20000.f, 0.f, 0.f, 3.7f, -1.8f, 0.7f, 0.0f, 6.1f, 0.0f, false, 0.0f, -5.0f, 0.707f, -8.0f, -8.0f, 0.0f, 19.0f },
-    { "Hip-Hop Punch", "Swiss Color", 0, 1, 1, 0, 2, 1, 1, 6.8f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 6.3f, -0.1f, 0.5f, -0.6f, 7.8f, 0.f, false, 0.0f, -2.0f, 0.707f, -8.0f, -18.0f, 0.0f, 15.5f },
-    { "Vocal Presence", "Swiss Color", 0, 2, 2, 0, 3, 1, 1, 11.8f, false, 64.2f, 20.f, 20000.f, 0.f, 0.f, 0.f, 0.5f, 0.5f, -1.6f, 1.7f, 2.5f, false, 0.0f, -7.0f, 0.707f, 0.0f, 10.0f },
+    { "Thick Saturation", "Swiss Color", 0, 1, 1, 0, 3, 1, 1, 2.2f, false, 40.f, 40.f, 20000.f, 0.f, 0.f, 3.7f, 0.04f, -0.86f, 0.56f, 6.05f, 0.0f, false, -4.0f, -5.0f, 0.707f, -8.0f, -8.0f, 1.96f, 19.0f, 1.2f, -1.1f, -1.7f, -1.8f },
+    { "Hip-Hop Punch", "Swiss Color", 0, 1, 1, 0, 2, 1, 1, 6.8f, true, 50.f, 20.f, 20000.f, 0.f, 0.f, 5.9f, -0.1f, 0.5f, -0.6f, 7.8f, 0.f, false, 0.0f, -2.0f, 0.707f, -8.0f, -18.0f, 0.0f, 15.5f, 0.44f, 0.3f, -2.3f, -3.1f },
+    { "Vocal Presence", "Swiss Color", 0, 2, 2, 0, 3, 1, 1, 11.8f, false, 64.2f, 28.f, 20000.f, 0.f, 0.f, 0.f, 1.38f, -0.5f, -1.37f, 1.26f, 2.5f, false, 0.0f, -7.0f, 0.707f, 0.0f, 10.0f, 0.0f, 0.0f, 2.92f, -4.0f, 2.0f, 0.5f },
 
     // ---- Lo-Fi (both decks) -------------------------------------------------
-    // Sunbaked gets NO prog trim (Phase C wall): its 78% over-bias + +3 cal put the operating flux
-    // ~8.8 dB BELOW the -12 anchor on -6 dBFS program, so the above-anchor-keyed prog factor (and
-    // the existing levelFactor) are exactly 0 for it — the mechanism cannot engage. Its residual
-    // sustHF (~3.4, mostly the 12.5/16 kHz LP-cliff bands past its 10.8 kHz lowpass) is a below-
-    // anchor/static-tone effect the above-anchor trim is the wrong tool for. Left byte-identical.
-    { "Sunbaked Cassette", "Lo-Fi", 1, 3, 2, 0, 0, 0, 0, 10.9f, false, 78.f, 34.f, 10800.f, 18.f, 12.f, 88.7f, 0.75f, -3.8f, -4.7f, -8.3f, -4.6f, true, 0.0f, 0.0f, 0.89f },
-    { "Analog Warmth", "Lo-Fi", 1, 3, 3, 0, 3, 0, 0, -12.f, false, 37.3f, 30.f, 12000.f, 14.f, 10.f, 25.1f, 3.1f, -0.1f, -7.5f, 9.1f, -0.4f, true, -2.0f, -14.0f, 0.707f, 8.0f, 20.0f, 0.0f, 15.5f },
+    // Sunbaked's over-bias puts it below the existing above-anchor program trim.
+    // Its harmonic contour remains active on bass at that operating point.
+    { "Sunbaked Cassette", "Lo-Fi", 1, 3, 2, 0, 0, 0, 0, 10.9f, false, 78.f, 25.f, 9880.f, 18.f, 12.f, 54.7f, -2.36f, -2.28f, -6.54f, -7.86f, -4.6f, true, 0.0f, 0.0f, 1.02f, 0.0f, 0.0f, 0.68f, 0.0f, -4.64f, -7.0f, 12.4f, 6.9f },
+    { "Analog Warmth", "Lo-Fi", 1, 3, 3, 0, 3, 0, 0, -12.f, false, 37.3f, 27.3f, 15700.f, 14.f, 10.f, 25.1f, 2.25f, 0.31f, -5.6f, 2.18f, -0.4f, true, -2.0f, -14.0f, 0.962f, 8.0f, 20.0f, 0.58f, 15.5f, -0.8f, -0.3f, -0.7f, 0.5f },
     // Old Tape is Swiss (machine 0); the reference tracking deck has NO wow/flutter, so its
     // W&F is 0/0 by design (2026-07-12 authenticity decision) — loses the old 12/8 lo-fi wobble.
-    // EAR-GREEN (2026-07-17c, re-based on PROGRAM/pink, not the synth sustain stimulus):
-    //   progLfTrim 20.5 restores the reference's deep-sub program bloom (ear_audit sub -3.5 -> +0.3).
-    //   progHmf/HfTrim -8/-20 CUT the top: on pink mine reads BRIGHT (air +3.9, tilt -5.2), the
-    //   program-band-keyed cut closes most of it (tilt -> -0.64). Byte-identical on the -12 tone
-    //   (progFactor 0). A prior Phase-C +14/+10 BOOST was fit to the sustain stimulus (no real HF ->
-    //   mis-read this LP@12k lo-fi preset as DARK) and was reverted; the residual bright tilt -0.64 +
-    //   bass3rd -9.1 are documented lo-fi / memoryless-shaper walls. outTrim 0.9 (boost makeup reverted).
-    { "Old Tape", "Lo-Fi", 0, 0, 3, 0, 2, 1, 1, 2.5f, false, 42.f, 30.f, 12000.f, 0.f, 0.f, 27.7f, -6.2f, 1.2f, -2.4f, -10.9f, 0.9f, false, 0.0f, 0.0f, 0.707f, -8.0f, -20.0f, 0.0f, 20.5f },
+    // Keep the broadband top cut while restoring presence in the harmonics
+    // generated by low-frequency material.
+    { "Old Tape", "Lo-Fi", 0, 0, 3, 0, 2, 1, 1, 2.5f, false, 42.f, 30.f, 12000.f, 0.f, 0.f, 30.7f, -6.2f, 1.2f, -2.4f, -10.9f, 0.9f, false, 0.0f, 0.0f, 0.707f, -8.0f, -20.0f, 0.0f, 20.5f, 0.88f, 11.6f, 0.5f, 1.9f },
 };
 
 static constexpr int kNumTmPresets = (int)(sizeof(kTmPresets) / sizeof(kTmPresets[0]));
@@ -191,4 +176,8 @@ inline void tmApplyPreset(int idx, SetFn&& set)
     set(kParamProgHfTrim,   p.progHfTrim);
     set(kParamProgLfTrim,   p.progLfTrim);
     set(kParamReproSubBell, p.reproSubBell);
+    set(kParamPlaybackTrim, p.playbackTrim);
+    set(kParamSustainPresence, p.sustainPresence);
+    set(kParamSustainUpperMid, p.sustainUpperMid);
+    set(kParamSustainAir, p.sustainAir);
 }

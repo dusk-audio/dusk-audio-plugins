@@ -7,6 +7,7 @@
 
 #include "DafPlugin.hpp"
 #include "TapeMachineAccess.hpp"
+#include "TapeMachineParamMapping.hpp"
 #include "TapeMachineParams.hpp"
 #include "TapeMachinePresets.hpp"
 #include "TapeMachineVersion.hpp"
@@ -82,15 +83,15 @@ protected:
         // Hidden factory-calibration data. These carry per-preset correction values fitted by the
         // parity campaign, not user controls: exposing them lets a user desync a preset from its
         // fit (and automating one blanks the preset-name display, since deriveFactoryPreset stops
-        // matching). reproSubBell belongs here too — it has no UI control on the Advanced panel,
-        // and only GP9 Drum Bus sets it nonzero.
+        // matching). Like those trims, reproSubBell has no Advanced-panel control.
         // NOTE: DAF honours kParameterIsHidden in the LV2 exporter ONLY; the VST3 and CLAP
         // backends never read the flag, so these still appear in those hosts' parameter lists.
         // The assignment REPLACES kParameterIsAutomatable on purpose, which at least drops the
         // automate flag there.
         if (index == kParamLevelHmfTrim || index == kParamLevelHfTrim || index == kParamLpQ
             || index == kParamProgHmfTrim || index == kParamProgHfTrim || index == kParamProgLfTrim
-            || index == kParamReproSubBell)
+            || index == kParamReproSubBell || index == kParamPlaybackTrim || index == kParamSustainPresence
+            || index == kParamSustainUpperMid || index == kParamSustainAir)
             p.hints = kParameterIsHidden;
 
         p.name   = d.name;
@@ -125,10 +126,10 @@ protected:
     // DSP setters are atomic stores — safe from whichever thread DAF uses.
     void setParameterValue(uint32_t index, float value) override
     {
-        if (index >= kParamVuL) // output/meter params are not settable
+        if (index >= kParamCount || tmIsOutputParameter(index))
             return;
         values[index].store(value, std::memory_order_relaxed);
-        applyToDsp(index, value);
+        tmApplyDspParameter(dsp, index, value);
     }
 
     //--- programs (factory presets) --------------------------------------------
@@ -193,52 +194,11 @@ protected:
     }
 
 private:
-    void applyToDsp(uint32_t index, float v)
-    {
-        const int iv = (int)(v + 0.5f);
-        switch (index)
-        {
-        case kParamTapeMachine: dsp.setTapeMachine(iv);           break;
-        case kParamTapeSpeed:   dsp.setTapeSpeed(iv);             break;
-        case kParamTapeType:    dsp.setTapeType(iv);              break;
-        case kParamSignalPath:  dsp.setSignalPath(iv);           break;
-        case kParamEqStandard:  dsp.setEqStandard(iv);           break;
-        case kParamInputGain:   dsp.setInputGainDb(v);           break;
-        case kParamBias:        dsp.setBias(v);                  break;
-        case kParamCalibration: dsp.setCalibration(iv);          break;
-        case kParamAutoCal:     dsp.setAutoCal(v > 0.5f);        break;
-        case kParamHighpassFreq:dsp.setHighpassHz(v);            break;
-        case kParamLowpassFreq: dsp.setLowpassHz(v);             break;
-        case kParamNoiseAmount: dsp.setNoiseAmount(v);           break;
-        case kParamNoiseEnabled:dsp.setNoiseEnabled(v > 0.5f);   break;
-        case kParamWow:         dsp.setWow(v);                   break;
-        case kParamFlutter:     dsp.setFlutter(v);               break;
-        case kParamOutputGain:  dsp.setOutputGainDb(v);          break;
-        case kParamAutoComp:    dsp.setAutoComp(v > 0.5f);       break;
-        case kParamOversampling:dsp.setOversampling(iv);         break;
-        case kParamHeadWidth:   dsp.setHeadWidth(iv);            break;
-        case kParamCrosstalk:   dsp.setCrosstalk(v > 0.5f);      break;
-        case kParamWowFlutterOn:dsp.setWowFlutterEnabled(v > 0.5f); break;
-        case kParamTransformer: dsp.setTransformer(v > 0.5f);    break;
-        case kParamReproLF:     dsp.setReproLf(v);              break;
-        case kParamReproLMF:    dsp.setReproLmf(v);             break;
-        case kParamReproHMF:    dsp.setReproHmf(v);             break;
-        case kParamReproHF:     dsp.setReproHf(v);              break;
-        case kParamLevelHmfTrim:dsp.setLevelHmfTrim(v);         break;
-        case kParamLevelHfTrim: dsp.setLevelHfTrim(v);          break;
-        case kParamLpQ:         dsp.setLpQ(v);                  break;
-        case kParamProgHmfTrim: dsp.setProgHmfTrim(v);         break;
-        case kParamProgHfTrim:  dsp.setProgHfTrim(v);          break;
-        case kParamProgLfTrim:  dsp.setProgLfTrim(v);          break;
-        case kParamReproSubBell:dsp.setReproSubBell(v);         break;
-        case kParamBypass:      dsp.setBypass(v > 0.5f);         break;
-        }
-    }
-
     void pushAllParams()
     {
-        for (uint32_t i = 0; i < kParamVuL; ++i)
-            applyToDsp(i, values[i].load(std::memory_order_relaxed));
+        for (uint32_t i = 0; i < kParamCount; ++i)
+            if (!tmIsOutputParameter(i))
+                tmApplyDspParameter(dsp, i, values[i].load(std::memory_order_relaxed));
     }
 
     void updateLatency()
