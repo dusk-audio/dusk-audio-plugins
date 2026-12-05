@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.15)
 include(${CMAKE_SOURCE_DIR}/cmake/PluginVersion.cmake)
 
 # Get version from git tag or CI environment (fallback to default version)
-set(MULTICOMP_DEFAULT_VERSION "1.3.9")
+set(MULTICOMP_DEFAULT_VERSION "1.3.10")
 get_plugin_version("multi-comp" MULTICOMP_VERSION)
 if(NOT MULTICOMP_VERSION OR MULTICOMP_VERSION STREQUAL "0.0.0")
     set(MULTICOMP_VERSION ${MULTICOMP_DEFAULT_VERSION})
@@ -237,6 +237,12 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
 
     # --- Sidechain functional test (external SC keys compression) ---
     multicomp_add_functional_test(MultiCompSidechainTest tests/test_sidechain.cpp)
+
+    # Issue #426: what the processor takes from the host's buffer. A bad sample costs
+    # only that sample, the sidechain channels stay the host's, and the key reaches
+    # the detectors. Registered with ctest; juce-compile-check.yml runs it.
+    multicomp_add_functional_test(MultiCompHostInputTest tests/test_host_input.cpp)
+    add_test(NAME MultiCompHostInput COMMAND MultiCompHostInputTest)
 
     # --- Factory-preset level gate (catches units-mismatch mutes, e.g. opto_gain) ---
     multicomp_add_functional_test(MultiCompPresetLevelTest tests/test_preset_levels.cpp)

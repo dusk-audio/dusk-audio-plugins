@@ -6,8 +6,11 @@
 // DAF shell (initParameter / setParameterValue / snapshot) and the UI.
 //
 // Order, ids, names, ranges, defaults and choice-label strings mirror the JUCE
-// MultiQ::createParameterLayout() EXACTLY (MultiQ.cpp:3166). The 190 host-
-// automation parameters appear in the same order the JUCE build declares them:
+// MultiQ::createParameterLayout() (MultiQ.cpp:3166) for the first 190 parameters, with
+// one exception: pultec_mid_dip_freq has eleven positions where the JUCE build has seven
+// (the added ones follow, so stored indices keep their meaning). The Tube units' IN
+// switches, which the JUCE build does not have, follow at the end. The first 190
+// host-automation parameters appear in the same order the JUCE build declares them:
 //   [0..81]   per-band ×8 (irregular: bands 1/8 lack gain/shape/sat; only 1/8
 //             carry a slope; bands 2-7 carry gain/shape/sat) — 82 params
 //   [82..87]  globals: master_gain, bypass, hq_enabled, processing_mode,
@@ -19,6 +22,7 @@
 //   [120..137] tube EQ ×18 (6 stepped freqs are CHOICE, resolved via LUT)
 //   [138..185] dyn per-band ×8 (enabled, threshold, attack, release, range, ratio)
 //   [186..189] dyn_detection_mode, auto_gain_enabled, limiter_enabled, limiter_ceiling
+//   [190..191] tube EQ IN switches: tube_program_in, tube_mid_in (Multi-Q 2 only)
 //
 // Match/analyzer/display params are exposed for host automation completeness;
 // the core snapshot ignores the ones with no matching core Params field
@@ -53,7 +57,8 @@ namespace mqp
     static constexpr const char* kHfBoostF[]   = { "3 kHz", "4 kHz", "5 kHz", "8 kHz", "10 kHz", "12 kHz", "16 kHz" };
     static constexpr const char* kHfAttenF[]   = { "5 kHz", "10 kHz", "20 kHz" };
     static constexpr const char* kMidLowF[]    = { "0.2 kHz", "0.3 kHz", "0.5 kHz", "0.7 kHz", "1.0 kHz" };
-    static constexpr const char* kMidDipF[]    = { "0.2 kHz", "0.3 kHz", "0.5 kHz", "0.7 kHz", "1.0 kHz", "1.5 kHz", "2.0 kHz" };
+    static constexpr const char* kMidDipF[]    = { "0.2 kHz", "0.3 kHz", "0.5 kHz", "0.7 kHz", "1.0 kHz", "1.5 kHz", "2.0 kHz",
+                                                   "3.0 kHz", "4.0 kHz", "5.0 kHz", "7.0 kHz" };
     static constexpr const char* kMidHighF[]   = { "1.5 kHz", "2.0 kHz", "3.0 kHz", "4.0 kHz", "5.0 kHz" };
 
     // choice-index → resolved Hz LUTs (MultiQ.cpp:784-842). Applied by the shell
@@ -62,7 +67,7 @@ namespace mqp
     static constexpr float kHfBoostHz[]  = { 3000.f, 4000.f, 5000.f, 8000.f, 10000.f, 12000.f, 16000.f };
     static constexpr float kHfAttenHz[]  = { 5000.f, 10000.f, 20000.f };
     static constexpr float kMidLowHz[]   = { 200.f, 300.f, 500.f, 700.f, 1000.f };
-    static constexpr float kMidDipHz[]   = { 200.f, 300.f, 500.f, 700.f, 1000.f, 1500.f, 2000.f };
+    static constexpr float kMidDipHz[]   = { 200.f, 300.f, 500.f, 700.f, 1000.f, 1500.f, 2000.f, 3000.f, 4000.f, 5000.f, 7000.f };
     static constexpr float kMidHighHz[]  = { 1500.f, 2000.f, 3000.f, 4000.f, 5000.f };
 }
 
@@ -133,7 +138,9 @@ enum MqParamId
     kParamAutoGainEnabled, // 187
     kParamLimiterEnabled,  // 188
     kParamLimiterCeiling,  // 189
-    kParamCount            // 190
+    kParamTubeEqProgramIn, // 190: program unit's IN switch (off: network out, amplifier in)
+    kParamTubeEqMidIn,     // 191: midrange unit's IN switch (off: network at rest, amplifier in)
+    kParamCount            // 192
 };
 
 // ---- per-band index helpers -------------------------------------------------
@@ -321,7 +328,7 @@ static constexpr MqParam kMqParams[kParamCount] =
     { "pultec_mid_enabled", "Tube EQ Mid Section Enabled", 'b', 0.f, 1.f, 1.f, "", mqp::kOffOn, 2 },
     { "pultec_mid_low_freq", "Tube EQ Mid Low Freq", 'c', 0.f, 4.f, 2.f, "", mqp::kMidLowF, 5 },
     { "pultec_mid_low_peak", "Tube EQ Mid Low Peak", 'f', 0.f, 10.f, 0.f, "", nullptr, 0 },
-    { "pultec_mid_dip_freq", "Tube EQ Mid Dip Freq", 'c', 0.f, 6.f, 3.f, "", mqp::kMidDipF, 7 },
+    { "pultec_mid_dip_freq", "Tube EQ Mid Dip Freq", 'c', 0.f, 10.f, 3.f, "", mqp::kMidDipF, 11 },
     { "pultec_mid_dip", "Tube EQ Mid Dip", 'f', 0.f, 10.f, 0.f, "", nullptr, 0 },
     { "pultec_mid_high_freq", "Tube EQ Mid High Freq", 'c', 0.f, 4.f, 2.f, "", mqp::kMidHighF, 5 },
     { "pultec_mid_high_peak", "Tube EQ Mid High Peak", 'f', 0.f, 10.f, 0.f, "", nullptr, 0 },
@@ -377,6 +384,8 @@ static constexpr MqParam kMqParams[kParamCount] =
     { "auto_gain_enabled", "Auto Gain", 'b', 0.f, 1.f, 0.f, "", mqp::kOffOn, 2 },
     { "limiter_enabled", "Limiter", 'b', 0.f, 1.f, 0.f, "", mqp::kOffOn, 2 },
     { "limiter_ceiling", "Limiter Ceiling", 'f', -1.f, 0.f, 0.f, "", nullptr, 0 },
+    { "tube_program_in", "Tube EQ Program In", 'b', 0.f, 1.f, 1.f, "", mqp::kOffOn, 2 },
+    { "tube_mid_in", "Tube EQ Mid In", 'b', 0.f, 1.f, 1.f, "", mqp::kOffOn, 2 },
 };
 
 // Compile-time guards: the named indices must line up with the table's layout.
@@ -385,4 +394,5 @@ static_assert(mqidx::pan(7) == 81, "band8 pan must be index 81");
 static_assert(kParamTubeEqMidHighPeak == 137, "tube block must end at 137");
 static_assert(kMqDynBase == 138, "dyn block must start at 138");
 static_assert(mqidx::dynRatio(7) == 185, "dyn block must end at 185");
-static_assert(kParamLimiterCeiling == 189 && kParamCount == 190, "must total 190 params");
+static_assert(kParamLimiterCeiling == 189, "the parameters the JUCE build has end at 189");
+static_assert(kParamTubeEqMidIn == 191 && kParamCount == 192, "must total 192 params");

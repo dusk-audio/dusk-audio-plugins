@@ -56,6 +56,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(MultiQSmoothingTest ../tests/test_multiq_smoothing.cpp)
     add_test(NAME MultiQSmoothing COMMAND MultiQSmoothingTest)
 
+    # Tube character against the reference units' measured responses and harmonics.
+    add_executable(MultiQTubeReferenceTest ../tests/test_multiq_tube_reference.cpp)
+    add_test(NAME MultiQTubeReference COMMAND MultiQTubeReferenceTest)
+
     add_executable(MultiQDigitalOversamplingTest
         ../tests/test_multiq_digital_oversampling.cpp
         ../core/MultiQDSP.cpp
@@ -70,12 +74,29 @@ if(NOT CMAKE_CROSSCOMPILING)
         ../../shared-daf/dsp/FourKEQDSP.cpp)
     add_test(NAME MultiQAutoGain COMMAND MultiQAutoGainTest)
 
+    # Every character starts from silence when it is selected again and after an
+    # interruption (the shell's hard bypass); the limiter's lookahead too.
+    add_executable(MultiQReentryTest
+        ../tests/test_multiq_reentry.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp)
+    add_test(NAME MultiQReentry COMMAND MultiQReentryTest)
+
     add_executable(MultiQEnableCrossfadeTest
         ../tests/test_multiq_enable_crossfade.cpp
         ../core/MultiQDSP.cpp
         ../core/MultiQMatch.cpp
         ../../shared-daf/dsp/FourKEQDSP.cpp)
     add_test(NAME MultiQEnableCrossfade COMMAND MultiQEnableCrossfadeTest)
+
+    # The British and Tube cores start clean when their character is entered again.
+    add_executable(MultiQCharacterEntryTest
+        ../tests/test_multiq_character_entry.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp)
+    add_test(NAME MultiQCharacterEntry COMMAND MultiQCharacterEntryTest)
 
     add_executable(MultiQMatchStateTest
         ../tests/test_multiq_match_state.cpp
@@ -130,6 +151,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(MultiQLatencyTest PRIVATE multi-q-2 Threads::Threads)
     target_compile_definitions(MultiQLatencyTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQLatency COMMAND MultiQLatencyTest)
+
+    # A sample that is not audio is silence in every character and in the hard
+    # bypass, and leaves nothing behind (shared-daf/dsp/DuskInputGuard.hpp).
+    add_executable(MultiQInputGuardTest
+        tests/MultiQInputGuardTest.cpp
+        ../core/MultiQDSP.cpp
+        ../core/MultiQMatch.cpp
+        ../../shared-daf/dsp/FourKEQDSP.cpp
+        "${DAF_PATH}/daf/src/DafPlugin.cpp")
+    target_link_libraries(MultiQInputGuardTest PRIVATE multi-q-2 Threads::Threads)
+    target_compile_definitions(MultiQInputGuardTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
+    add_test(NAME MultiQInputGuard COMMAND MultiQInputGuardTest)
 
     # Match: a learned correction's latency is known at activation, matches
     # what plays, survives restarts, and falls to 0 only after a clear fades.
@@ -193,6 +226,6 @@ endif()
 # meters are read straight off the live DSP through MultiQAccess.hpp rather than
 # published to the host, so the harness correctly reports that it would pass
 # vacuously.
-dusk_daf_add_ui_drag_test(multi-q-2 323 618)   # Digital-mode GAIN knob
+dusk_daf_add_ui_drag_test(multi-q-2 284 618)   # Digital-mode GAIN knob, design coordinates of the 960 x 680 default (no letterbox)
 dusk_daf_add_resize_test(multi-q-2)
 dusk_daf_add_clap_preset_test(multi-q-2)

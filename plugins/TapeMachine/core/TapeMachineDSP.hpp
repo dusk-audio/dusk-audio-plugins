@@ -17,6 +17,7 @@
 #include "DuskSmoothed.hpp"    // SmoothedValue (exp one-pole)
 #include "DuskOversampler.hpp" // Oversampler
 #include "DuskDenormals.hpp"   // ScopedFlushDenormals
+#include "TapeMachineFloorPower.hpp"
 
 namespace duskaudio
 {
@@ -657,14 +658,13 @@ public:
     float processSample (float input, float modulationSamples)
     {
         if (delayBuffer.empty()) return input;
-        if (writeIndex < 0 || writeIndex >= static_cast<int> (delayBuffer.size())) writeIndex = 0;
+        const int bufferSize = static_cast<int> (delayBuffer.size());
+        if (writeIndex < 0 || writeIndex >= bufferSize) writeIndex = 0;
 
         delayBuffer[writeIndex] = input;
 
         float baseDelay = static_cast<float> (kBaseDelay * oversamplingFactor);
         float totalDelay = baseDelay + modulationSamples;
-        int bufferSize = static_cast<int> (delayBuffer.size());
-        if (bufferSize <= 0) return input;
 
         totalDelay = std::max (2.5f, std::min (totalDelay, static_cast<float> (bufferSize - 3)));
 
@@ -677,10 +677,12 @@ public:
         // sample the interpolation stuck then jumped — a PERIODIC amplitude ripple ("pulsing"
         // AM synced to the wow rate) that real tape W&F (pure pitch/FM) does not have. Cubic
         // is stateless, unclamped and continuous across integer crossings -> no AM artifact.
-        const int i1 = (writeIndex - delaySamples + bufferSize) % bufferSize;   // t=0
-        const int i0 = (i1 + 1) % bufferSize;                                   // newer neighbour
-        const int i2 = (i1 - 1 + bufferSize) % bufferSize;                      // t=1 (older)
-        const int i3 = (i1 - 2 + bufferSize) % bufferSize;                      // older neighbour
+        // The delay clamp keeps all four indices at most one wrap away.
+        const int readIndex = writeIndex - delaySamples;
+        const int i1 = readIndex < 0 ? readIndex + bufferSize : readIndex; // t=0
+        const int i0 = i1 + 1 == bufferSize ? 0 : i1 + 1;                  // newer neighbour
+        const int i2 = i1 == 0 ? bufferSize - 1 : i1 - 1;                  // t=1 (older)
+        const int i3 = i2 == 0 ? bufferSize - 1 : i2 - 1;                  // older neighbour
         const float p0 = delayBuffer[i0], p1 = delayBuffer[i1];
         const float p2 = delayBuffer[i2], p3 = delayBuffer[i3];
         const float t = frac;
@@ -689,13 +691,13 @@ public:
         const float c = -0.5f * p0 + 0.5f * p2;
         const float output = ((a * t + b) * t + c) * t + p1;
 
-        writeIndex = (writeIndex + 1) % std::max (1, bufferSize);
+        if (++writeIndex == bufferSize) writeIndex = 0;
         return output;
     }
 };
 
 //==============================================================================
-// Playback head frequency response (verbatim).
+// Playback head frequency response.
 //==============================================================================
 class PlaybackHeadResponse
 {
@@ -716,19 +718,20 @@ public:
         resonanceState2 = 0.0f;
     }
 
-    float process (float input, float gapWidth, float speed)
+    int gapDelaySamples (float gapWidth, float speed) const noexcept
     {
-        float speedCmPerSec = speed >= 3.0f ? 9.525f       // 3.75 IPS
+        const float speedCmPerSec = speed >= 3.0f ? 9.525f       // 3.75 IPS
                             : (speed == 0 ? 19.05f : (speed == 1 ? 38.1f : 76.2f));
-        float gapMicrons = gapWidth;
+        const float delayMs = (gapWidth * 0.0001f) / speedCmPerSec * 1000.0f;
+        const float samples = delayMs * 0.001f * static_cast<float> (currentSampleRate);
+        return static_cast<int> (std::min (samples, static_cast<float> (gapDelayLine.size() - 1)));
+    }
 
-        float delayMs = (gapMicrons * 0.0001f) / speedCmPerSec * 1000.0f;
-        float delaySamples = delayMs * 0.001f * static_cast<float> (currentSampleRate);
-        delaySamples = std::min (delaySamples, static_cast<float> (gapDelayLine.size() - 1));
-
+    float process (float input, int delaySamples) noexcept
+    {
         gapDelayLine[static_cast<size_t> (gapDelayIndex)] = input;
 
-        int readIndex = (gapDelayIndex - static_cast<int> (delaySamples) + static_cast<int> (gapDelayLine.size())) % static_cast<int> (gapDelayLine.size());
+        int readIndex = (gapDelayIndex - delaySamples + static_cast<int> (gapDelayLine.size())) % static_cast<int> (gapDelayLine.size());
         float delayedSignal = gapDelayLine[static_cast<size_t> (readIndex)];
 
         gapDelayIndex = (gapDelayIndex + 1) % static_cast<int> (gapDelayLine.size());
@@ -752,14 +755,16 @@ private:
 };
 
 //==============================================================================
-// Fast sine approximation used by MotorFlutter (verbatim).
+// Fast sine approximation used by MotorFlutter.
 //==============================================================================
 inline float fastSin (float x)
 {
     if (! std::isfinite (x)) return 0.0f;
     constexpr float pi = 3.14159265f;
     constexpr float twoPi = 6.28318530f;
-    x = std::fmod (x, twoPi);
+    // MotorFlutter already wraps its phases; fmod only changes values at or
+    // beyond a full turn (including a phase that rounded up to twoPi).
+    if (std::abs (x) >= twoPi) x = std::fmod (x, twoPi);
     if (x > pi) x -= twoPi;
     else if (x < -pi) x += twoPi;
     constexpr float B = 4.0f / pi;
@@ -969,12 +974,18 @@ public:
         headBumpFilter.reset(); hfLossFilter1.reset(); hfLossFilter2.reset();
         gapLossFilter.reset(); biasFilter.reset(); dcBlocker.reset();
         headWidthFilter.reset(); driveHfShelf.reset(); levelHfShelf.reset(); levelLfShelf.reset();
+        driveHfLastDb = levelHfLastDb = levelLfLastDb = 999.0f;
+        reproEqLastDb.fill (999.0f);
         presetLevelHmfPeak.reset(); presetLevelHfShelf.reset();
         progHmfPeak.reset(); progHfShelf.reset();
         progLfShelf.reset(); progLfLastDb = 999.0f; progLfConfigured = false;
+        for (auto& band : sustainedEq) band.reset();
+        sustainedEqDb.fill (0.0f);
+        sustainedEqActive = false;
         reproLfShelf.reset(); reproLmfPeak.reset(); reproHmfPeak.reset(); reproHfShelf.reset();
         reproSubBellPeak.reset();
-        slowModernPresencePeak.reset();
+        transformerLastDb = 999.0f;
+        slowModernLowMid.reset(); slowModernPresencePeak.reset();
         transformerLfShelf.reset();
         emphLfPre.reset(); emphHfPre.reset(); emphHfPost.reset(); emphLfPost.reset();
         aliasHfPre.reset(); aliasHfPost.reset();
@@ -996,6 +1007,7 @@ public:
         perChannelWowFlutter.randomCurrent = perChannelWowFlutter.randomCurrent2 = perChannelWowFlutter.randomTarget = 0.0f;
 
         playbackHead.reset(); motorFlutter.reset();
+        m_reproGapDelay = m_syncGapDelay = 0;
         m_limPrev = 0.0f; m_shaperPrev = 0.0f;
         m_limAdValid = false; m_adSource = AdSource::None;
         m_lim2x.reset(); m_shaper2x.reset();
@@ -1012,12 +1024,14 @@ public:
     // Block-rate: set once per processBlock from the drive, then applied per sample.
     void setDriveHfComp (float gainDb) noexcept
     {
-        const double fs = currentSampleRate > 0.0 ? currentSampleRate : 96000.0;
+        if (gainDb == driveHfLastDb) return;
+        driveHfLastDb = gainDb;
         const bool active = std::abs (gainDb) > 1.0e-6f;
         if (active != driveHfActive)
             driveHfShelf.reset();
         driveHfActive = active;
-        driveHfShelf.setCoeffs (DBiquad::shelf (fs, 2500.0, static_cast<double> (gainDb), 0.5, true));
+        if (active)
+            driveHfShelf.setCoeffs (DBiquad::shelf (currentSampleRate, 2500.0, gainDb, 0.5, true));
     }
 
     // Signal-level FR compensation. Above the -12 dBFS reference operating level the
@@ -1034,6 +1048,10 @@ public:
     // pre-smooths the gains (fast-attack one-pole) so the coeffs never step on a transient.
     void setLevelComp (TapeMachine machine, float hfDb, float lfDb) noexcept
     {
+        if (machine == levelLastMachine && hfDb == levelHfLastDb && lfDb == levelLfLastDb) return;
+        levelLastMachine = machine;
+        levelHfLastDb = hfDb;
+        levelLfLastDb = lfDb;
         // Per-machine shelf geometry selected HERE (block start), not in the lazy
         // updateFilters() inside processSample: after a machine change the first block's
         // coeffs would otherwise be built from the previous machine's geometry. The
@@ -1056,8 +1074,8 @@ public:
             levelLfShelf.reset();
         levelHfActive = hfActive;
         levelLfActive = lfActive;
-        levelHfShelf.setCoeffs (DBiquad::shelf (fs, hfFc, static_cast<double> (hfDb), hfQ, true));
-        levelLfShelf.setCoeffs (DBiquad::peak  (fs, lfFc, static_cast<double> (lfDb), lfQ));
+        if (hfActive) levelHfShelf.setCoeffs (DBiquad::shelf (fs, hfFc, hfDb, hfQ, true));
+        if (lfActive) levelLfShelf.setCoeffs (DBiquad::peak  (fs, lfFc, lfDb, lfQ));
     }
 
     // Factory-preset correction for response changes above the -12 dBFS calibration
@@ -1166,32 +1184,66 @@ public:
         progLfConfigured = true;
     }
 
+    // Playback contour for upper harmonics on bass and low-mid material.
+    // Filter coefficients stay fixed while the dry/wet mix ramps.
+    void setSustainedEq (const std::array<float, 3>& gainDb, float from, float to, int samples) noexcept
+    {
+        const bool active = from > 0.0f || to > 0.0f;
+        const bool entering = active && ! sustainedEqActive;
+        if (entering || gainDb != sustainedEqDb)
+        {
+            constexpr std::array<double, 3> frequencies { 7200.0, 8850.0, 12050.0 };
+            constexpr std::array<double, 3> q { 0.65, 3.0, 1.4 };
+            for (std::size_t band = 0; band < gainDb.size(); ++band)
+            {
+                const bool changed = gainDb[band] != sustainedEqDb[band];
+                if (entering || changed)
+                    sustainedEq[band].reset();
+                if (changed && gainDb[band] != 0.0f)
+                {
+                    const auto coeffs = band < 2
+                        ? DBiquad::peak (currentSampleRate, frequencies[band], gainDb[band], q[band])
+                        : DBiquad::shelf (currentSampleRate, frequencies[band], gainDb[band], q[band], true);
+                    sustainedEq[band].setCoeffs (coeffs);
+                }
+            }
+            sustainedEqDb = gainDb;
+        }
+        sustainedEqActive = active;
+        sustainedEqMix = from;
+        sustainedEqStep = active ? (to - from) / static_cast<float> (samples) : 0.0f;
+    }
+
     // Advanced repro-head EQ: a post-tape 4-band shaper (LF low-shelf 80 Hz, low-mid
     // peak 160 Hz, high-mid/presence peak 5 kHz, HF high-shelf 9 kHz) modelling the reference
     // decks' Repro EQ section. Per-preset trims that reproduce the factory presets'
     // baked repro EQ shape. 0 dB on all => neutral => reference unchanged. Block-rate.
     void setReproEq (float lfDb, float lmfDb, float hmfDb, float hfDb, float subBellDb) noexcept
     {
+        const std::array<float, 4> eqDb { lfDb, lmfDb, hmfDb, hfDb };
         const double fs = currentSampleRate > 0.0 ? currentSampleRate : 96000.0;
-        const bool lfActive = std::abs (lfDb) > 1.0e-6f;
-        const bool lmfActive = std::abs (lmfDb) > 1.0e-6f;
-        const bool hmfActive = std::abs (hmfDb) > 1.0e-6f;
-        const bool hfActive = std::abs (hfDb) > 1.0e-6f;
-        if (lfActive != reproLfActive) reproLfShelf.reset();
-        if (lmfActive != reproLmfActive) reproLmfPeak.reset();
-        if (hmfActive != reproHmfActive) reproHmfPeak.reset();
-        if (hfActive != reproHfActive) reproHfShelf.reset();
-        reproLfActive = lfActive;
-        reproLmfActive = lmfActive;
-        reproHmfActive = hmfActive;
-        reproHfActive = hfActive;
-        reproLfShelf.setCoeffs  (DBiquad::shelf (fs,   80.0, static_cast<double> (lfDb),  0.5, false));
-        reproLmfPeak.setCoeffs  (DBiquad::peak  (fs,  160.0, static_cast<double> (lmfDb), 0.9));
-        reproHmfPeak.setCoeffs  (DBiquad::peak  (fs, 5000.0, static_cast<double> (hmfDb), 0.8));
-        reproHfShelf.setCoeffs  (DBiquad::shelf (fs, 9000.0, static_cast<double> (hfDb),  0.5, true));
-        // Per-preset repro sub-bell (31 Hz Q2.5): fills the American-30 head-bump's narrow LF dip
-        // for GP9 Drum Bus without lifting 50 Hz (a shelf would). EXACT bypass at 0 dB — see
-        // reproSubBellActive: skipping the process call keeps every non-GP9 preset byte-identical.
+        if (eqDb != reproEqLastDb)
+        {
+            const bool lfActive = std::abs (lfDb) > 1.0e-6f;
+            const bool lmfActive = std::abs (lmfDb) > 1.0e-6f;
+            const bool hmfActive = std::abs (hmfDb) > 1.0e-6f;
+            const bool hfActive = std::abs (hfDb) > 1.0e-6f;
+            if (lfActive != reproLfActive) reproLfShelf.reset();
+            if (lmfActive != reproLmfActive) reproLmfPeak.reset();
+            if (hmfActive != reproHmfActive) reproHmfPeak.reset();
+            if (hfActive != reproHfActive) reproHfShelf.reset();
+            reproLfActive = lfActive;
+            reproLmfActive = lmfActive;
+            reproHmfActive = hmfActive;
+            reproHfActive = hfActive;
+            if (lfActive)  reproLfShelf.setCoeffs (DBiquad::shelf (fs,   80.0, lfDb,  0.5, false));
+            if (lmfActive) reproLmfPeak.setCoeffs (DBiquad::peak  (fs,  160.0, lmfDb, 0.9));
+            if (hmfActive) reproHmfPeak.setCoeffs (DBiquad::peak  (fs, 5000.0, hmfDb, 0.8));
+            if (hfActive)  reproHfShelf.setCoeffs (DBiquad::shelf (fs, 9000.0, hfDb,  0.5, true));
+            reproEqLastDb = eqDb;
+        }
+        // A narrow repro trim around 31 Hz can shape the head bump without
+        // changing the whole bass response. Bypassed exactly at 0 dB.
         const bool subBellActive = (subBellDb != 0.0f);
         if (subBellDb != reproSubBellLast)
         {
@@ -1210,9 +1262,9 @@ public:
     // = Transformer On (the fitted default) => both neutral => byte-identical reference.
     void setTransformerOff (float lfGainDb, float evenScale) noexcept
     {
-        const double fs = currentSampleRate > 0.0 ? currentSampleRate : 96000.0;
-        transformerLfShelf.setCoeffs (DBiquad::shelf (fs, 48.0, static_cast<double> (lfGainDb), 0.7, false));
         m_americanEvenScale = evenScale;
+        if (lfGainDb == transformerLastDb) return;
+        transformerLastDb = lfGainDb;
         // Skip the shelf entirely when the transformer is On (lfGainDb 0): a 0 dB shelf is only
         // an identity by pole/zero cancellation, not bit-exact, so gating the call (not just
         // zeroing the gain) is what keeps the default/reference render byte-identical.
@@ -1220,6 +1272,8 @@ public:
         if (transformerOff != m_transformerBypass)
             transformerLfShelf.reset();   // clear stale state left from the previous toggle state
         m_transformerBypass = transformerOff;
+        if (transformerOff)
+            transformerLfShelf.setCoeffs (DBiquad::shelf (currentSampleRate, 48.0, lfGainDb, 0.7, false));
     }
 
     // Constant idle noise: pink hiss + 60 Hz mains hum, scaled by Noise; hiss/humScale = per-machine floor (matched to reference at 100).
@@ -1245,10 +1299,11 @@ public:
 
     float processSample (float input,
                          TapeMachine machine, TapeSpeed speed, TapeType type,
-                         float biasAmount, float saturationDepth, float wowFlutterAmount,
+                         float biasAmount, float wowFlutterAmount,
                          bool noiseEnabled, float noiseAmount,
                          float* sharedWowFlutterMod, float calibrationLevel,
-                         EQStandard eqStandard, SignalPath signalPath, int headWidth)
+                         EQStandard eqStandard, SignalPath signalPath, int headWidth,
+                         float playbackGain, float tapeMix = 1.0f)
     {
         if (signalPath == Thru) return input;
         // Near-silent input: zero it but DON'T early-return. Falling through advances the
@@ -1271,15 +1326,18 @@ public:
 
             m_cachedMachineChars = getMachineCharacteristics (machine);
             m_cachedSpeedChars = getSpeedCharacteristics (speed);
-            m_gapWidth = (machine == Swiss) ? 2.5f : 3.5f;
+            const float gapWidth = machine == Swiss ? 2.5f : 3.5f;
+            const float speedIndex = static_cast<float> (speed);
+            m_reproGapDelay = playbackHead.gapDelaySamples (gapWidth, speedIndex);
+            // Swiss Sync uses the Repro gap; American Sync uses twice that width.
+            m_syncGapDelay = machine == Swiss ? m_reproGapDelay
+                                             : playbackHead.gapDelaySamples (2.0f * gapWidth, speedIndex);
         }
 
         const auto& speedChars = m_cachedSpeedChars;
 
         const bool processTape = (signalPath == Repro || signalPath == Sync);
-        // Swiss Sync ~= Repro (barely wider gap); American uses the original 2x gap.
-        const float syncGapMult = (machine == Swiss) ? 1.0f : 2.0f;
-        const float playbackGapWidth = (signalPath == Sync) ? m_gapWidth * syncGapMult : m_gapWidth;
+        if (sustainedEqActive) sustainedEqMix += sustainedEqStep;
 
         // Cal Level sets the tape's reference operating flux. Higher cal records the
         // tape HOTTER for the same 0 VU, so it saturates EARLIER (reference spec + measured:
@@ -1333,8 +1391,6 @@ public:
             // drive threshold (old code) froze the LocalAAStage delay lines + ADAA prev-
             // state at the very bottom of the input-gain range, so crossing that boundary
             // flushed stale FIR history as a click. At tiny input the shaper is near-linear.
-            (void) saturationDepth;   // input trim already scales the signal upstream
-
             // G (pre-shaper half of the emphasis-rebalance pair): LF-shelf boost + HF-peak
             // notch. Brackets ONLY the shaper (the harmonic source); the limiter above is
             // near-linear at these levels and stays OUTSIDE the pair so its safety behaviour
@@ -1439,6 +1495,15 @@ public:
                 const double plfWet = progLfShelf.process (plfDry);
                 signal = static_cast<float> (plfDry + static_cast<double> (progLfMix) * (plfWet - plfDry));
             }
+            if (sustainedEqActive)
+            {
+                const double dry = signal;
+                double wet = dry;
+                for (std::size_t band = 0; band < sustainedEq.size(); ++band)
+                    if (sustainedEqDb[band] != 0.0f)
+                        wet = sustainedEq[band].process (wet);
+                signal = static_cast<float> (dry + static_cast<double> (sustainedEqMix) * (wet - dry));
+            }
 
             // Advanced repro-head EQ trims reproduce the reference factory presets'
             // baked Repro HF/LF EQ. Each 0 dB band is skipped exactly.
@@ -1450,8 +1515,7 @@ public:
                 signal = static_cast<float> (reproHmfPeak.process (static_cast<double> (signal)));
             if (reproHfActive)
                 signal = static_cast<float> (reproHfShelf.process (static_cast<double> (signal)));
-            // Per-preset repro sub-bell (31 Hz Q2.5). Gated: skipped entirely at 0 dB so every
-            // preset that leaves it neutral (all but GP9 Drum Bus) renders byte-identical.
+            // Per-preset 31 Hz head-bump trim, bypassed at 0 dB.
             if (reproSubBellActive)
                 signal = static_cast<float> (reproSubBellPeak.process (static_cast<double> (signal)));
 
@@ -1459,7 +1523,10 @@ public:
             // presence resonance around 3 kHz before its steep 5 kHz shoulder. The
             // general 5 kHz HMF band cannot create that opposing peak/drop shape.
             if (m_slowModernPresence)
+            {
+                signal = static_cast<float> (slowModernLowMid.process (static_cast<double> (signal)));
                 signal = static_cast<float> (slowModernPresencePeak.process (static_cast<double> (signal)));
+            }
 
             // Transformer-Off LF restore (neutral unless Transformer switched Off on the
             // American): the output transformer rolls off the deep bass, so bypassing
@@ -1474,11 +1541,17 @@ public:
             if (machine == American && headWidth != 1)
                 signal = static_cast<float> (headWidthFilter.process (static_cast<double> (signal)));
 
-            // Sync (record-head monitor) differs from Repro only by the wider head gap
-            // (playbackGapWidth below); on the real decks Sync is nearly as bright as
-            // Repro. The old double-lowpass here over-darkened it (killed harmonic HF ->
+            // Sync uses the record-head gap with the same playback filtering as Repro.
+            // The old double-lowpass here over-darkened it (killed harmonic HF ->
             // THD collapsed), so the extra HF loss is dropped — the gap carries the diff.
-            signal = playbackHead.process (signal, playbackGapWidth, static_cast<float> (speed));
+            signal = playbackHead.process (signal, signalPath == Sync ? m_syncGapDelay : m_reproGapDelay);
+            // Playback level belongs to the tape monitor, ahead of the Input tap
+            // crossfade and independent of the linked Input and Output controls.
+            signal *= playbackGain;
+            // The Input tap already has the tape block's delay. Join the signals before
+            // their shared output stages so a monitor move needs no second deck renderer.
+            if (tapeMix < 1.0f)
+                signal = beforeTheTape + tapeMix * (signal - beforeTheTape);
         }
         else
         {
@@ -1489,8 +1562,7 @@ public:
             // stages ahead of the line, which do not run on the Input path: back on the tape
             // path its first 20 samples are that programme through the stages after the line,
             // and the stages ahead of the line, and those after it, go on from where they
-            // stopped. That is the rest of the transient of a switch from Input back to a tape
-            // path; keeping the tape block running on the Input path is a follow-up.
+            // stopped. The monitor fade brings the tape block back in under a rising gain.
             perChannelWowFlutter.delayOnly (signal);
             signal = beforeTheTape;
         }
@@ -1509,8 +1581,9 @@ public:
         if (processTape && noiseEnabled && noiseAmount > 0.001f)
         {
             // Both decks add constant idle hiss+hum (a modelled constant floor).
-            signal += (machine == Swiss) ? swissIdleNoise (noiseAmount)
-                                            : americanIdleNoise (noiseAmount);
+            const float noise = (machine == Swiss) ? swissIdleNoise (noiseAmount)
+                                                   : americanIdleNoise (noiseAmount);
+            signal += tapeMix * noise;
         }
 
         signal = static_cast<float> (dcBlocker.process (static_cast<double> (signal)));
@@ -1628,7 +1701,12 @@ private:
     bool progLfConfigured = false;          // exact bypass at 30 IPS / Thru (0 dB gain)
     float progLfMix = 0.0f;                 // = progFactor mix (0 at/below the -12 anchor)
     float progLfLastDb = 999.0f;
+    std::array<DBiquad, 3> sustainedEq;
+    std::array<float, 3> sustainedEqDb {};
+    bool sustainedEqActive = false;
+    float sustainedEqMix = 0.0f, sustainedEqStep = 0.0f;
     DBiquad reproLfShelf, reproLmfPeak, reproHmfPeak, reproHfShelf; // advanced repro-head 4-band EQ (neutral at 0 dB)
+    std::array<float, 4> reproEqLastDb {};
     bool reproLfActive = false, reproLmfActive = false;
     bool reproHmfActive = false, reproHfActive = false;
     DBiquad reproSubBellPeak;               // per-preset repro sub-bell (31 Hz Q2.5); fills a narrow head-bump LF dip
@@ -1638,8 +1716,10 @@ private:
     float   reproSubBellLast = 999.0f;      // last-configured sub-bell dB; reset filter state on any change (incl. (de)activation).
                                             // 999 = the same "never configured" sentinel the other rebuild caches use, so the
                                             // first setReproEq always rebuilds even if prepare() stops pre-seeding it.
-    DBiquad slowModernPresencePeak;             // measured Classic 3.75 IPS / modern formulation presence resonance
+    DBiquad slowModernLowMid, slowModernPresencePeak; // American 3.75 IPS / modern repro head contour
     DBiquad transformerLfShelf;             // Transformer-Off LF restore (neutral at 0 dB = Transformer On)
+    float driveHfLastDb = 999.0f, levelHfLastDb = 999.0f, levelLfLastDb = 999.0f, transformerLastDb = 999.0f;
+    TapeMachine levelLastMachine = Swiss;
     // Emphasis-rebalance G / 1-G pair wrapping ONLY the shaper (per-machine, always active).
     // G = emphLfPre (LF-shelf boost) + emphHfPre (HF-peak NOTCH); 1-G = emphHfPost (HF-peak
     // BOOST) + emphLfPost (LF-shelf cut). The pair is a mathematical identity for the LINEAR
@@ -1675,7 +1755,7 @@ private:
 
     MachineCharacteristics m_cachedMachineChars{};
     SpeedCharacteristics m_cachedSpeedChars{};
-    float m_gapWidth = 3.0f;
+    int m_reproGapDelay = 0, m_syncGapDelay = 0;
     // Per-machine linear trim making the tape core unity-gain (compensates the input
     // 0.95 scale + the tape's small insertion offset). Set in updateFilters. Chosen so
     // -12 dBFS in -> -12 dBFS out at the reference.
@@ -1804,6 +1884,8 @@ private:
     // set for the best 5f/7f-floor fidelity (deficits of 40-110 dB vs reference) with BOUNDED 3f-transition
     // thinning (worst ~-20 dB @-24). rule-5 residual: reference's Classic 3f is itself in a measured level-null.
     static constexpr float kAmericanFloorG = 0.017f, kAmericanFloorP = 0.80f, kAmericanFloorLin = 1.10f;
+    inline static const TapeMachineFloorPower swissFloorPower { (static_cast<double> (kSwissFloorP) + 1.0) * 0.5 };
+    inline static const TapeMachineFloorPower americanFloorPower { (static_cast<double> (kAmericanFloorP) + 1.0) * 0.5 };
     // Swiss idle floor — hum scale sets the ceiling (Noise=100% ~ Swiss noise-max); hiss set lower
     // than the hum so the fit (which matches the hum-dominated overall level) also lands the broadband hiss.
     static constexpr float kSwissHiss = 0.0046f;
@@ -1871,21 +1953,22 @@ private:
     {
         return g * s * (std::pow (s * s + kFloorEps * kFloorEps, (p - 1.0f) * 0.5f) - lin);
     }
-    static inline double floorAD (double s, double g, double p, double lin) noexcept
+    static inline double floorAD (double s, double g, double p, double lin, const TapeMachineFloorPower& power) noexcept
     {
-        return g / (p + 1.0) * std::pow (s * s + (double) kFloorEps * kFloorEps, (p + 1.0) * 0.5)
+        return g / (p + 1.0) * power (s * s + (double) kFloorEps * kFloorEps)
              - g * lin * 0.5 * s * s;
     }
     // carried: m_floorAd holds floorAD (sp, g, p, lin), left by the previous step of the same
     // machine. Only the two adaaSat functions call this; they own the tag that decides it.
     // The epsilon test here must stay identical to theirs: their tag says this function
     // wrote m_floorAd on the previous step, which holds only while both take the same branch.
-    inline float adaaFloor (float s, float sp, bool carried, float g, float p, float lin) noexcept
+    inline float adaaFloor (float s, float sp, bool carried, float g, float p, float lin,
+                            const TapeMachineFloorPower& power) noexcept
     {
         const double dx = (double) s - (double) sp;
         if (std::abs (dx) < kAdaaEps) return floorF (0.5f * (s + sp), g, p, lin);
-        const double fp = carried ? m_floorAd : floorAD ((double) sp, g, p, lin);
-        const double fs = floorAD ((double) s, g, p, lin);
+        const double fp = carried ? m_floorAd : floorAD ((double) sp, g, p, lin, power);
+        const double fs = floorAD ((double) s, g, p, lin, power);
         m_floorAd = fs;
         return (float) ((fs - fp) / dx);
     }
@@ -1928,7 +2011,7 @@ private:
         // Even term on the RAW input midpoint (drive-independent, level-persistent 2nd).
         const float sm = 0.5f * (s + sp);
         // Covariant low-level harmonic floor (ADAA'd; slowly-decaying 3f/5f/7f like the reference).
-        return sh + kSwissEven * (sm * sm) + adaaFloor (s, sp, sameSource, kSwissFloorG, kSwissFloorP, kSwissFloorLin);
+        return sh + kSwissEven * (sm * sm) + adaaFloor (s, sp, sameSource, kSwissFloorG, kSwissFloorP, kSwissFloorLin, swissFloorPower);
     }
     inline float adaaSatAmerican (float s) noexcept
     {
@@ -1951,7 +2034,7 @@ private:
         }
         const float sm = 0.5f * (s + sp);
         return sh + kAmericanEven * m_americanEvenScale * (sm * sm)
-                  + adaaFloor (s, sp, sameSource, kAmericanFloorG, kAmericanFloorP, kAmericanFloorLin);
+                  + adaaFloor (s, sp, sameSource, kAmericanFloorG, kAmericanFloorP, kAmericanFloorLin, americanFloorPower);
     }
 
     static float softClip (float input, float threshold)
@@ -2223,18 +2306,20 @@ private:
         // filter history cannot fire a transient when the American / 3.75 IPS / Modern
         // combination is re-enabled after being off.
         if (m_slowModernPresence != wasSlow900Presence)
+        {
+            slowModernLowMid.reset();
             slowModernPresencePeak.reset();
-        slowModernPresencePeak.setCoeffs (DBiquad::peak (currentSampleRate,
-            2700.0, m_slowModernPresence ? 5.8 : 0.0, 1.6));
+        }
+        slowModernLowMid.setCoeffs (DBiquad::peak (currentSampleRate, 430.0, -2.1, 1.0));
+        slowModernPresencePeak.setCoeffs (DBiquad::peak (currentSampleRate, 2620.0, 6.38, 1.30));
 
         // American Head Width HF character (American only; neutral at 1/2" so the
         // reference stays byte-identical and the filter is skipped in the chain). Both
         // 1/4" and 1" read brighter than 1/2" through the upper mids: a peak ~7.5 kHz
         // that tapers by 15 kHz. 1" is the hotter, LF-lighter head (see the LF trim above).
         {
-            const double hwGain = (headWidth == 0) ? 2.5   // 1/4"
-                                : (headWidth == 2) ? 3.2   // 1"
-                                : 0.0;                     // 1/2" (neutral)
+            const double oneInchGain = speed == Speed_30_IPS ? 1.8 : 3.2;
+            const double hwGain = headWidth == 0 ? 2.5 : headWidth == 2 ? oneInchGain : 0.0;
             headWidthFilter.setCoeffs (DBiquad::peak (currentSampleRate, 7500.0, hwGain, 0.9));
         }
 
@@ -2340,6 +2425,11 @@ private:
 class TapeMachineSettings
 {
 public:
+    // The lowpass is open (its output dropped) at and above this frequency. The DSP, the
+    // switcher's input delay and the tests all read this one value, so they cannot disagree
+    // about when the filter is engaged.
+    static constexpr float kLowpassOpenHz = 19000.0f;
+
     void setTapeMachine (int idx)  noexcept { pMachine.store (clampI (idx, 0, 1), std::memory_order_relaxed); }
     void setTapeSpeed   (int idx)  noexcept { pSpeed.store (clampI (idx, 0, 3), std::memory_order_relaxed); }
     void setTapeType    (int idx)  noexcept { pType.store (clampI (idx, 0, 3), std::memory_order_relaxed); }
@@ -2379,6 +2469,10 @@ public:
     void setProgHmfTrim (float db) noexcept { pProgHmfTrim.store (db, std::memory_order_relaxed); } // program-keyed above-anchor presence (Phase C)
     void setProgHfTrim  (float db) noexcept { pProgHfTrim.store  (db, std::memory_order_relaxed); } // program-keyed above-anchor top-octave (Phase C)
     void setProgLfTrim  (float db) noexcept { pProgLfTrim.store  (db, std::memory_order_relaxed); } // program-keyed deep-sub bloom (EAR-GREEN)
+    void setPlaybackTrim (float db) noexcept { pPlaybackTrim.store (db, std::memory_order_relaxed); }
+    void setSustainPresence (float db) noexcept { pSustainPresence.store (db, std::memory_order_relaxed); }
+    void setSustainUpperMid (float db) noexcept { pSustainUpperMid.store (db, std::memory_order_relaxed); }
+    void setSustainAir (float db) noexcept { pSustainAir.store (db, std::memory_order_relaxed); }
     void setBypass      (bool b)   noexcept { pBypass.store (b, std::memory_order_relaxed); }
 
     // Takes every setting of `other`. One load and one store per setting, not a snapshot:
@@ -2401,6 +2495,7 @@ public:
     bool isPassthrough() const noexcept;
     int  signalPath() const noexcept { return clampI (pSignalPath.load (std::memory_order_relaxed), 0, 3); }
     int  tapeMachine() const noexcept { return clampI (pMachine.load (std::memory_order_relaxed), 0, 1); }
+    int  tapeType() const noexcept { return pType.load (std::memory_order_relaxed); }
     float lowpassHz() const noexcept { return pLowpassHz.load (std::memory_order_relaxed); }
     float lowpassQ() const noexcept  { return pLpQ.load (std::memory_order_relaxed); }
     // The speed the deck runs at (the Swiss deck runs 3.75 IPS at 15).
@@ -2429,6 +2524,7 @@ protected:
     std::atomic<float> pLevelHmfTrim{0.0f}, pLevelHfTrim{0.0f}; // hidden per-preset above-anchor HF curve
     std::atomic<float> pProgHmfTrim{0.0f}, pProgHfTrim{0.0f};   // hidden program-band above-anchor HF trims (Phase C)
     std::atomic<float> pProgLfTrim{0.0f};                        // hidden program-band deep-sub bloom (EAR-GREEN)
+    std::atomic<float> pPlaybackTrim{0.0f}, pSustainPresence{0.0f}, pSustainUpperMid{0.0f}, pSustainAir{0.0f};
     std::atomic<float> pLpQ{0.707f};        // lowpass SVF resonance (hidden preset data; 0.707 = the historic fixed Q)
     std::atomic<bool>  pAutoCal{true}, pNoiseEnabled{false}, pAutoComp{true}, pBypass{false};
     // American front-panel toggles — default On = the state the American tuning captured.
@@ -2442,6 +2538,7 @@ class TapeMachineDSP : public TapeMachineSettings
 {
 public:
     static constexpr int kMaxChannels = 2;
+    static constexpr float kLargeInputDropDb = 6.0f;
     // A level of Input that has stood this long is a setting (followInput); the switcher
     // takes levels that have stood as long (and for some blocks) the same way.
     static constexpr float kStandSec = 0.1f;
@@ -2451,7 +2548,10 @@ public:
     // for the settings as they stand: the path empty, the smoothers at their targets, the
     // generators at their seeds; after a prepare() it does not allocate. reset() empties the
     // path and the meters and leaves the smoothers and the random generators where they are.
-    void prepare (double sampleRate, int maxBlockSize);
+    // The switcher owns preset and large linked gain transitions. Its paths fade
+    // between monitor taps and smooth their level controls without clearing the tape.
+    enum class Transitions { Standalone, Switcher };
+    void prepare (double sampleRate, int maxBlockSize, Transitions mode = Transitions::Standalone);
     void restart() noexcept;
     void reset();
     void processBlock (const float* const* inputs, float* const* outputs, int nCh, int nSamples) noexcept;
@@ -2482,6 +2582,8 @@ public:
     float getOutPeakR() const noexcept { return outPeakR.load (std::memory_order_relaxed); }
 
 private:
+    bool cleanStartOnInputDrop = true;
+
     // Oversampling is PINNED at 2x. The reference decks this emulates have no OS control, and the
     // 4x mode is un-tuned (~0.3-0.5 dB dark in the top octave — the IIR chain and all 20
     // factory presets were joint-fit at the 2x core). The Oversampling parameter is retained
@@ -2499,8 +2601,10 @@ private:
         uint32_t topologyKey() const noexcept;
     };
     BlockSettings readBlockSettings() const noexcept;
+    void followHarmonicContent (const float* const* inputs, int nCh, int nSamples,
+                                float lowBandDb, bool enabled, bool snap) noexcept;
     // The settings a block is compared by, one 32-bit word each (see settingsPrint()).
-    static constexpr size_t kSettingsPrintWords = 29;
+    static constexpr size_t kSettingsPrintWords = 33;
     using SettingsPrint = std::array<uint32_t, kSettingsPrintWords>;
     SettingsPrint settingsPrint (const BlockSettings& now) const noexcept;
     bool clearSignalState (bool keepOutputTail) noexcept;
@@ -2510,6 +2614,14 @@ private:
     // --- config ---
     double baseSampleRate = 44100.0;
     int    maxBlock = 512;
+    // Raised-cosine weights at the pinned oversampled rate, allocated in prepare().
+    // A negative position means the first processed block snaps to its requested tap.
+    std::vector<float> monitorRamp;
+    struct
+    {
+        int position = -1;
+        TapeCore::SignalPath tapePath = TapeCore::Repro;
+    } monitor;
     double maxOsRate = 176400.0;
     int    currentFactor = 4;
     double currentOsRate = 176400.0;
@@ -2528,9 +2640,12 @@ private:
     // level after the tape: with the link on, Output is minus Input and that is all.
     SmoothedValue inGain;                   // base-rate ramp, dB (shared by L/R)
     SmoothedValue outGain;                  // OS-rate ramp, dB (shared by L/R)
+    SmoothedValue playbackGain;             // OS-rate linear gain of the repro electronics
+    float outGainRampFrom = 0.0f;           // where the current Output move started
+    int pairedOutputWait = 0;               // OS samples before a paired Output rise resumes
     // What the output gain has in front of it: inGain as it was inToOutSamples base samples
     // ago (the upsampler, the two stages and the wow and flutter line lie between the two
-    // gains). The oldest value is at inGainHeardAt. Read by landOutput() only.
+    // gains). The oldest value, at inGainHeardAt, aligns paired Input and Output moves.
     static constexpr int kInGainHeardMost = 128;
     std::array<float, kInGainHeardMost> inGainHeard {};
     int inGainHeardAt = 0, inToOutSamples = 1;
@@ -2619,6 +2734,9 @@ private:
     DBiquad m_progLpL, m_progLpR;    // per-channel 500 Hz 2-pole LP (base rate; on the RAW pre-gain input)
     float m_progEnv = 0.0f;          // persistent linear peak state (across blocks) — PRE gain, program band
     float m_progFactorSm = 0.0f;     // persistent smoothed program-band factor (0..1); shares the level-comp coeffs
+    float m_progToneMix = 0.0f;
+    double m_programEnergy = 0.0, m_programDifferenceEnergy = 0.0;
+    std::array<float, kMaxChannels> m_tonePrevious {};
 
     // Level-comp factor smoother (block-rate, applied once per block): FAST attack so the
     // tone shifts ON a transient, slower release tracking the 30 ms detector. Prevents a
@@ -2640,7 +2758,7 @@ private:
 
     // --- scratch (allocated in prepare) ---
     std::vector<float> inGainArr;           // base-rate  [maxBlock]
-    std::vector<float> satArr, biasArr, wowFlutArr, noiseArr, sharedModArr, outGainArr; // OS-rate [maxBlock*4]
+    std::vector<float> playbackGainArr, biasArr, wowFlutArr, noiseArr, sharedModArr, outGainArr; // OS-rate [maxBlock*4]
 
     // --- metering ---
     std::atomic<float> vuL{0.0f}, vuR{0.0f};

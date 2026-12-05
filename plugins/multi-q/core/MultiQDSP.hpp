@@ -20,7 +20,7 @@
 #include "MultiQParams.hpp"
 #include "MultiQDynamics.hpp"
 #include "MultiQMatch.hpp"                         // Match character (spectrum-match EQ + FIR conv)
-#include "MultiQTube.hpp"                         // Tube character (framework-free TubeEQ port)
+#include "MultiQTube.hpp"                         // Tube character (passive networks + amplifiers)
 #include "MultiQLimiter.hpp"                      // output brickwall limiter (framework-free)
 #include "../../shared-daf/dsp/FourKEQDSP.hpp"   // British character = upgraded 4K EQ core
 #include "../../shared-daf/dsp/DuskOversampler.hpp" // 2x/4x OS for Digital per-band saturation
@@ -93,19 +93,21 @@ public:
             float inputGain = 0.f, outputGain = 0.f; // dB
         } british;
 
-        // Tube character (routed through the framework-free MultiQTube port).
-        // The 6 stepped frequencies are stored as RESOLVED Hz — the shell/harness
-        // applies the choice-index → Hz LUTs (MultiQ.cpp:784-842) before filling
-        // this, matching what the JUCE MultiQ shell hands to TubeEQProcessor.
+        // Tube character (MultiQTube: two passive networks fitted to the reference
+        // units). The 6 stepped frequencies are stored as RESOLVED Hz: the shell
+        // applies the choice-index → Hz LUTs before filling this, and MultiQTube
+        // picks the switch position nearest each one.
         struct Tube {
             float lfBoostGain = 0.f;   float lfBoostFreq = 60.f;    // 20/30/60/100 Hz
             float lfAttenGain = 0.f;
             float hfBoostGain = 0.f;   float hfBoostFreq = 8000.f;  // 3k..16k Hz
             float hfBoostBandwidth = 0.5f;
             float hfAttenGain = 0.f;   float hfAttenFreq = 10000.f; // 5k/10k/20k Hz
-            bool  midEnabled = true;
+            bool  programIn = true;    // program unit's IN switch
+            bool  midEnabled = true;   // midrange unit in the path (its power)
+            bool  midIn = true;        // midrange unit's IN switch
             float midLowFreq = 500.f;  float midLowPeak = 0.f;      // 0.2..1.0 kHz
-            float midDipFreq = 700.f;  float midDip = 0.f;          // 0.2..2.0 kHz
+            float midDipFreq = 700.f;  float midDip = 0.f;          // 0.2..7.0 kHz
             float midHighFreq = 3000.f; float midHighPeak = 0.f;    // 1.5..5.0 kHz
             float inputGain = 0.f, outputGain = 0.f; // dB
             float tubeDrive = 0.3f;    // 0-1
@@ -127,6 +129,12 @@ public:
     // a host reads at activation is already right and holds while the settings
     // do. Valid after prepare().
     int getLatencySamples(const Params& p) const noexcept;
+
+    // The host did not run process() for some blocks (the shell's hard bypass). On the next
+    // processed block everything that holds audio in flight (the character's filters,
+    // oversamplers and delay lines, and the limiter's lookahead) starts from silence
+    // instead of playing what it held when processing stopped. Cheap: only marks it.
+    void interrupted() noexcept { heldAudioStale = true; }
 
     // Current limiter gain reduction (dB, >=0) for the UI meter. Read-only tap.
     float getLimiterGainReduction() const noexcept { return limiter.getGainReduction(); }
@@ -259,7 +267,13 @@ private:
     int dynUpdateCountdown = 0;       // samples until the next step; 0 = at the next sample
     FourKEQDSP britishEQ;              // British character (upgraded 4K parallel-summing core)
     MultiQMatch matchProc;            // Match character (learn + correction-FIR convolution)
-    MultiQTube tubeEQ;                 // Tube character (framework-free TubeEQ port)
+    MultiQTube tubeEQ;                 // Tube character (passive networks + amplifiers)
+    int lastEqType = -1;               // character of the previous block; -1 after prepare or reset
+    bool heldAudioStale = false;       // set by interrupted(), consumed by the next process()
+    // The Digital path's audio in flight (band, dynamic-gain, HPF and LPF filters, dynamics
+    // envelopes, saturation oversamplers, solo references and delta-solo delay) back to
+    // silence; its coefficient ramps and band enables snap on the next block. Audio thread.
+    void silenceDigitalPath() noexcept;
     MultiQLimiter limiter;            // master-bus brickwall (all characters)
 
     // Digital per-band saturation oversampling: one L/R polyphase oversampler per

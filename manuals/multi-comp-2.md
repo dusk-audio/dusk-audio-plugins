@@ -180,7 +180,7 @@ The OPTO face is shown in the Overview.
 - **THRESHOLD:** -15 to +15 dB, default 0 dB.
 - **RATIO:** 2, 4 or 10; default 2.
 - **MAKE-UP:** 0 to +15 dB, default 0 dB.
-- **Past the knobs' travel:** host automation reaches THRESHOLD -30 dB and MAKE-UP +20 dB, and the Console-Style Glue preset sets THRESHOLD -20 dB. A knob set past its stop rests at the stop and reads the value; turning it brings the value back into its travel, and the face cannot set such a value again.
+- **Past the knobs' travel:** host automation reaches THRESHOLD -30 dB and MAKE-UP +20 dB, and the Console-Style Glue preset sets THRESHOLD -20 dB. An amber ring marks the end stop and the amber readout shows the actual value; turning it brings the value back into its travel, and the face cannot set such a value again.
 - **SC FILTER Hz:** OFF to 500 Hz, default OFF. A high-pass on the detector; 60 to 100 Hz keeps the kick from driving the bus.
 - **MIX %:** 0 to 100%, default 100%. BUS's own blend.
 - **ATTACK ms:** 0.1, 0.3, 1, 3, 10 or 30; default 1. 10 and 30 let transients through.
@@ -289,7 +289,7 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 
 - **Shared controls.** OPTO, FET BLACK, VCA, FET BLUE and STUDIO VCA share one MIX (DRY/WET on STUDIO VCA); BUS, DIGITAL and MULTIBAND each have their own. FET BLACK and FET BLUE share INPUT, OUTPUT, ATTACK, RELEASE and METER. OPTO's SC HP, VCA's PULL/SC, BUS's SC FILTER and DIGITAL's SC HP are one setting, which every factory preset writes; FET BLACK, FET BLUE, STUDIO VCA and MULTIBAND ignore it.
 - **Two more bypass switches.** The FET faces' METER OFF button and the BUS face's IN button are the same BYPASS as the mode row's.
-- **AUTO MAKEUP takes over the output control on every face,** but only DIGITAL and MULTIBAND grey theirs out. Five factory presets switch it on.
+- **AUTO MAKEUP** dims and locks the manual gain knob on all eight faces. The knob becomes editable again when you turn AUTO MAKEUP off or use an external key. Five factory presets enable AUTO MAKEUP.
 - **Latency is fixed.** MC-2 reports the same latency in every mode and in bypass: 73 samples at 44.1 and 48 kHz (about 1.5 ms), 79 at 88.2 and 96 kHz, 91 at 176.4 and 192 kHz. Switching modes never shifts the track. Only the lookaheads in DIGITAL and MULTIBAND add to it; set them before you record or bounce, because some hosts read a new latency only when playback restarts.
 - **Switches duck.** A mode change, an OVERSAMPLING change and FET BLACK's RATIO moving into or out of ALL dip the output for a few milliseconds, and a newly entered mode (or ALL) starts from rest. Avoid automating them under exposed material.
 - **Factory presets leave SETTINGS alone,** apart from FET BLACK presets, which return the drawer's FET BLACK group to its defaults. User presets restore everything except BYPASS.
@@ -346,7 +346,7 @@ MC-2 ships with 13 factory presets, listed in the header in the order below. A f
 
 **Nothing compresses.** OPTO does nothing at PEAK REDUCTION 0, its default, and FET BLUE does not compress with no RATIO button lit. Check BYPASS in the mode row, METER OFF on the FET faces and IN on the BUS face: all three are the same bypass. With EXTERNAL KEY on, the key alone drives the detector: a sidechain input with nothing routed to it is silent, so nothing compresses. Only a host that gives MC-2 no sidechain input at all leaves the track driving it.
 
-**The face's output or makeup control does nothing.** AUTO MAKEUP is on and has taken over the level. Switch it off to set the level by hand.
+**The face's output or makeup control is dimmed and does not turn.** AUTO MAKEUP is on and has taken over the level. Switch it off to set the level by hand.
 
 **Lookahead does nothing.** The LOOKAHEAD TIME in SETTINGS works only in DIGITAL and MULTIBAND; the other modes ignore it by design.
 

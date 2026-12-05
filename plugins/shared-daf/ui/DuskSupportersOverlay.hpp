@@ -16,7 +16,7 @@
 // time after that click the call keeps the face from taking clicks. A caller that
 // calls it only while `open` is true gets the older close instead: `open` stays true,
 // and the face disabled, until that time is over.
-// A SupportersOverlay passed as the last argument keeps the pointer state between
+// A SupportersOverlay passed by pointer keeps the pointer state between
 // frames and can put an action link in the footer (setActionLink); without one,
 // that state lives in ImGui's storage for the calling window, keyed by `open`.
 // Reads the generated, JUCE-free duskdaf::patreonTiers() list. Reusable across all DAF UIs.
@@ -45,7 +45,7 @@ class SupportersOverlay;
 inline void drawSupportersOverlay(DuskPanel& panel, ImDrawList* dl,
                                   float designW, float designH, bool& open,
                                   const char* pluginName, const char* version = "",
-                                  SupportersOverlay* overlay = nullptr);
+                                  SupportersOverlay* overlay = nullptr, const char* byline = "by Dusk Audio");
 
 // Persistent action state for the immediate-mode overlay. The setter mirrors
 // the JUCE SupportersOverlay API while the draw function remains compatible
@@ -74,7 +74,7 @@ public:
 
 private:
     friend void drawSupportersOverlay(DuskPanel&, ImDrawList*, float, float, bool&,
-                                      const char*, const char*, SupportersOverlay*);
+                                      const char*, const char*, SupportersOverlay*, const char*);
 
     // What the press in flight began on. The press is recorded and acted on at
     // its release, so a click is a press and a release on the same target, as
@@ -266,7 +266,7 @@ inline bool contains(ImVec2 lo, ImVec2 hi, ImVec2 p) noexcept
 inline void drawSupportersOverlay(DuskPanel& panel, ImDrawList* dl,
                                   float designW, float designH, bool& open,
                                   const char* pluginName, const char* version,
-                                  SupportersOverlay* overlay)
+                                  SupportersOverlay* overlay, const char* byline)
 {
     using L = SupportersLayout;
     using T = SupportersType;
@@ -419,13 +419,12 @@ inline void drawSupportersOverlay(DuskPanel& panel, ImDrawList* dl,
     const char* const dot = "\xC2\xB7";   // U+00B7 MIDDLE DOT, inside the baked Latin-1 range
     const float dotW = textWidth(panel, dot, T::text);
 
+    const char* name = pluginName ? pluginName : "";
+    const char* release = *name && version ? version : "";
+    const char* author = byline ? byline : "";
     char credit[128];
-    if (pluginName == nullptr || pluginName[0] == '\0')
-        std::snprintf(credit, sizeof(credit), "by Dusk Audio");
-    else if (version == nullptr || version[0] == '\0')
-        std::snprintf(credit, sizeof(credit), "%s by Dusk Audio", pluginName);
-    else
-        std::snprintf(credit, sizeof(credit), "%s v%s by Dusk Audio", pluginName, version);
+    std::snprintf(credit, sizeof(credit), "%s%s%s%s%s", name, *release ? " v" : "", release,
+                  *name && *author ? " " : "", author);
 
     struct FooterItem { const char* text; bool link; float width = 0.0f, x = 0.0f; int row = 0; };
     FooterItem footer[3];
@@ -433,7 +432,8 @@ inline void drawSupportersOverlay(DuskPanel& panel, ImDrawList* dl,
     if (hasAction)
         footer[footerCount++] = { overlay->actionLinkLabel().c_str(), true };
     footer[footerCount++] = { hasAction ? "Click anywhere else to close" : "Click anywhere to close", false };
-    footer[footerCount++] = { credit, false };
+    if (*credit)
+        footer[footerCount++] = { credit, false };
     for (int i = 0; i < footerCount; ++i)
         footer[i].width = textWidth(panel, footer[i].text, T::text);
     const auto footerWidth = [&](int i) { return footer[i].width; };

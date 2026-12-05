@@ -21,10 +21,15 @@ namespace duskaudio
 // over, so neither path is handed a change it would have to survive.
 //
 // A switch is:
-//   - a change of machine, speed or calibration;
+//   - a change of machine, speed, calibration or tape type;
 //   - with Gain Link on, Input dropping by more than kInputDropDb in one block.
-// Everything else a host or a preset sets (tape type, EQ standard, a signal path other than
-// Thru, head width, other moves of Input, Output, bias, the filters, the reproduce EQ, ...)
+// Input <-> Repro/Sync is a monitor fade inside a path (#429). It can start or turn around
+// while the incoming deck is fading in, without restarting a path that is already audible.
+// Repro <-> Sync still selects the head directly. Thru uses the passthrough fade below.
+// A tape type morph starts the new path with the target auto-cal bias, including its filter
+// coefficients. Ramping bias on the old path can leave the coefficients short of that target.
+// Everything else a host or a preset sets (EQ standard, head width, other moves of
+// Input, Output, bias, the filters, the reproduce EQ, ...)
 // goes to the running path as it always did and is smoothed there.
 //
 // Gain Link off is the exception that shapes the rest. Unlinked, Input and Output are a
@@ -38,17 +43,17 @@ namespace duskaudio
 // in the block it is first kept in:
 //   - On its way. Input, Output or the link was moved in that block, or less than kStandSec
 //     or kStandBlocks of the host's blocks before it: a preset may have reached the path in
-//     part, and a path kept on half of it is the mismatch above. So it goes on taking
-//     Input, Output and the link as they are set, as a single path would and as every kept
-//     path did before there was this rule. And where Output or the link is among them its
+//     part, and a path kept on half of it is the mismatch above. It goes on taking Input,
+//     Output and the link as they are set. Where Output or the link is among them its
 //     Output lands (TapeMachineDSP::landOutput): what Input's ramp has put into the output
 //     by the time Output follows is gone at 12 dB per millisecond and not over the output
 //     gain's 20 ms. Once the link is on in such a path it is linked, and a path that is
 //     linked needs none of this: its output follows its own Input.
 //   - The old sound. The levels stand as they have stood for that long: the path is on a
 //     setting, not on the way to one, and what is set from the next block on is the next
-//     path's. It takes nothing more. (Given the levels as they came, it went up a lone
-//     Output's ramp under the fade until Input followed.)
+//     path's. It takes nothing more. This also applies to a large unlinked Input drop
+//     on its own in the deck-change block if the prior levels had stood and no deck fade
+//     is active: the complete old pair is still usable on the outgoing path.
 // Where this is worse than taking every level: a level moved alone, left for longer than
 // that, then the deck switched in a block of its own, and the level's partner only after
 // that. The kept path is the old sound and stays on that half for the rest of the wait
@@ -104,15 +109,14 @@ namespace duskaudio
 //     96 kHz and the filter's usual Q, where the delay of the open filter is up to 175
 //     degrees out; on the Input path up to 127 (SwitcherTest's lowpass settings). (Above
 //     the filter's frequency the error is larger, on tones the filter has taken down by
-//     15 dB and more. With the Q far above the 0.707 to 0.89 the presets use, tones above
+//     15 dB and more. At high Q values, tones above
 //     the filter's frequency stay loud where its phase has already turned, and the fade
 //     takes them down by 11 to 19 dB.)
 // What a path's other settings do to its phase is not followed: the reproduce EQ, the tape
-// type and the bias move it too. Of the 20 factory presets, 19 are within 70 to 123 degrees
-// at 48 kHz; the one that has them all far from flat at 3.75 IPS (Sunbaked Cassette) is 152
-// degrees out near 3.3 kHz, and the fade takes that band down by about 12 dB at its middle
-// (165 degrees and 18 dB at 44.1 kHz, where its delay rounds a sample shorter). At 96 kHz
-// the other preset at 3.75 IPS (Analog Warmth) is 145 degrees out at 16 kHz, about 10 dB.
+// type and the bias move it too (held by SwitcherTest's factory preset phase check).
+// The two 3.75 IPS presets have separate phase ceilings because their repro EQ and
+// lowpass add more phase shift. Sunbaked Cassette's fade delay rounds a sample
+// shorter at 44.1 kHz than at 48 kHz.
 // The measurement stops at 16 kHz; at 88.2 kHz and above, 18 to 20 kHz are within 35 degrees
 // of a null on the Swiss deck at 15 and 30 IPS.
 // But passed through, the input has to be late by the latency exactly, or it would not
@@ -135,17 +139,16 @@ namespace duskaudio
 // path is given what is asked for; it passes the input on and keeps the meters, as a single
 // path does, while the delayed input goes out. Settings made meanwhile reach it there, and
 // the path restarted on the way back starts on all of them.
-// The first block after prepare() or reset() is not a transition: it starts on what is asked.
+// The first block after prepare() or reset() starts on the requested monitor and passthrough
+// state, including a deck change that comes with a new monitor selection.
 //
 // The latency reported is the paths', in every state.
 //
 // Which of a path's own clean starts (TapeMachineDSP::processBlock) can still happen here:
 //   - None for bypass and Thru: a path that passed the input through is not heard again
 //     before it is restarted, or reset.
-//   - A path never sees a change of the deck in running programme, nor, with Gain Link on, a
-//     drop of Input beyond kInputDropDb: those are switches, and its clean start for them
-//     cannot fire. With Gain Link off a drop of Input reaches a path that takes what is
-//     set, and a kept one that is on its way, and can.
+//   - The switcher handles changes of deck. Its paths take Input steps through the gain
+//     smoothers, including a kept path taking unlinked levels during a preset delivery.
 //
 // A block larger than the one prepared for is worked through in pieces of the prepared size,
 // and the wait above counts those pieces.
@@ -159,7 +162,7 @@ class TapeMachineSwitcher : public TapeMachineSettings
 {
 public:
     static constexpr float kFadeSec     = 0.06f;    // the reference decks: 30 to 50 ms, up to 95
-    static constexpr float kInputDropDb = 6.0f;     // linked, a drop of Input beyond this is a switch
+    static constexpr float kInputDropDb = 2.0f;     // linked, a drop of Input beyond this is a switch (#398)
     static constexpr int   kMaxWaits    = 2;        // further blocks to wait for the rest of a preset
     static constexpr float kStandSec    = TapeMachineDSP::kStandSec;   // levels that stood this long, and this many
     static constexpr int   kStandBlocks = 8;        // blocks, are a setting and not the way to one
@@ -170,7 +173,8 @@ public:
     // than the two can come to (the lowpass at its lowest frequency and Q), for the size of
     // the delay line.
     static constexpr double kSlowAmericanSec = 0.000021, kPathDelayMostSec = 0.00035;
-    static constexpr float  kLowpassOpenHz = 19000.0f;
+    // The DSP's threshold, so the filter's engagement and the input delay cannot disagree.
+    static constexpr float  kLowpassOpenHz = TapeMachineDSP::kLowpassOpenHz;
     // By how much a path on these settings is later than the latency it reports, in seconds,
     // and for tests the delay of the input that is in step with it, in samples.
     static double pathDelaySec (const TapeMachineSettings& of) noexcept;
@@ -233,6 +237,7 @@ private:
     // What the newest path (the running one; during a fade the incoming one) is on: the deck
     // it was started on, and the Input it was last given.
     uint32_t runningKey = 0;
+    int      runningTapeType = 0;
     float    runningInputDb = 0.0f;
     double   runningDelaySec = 0.0;     // its delay beyond the latency (pathDelaySec)
 

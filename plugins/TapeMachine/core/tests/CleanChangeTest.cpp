@@ -1336,6 +1336,46 @@ void checkLatencyIsThePaths()
     }
 }
 
+// The lowpass runs while it is open (19 kHz and above), with its output dropped, so that its
+// state is the programme's when it is moved down into the path. A move from the open end to an
+// engaged setting used to click: the filter resumed from the state it held when it last ran
+// (zero after prepare). The controls are two engaged settings moved between one another, and the
+// move up to open, which were clean before the fix. Both decks, at the plugin's default wow and
+// flutter. The reading is CleanChangeTest's own (the largest sample jump in the 5 ms after the
+// move over the largest before and after, at most 3 dB).
+void checkLowpassEntry()
+{
+    const double rate = 48000.0; const int block = 64;
+    const size_t at = boundary (1.0, rate, block);
+    struct Move { const char* name; float from, to; };
+    const Move moves[] = {
+        { "open to 12 kHz", 20000.0f, 12000.0f },
+        { "open to 5 kHz", 20000.0f, 5000.0f },
+        { "18 kHz to 12 kHz (both engaged)", 18000.0f, 12000.0f },
+        { "12 kHz to 16 kHz (both engaged)", 12000.0f, 16000.0f },
+        { "12 kHz to open", 12000.0f, 20000.0f },
+    };
+    for (const int machine : { 0, 1 })
+        for (const Move& move : moves)
+        {
+            char name[160];
+            std::snprintf (name, sizeof (name), "Lowpass %s, %s deck", move.name, machine == 0 ? "Swiss" : "American");
+            Script sc {
+                name, rate, block, 2.0,
+                [=] (TapeMachineDSP& d, bool isPlain) {
+                    d.setTapeMachine (machine); d.setSignalPath (0); d.setNoiseAmount (0.0f);
+                    d.setLowpassHz (move.from);
+                    setInput (d, isPlain, 0.0f); d.setAutoComp (! isPlain);
+                },
+                [=] (TapeMachineDSP& d, bool, size_t pos) { if (pos == at) d.setLowpassHz (move.to); },
+                [] (size_t) { return 0.5f; } };
+            sc.programme = toneProgramme;
+            const Render p = linkedIsPlain (sc);
+            hold (sc.label(), "largest sample jump in the 5 ms after the move over the largest before and after, dB",
+                  p.jump (at, 0.0, 5.0) - std::max (p.jump (at, -250.0, 0.0), p.jump (at, 100.0, 150.0)), 3.0);
+        }
+}
+
 void checkGestures()
 {
     const auto noDip = [] (const Script& sc, size_t at, int ms0, int ms1, double bound) {
@@ -1573,6 +1613,7 @@ int main (int argc, char** argv)
         checkBackFromPassthrough (false, false, 48000.0, 64, later);
 
     checkGestures();
+    checkLowpassEntry();
     checkLatencyIsThePaths();
     checkLinkOn (false);
     checkLinkOn (true);

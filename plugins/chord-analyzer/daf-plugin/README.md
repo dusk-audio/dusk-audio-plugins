@@ -22,6 +22,12 @@ The direct-access bridge supplies live chord names, Roman numerals, harmonic
 functions, held-note keyboard/staff displays, suggestions, history and recording
 state. Host gestures handle all five input controls; input callbacks preserve
 local edits while the host acknowledges them and follow host automation.
+Names, numerals, notes, function labels and suggestions follow the key-aware
+theory rules (`TheoryRules::KeyAware`, documented in `core/ChordAnalyzerCore.hpp`
+and `core/ChordAnalyzerText.hpp`), and
+the Detected Chord output carries the written names (`encodeSpelledLabel`, range
+0 to 1181080); the shipping JUCE products and the headless LV2 keep the original
+rules and label codec, which the #183 preservation proofs freeze.
 
 History selection previews the original voicing with analysis/suggestions in the
 current key; Return to live restores incoming notes. Recording survives closing

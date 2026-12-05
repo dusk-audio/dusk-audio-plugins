@@ -13,6 +13,7 @@
 // pre/post spectrum is drawn behind it.
 
 #include "DafUI.hpp"
+#include "DuskRestingEditor.hpp"
 #include "FourKEQAccess.hpp"
 #include "FourKEQParams.hpp"
 #include "FourKEQDSP.hpp"
@@ -255,11 +256,11 @@ namespace
     }
 }
 
-class FourKEQUI : public UI, public duskdaf::ParamHost
+class FourKEQUI : public duskdaf::RestingEditor<UI>, public duskdaf::ParamHost
 {
 public:
     FourKEQUI()
-        : UI(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
+        : RestingEditor(DAF_UI_DEFAULT_WIDTH, DAF_UI_DEFAULT_HEIGHT)
     {
         supportersOverlay.setActionLink("Open crash log folder",
                                         [] { DuskCrashLog::openLogFolder(); });
@@ -286,6 +287,31 @@ public:
     void setParam(uint32_t idx, float v) override { setParameterValue(idx, v); }
 
 protected:
+    // The mirror, the peak meters and the analyser's latest samples.
+    std::uint64_t outsideStamp() override
+    {
+        duskdaf::StampHash hash;
+        for (const float value : values)
+            hash.add(value);
+       #if DAF_PLUGIN_WANT_DIRECT_ACCESS
+        if (void* inst = getPluginInstancePointer())
+        {
+            if (fourKEQGetInputPeakL != nullptr)
+                hash.add(fourKEQGetInputPeakL(inst)).add(fourKEQGetInputPeakR(inst))
+                    .add(fourKEQGetOutputPeakL(inst)).add(fourKEQGetOutputPeakR(inst));
+            const bool pre = values[kSpectrumPrePost] > 0.5f;
+            if ((pre ? fourKEQGetPreSpectrum : fourKEQGetPostSpectrum) != nullptr)
+                if (const auto* ring = pre ? fourKEQGetPreSpectrum(inst) : fourKEQGetPostSpectrum(inst))
+                {
+                    float recent[256];
+                    ring->snapshot(recent, 256);
+                    hash.bytes(recent, sizeof(recent));
+                }
+        }
+       #endif
+        return hash.value;
+    }
+
     void parameterChanged(uint32_t index, float value) override
     {
         if (index >= kParamCount) return;
@@ -384,10 +410,12 @@ protected:
         // AUv2 hosts (Logic) never provide a window grip of their own; on VST3/CLAP
         // the host's grip stays available and this is simply a second way to do the
         // same thing. `designH`, not kDesignH: the design is shorter with the graph
-        // hidden, and the grip must drive the same aspect the host is constrained
-        // to (see updateSizeConstraints) or the two would fight over the height.
+        // hidden, and the grip must drive the same aspect and stop at the same
+        // minimum the host is constrained to (see updateSizeConstraints) or the two
+        // would fight over the size.
         const duskdaf::ResizeGripState grip =
-            panel.resizeGrip(dl, winW, winH, kDesignW, designH);
+            panel.resizeGrip(dl, winW, winH, kDesignW, designH,
+                             (float)minWidthOnDesignRatio(designH) / kDesignW);
 
         ImGui::End();
         ImGui::PopStyleVar(2);
@@ -444,7 +472,8 @@ protected:
     // Lock the resize aspect ratio to the current design (graph shown vs hidden)
     // so the host constrains dragging to it — the UI fills the window with no
     // letterbox margins. The onImGuiDisplay uniform scale is the fallback for
-    // hosts that ignore the constraint.
+    // hosts that ignore the constraint. DAF takes the pair in window pixels, not
+    // points, so on a 2x display the minimum is half as large on screen.
     void updateSizeConstraints()
     {
         const float designH = showGraph ? kDesignH : kDesignHCollapsed;
@@ -468,18 +497,24 @@ protected:
     // editor then draws 1189 px of design into 960 px of window and the right-hand
     // column is cut off, which is what was reported against v1.0.3.
     //
-    // Pick the minimum width that puts minH exactly on the design ratio: reduce
-    // designH/kDesignW and round the target to the nearest multiple of the
-    // denominator. 640/960 reduces to 2/3, so the width must be a multiple of 3
-    // (561, minH 374); 516/960 reduces to 43/80, so a multiple of 80 (560, minH
-    // 301, which is why the collapsed state was already exact and only the graph
-    // state drifted).
+    // The minimum is at least 0.85x of the design (owner, 2026-11-16), the scale
+    // at which 20 design px text reads 17 px, the readability floor for values.
+    // The face's own type (8.5 to 13 design px, the title and brand aside) is
+    // under the floor even at the design size, so it cannot set this; meeting
+    // the floor there takes a larger type scale.
+    //
+    // Pick the smallest width at or above that which puts minH exactly on the
+    // design ratio: reduce designH/kDesignW and round the target UP to a multiple
+    // of the denominator, so the minimum never drops below 0.85x. 640/960 reduces
+    // to 2/3, so the width is a multiple of 3: 816 is (816x544, 0.85x). 516/960
+    // reduces to 43/80, so a multiple of 80: 816 is not, 880 is (880x473, 0.917x).
+    // Hiding the graph at a width under 880 therefore widens the window to 880.
     static uint minWidthOnDesignRatio(const float designH)
     {
-        constexpr int kMinWidthTarget = 560;
+        constexpr int kMinWidthTarget = 816;   // 0.85 * kDesignW, in integers
+        static_assert(kMinWidthTarget * 100 == 85 * (int)kDesignW, "0.85x of the design width");
         const int step = (int)kDesignW / std::gcd((int)kDesignW, (int)designH);
-        const int nearest = (int)std::lround((double)kMinWidthTarget / step) * step;
-        return (uint)std::max(step, nearest);
+        return (uint)((kMinWidthTarget + step - 1) / step * step);
     }
 
 private:

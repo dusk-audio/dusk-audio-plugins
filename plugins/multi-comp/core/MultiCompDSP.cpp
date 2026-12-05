@@ -656,7 +656,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // down must agree on whether the external bus is live this block.
     const bool useExternalSidechain = params.externalSidechain.load(std::memory_order_relaxed) && sidechain != nullptr;
     // Stop non-finite or above-ceiling input before any state reads it (see blockIsAllAudio in
-    // MultiCompHelpers.hpp). Both entry points latch: the main input reaches
+    // MultiCompInput.hpp). Both entry points latch: the main input reaches
     // every stage, and the external sidechain on its own poisons the shelf EQ,
     // the detector oversamplers and the envelopes. The sidechain is scanned
     // only when it is actually read.

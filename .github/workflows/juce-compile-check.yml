@@ -23,22 +23,25 @@ name: JUCE compile check
 #   - Runs on the ubuntu-22.04 runner directly, not in an ubuntu:20.04 container.
 #     The container exists to pin glibc 2.31 for binaries we SHIP; nothing here
 #     is shipped, and dropping it removes the flaky toolchain PPA step.
-#   - Builds VST3 only. juce_add_plugin compiles each plugin's sources once into
-#     its <Plugin>_SharedCode static library, which every format wrapper then
-#     links, so VST3 alone compiles 100% of the plugin and shared-header code.
-#     Adding CLAP and LV2 would buy link time, not coverage.
+#   - Builds VST3 only (plus what the test steps below need). juce_add_plugin
+#     compiles each plugin's sources once into its <Plugin>_SharedCode static
+#     library, which every format wrapper then links, so VST3 alone compiles 100%
+#     of the plugin and shared-header code. Adding CLAP and LV2 would buy link
+#     time, not coverage.
 #   - Linux for the full fleet, plus a small Windows matrix. Shared-header
 #     breakage is usually a plain compile error, but CrashLog.h now carries a
 #     real Windows branch and drags windows.h into every processor TU, so that
 #     one platform needs covering here rather than at tag time. macOS is still
 #     left to the release build.
 #
-# One exception to "compile check, not a test run": the Chord Analyzer leg also
+# Two exceptions to "compile check, not a test run". The Chord Analyzer leg also
 # builds and RUNS that plugin's two test executables, and checks its hand-rolled
 # headless LV2 bundle (GH #276, #284). Those targets are EXCLUDE_FROM_ALL and
 # no workflow named them, so they passed only when someone ran them by hand, and
 # the headless LV2 is not a juce_add_plugin target so no matrix row built it at
-# all. Both are headless and take seconds; see the steps for the details.
+# all. The Multi-Comp leg builds and runs MultiCompHostInputTest, which holds
+# the input guard and sidechain routing of #426. All are headless; see the steps
+# for the details.
 on:
   pull_request:
     paths:
@@ -47,6 +50,8 @@ on:
       - 'plugins/shared-daf/dsp/DuskFilters.hpp'
       - 'plugins/shared-daf/dsp/DuskSeqLock.hpp'
       - 'plugins/shared-daf/dsp/DuskFft.hpp'
+      # The input guard of #426, which the JUCE Multi-Comp includes too.
+      - 'plugins/shared-daf/dsp/DuskInputGuard.hpp'
       # The JUCE plugins themselves. Their own PRs were equally unbuilt, and
       # these paths are narrow enough that DAF-only work does not trigger them.
       - 'plugins/4k-eq/**'
@@ -87,6 +92,8 @@ on:
       - 'plugins/chord-analyzer/core/**'
       # The Spectrum Analyzer core is compiled straight into its JUCE plugin.
       - 'plugins/spectrum-analyzer/core/**'
+      # Multi-Comp's name for the input guard above, which forwards to it.
+      - 'plugins/multi-comp/core/MultiCompInput.hpp'
   workflow_dispatch:
 
 # A PR that gets pushed twice should not run two fleets. Never applied to
@@ -296,6 +303,23 @@ jobs:
         run: |
           cmake --build build --config Release --target ChordAnalyzerMidiEffectTest -j"$(nproc)"
           ./build/plugins/chord-analyzer/ChordAnalyzerMidiEffectTest
+
+      # What Multi-Comp takes from the host's buffer (#426): a NaN, an Inf or a
+      # sample at or above the 1024 ceiling costs the processor that one sample in
+      # every mode, the host's sidechain channels come back untouched, and the key
+      # reaches the detectors. Gated to the MultiComp row and reusing its configure,
+      # but not free: the target depends on MultiComp_All (the LV2 wrapper and its
+      # manifest helper too), and the test executable compiles its own copy of the
+      # JUCE modules, which the VST3 build's cache entries cannot serve, so a cold
+      # cache adds a few minutes. Headless: needs no display.
+      - name: Multi-Comp host input test
+        if: matrix.plugin == 'MultiComp'
+        env:
+          CCACHE_MAXSIZE: 350M
+        run: |
+          set -euo pipefail
+          cmake --build build --config Release --target MultiCompHostInputTest -j"$(nproc)"
+          ctest --test-dir build -C Release -R '^MultiCompHostInput$' --no-tests=error --output-on-failure
 
       # lv2info comes from lilv-utils, which is the same lilv the reporting
       # host (Jalv on Zynthian) loads the bundle with. Stock Ubuntu package,

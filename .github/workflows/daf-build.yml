@@ -883,6 +883,16 @@ jobs:
           cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
           ctest --test-dir build -C Release --no-tests=error --output-on-failure
 
+      # The AU half of TapeMachine 2's session recall test (tests/TapeMachineSessionRecallTest.cpp):
+      # the Linux jobs' ctest gate runs its CLAP and VST3 halves, and only macOS builds the AU, so
+      # nothing else would run this one.
+      - name: Session recall through the AU (TapeMachine 2)
+        if: matrix.plugin.key == 'tapemachine-2'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: |
+          cmake --build build --config Release -j"$(sysctl -n hw.ncpu)" --target TapeMachine2SessionRecallTest
+          ctest --test-dir build -C Release -R '^TapeMachine2SessionRecallAu$' --no-tests=error --output-on-failure
+
       - name: Locate AU component
         id: findau
         working-directory: ${{ env.PLUGIN_DIR }}

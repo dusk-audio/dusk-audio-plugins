@@ -20,8 +20,7 @@ static constexpr float kGainTau  = 0.0067f; // ~20 ms settle (juce::dsp::Gain 20
 static constexpr float kSatTau   = 0.05f;   // ~150 ms settle (smoothedSaturation 150 ms)
 static constexpr float kParamTau = 0.0067f; // ~20 ms settle (wow / flutter / noise 20 ms)
 // A preset-sized change starts from a clean state (see processBlock).
-static constexpr float kCleanChangeGainDb = 6.0f;   // Input DROPPED by more than this in one block
-static constexpr float kCleanGainHoldSec  = 0.1f;   // ...which counts once per this long
+static constexpr float kCleanGainHoldSec  = 0.1f;   // minimum time between gain-triggered clean starts
 static constexpr float kCleanSettleSec    = 0.05f;  // what arrives this soon after is part of the change,
 static constexpr int   kCleanSettleRestarts = 2;    // ...at most this many times (a preset over three blocks)
 static constexpr float kCleanFadeSec      = 0.002f; // the input comes back in over this long
@@ -106,7 +105,7 @@ static inline float autoCalBiasFromTypeSpeed (TapeCore::TapeType type, TapeCore:
 
 
 //==============================================================================
-void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
+void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize, Transitions mode)
 {
     if (! std::isfinite (sampleRate) || sampleRate <= 0.0) sampleRate = 44100.0;
     if (maxBlockSize <= 0) maxBlockSize = 512;
@@ -118,12 +117,23 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
     // Scratch buffers (allocated here; never on the audio thread).
     inGainArr.assign  (static_cast<size_t> (maxBlock), 0.0f);
     const size_t osCap = static_cast<size_t> (maxBlock) * 4u;
-    satArr.assign       (osCap, 0.0f);
+    playbackGainArr.assign (osCap, 1.0f);
     biasArr.assign      (osCap, 0.0f);
     wowFlutArr.assign   (osCap, 0.0f);
     noiseArr.assign     (osCap, 0.0f);
     sharedModArr.assign (osCap, 0.0f);
     outGainArr.assign   (osCap, 0.0f);
+
+    cleanStartOnInputDrop = mode == Transitions::Standalone;
+    monitorRamp.clear();
+    if (mode == Transitions::Switcher)
+    {
+        constexpr double kMonitorFadeSec = 0.045;
+        const int length = std::max (1, static_cast<int> (kMonitorFadeSec * sampleRate * factorFromChoice (0)));
+        monitorRamp.resize (static_cast<size_t> (length) + 1);
+        for (int i = 0; i <= length; ++i)
+            monitorRamp[static_cast<size_t> (i)] = static_cast<float> (0.5 - 0.5 * std::cos (3.14159265358979323846 * i / length));
+    }
 
     restart();
 }
@@ -137,6 +147,7 @@ void TapeMachineDSP::prepare (double sampleRate, int maxBlockSize)
 // the size is unchanged; on an instance never prepared it would allocate it).
 void TapeMachineDSP::restart() noexcept
 {
+    monitor = {};
     currentFactor = factorFromChoice (pOversampling.load (std::memory_order_relaxed));
     currentOsRate = baseSampleRate * static_cast<double> (currentFactor);
     lastFactor    = currentFactor;
@@ -162,7 +173,7 @@ void TapeMachineDSP::restart() noexcept
     hpR.prepare (currentOsRate, hpFreq, 0.707f); hpR.setType (DuskSVF::Type::highpass); hpR.reset();
     lpL.prepare (currentOsRate, lpFreq, lpQ);   lpL.setType (DuskSVF::Type::lowpass);  lpL.reset();
     lpR.prepare (currentOsRate, lpFreq, lpQ);   lpR.setType (DuskSVF::Type::lowpass);  lpR.reset();
-    bypassLowpass = (lpFreq >= 19000.0f);
+    bypassLowpass = (lpFreq >= kLowpassOpenHz);
     lastHpFreq = hpFreq;
     lastLpFreq = lpFreq;
     lastLpQ    = lpQ;
@@ -172,6 +183,8 @@ void TapeMachineDSP::restart() noexcept
     // is advanced at the oversampled rate so it is configured there.
     inGain.prepare  (baseSampleRate, kGainTau);
     outGain.prepare (currentOsRate,  kGainTau);
+    playbackGain.prepare (currentOsRate, kGainTau);
+    playbackGain.snap (dbToGain (pPlaybackTrim.load (std::memory_order_relaxed)));
     smSat.prepare     (baseSampleRate, kSatTau);
     smBias.prepare    (baseSampleRate, kSatTau);
     smWow.prepare     (baseSampleRate, kParamTau);
@@ -194,15 +207,13 @@ void TapeMachineDSP::restart() noexcept
     cleanRunL = cleanRunR = exitRunL = exitRunR = RunOut{};
     lastOsOutL = lastOsOutR = lastOutL = lastOutR = 0.0f;
     {
-        outGain.snap (pAutoComp.load (std::memory_order_relaxed)
-                          ? -inGainDb  // gain link = exact inverse; stored Output is unlinked-only
-                          : pOutputGainDb.load (std::memory_order_relaxed));
+        outGain.snap (isGainLinked() ? -inGainDb : outputGainDb());
         // Output is where it is asked to be, and that is no move of it: the first block reads
         // a move only when Output (or the link) moves after this. Left at the last block's (or
         // at 0 after the first prepare()), a first block with Output anywhere else read as a
         // move, and an Input move in that block as one Output had answered for, so a later
         // Output landed none of it (found by the automated review).
-        lastOutTargetDb = outGain.value();
+        lastOutTargetDb = outGainRampFrom = outGain.value();
     }
     const float initSat = std::clamp (((inGainDb + 12.0f) / 24.0f) * 100.0f, 0.0f, 100.0f);
     smSat.snap     (initSat);
@@ -263,6 +274,9 @@ void TapeMachineDSP::restart() noexcept
     m_levelFactRelCoeff = 1.0f - std::exp (-1.0f / (0.030f * static_cast<float> (baseSampleRate)));
     m_levelFactorSm = 0.0f;
     m_progFactorSm = 0.0f;    // program-band factor starts neutral (bypassed until sub-500 Hz program engages)
+    m_progToneMix = 0.0f;
+    m_programEnergy = m_programDifferenceEnergy = 0.0;
+    m_tonePrevious.fill (0.0f);
     m_driveDecaySm  = 1.0f;   // neutral (no below-anchor decay until the signal drops below -12)
     vuStateL = vuStateR = inVuStateL = inVuStateR = 0.0f;
     inPeakStateL = inPeakStateR = 0.0f;
@@ -326,6 +340,8 @@ bool TapeMachineDSP::clearSignalState (bool keepOutputTail) noexcept
     m_progLpL.reset(); m_progLpR.reset();
     const bool followersUsable = std::isfinite (m_levelEnv) && std::isfinite (m_levelFactorSm)
                                  && std::isfinite (m_progEnv) && std::isfinite (m_progFactorSm)
+                                 && std::isfinite (m_progToneMix)
+                                 && std::isfinite (m_programEnergy) && std::isfinite (m_programDifferenceEnergy)
                                  && std::isfinite (m_driveDecaySm);
     if (keepOutputTail && followersUsable)
         return false;
@@ -339,11 +355,71 @@ void TapeMachineDSP::clearLevelFollowers() noexcept
     m_levelFactorSm = 0.0f;
     m_progEnv = 0.0f;
     m_progFactorSm = 0.0f;
+    m_progToneMix = 0.0f;
+    m_programEnergy = m_programDifferenceEnergy = 0.0;
+    m_tonePrevious.fill (0.0f);
     m_driveDecaySm  = 1.0f;
+}
+
+// A first difference measures high-frequency activity without another filter.
+// Normalize its energy to the input energy and to the chosen corner in Hz.
+void TapeMachineDSP::followHarmonicContent (const float* const* inputs, int nCh, int nSamples,
+                                            float lowBandDb, bool enabled, bool snap) noexcept
+{
+    if (enabled)
+    {
+        double energy = 0.0, differenceEnergy = 0.0;
+        for (int ch = 0; ch < nCh; ++ch)
+        {
+            double previous = m_tonePrevious[static_cast<std::size_t> (ch)];
+            for (int i = 0; i < nSamples; ++i)
+            {
+                const double sample = inputs[ch][i];
+                const double difference = sample - previous;
+                energy += sample * sample;
+                differenceEnergy += difference * difference;
+                previous = sample;
+            }
+        }
+        const double attack = 1.0 - std::pow (double (1.0f - m_levelFactAtkCoeff), nSamples);
+        const double frameWeight = 1.0 / (static_cast<double> (nSamples) * nCh);
+        m_programEnergy += attack * (energy * frameWeight - m_programEnergy);
+        m_programDifferenceEnergy += attack * (differenceEnergy * frameWeight - m_programDifferenceEnergy);
+
+        const double derivativeScale = baseSampleRate / (kTwoPiD * 900.0);
+        const double activity = m_programDifferenceEnergy * derivativeScale * derivativeScale
+                              / std::max (m_programEnergy, 1.0e-20);
+        float target = 0.0f;
+        if (std::isfinite (activity))
+        {
+            const float lowTone = std::clamp (static_cast<float> ((1.0 - activity) / 0.48), 0.0f, 1.0f);
+            target = lowTone * std::clamp ((lowBandDb + 45.0f) / 12.0f, 0.0f, 1.0f);
+        }
+        else
+            m_programEnergy = m_programDifferenceEnergy = 0.0;
+
+        if (snap)
+            m_progToneMix = target;
+        else
+        {
+            const double smoothing = target > m_progToneMix ? attack
+                : 1.0 - std::pow (double (1.0f - m_levelFactRelCoeff), nSamples);
+            m_progToneMix += static_cast<float> (smoothing * (target - m_progToneMix));
+            if (m_progToneMix < 1.0e-6f) m_progToneMix = 0.0f;
+        }
+    }
+    else
+    {
+        m_progToneMix = 0.0f;
+        m_programEnergy = m_programDifferenceEnergy = 0.0;
+    }
+    m_tonePrevious[0] = inputs[0][nSamples - 1];
+    m_tonePrevious[1] = inputs[nCh - 1][nSamples - 1];
 }
 
 void TapeMachineDSP::reset()
 {
+    monitor = {};
     clearSignalState (false);
     vuStateL = vuStateR = inVuStateL = inVuStateR = 0.0f;
     inPeakStateL = inPeakStateR = 0.0f;
@@ -356,6 +432,9 @@ void TapeMachineDSP::reset()
     cleanFadeLeft = 0;
     cleanSettleLeft = 0;
     cleanSettleRestartsLeft = 0;
+    pairedOutputWait = 0;
+    outGainRampFrom = outGain.value();
+    playbackGain.snap (dbToGain (pPlaybackTrim.load (std::memory_order_relaxed)));
     exitRunL = exitRunR = RunOut{};
     lastOutL = lastOutR = 0.0f;
     sinceCleanStart = cleanGainHoldSamples;
@@ -399,6 +478,7 @@ void TapeMachineDSP::fillInGainHeard (float db) noexcept
                                      + WowFlutterProcessor::kBaseDelay, 1, kInGainHeardMost);
     inGainHeard.fill (db);
     inGainHeardAt = 0;
+    pairedOutputWait = 0;
     outLandingDb = 0.0f;
     outLandingStep = kLandDbPerSec / static_cast<float> (currentOsRate);
     answerInput (inAnswered.targetValue());
@@ -506,7 +586,7 @@ void TapeMachineDSP::landOutput() noexcept
 {
     const float inTarget = pInputGainDb.load (std::memory_order_relaxed);
     followInput (inTarget);
-    const float outTarget = pAutoComp.load (std::memory_order_relaxed) ? -inTarget : pOutputGainDb.load (std::memory_order_relaxed);
+    const float outTarget = isGainLinked() ? -inTarget : outputGainDb();
     const float heard = inGainHeard[static_cast<size_t> (inGainHeardAt)];
     const float answered = inAnsweredHeard();
     const float low  = std::min ({ inHeardThen, answered, inGainFrom });
@@ -574,6 +654,10 @@ void TapeMachineSettings::eachSetting (A& a, B& b, Fn&& fn) noexcept
     fn (a.pProgHmfTrim, b.pProgHmfTrim);
     fn (a.pProgHfTrim, b.pProgHfTrim);
     fn (a.pProgLfTrim, b.pProgLfTrim);
+    fn (a.pPlaybackTrim, b.pPlaybackTrim);
+    fn (a.pSustainPresence, b.pSustainPresence);
+    fn (a.pSustainUpperMid, b.pSustainUpperMid);
+    fn (a.pSustainAir, b.pSustainAir);
     fn (a.pLpQ, b.pLpQ);
     fn (a.pAutoCal, b.pAutoCal);
     fn (a.pNoiseEnabled, b.pNoiseEnabled);
@@ -685,7 +769,8 @@ TapeMachineDSP::SettingsPrint TapeMachineDSP::settingsPrint (const BlockSettings
     const std::atomic<int>* const choices[] = { &pType, &pEqStandard, &pHeadWidth };
     const std::atomic<float>* const values[] = { &pBias, &pHighpassHz, &pLowpassHz, &pLpQ, &pNoiseAmount, &pWow,
                                                  &pFlutter, &pReproLf, &pReproLmf, &pReproHmf, &pReproHf, &pReproSubBell,
-                                                 &pLevelHmfTrim, &pLevelHfTrim, &pProgHmfTrim, &pProgHfTrim, &pProgLfTrim };
+                                                 &pLevelHmfTrim, &pLevelHfTrim, &pProgHmfTrim, &pProgHfTrim, &pProgLfTrim,
+                                                 &pPlaybackTrim, &pSustainPresence, &pSustainUpperMid, &pSustainAir };
     const std::atomic<bool>* const switches[] = { &pAutoCal, &pCrosstalk, &pWowFlutterOn, &pTransformer };
     static_assert (std::size (blockChoices) + std::size (blockValues) + std::size (choices) + std::size (values)
                        + std::size (switches) == kSettingsPrintWords,
@@ -736,6 +821,7 @@ void TapeMachineDSP::applyFactor (int newFactor)
     lpR.prepare (currentOsRate, lpFreq, lpQ);   lpR.setType (DuskSVF::Type::lowpass);
 
     outGain.prepare (currentOsRate, kGainTau);   // re-config OS-rate ramp coeff
+    playbackGain.prepare (currentOsRate, kGainTau);
     fillInGainHeard (inGain.value());            // its length and the landing's rate follow the factor
 
     lastHpFreq = -1.0f;   // force SVF cutoff refresh below
@@ -752,6 +838,26 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
 
     if (nSamples <= 0) return;
     nCh = clampI (nCh, 1, 2);
+
+    // A block larger than the one prepare() sized the scratch buffers for (a host or a direct
+    // caller may deliver one) is worked through in pieces of the prepared size, as the
+    // switcher already does one level up. Every write below then stays inside its allocation.
+    // A block that fits is untouched: the plugin's own path still takes the same one reading
+    // and one clean-start decision as before, because the switcher hands it prepared-size
+    // pieces already. An oversized direct call reads the settings again for each piece,
+    // so a concurrent setter can take effect between pieces.
+    if (nSamples > maxBlock)
+    {
+        for (int done = 0; done < nSamples; )
+        {
+            const int n = std::min (nSamples - done, maxBlock);
+            const float* in[2] = { inputs[0] + done, nCh > 1 ? inputs[1] + done : inputs[0] + done };
+            float* out[2] = { outputs[0] + done, nCh > 1 ? outputs[1] + done : outputs[0] + done };
+            processBlock (in, out, nCh, n);
+            done += n;
+        }
+        return;
+    }
 
     // --- oversampling factor change (RT-safe reconfigure, no allocation) ------
     const int reqFactor = factorFromChoice (pOversampling.load (std::memory_order_relaxed));
@@ -782,9 +888,9 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     //     over two or three blocks, and the later ones belong to the same change. At most
     //     kCleanSettleRestarts times, because a parameter under automation changes on every
     //     block too, and must not hold the path empty for the whole of that time;
-    //   - on Input dropping by more than kCleanChangeGainDb in one block, once per
-    //     kCleanGainHoldSec. Input going up never overshoots; a drop of 6 dB from a factory
-    //     preset's Input overshoots by 0.9 dB on a chord (more on a bass note alone, and
+    //   - for standalone paths, on Input dropping by more than kLargeInputDropDb in one
+    //     block, once per kCleanGainHoldSec. Input going up never overshoots; a drop of 6 dB
+    //     from a factory preset's Input overshoots by 0.9 dB on a chord (more on a bass note alone, and
     //     more when it ends at a hot preset's Input), so smaller steps and upward ones are
     //     left to the smoother, as they always were. The hold keeps a fast downward sweep
     //     at a large host block from being a clean start on every block.
@@ -801,8 +907,8 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const uint32_t topologyKey = now.topologyKey();
     const SettingsPrint print = settingsPrint (now);
     const bool topologyChanged = topologyKey != lastTopologyKey;
-    const bool inputDropped = lastInputGainDb - inputGainDb > kCleanChangeGainDb
-                              && sinceCleanStart >= cleanGainHoldSamples;
+    const bool largeInputDrop = lastInputGainDb - inputGainDb > kLargeInputDropDb;
+    const bool inputDropped = cleanStartOnInputDrop && largeInputDrop && sinceCleanStart >= cleanGainHoldSamples;
     const bool laterPart = cleanSettleLeft > 0 && cleanSettleRestartsLeft > 0
                            && print != lastSettingsPrint;
     lastTopologyKey = topologyKey;
@@ -853,6 +959,7 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // --- bypass: pure passthrough + sample-peak refresh -----------------------
     if (hardBypass)
     {
+        monitor = {};
         wasPassthrough = true;
         cleanSettleLeft = 0;            // whatever was settling is over: the way back starts clean
         cleanSettleRestartsLeft = 0;
@@ -894,6 +1001,7 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // --- Thru: passthrough + VU (input == output) ----------------------------
     if (signalPath == TapeCore::Thru)
     {
+        monitor = {};
         wasPassthrough = true;
         cleanSettleLeft = 0;            // whatever was settling is over: the way back starts clean
         cleanSettleRestartsLeft = 0;
@@ -939,7 +1047,11 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const float hpFreq = pHighpassHz.load (std::memory_order_relaxed);
     const float lpFreq = pLowpassHz.load (std::memory_order_relaxed);
     const float lpQ    = pLpQ.load (std::memory_order_relaxed);   // preset LP resonance (HP stays fixed 0.707)
-    bypassLowpass = (lpFreq >= 19000.0f);
+    // Open means the filter's output is dropped, not that the filter stops: it is still fed the
+    // programme below, so its state is current when it is moved down into the path (a move from
+    // the default 20 kHz to an engaged setting used to click, #428). The switcher's input delay
+    // reads the same kLowpassOpenHz.
+    bypassLowpass = (lpFreq >= kLowpassOpenHz);
     if (std::abs (hpFreq - lastHpFreq) > 0.01f || std::abs (lpFreq - lastLpFreq) > 0.01f
         || std::abs (lpQ - lastLpQ) > 0.0001f)
     {
@@ -972,19 +1084,9 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const bool wfEnabled     = pWowFlutterOn.load (std::memory_order_relaxed);
     const bool transformerOn = pTransformer.load (std::memory_order_relaxed);
 
-    float targetOutputGainDb;
-    if (gainLinked)
-    {
-        // The linked output stage is the exact inverse of input, and nothing else: the level
-        // that comes out is what the tape model makes of the signal, the same on every pass.
-        // The stored Output parameter is deliberately ignored so presets cannot introduce a
-        // hidden trim step.
-        targetOutputGainDb = -inputGainDb;
-    }
-    else
-    {
-        targetOutputGainDb = pOutputGainDb.load (std::memory_order_relaxed);
-    }
+    const float targetOutputGainDb = gainLinked ? -inputGainDb : outputGainDb();
+    const float playbackTarget = dbToGain (pPlaybackTrim.load (std::memory_order_relaxed));
+    playbackGain.setTarget (playbackTarget);
 
     // inGain/outGain smooth in the dB DOMAIN (dbToGain applied per sample in the ramp
     // loops below), NOT linear gain. With the gain link engaged the two one-poles share
@@ -1003,14 +1105,36 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // what was asked for last, not against the smoother's target, which a landing moves.)
     // followInput keeps the stretch up to date.
     followInput (inputGainDb);
-    if (targetOutputGainDb != lastOutTargetDb)
+    const bool outputChanged = targetOutputGainDb != lastOutTargetDb;
+    const bool inputChanged = inputGainDb != inGain.targetValue();
+    // When a large Input drop follows or accompanies a rising Output (#397), Output
+    // can amplify samples still at the old record level. Take back only the part of
+    // the boost already applied, using the existing landing ramp, then let Input's
+    // change reach this stage before resuming the Output ramp. Once Output is
+    // within 0.1 dB of its target, an Input move leaves its ramp alone.
+    const float outNow = outGain.value();
+    // Retargeting a pending rise keeps its wait. If the rise is withdrawn, Output
+    // can fall straight away.
+    if (targetOutputGainDb <= outNow) pairedOutputWait = 0;
+    if (! cleanStartOnInputDrop && largeInputDrop && targetOutputGainDb - outNow > 0.1f)
     {
+        const float alreadyBoosted = std::max (0.0f, outNow - outGainRampFrom);
+        const float heard = inGainHeard[static_cast<size_t> (inGainHeardAt)];
+        const float aligned = targetOutputGainDb + inputGainDb - heard;
+        const float correction = std::clamp (aligned - outNow, -alreadyBoosted, 0.0f);
+        outGain.snap (outNow + correction);
+        outLandingDb -= correction;
+        pairedOutputWait = inToOutSamples * currentFactor;
+    }
+    if (outputChanged)
+    {
+        outGainRampFrom = outGain.value();
         lastOutTargetDb = targetOutputGainDb;
         inGainFrom = inputGainDb;
         inHeardThen = inGainHeard[static_cast<size_t> (inGainHeardAt)];
         answerInput (inputGainDb);
     }
-    if (inputGainDb != inGain.targetValue()) inputStoodSamples = 0;
+    if (inputChanged) inputStoodSamples = 0;
     inputStoodSamples = std::min (inputStoodSamples + nSamples, inputStandSamples);
     inGain.setTarget (inputGainDb);
     outGain.setTarget (targetOutputGainDb);
@@ -1018,6 +1142,8 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     {
         inGain.snap (inputGainDb);
         outGain.snap (targetOutputGainDb);
+        playbackGain.snap (playbackTarget);
+        outGainRampFrom = targetOutputGainDb;
         startInGainHeard (inputGainDb);
     }
 
@@ -1114,6 +1240,19 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
         m_progEnv = pe;
         progEnvDbPre = 20.0f * std::log10 (std::max (progBlockPk, 1e-9f));   // PRE-gain program-band level
     }
+
+    // Harmonic voicing takes over from the program EQ as the input becomes
+    // bass-dominated. Applying both there would let the block-peak followers
+    // change the generated harmonics as the host buffer size changes.
+    const std::array<float, 3> sustainDb { pSustainPresence.load (std::memory_order_relaxed),
+                                          pSustainUpperMid.load (std::memory_order_relaxed),
+                                          pSustainAir.load (std::memory_order_relaxed) };
+    const bool useSustainEq = sustainDb != std::array<float, 3>{};
+    const float previousToneMix = m_progToneMix;
+    followHarmonicContent (inputs, nCh, nSamples, progEnvDbPre, useSustainEq, followersAtTargets);
+    const float toneMixStart = useSustainEq && ! followersAtTargets ? previousToneMix : m_progToneMix;
+    const float harmonicMix = 0.5f * (toneMixStart + m_progToneMix);
+    const float programMix = 1.0f - harmonicMix;
 
     // Drive-linked HF restore + signal-level FR compensation. The memoryless tape core's
     // FR drifts with RECORD FLUX (signal level + input-gain + cal + bias): above the
@@ -1219,8 +1358,8 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const float progFactor = m_progFactorSm;
     const float kLevelHfGain = (machine == TapeCore::Swiss) ? kLevelHfSwiss   : kLevelHfAmerican;
     const float kLevelLfGain = (machine == TapeCore::Swiss) ? kLevelLfSwiss   : kLevelLfAmerican;
-    const float levelHfDb    = std::min (9.0f, kLevelHfGain * levelFactor);   // HF restore (>=0)
-    const float levelLfDb    = -kLevelLfGain * levelFactor;                   // LF cut (<=0)
+    const float levelHfDb    = std::min (9.0f, kLevelHfGain * levelFactor) * programMix;
+    const float levelLfDb    = -kLevelLfGain * levelFactor * programMix;
 
     // Below-anchor decay of the knob-static driveHfComp (crest-sizzle fix). belowAnchorDb is
     // how far the SIGNAL flux sits below the -12 dBFS operating flux the static restore assumes.
@@ -1255,7 +1394,7 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
         const float blockCoeff = 1.0f - std::pow (1.0f - perSampleCoeff, static_cast<float> (nSamples));
         m_driveDecaySm += blockCoeff * (decayTarget - m_driveDecaySm);
     }
-    const float driveHfCompFinal = driveHfCompDb * m_driveDecaySm;
+    const float driveHfCompFinal = driveHfCompDb * (programMix * m_driveDecaySm + harmonicMix);
 
     // driveHfShelf keeps the knob-static restore, now with the below-anchor decay applied
     // (neutral at/above the -12 anchor -> presets byte-identical there); the signal-level HF/LF
@@ -1266,20 +1405,19 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     coreR.setLevelComp (machine, levelHfDb, levelLfDb);
     const float presetLevelHmfDb = pLevelHmfTrim.load (std::memory_order_relaxed);
     const float presetLevelHfDb  = pLevelHfTrim.load  (std::memory_order_relaxed);
-    const float presetLevelHfFactor = std::pow (levelFactor, 0.25f);
-    coreL.setPresetLevelEq (presetLevelHmfDb, presetLevelHfDb, levelFactor, presetLevelHfFactor);
-    coreR.setPresetLevelEq (presetLevelHmfDb, presetLevelHfDb, levelFactor, presetLevelHfFactor);
-    // Program-band above-anchor trims (Phase C wall-breaker; re-based on PROGRAM in the EAR-GREEN
-    // pass): the SAME 6.3k/11k pair as the preset-level EQ, but crossfaded by the PROGRAM-BAND factor
-    // so a lone 1 kHz THD tone stays exactly dry (progFactor 0). Mix = pow(progFactor, 0.25) (the
-    // shipped expansion idiom), shared by both bands. Most factory presets now carry a nonzero HF
-    // trim (cut on bright presets, positive boost on the dark ones); a 0/0 preset gets setProgEq
-    // bypassed exactly (byte-identical). Same idiom drives the deep-sub bloom below.
+    const float presetLevelHmfMix = levelFactor * programMix;
+    const float presetLevelHfMix = std::pow (levelFactor, 0.25f) * programMix;
+    coreL.setPresetLevelEq (presetLevelHmfDb, presetLevelHfDb, presetLevelHmfMix, presetLevelHfMix);
+    coreR.setPresetLevelEq (presetLevelHmfDb, presetLevelHfDb, presetLevelHmfMix, presetLevelHfMix);
+    // Existing program-band trims address the broad response driven by LF energy.
     const float progHmfDb = pProgHmfTrim.load (std::memory_order_relaxed);
     const float progHfDb  = pProgHfTrim.load  (std::memory_order_relaxed);
-    const float progMix   = std::pow (progFactor, 0.25f);
+    const float progMix = std::pow (progFactor, 0.25f) * programMix;
     coreL.setProgEq (progHmfDb, progHfDb, progMix, progMix);
     coreR.setProgEq (progHmfDb, progHfDb, progMix, progMix);
+
+    coreL.setSustainedEq (sustainDb, toneMixStart, m_progToneMix, nSamples * currentFactor);
+    coreR.setSustainedEq (sustainDb, toneMixStart, m_progToneMix, nSamples * currentFactor);
     // Program-level deep-sub bloom restore (EAR-GREEN): the reference decks thicken the deep sub
     // (25-50 Hz) on program above the -12 anchor (a tape LF enhancement mine lacked). Same progMix
     // crossfade => byte-null on the -12 sweep / 1 kHz THD tone. Per-preset gain (progLfTrim); 0 on
@@ -1333,6 +1471,25 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     const int factor = currentFactor;
     const int osN = nSamples * factor;
 
+    int monitorStart = 0, monitorStep = 0, monitorEnd = 0;
+    if (! monitorRamp.empty())
+    {
+        monitorEnd = static_cast<int> (monitorRamp.size()) - 1;
+        const int target = signalPath == TapeCore::Input ? 0 : monitorEnd;
+        if (signalPath != TapeCore::Input)
+            monitor.tapePath = signalPath;
+        if (monitor.position < 0)
+            monitor.position = target;
+        monitorStart = monitor.position;
+        if (monitorStart != target)
+        {
+            // Reversing automation changes only the direction, not the gain or the tape
+            // state. Both channels read the same ramp from the start of the block.
+            monitorStep = target > monitorStart ? 1 : -1;
+            monitor.position = std::clamp (monitorStart + monitorStep * osN, 0, monitorEnd);
+        }
+    }
+
     for (int n = 0; n < nSamples; ++n)
     {
         const float db = inGain.next();   // dB-domain ramp (see smoothing note above)
@@ -1345,9 +1502,18 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
         inAnswered.next();
     inAnsweredWait = std::max (0, inAnsweredWait - nSamples);
 
+    const bool playbackRamping = ! playbackGain.atRest();
+    const float steadyPlaybackGain = playbackGain.value();
+    if (playbackRamping)
+        for (int i = 0; i < osN; ++i)
+            playbackGainArr[static_cast<size_t> (i)] = playbackGain.next();
+
+    if (! smSat.atRest())
+        for (int i = 0; i < osN; ++i)
+            smSat.next();
+
     for (int i = 0; i < osN; ++i)
     {
-        const float sat = smSat.next();
         const float bias = smBias.next();
         const float wv  = smWow.next();
         const float fv  = smFlutter.next();
@@ -1358,13 +1524,21 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
             sm = sharedWowFlutter.calculateModulation (wv * 0.01f * wfDepthScale, fv * 0.01f * wfDepthScale, wowRate, flutterRate, currentOsRate);
 
         const size_t si = static_cast<size_t> (i);
-        satArr[si]       = sat * 0.01f;
         biasArr[si]      = bias;
         wowFlutArr[si]   = combined * 0.01f;
         noiseArr[si]     = nv * 100.0f;
         sharedModArr[si] = sm;
-        outGainArr[si]   = dbToGain (outGain.next());   // dB-domain ramp (see smoothing note above)
     }
+
+    const int heldOutSamples = std::min (osN, pairedOutputWait);
+    pairedOutputWait -= heldOutSamples;
+    if (heldOutSamples != 0)
+        std::fill_n (outGainArr.begin(), heldOutSamples, dbToGain (outGain.value()));
+    if (outGain.atRest())
+        std::fill (outGainArr.begin() + heldOutSamples, outGainArr.begin() + osN, dbToGain (outGain.value()));
+    else
+        for (int i = heldOutSamples; i < osN; ++i)
+            outGainArr[static_cast<size_t> (i)] = dbToGain (outGain.next());
 
     // The rest of a landing (landOutput), on top of the output gain until it is gone.
     for (int i = 0; i < osN && outLandingDb != 0.0f; ++i)
@@ -1394,6 +1568,23 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     // input VU meters — post-input-gain, PRE-tape. Retained as a diagnostic separate from
     // the mean-abs VU integrator.
     float pkL = inPeakStateL, pkR = inPeakStateR;
+    const auto tapeSample = [&] (TapeCore& core, float s, int osIdx) noexcept
+    {
+        auto tap = signalPath;
+        float mix = 1.0f;
+        if (monitorStep != 0)
+        {
+            const auto position = static_cast<size_t> (std::clamp (monitorStart + monitorStep * osIdx, 0, monitorEnd));
+            mix = monitorRamp[position];
+            tap = position == 0 ? TapeCore::Input : monitor.tapePath;
+        }
+
+        const auto si = static_cast<size_t> (osIdx);
+        const float reproGain = playbackRamping ? playbackGainArr[si] : steadyPlaybackGain;
+        return core.processSample (s, machine, speed, type, biasArr[si],
+                                   wowFlutArr[si], noiseEnabled, noiseArr[si],
+                                   &sharedModArr[si], calibrationDb, eq, tap, headWidth, reproGain, mix);
+    };
     {
         int osIdx = 0;
         for (int n = 0; n < nSamples; ++n)
@@ -1405,10 +1596,9 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
             {
                 const size_t si = static_cast<size_t> (osIdx);
                 s = hpL.process (s);
-                s = coreL.processSample (s, machine, speed, type, biasArr[si],
-                                         satArr[si], wowFlutArr[si], noiseEnabled, noiseArr[si],
-                                         &sharedModArr[si], calibrationDb, eq, signalPath, headWidth);
-                if (! bypassLowpass) s = lpL.process (s);
+                s = tapeSample (coreL, s, osIdx);
+                const float lowpassed = lpL.process (s);   // fed even while open, its output dropped
+                if (! bypassLowpass) s = lowpassed;
                 s *= outGainArr[si];
                 if (runL.running())
                     s += runL.next (tailDecay, tailSlope);
@@ -1431,10 +1621,9 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
             {
                 const size_t si = static_cast<size_t> (osIdx);
                 s = hpR.process (s);
-                s = coreR.processSample (s, machine, speed, type, biasArr[si],
-                                         satArr[si], wowFlutArr[si], noiseEnabled, noiseArr[si],
-                                         &sharedModArr[si], calibrationDb, eq, signalPath, headWidth);
-                if (! bypassLowpass) s = lpR.process (s);
+                s = tapeSample (coreR, s, osIdx);
+                const float lowpassed = lpR.process (s);   // fed even while open, its output dropped
+                if (! bypassLowpass) s = lowpassed;
                 s *= outGainArr[si];
                 if (runR.running())
                     s += runR.next (tailDecay, tailSlope);
@@ -1454,16 +1643,11 @@ void TapeMachineDSP::processBlock (const float* const* inputs, float* const* out
     inPeakR.store (inPeakStateR, std::memory_order_relaxed);
 
     // --- crosstalk (base rate — deviation from JUCE's OS-rate placement) ------
-    if (nCh >= 2)
+    if (nCh >= 2 && isClassic && crosstalkOn)
     {
-        // Swiss: the reference stereo instance models NO L/R adjacent-track bleed (measured:
-        // an L-only tone leaves the R channel at digital silence), so Swiss crosstalk is 0.
-        // American: the reference "Crosstalk On" bleed measures -51..-55 dB L->R across presets;
-        // 0.00224 (~-53 dB) is the single-scalar midpoint that lands every On preset within tol.
-        // Crosstalk switch (American only): Off removes the bleed (the reference's On/Off per
-        // preset is honoured by the preset table); On => the modelled bleed.
-        float crosstalkAmount = (machine == TapeCore::Swiss) ? 0.0f : 0.00224f;
-        if (isClassic && ! crosstalkOn) crosstalkAmount = 0.0f;
+        // The American's slow transport measures about -55 dB of adjacent-track
+        // bleed. The Swiss path has no bleed.
+        const float crosstalkAmount = speed == TapeCore::Speed_3_75_IPS ? 0.00182f : 0.00224f;
         for (int n = 0; n < nSamples; ++n)
         {
             const float tempL = outputs[0][n];

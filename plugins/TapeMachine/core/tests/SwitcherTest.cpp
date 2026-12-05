@@ -2,9 +2,9 @@
 //
 // What it holds, in the order of the checks:
 //   - Nothing switched: the switcher is one TapeMachineDSP, bit for bit, whatever else is set
-//     (knobs every block, tape type, EQ standard, signal path, head width).
-//   - A switch (the machine, the speed or the calibration; with Gain Link on, a drop of Input
-//     beyond 6 dB):
+//     (knobs every block, EQ standard, signal path, head width).
+//   - A switch (the machine, the speed, the tape type or the calibration; with Gain Link on,
+//     a drop of Input beyond 2 dB):
 //       before the fade the output is the old path's, to the bit, the block of the wait included;
 //       during it, the old path and a path started afresh on the new settings at the fade's
 //       first block, mixed at equal gains along a raised cosine;
@@ -49,8 +49,11 @@
 //   SwitcherTest            prints failures and a summary
 //   SwitcherTest --print    every reading
 #include "TapeMachineSwitcher.hpp"
+#include "TapeMachineParamMapping.hpp"
+#include "TapeMachinePresets.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -61,6 +64,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 #if defined (_WIN32)
  #include <malloc.h>
@@ -148,11 +152,17 @@ const double kRate = 48000.0;
 // The programme by sample position: a four-sine chord, the right channel lower and without
 // the top partial.
 bool lowTone = false;       // an 80 Hz tone in place of the chord: a fast move of gain is a click on it
+double monitorToneHz = 0.0; // a -6 dBFS test tone for monitor changes (#429)
 void programme (std::size_t pos, float& left, float& right)
 {
     if (lowTone)
     {
         left = right = static_cast<float> (0.25 * std::sin (6.283185307179586 * 80.0 * static_cast<double> (pos) / kRate));
+        return;
+    }
+    if (monitorToneHz > 0.0)
+    {
+        left = right = static_cast<float> (0.5 * std::sin (6.283185307179586 * monitorToneHz * static_cast<double> (pos) / kRate));
         return;
     }
     static constexpr double freqs[4] = { 110.0, 440.0, 1200.0, 3300.0 };
@@ -219,6 +229,29 @@ double jumpDb (const Render& r, std::size_t from, std::size_t to)
     for (std::size_t i = std::max<std::size_t> (from, 1); i < to; ++i) j = std::max (j, std::abs (r.left[i] - r.left[i - 1]));
     return toDb (j);
 }
+std::size_t firstDifference (const Render& a, const Render& b, std::size_t from, std::size_t to, bool rightToo = true)
+{
+    const std::size_t end = std::min (to, std::min (a.left.size(), b.left.size()));
+    for (std::size_t i = from; i < end; ++i)
+        if (std::memcmp (&a.left[i], &b.left[i], sizeof (float)) != 0
+            || (rightToo && std::memcmp (&a.right[i], &b.right[i], sizeof (float)) != 0))
+            return i;
+    return end;
+}
+double largestDifference (const Render& a, const Render& b, std::size_t from, std::size_t to, bool rightToo = true)
+{
+    double worst = 0.0;
+    const std::size_t end = std::min (to, std::min (a.left.size(), b.left.size()));
+    for (std::size_t i = from; i < end; ++i)
+    {
+        const double left = std::abs (static_cast<double> (a.left[i]) - b.left[i]);
+        const double right = rightToo ? std::abs (static_cast<double> (a.right[i]) - b.right[i]) : 0.0;
+        if (! std::isfinite (left) || ! std::isfinite (right))
+            return std::numeric_limits<double>::quiet_NaN();
+        worst = std::max ({ worst, left, right });
+    }
+    return worst;
+}
 
 // --- settings -----------------------------------------------------------------------------
 void swissDeck (TapeMachineSettings& d)
@@ -253,7 +286,7 @@ void checkOnePath (const char* name, const Setting& setup, const std::function<v
     TapeMachineDSP single;
     setup (switcher); setup (single);
     switcher.prepare (kRate, block);
-    single.prepare (kRate, block);
+    single.prepare (kRate, block, TapeMachineDSP::Transitions::Switcher);
     Render ofSwitcher (blocks * static_cast<std::size_t> (block)), ofSingle (ofSwitcher.left.size());
     run (switcher, ofSwitcher, block, 0, blocks, [&] (std::size_t b) { events (switcher, b); }, channels);
     run (single, ofSingle, block, 0, blocks, [&] (std::size_t b) { events (single, b); }, channels);
@@ -305,7 +338,7 @@ Switched checkSwitch (const char* name, const Setting& before, const std::vector
     TapeMachineDSP fresh;
     before (fresh);
     partsUpTo (fresh, static_cast<std::size_t> (wait) + 1);
-    fresh.prepare (kRate, block);
+    fresh.prepare (kRate, block, TapeMachineDSP::Transitions::Switcher);
     run (fresh, s.ofNew, block, fadeBlock, blocks, [&] (std::size_t b) { if (b > fadeBlock && b - at < parts.size()) parts[b - at] (fresh); });
 
     TapeMachineDSP twin;
@@ -357,6 +390,427 @@ Switched checkSwitch (const char* name, const Setting& before, const std::vector
     return s;
 }
 
+// --- leaving the Input path -----------------------------------------------------------------
+// Input to Repro or Sync used to reach the running path directly. The tape block's other stages
+// had not run on Input, so going back to a tape path resumed them from where they stopped: the
+// largest sample step in the 5 ms after the switch was 3 to 6 times the tone's own (#429).
+// The monitor fades within the running path in both directions, without a deck fade.
+// Both decks and destinations, starting on Input and returning after 4 and 37 blocks.
+void checkLeavingInput()
+{
+    monitorToneHz = 1000.0;
+    const int block = 64;
+    const std::size_t n = 64;
+    const std::size_t at = kSwitchBlockAt;          // 1 s, the block the first switch arrives in
+    const std::size_t blocks = at + 750;
+    const std::size_t ms = static_cast<std::size_t> (kRate / 1000.0);
+    const std::size_t returns[] = { 4, 37 };        // blocks on Input before the way back
+
+    for (const int machine : { 0, 1 })
+        for (const int destination : { int { duskaudio::TapeCore::Repro }, int { duskaudio::TapeCore::Sync } })
+            for (const int channels : { 2, 1 })
+            {
+                const auto setup = [=] (TapeMachineSwitcher& d, int startPath) {
+                    d.setTapeMachine (machine); d.setTapeSpeed (1); d.setTapeType (0); d.setCalibration (1);
+                    d.setSignalPath (startPath); d.setNoiseAmount (0.0f);
+                };
+                const std::string shape = std::string (machine == 0 ? "Swiss" : "American") + " deck, Input to "
+                                        + (destination == int { duskaudio::TapeCore::Repro } ? "Repro" : "Sync")
+                                        + (channels == 1 ? ", mono" : "");
+                // From the start on Input.
+                {
+                    TapeMachineSwitcher switcher;
+                    setup (switcher, duskaudio::TapeCore::Input);
+                    switcher.prepare (kRate, block);
+                    Render out (blocks * n);
+                    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+                        if (b == at) switcher.setSignalPath (destination);
+                    }, channels);
+                    const std::size_t event = at * n;
+                    const double step = jumpDb (out, event, event + 5 * ms)
+                                      - std::max (jumpDb (out, event - 250 * ms, event), jumpDb (out, event + 100 * ms, event + 150 * ms));
+                    holdAtMost ("leaving Input, " + shape, "largest sample jump in the 5 ms after the switch over the largest before and after, dB", step, 3.0);
+                    hold ("leaving Input, " + shape, switcher.fadesStarted() == 0,
+                          std::to_string (switcher.fadesStarted()) + " deck fades started (must be 0)");
+                }
+                // A round trip: Repro, Input, and back to the tape path after 4 and 37 blocks.
+                for (const std::size_t backAfter : returns)
+                {
+                    const std::size_t back = at + backAfter;
+                    TapeMachineSwitcher switcher;
+                    setup (switcher, duskaudio::TapeCore::Repro);
+                    switcher.prepare (kRate, block);
+                    Render out (blocks * n);
+                    run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+                        if (b == at) switcher.setSignalPath (duskaudio::TapeCore::Input);
+                        if (b == back) switcher.setSignalPath (destination);
+                    }, channels);
+                    // The same bound applies to the way into Input.
+                    const std::size_t into = at * n;
+                    const double inStep = jumpDb (out, into, into + 5 * ms)
+                                        - std::max (jumpDb (out, into - 250 * ms, into), jumpDb (out, into + 100 * ms, into + 150 * ms));
+                    holdAtMost ("into Input, " + shape, "largest sample jump in the 5 ms after the switch over the largest before and after, dB", inStep, 3.0);
+                    const std::size_t event = back * n;
+                    const double step = jumpDb (out, event, event + 5 * ms)
+                                      - std::max (jumpDb (out, event - 250 * ms, event), jumpDb (out, event + 100 * ms, event + 150 * ms));
+                    const std::string trip = shape + ", back after " + std::to_string (backAfter) + " blocks on Input";
+                    holdAtMost ("leaving Input, " + trip, "largest sample jump in the 5 ms after the switch over the largest before and after, dB", step, 3.0);
+                    hold ("leaving Input, " + trip, switcher.fadesStarted() == 0,
+                          std::to_string (switcher.fadesStarted()) + " deck fades started (must be 0)");
+                }
+            }
+    monitorToneHz = 0.0;
+}
+
+// --- a path-only change does not wait -------------------------------------------------------
+// A deck switch waits for the rest of its preset. An isolated Input -> Repro/Sync change is
+// not one: it must start its fade in the block that receives it. Held against an uninterrupted
+// Input render, so an event that is dropped rather than delayed also fails. Both block sizes,
+// the 85.33 ms selection being one 4096-frame block and 64 blocks of 64 frames.
+void checkPathOnlyTiming()
+{
+    monitorToneHz = 1000.0;
+    for (const int machine : { 0, 1 })
+        for (const int destination : { int { duskaudio::TapeCore::Repro }, int { duskaudio::TapeCore::Sync } })
+            for (const int block : { 64, 4096 })
+            {
+                const std::size_t n = static_cast<std::size_t> (block);
+                const std::size_t at = static_cast<std::size_t> (kRate) / n;
+                const std::size_t holdBlocks = 4096 / n;
+                const std::size_t blocks = at + holdBlocks + static_cast<std::size_t> (kRate) / n;
+                const auto setup = [=] (TapeMachineSettings& d) {
+                    if (machine == 0) swissDeck (d); else americanDeck (d);
+                    d.setSignalPath (duskaudio::TapeCore::Input);
+                };
+                TapeMachineSwitcher switcher, uninterrupted;
+                setup (switcher); setup (uninterrupted);
+                switcher.prepare (kRate, block);
+                uninterrupted.prepare (kRate, block);
+                Render out (blocks * n), inputOnly (blocks * n);
+                run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+                    if (b == at) switcher.setSignalPath (destination);
+                    if (b == at + holdBlocks) switcher.setSignalPath (duskaudio::TapeCore::Input);
+                });
+                run (uninterrupted, inputOnly, block, 0, blocks);
+                const std::size_t event = at * n, eventEnd = (at + holdBlocks) * n;
+                const std::size_t first = firstDifference (out, inputOnly, event, inputOnly.left.size());
+                const double moved = largestDifference (out, inputOnly, event, eventEnd);
+                char what[200], reading[200];
+                std::snprintf (what, sizeof (what), "an 85.33 ms %s selection from Input, %s deck, block %d",
+                               destination == int { duskaudio::TapeCore::Repro } ? "Repro" : "Sync",
+                               machine == 0 ? "Swiss" : "American", block);
+                std::snprintf (reading, sizeof (reading), "first difference %lld samples into the receiving block (must be inside its %d)",
+                               static_cast<long long> (first - event), block);
+                hold (what, first < event + n, reading);
+                std::snprintf (reading, sizeof (reading), "largest difference from uninterrupted Input over the selection = %.3g (must be more than 1e-6)",
+                               moved);
+                hold (what, moved > 1.0e-6, reading);
+            }
+    monitorToneHz = 0.0;
+}
+
+// A held selection must reach the destination, and the whole fade must stay click-free and
+// without a hole. Allow the shared output filters to settle, then compare the samples to
+// a path that started on the destination. The continuously running filters have different
+// history, but the settled output must agree.
+void checkPathOnlyHeld()
+{
+    monitorToneHz = 1000.0;
+    for (const int machine : { 0, 1 })
+        for (const int destination : { int { duskaudio::TapeCore::Repro }, int { duskaudio::TapeCore::Sync } })
+            for (const int block : { 64, 4096 })
+            {
+                const std::size_t n = static_cast<std::size_t> (block);
+                const std::size_t at = static_cast<std::size_t> (kRate) / n;
+                const std::size_t blocks = at + static_cast<std::size_t> (kRate * 1.5) / n;
+                const auto setup = [=] (TapeMachineSettings& d) {
+                    if (machine == 0) swissDeck (d); else americanDeck (d);
+                    d.setSignalPath (duskaudio::TapeCore::Input);
+                };
+                const auto destinationSetup = [=] (TapeMachineSettings& d) {
+                    if (machine == 0) swissDeck (d); else americanDeck (d);
+                    d.setSignalPath (destination);
+                };
+                TapeMachineSwitcher switcher;
+                setup (switcher);
+                switcher.prepare (kRate, block);
+                Render out (blocks * n);
+                run (switcher, out, block, 0, blocks, [&] (std::size_t b) { if (b == at) switcher.setSignalPath (destination); });
+
+                TapeMachineDSP fresh;
+                destinationSetup (fresh);
+                fresh.prepare (kRate, block);
+                Render ofNew (blocks * n);
+                run (fresh, ofNew, block, at, blocks);
+
+                const std::size_t event = at * n;
+                // Leave room for the output filters' delay after the transition.
+                const std::size_t fadeEnd = event + static_cast<std::size_t> (0.060 * kRate)
+                                                + static_cast<std::size_t> (switcher.latencySamples());
+                const std::size_t ms = static_cast<std::size_t> (kRate / 1000.0);
+                const std::string what = std::string ("a held ") + (destination == int { duskaudio::TapeCore::Repro } ? "Repro" : "Sync")
+                                       + " selection from Input, " + (machine == 0 ? "Swiss" : "American")
+                                       + " deck, block " + std::to_string (block);
+                const std::size_t settled = fadeEnd + 500 * ms;
+                holdAtMost (what, "largest difference from the destination after settling",
+                            largestDifference (out, ofNew, settled, ofNew.left.size()), 1.0e-4);
+                const double jump = jumpDb (out, event, fadeEnd)
+                                  - std::max (jumpDb (out, event - 250 * ms, event), jumpDb (out, fadeEnd + 100 * ms, fadeEnd + 150 * ms));
+                holdAtMost (what, "largest sample jump over the whole fade over the largest before and after, dB", jump, 3.0);
+                const double floor = std::min (rmsDb (out, event - 250 * ms, event), rmsDb (out, fadeEnd + 100 * ms, fadeEnd + 150 * ms));
+                double dip = 0.0;
+                const std::size_t window = 5 * ms;
+                for (std::size_t s = event; s + window <= fadeEnd; s += ms)
+                    dip = std::min (dip, rmsDb (out, s, s + window) - floor);
+                holdAtLeast (what, "lowest 5 ms over the whole fade under the quieter of before and after, dB", dip, -6.0);
+            }
+    monitorToneHz = 0.0;
+}
+
+// The first callback after prepare() or reset(): Input was the setting then, and the request
+// arrives now. There is no heard old path to fade from, so the first block must be the requested
+// path, not Input followed by a fade.
+void checkPathOnlyFirstBlock()
+{
+    monitorToneHz = 1000.0;
+    const int block = 64;
+    const std::size_t n = 64, blocks = 400, resetAt = 100;
+    for (const int machine : { 0, 1 })
+        for (const int destination : { int { duskaudio::TapeCore::Repro }, int { duskaudio::TapeCore::Sync } })
+        {
+            const auto input = [=] (TapeMachineSettings& d) {
+                if (machine == 0) swissDeck (d); else americanDeck (d);
+                d.setSignalPath (duskaudio::TapeCore::Input);
+            };
+            const auto dest = [=] (TapeMachineSettings& d) {
+                if (machine == 0) swissDeck (d); else americanDeck (d);
+                d.setSignalPath (destination);
+            };
+            const std::string shape = std::string (machine == 0 ? "Swiss" : "American") + " deck, Input to "
+                                    + (destination == int { duskaudio::TapeCore::Repro } ? "Repro" : "Sync");
+            {   // prepare() with Input, Repro/Sync requested before block 0.
+                TapeMachineSwitcher switcher, reference;
+                input (switcher); input (reference);
+                switcher.prepare (kRate, block);
+                dest (reference);
+                reference.prepare (kRate, block);
+                Render out (blocks * n), expected (blocks * n);
+                run (switcher, out, block, 0, blocks, [&] (std::size_t b) { if (b == 0) switcher.setSignalPath (destination); });
+                run (reference, expected, block, 0, blocks);
+                hold ("the first callback after prepare(), " + shape, differing (out, expected, 0, n) == 0,
+                      std::to_string (differing (out, expected, 0, n)) + " samples of the first block differ from a path prepared on the destination (must be 0)");
+            }
+            {   // reset() while on Input, Repro/Sync requested before the next block.
+                TapeMachineSwitcher switcher, reference;
+                input (switcher); input (reference);
+                switcher.prepare (kRate, block);
+                reference.prepare (kRate, block);
+                Render out (blocks * n), expected (blocks * n);
+                run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+                    if (b == resetAt) { switcher.reset(); switcher.setSignalPath (destination); }
+                });
+                run (reference, expected, block, 0, blocks, [&] (std::size_t b) {
+                    if (b == resetAt) { reference.setSignalPath (destination); reference.reset(); }
+                });
+                hold ("the first callback after reset(), " + shape, differing (out, expected, resetAt * n, (resetAt + 1) * n) == 0,
+                      std::to_string (differing (out, expected, resetAt * n, (resetAt + 1) * n)) + " samples of the first block differ from a path reset on the destination (must be 0)");
+            }
+        }
+    monitorToneHz = 0.0;
+}
+
+// A reversal in the middle of the fade must stay continuous and settle on the path asked for
+// again (Input). The same full-fade click and dip bounds as a held selection, and the level
+// after the fade held to uninterrupted Input.
+void checkPathOnlyReversal()
+{
+    monitorToneHz = 1000.0;
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 750;
+    const std::size_t event = at * n;
+    const std::size_t fadeEnd = event + static_cast<std::size_t> (0.060 * kRate);
+    const std::size_t ms = static_cast<std::size_t> (kRate / 1000.0);
+    for (const int machine : { 0, 1 })
+        for (const int destination : { int { duskaudio::TapeCore::Repro }, int { duskaudio::TapeCore::Sync } })
+        {
+            const auto input = [=] (TapeMachineSettings& d) {
+                if (machine == 0) swissDeck (d); else americanDeck (d);
+                d.setSignalPath (duskaudio::TapeCore::Input);
+            };
+            TapeMachineSwitcher switcher, uninterrupted;
+            input (switcher); input (uninterrupted);
+            switcher.prepare (kRate, block);
+            uninterrupted.prepare (kRate, block);
+            Render out (blocks * n), inputOnly (blocks * n);
+            const std::size_t reversal = at + 15;      // 20 ms into the monitor fade
+            run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) switcher.setSignalPath (destination);
+                if (b == reversal) switcher.setSignalPath (duskaudio::TapeCore::Input);
+            });
+            run (uninterrupted, inputOnly, block, 0, blocks);
+            const std::string what = std::string ("a reversal to Input in the middle of an Input to ")
+                                   + (destination == int { duskaudio::TapeCore::Repro } ? "Repro" : "Sync")
+                                   + " fade, " + (machine == 0 ? "Swiss" : "American") + " deck";
+            const double jump = jumpDb (out, event, fadeEnd)
+                              - std::max (jumpDb (out, event - 250 * ms, event), jumpDb (out, fadeEnd + 100 * ms, fadeEnd + 150 * ms));
+            holdAtMost (what, "largest sample jump over the whole fade over the largest before and after, dB", jump, 3.0);
+            const double floor = std::min (rmsDb (out, event - 250 * ms, event), rmsDb (out, fadeEnd + 100 * ms, fadeEnd + 150 * ms));
+            double dip = 0.0;
+            const std::size_t window = 5 * ms;
+            for (std::size_t s = event; s + window <= fadeEnd; s += ms)
+                dip = std::min (dip, rmsDb (out, s, s + window) - floor);
+            holdAtLeast (what, "lowest 5 ms over the whole fade under the quieter of before and after, dB", dip, -6.0);
+            const std::size_t settled = fadeEnd + 100 * ms;
+            const double level = std::abs (rmsDb (out, settled, settled + 100 * ms) - rmsDb (inputOnly, settled, settled + 100 * ms));
+            holdAtMost (what, "level 100 ms after the fade against uninterrupted Input, dB", level, 0.25);
+            holdAtMost (what, "largest sample difference from uninterrupted Input 100 ms after the fade", largestDifference (out, inputOnly, settled, settled + 100 * ms), 1.0e-3);
+        }
+    monitorToneHz = 0.0;
+}
+
+// A deck change can start its own fade while the outgoing deck is still blending its monitor.
+// The whole overlap must stay continuous and settle on the requested monitor and deck.
+void checkPathOnlyDeckOverlap()
+{
+    monitorToneHz = 1000.0;
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 750;
+    const std::size_t event = at * n, ms = static_cast<std::size_t> (kRate / 1000.0);
+    for (const int destination : { int { duskaudio::TapeCore::Repro }, int { duskaudio::TapeCore::Sync } })
+    {
+        const auto input = [] (TapeMachineSettings& d) { swissDeck (d); d.setSignalPath (duskaudio::TapeCore::Input); };
+        const auto destinationSetup = [=] (TapeMachineSettings& d) {
+            americanDeck (d); d.setSignalPath (destination);
+        };
+        TapeMachineSwitcher switcher;
+        input (switcher);
+        switcher.prepare (kRate, block);
+        Render out (blocks * n);
+        run (switcher, out, block, 0, blocks, [&] (std::size_t b) {
+            if (b == at) switcher.setSignalPath (destination);
+            if (b == at + 15) switcher.setTapeMachine (1);      // 20 ms into the path fade
+        });
+        TapeMachineDSP reference;
+        destinationSetup (reference);
+        reference.prepare (kRate, block);
+        Render expected (blocks * n);
+        run (reference, expected, block, 0, blocks);
+        const std::string what = std::string ("a deck change in the middle of an Input to ")
+                               + (destination == int { duskaudio::TapeCore::Repro } ? "Repro" : "Sync") + " fade";
+        hold (what, switcher.fadesStarted() == 1, std::to_string (switcher.fadesStarted()) + " deck fades started (must be 1)");
+        const double jump = jumpDb (out, event, event + 200 * ms)
+                          - std::max (jumpDb (out, event - 250 * ms, event), jumpDb (out, event + 600 * ms, event + 700 * ms));
+        holdAtMost (what, "largest sample jump in the 200 ms after the path change over the largest before and settled, dB", jump, 3.0);
+        const std::size_t settled = event + 300 * ms;
+        const double level = std::abs (rmsDb (out, settled, settled + 100 * ms) - rmsDb (expected, settled, settled + 100 * ms));
+        holdAtMost (what, "level 300 ms after the path change against the new deck and path, dB", level, 0.25);
+        holdAtMost (what, "largest sample difference from the new deck and path 300 ms after the path change",
+                    largestDifference (out, expected, settled, settled + 100 * ms), 1.0e-3);
+    }
+    monitorToneHz = 0.0;
+}
+
+void checkMonitorReversalOnBass()
+{
+    monitorToneHz = 35.0;
+    constexpr int block = 64;
+    constexpr std::size_t at = 375, blocks = 550;
+    for (const int machine : { 0, 1 })
+        for (const std::size_t blocksOnTape : { 25, 34 })
+        {
+            const std::size_t reversal = at + blocksOnTape;
+            TapeMachineSwitcher switched, held;
+            for (auto* deck : { &switched, &held })
+            {
+                deck->setTapeMachine (machine);
+                deck->setCalibration (1);
+                deck->setSignalPath (duskaudio::TapeCore::Input);
+                deck->prepare (kRate, block);
+            }
+            Render returned (blocks * block), continued (blocks * block);
+            run (switched, returned, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) switched.setSignalPath (duskaudio::TapeCore::Repro);
+                if (b == reversal) switched.setSignalPath (duskaudio::TapeCore::Input);
+            });
+            run (held, continued, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at) held.setSignalPath (duskaudio::TapeCore::Repro);
+            });
+            const std::string what = std::string (machine == 0 ? "35 Hz monitor reversal, Swiss" : "35 Hz monitor reversal, American")
+                                   + " after " + std::to_string (blocksOnTape) + " blocks";
+            const auto start = reversal * block, end = start + 240;
+            holdAtMost (what, "largest jump at reversal over the held fade, dB",
+                        jumpDb (returned, start, end) - jumpDb (continued, start, end), 3.0);
+            holdAtLeast (what, "largest difference from holding Repro after the reversal",
+                         largestDifference (returned, continued, start, blocks * block), 1.0e-3);
+        }
+    monitorToneHz = 0.0;
+}
+
+void checkDeckAndMonitorOnFirstBlock()
+{
+    constexpr int block = 4096;
+    for (const bool afterReset : { false, true })
+    {
+        TapeMachineSwitcher switched, reference;
+        Render actual (2 * block), expected (2 * block);
+        for (auto* deck : { &switched, &reference })
+        {
+            deck->setSignalPath (duskaudio::TapeCore::Input);
+            deck->prepare (kRate, block);
+        }
+        const auto select = [] (TapeMachineSwitcher& d) {
+            d.setTapeMachine (duskaudio::TapeCore::American);
+            d.setTapeSpeed (duskaudio::TapeCore::Speed_30_IPS);
+            d.setSignalPath (duskaudio::TapeCore::Repro);
+        };
+        if (afterReset)
+        {
+            run (switched, actual, block, 0, 1);
+            switched.reset();
+        }
+        select (switched);
+        select (reference);
+        reference.prepare (kRate, block);
+        const std::size_t first = afterReset ? 1 : 0;
+        run (switched, actual, block, first, first + 1);
+        run (reference, expected, block, first, first + 1);
+        const char* what = afterReset ? "deck and monitor requested after reset()" : "deck and monitor requested after prepare()";
+        holdAtLeast (what, "reference peak, dBFS", peakDb (expected, first * block, (first + 1) * block), -40.0);
+        holdAtMost (what, "largest difference from starting on the requested deck and path",
+                    largestDifference (actual, expected, first * block, (first + 1) * block), 1.0e-6);
+    }
+}
+
+void checkMonitorDuringDeckFade()
+{
+    constexpr int block = 64;
+    constexpr std::size_t at = 375, on = at + 16, off = on + 24, blocks = 550;
+    TapeMachineSwitcher switched, held;
+    for (auto* deck : { &switched, &held })
+    {
+        swissDeck (*deck);
+        deck->setSignalPath (duskaudio::TapeCore::Input);
+        deck->prepare (kRate, block);
+    }
+    Render pulse (blocks * block), inputOnly (blocks * block);
+    run (switched, pulse, block, 0, blocks, [&] (std::size_t b) {
+        if (b == at) switched.setTapeMachine (duskaudio::TapeCore::American);
+        if (b == on) switched.setSignalPath (duskaudio::TapeCore::Sync);
+        if (b == off) switched.setSignalPath (duskaudio::TapeCore::Input);
+    });
+    run (held, inputOnly, block, 0, blocks, [&] (std::size_t b) {
+        if (b == at) held.setTapeMachine (duskaudio::TapeCore::American);
+    });
+    constexpr auto what = "32 ms Sync selection during a deck fade";
+    holdAtMost (what, "largest difference before Sync", largestDifference (pulse, inputOnly, 0, on * block), 0.0);
+    hold (what, firstDifference (pulse, inputOnly, on * block, (on + 1) * block) < (on + 1) * block,
+          "changes the audio in the block that receives Sync");
+    holdAtLeast (what, "largest difference while Sync is selected",
+                 largestDifference (pulse, inputOnly, on * block, off * block), 1.0e-4);
+    holdAtMost (what, "largest difference after returning to Input",
+                largestDifference (pulse, inputOnly, (off + 100) * block, blocks * block), 1.0e-3);
+}
+
 // --- a second switch during a fade ---------------------------------------------------------
 // Ten blocks into a fade to another calibration: the machine, the speed and the reproduce EQ,
 // together. The incoming path takes none of it, the reproduce EQ included.
@@ -399,18 +853,18 @@ void checkSecondSwitch()
 }
 
 // A knob moved during a fade, with no second switch: the incoming path takes it, and the
-// levels it is compared with from then on are the ones it was given. Input goes down by 4 dB
-// ten blocks into a fade and by another 4 dB fifteen blocks later, still in it: two knob
-// moves, one fade (8 dB from where the fade started would be a switch).
+// levels it is compared with from then on are the ones it was given. Input goes down by
+// 1.5 dB ten blocks into a fade and by another 1.5 dB fifteen blocks later: two knob moves,
+// one fade (3 dB from where the fade started would be a switch).
 void checkKnobsInAFade()
 {
     const int block = 64;
     const std::size_t n = 64, at = kSwitchBlockAt, blocks = at + 750, total = blocks * n;
     const std::size_t fadeLen = static_cast<std::size_t> (TapeMachineSwitcher::kFadeSec * static_cast<float> (kRate));
-    const char* what = "Input down by 4 dB twice in a fade";
+    const char* what = "Input down by 1.5 dB twice in a fade";
     const auto events = [&] (TapeMachineSettings& d, std::size_t b) {
-        if (b == at + 10) { d.setInputGainDb (-1.0f); d.setReproHf (4.0f); }
-        if (b == at + 25) d.setInputGainDb (-5.0f);
+        if (b == at + 10) { d.setInputGainDb (1.5f); d.setReproHf (4.0f); }
+        if (b == at + 25) d.setInputGainDb (0.0f);
     };
     TapeMachineSwitcher switcher;
     swissDeck (switcher);
@@ -449,7 +903,7 @@ void checkSwitchTakenBack()
     });
     TapeMachineDSP fresh;       // the fade's incoming path: Input in the one block, the link in the next
     hotUnlinked (fresh); fresh.setCalibration (3);
-    fresh.prepare (kRate, block);
+    fresh.prepare (kRate, block, TapeMachineDSP::Transitions::Switcher);
     run (fresh, ofNew, block, at + 1, blocks, [&] (std::size_t b) {
         if (b == second) fresh.setInputGainDb (-9.1f);
         if (b == second + 1) fresh.setAutoComp (true);
@@ -461,8 +915,8 @@ void checkSwitchTakenBack()
 
 // --- what later drops of Input are counted from -----------------------------------------------
 // From an unlinked setting to the link on with Input 20 dB lower, nothing else changed, in one
-// block: the drop is the switch. The kept path takes the Input with the link (its own clean
-// start) and the switch is still there to wait for: one fade, to a path started afresh on the
+// block: the drop is the switch. The kept path takes the Input with the link, and
+// the switch is still there to wait for: one fade, to a path started afresh on the
 // new settings at the fade's first block. (Counted from the Input the kept path took, there
 // would be no switch left, and no fade.)
 void checkUnlinkedToLinkedDrop()
@@ -825,6 +1279,31 @@ void checkThroughInAFade (bool withSecondSwitch)
                     }, blocks, block, 0, 2, false, 1 }, wet);
 }
 
+// The monitor fade continues underneath the Bypass and Thru fades, sample by sample.
+void checkThroughInAPathFade()
+{
+    const int block = 64;
+    const std::size_t n = 64, at = kSwitchBlockAt, on = at + 10, blocks = at + 400;
+    const auto input = [] (TapeMachineSettings& d) { swissDeck (d); d.setSignalPath (duskaudio::TapeCore::Input); };
+    Render wet (blocks * n);
+    {
+        TapeMachineSwitcher twin;
+        input (twin);
+        twin.prepare (kRate, block);
+        run (twin, wet, block, 0, blocks, [&] (std::size_t b) { if (b == at) twin.setSignalPath (duskaudio::TapeCore::Repro); });
+    }
+    checkThrough ({ "bypass on ten blocks into an Input to Repro path fade", input,
+                    [=] (TapeMachineSettings& d, std::size_t b) {
+                        if (b == at) d.setSignalPath (duskaudio::TapeCore::Repro);
+                        if (b == on) d.setBypass (true);
+                    }, blocks, block, 0, 2, false, 0 }, wet);
+    checkThrough ({ "Thru on ten blocks into an Input to Repro path fade", input,
+                    [=] (TapeMachineSettings& d, std::size_t b) {
+                        if (b == at) d.setSignalPath (duskaudio::TapeCore::Repro);
+                        if (b == on) d.setSignalPath (duskaudio::TapeCore::Thru);
+                    }, blocks, block, 0, 2, false, 0 }, wet);
+}
+
 // Bypass on ten blocks into a fade and off again five blocks later, together with another
 // speed: the fade between the two paths went on underneath, the speed is a second switch that
 // waits for its end, and what comes back is what a switcher does that was never bypassed.
@@ -913,6 +1392,46 @@ void checkThroughTurnsRound()
     }
 }
 
+constexpr int kPhaseBlock = 64;
+constexpr double kPhaseAmplitude = 0.125;   // -18 dBFS
+constexpr double kTwoPi = 6.283185307179586;
+
+struct TonePhase
+{
+    double radians;
+    double amplitude;
+};
+
+TonePhase measureTonePhase (TapeMachineDSP& path, double rate, double frequency)
+{
+    path.prepare (rate, kPhaseBlock);
+    const std::size_t settle = static_cast<std::size_t> (0.15 * rate) / kPhaseBlock * kPhaseBlock;
+    const std::size_t total = settle + static_cast<std::size_t> (0.1 * rate) / kPhaseBlock * kPhaseBlock;
+    std::array<float, kPhaseBlock> in, out, right;
+    const float* ins[] = { in.data(), in.data() };
+    float* outs[] = { out.data(), right.data() };
+    double re = 0.0, im = 0.0;
+    for (std::size_t pos = 0; pos < total; pos += kPhaseBlock)
+    {
+        for (std::size_t i = 0; i < kPhaseBlock; ++i)
+            in[i] = static_cast<float> (kPhaseAmplitude * std::sin (kTwoPi * frequency * static_cast<double> (pos + i) / rate));
+        path.processBlock (ins, outs, 2, kPhaseBlock);
+        if (pos < settle) continue;
+        for (std::size_t i = 0; i < kPhaseBlock; ++i)
+        {
+            const double t = kTwoPi * frequency * static_cast<double> (pos + i) / rate;
+            re += out[i] * std::sin (t);
+            im += out[i] * std::cos (t);
+        }
+    }
+    return { std::atan2 (im, re), 2.0 * std::hypot (re, im) / static_cast<double> (total - settle) };
+}
+
+double phaseErrorDegrees (TonePhase tone, double rate, double frequency, int delay)
+{
+    return std::abs (std::remainder (tone.radians + kTwoPi * frequency * delay / rate, kTwoPi)) * 360.0 / kTwoPi;
+}
+
 // The delay of the input that is in step with a path is the path's. A fade between the two
 // takes a tone down, at its middle, to the cosine of half the phase between them, so the
 // measure is that phase, tone by tone from 100 Hz to 16 kHz, with the input delayed as the
@@ -933,17 +1452,13 @@ void checkThroughTurnsRound()
 //   - what lies beyond the latency is rounded together with the 0.104 ms the latency counts;
 //   - the delay grows as the filter's Q falls, and stays inside the delay line whatever the
 //     lowpass is set to.
-// (The factory presets move the phase with settings this does not follow; they are measured
-// with the tools repository's tm2_path_phase.)
 void checkPathDelay()
 {
-    const double twoPi = 6.283185307179586;
     // The largest phase, in degrees, between the path on `setup` and the input delayed by
     // `used` samples, over 24 tones from 100 Hz to 16 kHz (with `passbandOnly`, over those of
     // them that come out within 6 dB of the input); `at` is the tone it is at.
-    const auto largestPhase = [twoPi] (double rate, const Setting& setup, int used, bool passbandOnly, bool wowAndFlutter, double& at, int& reported) {
-        const int block = 64, tones = 24;
-        const std::size_t settle = static_cast<std::size_t> (0.15 * rate) / 64 * 64, total = settle + static_cast<std::size_t> (0.1 * rate) / 64 * 64;
+    const auto largestPhase = [] (double rate, const Setting& setup, int used, bool passbandOnly, bool wowAndFlutter, double& at, int& reported) {
+        constexpr int tones = 24;
         double worst = 0.0;
         for (int k = 0; k < tones; ++k)
         {
@@ -952,34 +1467,17 @@ void checkPathDelay()
             setup (path);
             if (! wowAndFlutter) { path.setWow (0.0f); path.setFlutter (0.0f); }
             path.setNoiseAmount (0.0f);
-            path.prepare (rate, block);
+            const TonePhase tone = measureTonePhase (path, rate, f);
             reported = path.latencySamples();
-            std::vector<float> in (64), out (64), right (64);
-            double re = 0.0, im = 0.0;
-            for (std::size_t pos = 0; pos < total; pos += 64)
-            {
-                for (std::size_t i = 0; i < 64; ++i) in[i] = static_cast<float> (0.125 * std::sin (twoPi * f * static_cast<double> (pos + i) / rate));
-                const float* ins[2] = { in.data(), in.data() };
-                float* outs[2] = { out.data(), right.data() };
-                path.processBlock (ins, outs, 2, block);
-                if (pos < settle) continue;
-                for (std::size_t i = 0; i < 64; ++i)
-                {
-                    const double t = twoPi * f * static_cast<double> (pos + i) / rate;
-                    re += out[i] * std::sin (t);
-                    im += out[i] * std::cos (t);
-                }
-            }
             // A path that puts out something other than numbers has no phase: no reading
             // is the worst reading.
-            if (! std::isfinite (re) || ! std::isfinite (im)) { at = f; return 360.0; }
-            const double level = 2.0 * std::sqrt (re * re + im * im) / static_cast<double> (total - settle);
-            if (passbandOnly && level < 0.125 * 0.5) continue;
+            if (! std::isfinite (tone.amplitude)) { at = f; return 360.0; }
+            if (passbandOnly && tone.amplitude < kPhaseAmplitude * 0.5) continue;
             // Nor has a tone the path does not put out at all (atan2 (0, 0) reads 0): under
             // -120 dB of the tone put in, where every tone must come through, it is the worst
             // reading too (found by the automated review).
-            if (! passbandOnly && level < 0.125 * 1.0e-6) { at = f; return 360.0; }
-            const double error = std::abs (std::remainder (std::atan2 (im, re) + twoPi * f * used / rate, twoPi)) * 360.0 / twoPi;
+            if (! passbandOnly && tone.amplitude < kPhaseAmplitude * 1.0e-6) { at = f; return 360.0; }
+            const double error = phaseErrorDegrees (tone, rate, f, used);
             if (error > worst) { worst = error; at = f; }
         }
         return worst;
@@ -1024,7 +1522,7 @@ void checkPathDelay()
                     // it is rounded to whole samples (worked out here on its own).
                     const bool slowAmerican = ! input && machine == 1 && speed == 3;
                     const double beyond = (slowAmerican ? TapeMachineSwitcher::kSlowAmericanSec : 0.0)
-                                        + (open ? 0.0 : 1.0 / (static_cast<double> (settings.lowpassQ()) * twoPi * static_cast<double> (lowpass)));
+                                        + (open ? 0.0 : 1.0 / (static_cast<double> (settings.lowpassQ()) * kTwoPi * static_cast<double> (lowpass)));
                     const double counted = static_cast<double> (duskaudio::TapeCore::kPathDelaySec) * rate;
                     const int expected = reported + static_cast<int> (std::lround (counted + beyond * rate) - std::lround (counted));
                     hold (what, reported > 0 && used == expected && used >= reported,
@@ -1073,7 +1571,7 @@ void checkPathDelay()
     {
         TapeMachineSettings d;
         d.setLowpassHz (8000.0f); d.setLpQ (q);
-        byQ = byQ && std::abs (TapeMachineSwitcher::pathDelaySec (d) - openSec - 1.0 / (static_cast<double> (q) * twoPi * 8000.0)) < 1.0e-9;
+        byQ = byQ && std::abs (TapeMachineSwitcher::pathDelaySec (d) - openSec - 1.0 / (static_cast<double> (q) * kTwoPi * 8000.0)) < 1.0e-9;
     }
     TapeMachineSettings lowest;
     lowest.setLowpassHz (1.0f);
@@ -1109,6 +1607,62 @@ void checkPathDelay()
           "with the lowpass's frequency or Q at 0, negative, tiny, not a number or infinite, the delay beyond the latency is between 0 and kPathDelayMostSec");
 }
 
+void checkFactoryPresetPhase()
+{
+    // Reduced grid spanning 100 Hz to 16 kHz, including the worst bands from
+    // the 30-tone scan (#427). Read both delays from the same steady render.
+    constexpr double frequencies[] = { 100, 250, 630, 1200, 2300, 2780, 3312, 3945, 4700, 5599, 10000, 16000 };
+    struct Limits { double fade, reported; };
+    struct Rate
+    {
+        double hz;
+        Limits open, oldTape, analogWarmth, sunbakedCassette;
+    };
+    // At 44.1 kHz Old Tape's fade uses the reported delay. Analog Warmth and
+    // Sunbaked Cassette add lowpass and 3.75 IPS delay. Their known phase
+    // differences get preset-specific ceilings, including in the host mix.
+    constexpr Rate rates[] = {
+        { 44100, { 118, 118 }, { 131, 131 }, { 128, 154 }, { 170, 175 } },
+        { 48000, { 128, 128 }, { 114, 147 }, { 118, 167 }, { 158, 179.5 } },
+        { 96000, { 128, 128 }, { 114, 146 }, { 151, 164 }, { 158, 179.5 } },
+    };
+    for (const Rate& rate : rates)
+    {
+        TapeMachineSwitcher switcher;
+        switcher.prepare (rate.hz, kPhaseBlock);
+        for (int i = 0; i < kNumTmPresets; ++i)
+        {
+            TapeMachineDSP path;
+            tmApplyPreset (i, [&path] (uint32_t id, float value) { tmApplyDspParameter (path, id, value); });
+            path.setWow (0.0f);
+            path.setFlutter (0.0f);
+            path.setNoiseAmount (0.0f);
+            const std::string_view name = kTmPresets[i].name;
+            Limits limits = rate.open;
+            if (name == "Old Tape") limits = rate.oldTape;
+            if (name == "Analog Warmth") limits = rate.analogWarmth;
+            if (name == "Sunbaked Cassette") limits = rate.sunbakedCassette;
+            const std::string what = std::string (name) + " preset phase at " + std::to_string (static_cast<int> (rate.hz)) + " Hz";
+            const int fadeDelay = switcher.pathDelaySamples (path);
+            const int reportedDelay = switcher.latencySamples();
+            Limits largest { 0.0, 0.0 };
+            for (double f : frequencies)
+            {
+                const TonePhase tone = measureTonePhase (path, rate.hz, f);
+                if (! std::isfinite (tone.amplitude) || tone.amplitude < kPhaseAmplitude * 1.0e-6)
+                {
+                    largest = { 360.0, 360.0 };
+                    break;
+                }
+                largest.fade = std::max (largest.fade, phaseErrorDegrees (tone, rate.hz, f, fadeDelay));
+                largest.reported = std::max (largest.reported, phaseErrorDegrees (tone, rate.hz, f, reportedDelay));
+            }
+            holdAtMost (what, "largest phase error vs bypass fade delay, degrees", largest.fade, limits.fade);
+            holdAtMost (what, "largest phase error vs reported latency, degrees", largest.reported, limits.reported);
+        }
+    }
+}
+
 // The first block after prepare() and after reset() starts on what is asked for.
 void checkThroughFirstBlock()
 {
@@ -1140,7 +1694,7 @@ void checkThroughFirstBlock()
         }
         checkThrough ({ "prepared in bypass, bypass off together with the calibration before the first block", bypassed,
                         [] (TapeMachineSettings& d, std::size_t b) { if (b == 0) { d.setBypass (false); d.setCalibration (3); } },
-                        blocks, block, 0, 2, false, 1, false }, wet);
+                         blocks, block, 0, 2, false, 1, false }, wet);
     }
     {   // The same after reset() in bypass: held against a switcher that was never bypassed,
         // reset in the same block and given the same switch.
@@ -1156,7 +1710,7 @@ void checkThroughFirstBlock()
                         [=] (TapeMachineSettings& d, std::size_t b) {
                             if (b == on) d.setBypass (true);
                             if (b == resetAt) { d.setBypass (false); d.setCalibration (3); }
-                        }, blocks, block, 0, 2, false, 1 };
+                         }, blocks, block, 0, 2, false, 1 };
         c.resetAt = resetAt;
         checkThrough (c, wet);
     }
@@ -2267,12 +2821,6 @@ void checkKeptPath()
 // then the deck and Output three blocks apart); from a hot setting to a quiet one the level stays low for some
 // milliseconds longer: up to 7.6 dB under the single path's lowest 10 ms. The bounds are
 // there to catch what keeping a path on half a pair costs: 15 to 18 dB for 16 to 57 ms.
-// Known to go further, and not among the deliveries here: a switch of the deck with Input
-// 20 dB down, and Input back one to four blocks later (hot, block 16 or 64) reads up to
-// 9.9 dB under the single path's lowest 10 ms. The single path snaps that second Input
-// inside the settling window its own clean start for the deck opened; the kept path, which
-// is not given the deck, takes it through its gain smoother, and the output is the kept
-// path's for most of that time. Removing it needs a change to the path, not to the switcher.
 struct Delivery
 {
     const char* name;
@@ -2283,8 +2831,8 @@ struct Delivery
 struct Levels { double burst = 0.0, overMs = 0.0, hole = 0.0, shortHole = 0.0; int fades = 0; };
 
 // Peak over the louder of before and settled; time more than 3 dB over that; lowest 10 ms
-// under the quieter of before and settled, and the lowest 2 ms (a cut of 2 ms hardly shows
-// in 10).
+// under the quieter of before and settled, and the lowest 2 ms near the first part.
+// A clean-start cut happens at that edge; a later quiet passage can mask it.
 // `later`: the whole delivery that many blocks later, which is another place in the programme.
 template <class Engine>
 Levels deliver (const Delivery& d, int block, std::size_t later = 0)
@@ -2309,7 +2857,7 @@ Levels deliver (const Delivery& d, int block, std::size_t later = 0)
     for (std::size_t i = z; i < z + 750 * ms; ++i) over += std::max (std::abs (out.left[i]), std::abs (out.right[i])) > limit;
     l.overMs = 1000.0 * static_cast<double> (over) / kRate;
     for (std::size_t a = z; a + 10 * ms <= z + 750 * ms; a += ms) l.hole = std::min (l.hole, rmsDb (out, a, a + 10 * ms) - quiet);
-    for (std::size_t a = z; a + 2 * ms <= z + 750 * ms; a += ms / 4) l.shortHole = std::min (l.shortHole, rmsDb (out, a, a + 2 * ms) - quiet);
+    for (std::size_t a = z; a + 2 * ms <= z + 10 * ms; a += ms / 4) l.shortHole = std::min (l.shortHole, rmsDb (out, a, a + 2 * ms) - quiet);
     return l;
 }
 int fadesOf (const Delivery& d, int block)
@@ -2409,13 +2957,8 @@ void checkUnlinked()
         deliveries.push_back ({ names[k], [out] (TapeMachineSettings& d) { swissDeck (d); d.setAutoComp (false); d.setInputGainDb (0.0f); d.setOutputGainDb (out); },
                                 { { 0, calibration } } });
     }
-    // A whole preset in one block, from an unlinked setting to a linked one whose Input is
-    // more than 6 dB lower. The morph does not avoid the cut here: the kept path takes the
-    // new Input with the link, and the drop is its own clean start, the cut of 2 ms that a
-    // single path makes; the fade to the new path follows. (Leaving the kept path alone would
-    // avoid the cut, and would put the path back on half a pair when the same preset comes
-    // in two parts.) Held as what it is: the lowest 2 ms is the single path's. Without the
-    // cut it would be about 9 to 13 dB higher.
+    // A whole preset in one block from an unlinked setting: the path takes the new
+    // Input and link without its own 2 ms clean-start cut (#397).
     deliveries.push_back ({ "unlinked hot to linked quiet, the whole preset in one block", hotUnlinked,
                             { { 0, both (calibration, both (input (-9.1f), linkOn)) } } });
     // Three switches of the deck with the levels spread between them.
@@ -2440,7 +2983,7 @@ void checkUnlinked()
             holdAtLeast (what, "lowest 10 ms under the quieter of before and settled, against a single path's, dB", switcher.hole - single.hole, -9.0);
             worstOfSingle = std::max (worstOfSingle, -excess);
             if (std::string (d.name).find ("the whole preset in one block") != std::string::npos)
-                holdAtMost (what, "lowest 2 ms, distance from a single path's (the same cut), dB", std::abs (switcher.shortHole - single.shortHole), 2.0);
+                holdAtLeast (what, "lowest 2 ms above the single path's clean-start cut, dB", switcher.shortHole - single.shortHole, 4.0);
             if (std::string (d.name).find ("the calibration alone") != std::string::npos)
                 holdAtLeast (what, "lowest 10 ms against a single path's (a morph, so not lower), dB", switcher.hole - single.hole, -0.5);
         }
@@ -2558,7 +3101,80 @@ void checkUnlinked()
     holdAtMost ("Gain Link off, a second preset 30 blocks into a fade", "peak over the louder of before and settled, dB", deliver<TapeMachineSwitcher> (deliveries.back(), 64).burst, 0.5);
 }
 
-// A drop of Input beyond 6 dB during a fade is a second switch as well: the incoming path
+void checkUnlinkedInputSteps()
+{
+    for (const int machine : { 0, 1 })
+    {
+        const Setting before = [machine] (TapeMachineSettings& d) { hotUnlinked (d); d.setTapeMachine (machine); };
+        const Setting drop = [] (TapeMachineSettings& d) { d.setInputGainDb (-9.1f); };
+        const Delivery inputOnly { "unlinked Input drop alone", before, { { 0, drop } } };
+        const auto deck = machine == 0 ? "Swiss" : "American";
+        for (const int block : { 16, 64, 512 })
+        {
+            const std::string what = std::string (deck) + ", unlinked Input drop alone, block " + std::to_string (block);
+            const Levels single = deliver<TapeMachineDSP> (inputOnly, block), sw = deliver<TapeMachineSwitcher> (inputOnly, block);
+            holdAtLeast (what, "lowest 2 ms above the single path's clean-start cut, dB", sw.shortHole - single.shortHole, 2.0);
+            hold (what, fadesOf (inputOnly, block) == 0, "unlinked Input alone stays on one path");
+        }
+
+        for (const int block : { 16, 64 })
+            for (const std::size_t gap : { 1u, 2u, 3u, 4u })
+            {
+                const Delivery downBack { "deck switch with Input down and back", before,
+                    { { 0, [drop] (TapeMachineSettings& d) { d.setCalibration (3); drop (d); } },
+                      { gap, [] (TapeMachineSettings& d) { d.setInputGainDb (10.9f); } } } };
+                const std::string what = std::string (deck) + ", deck switch with Input down and back, block "
+                                       + std::to_string (block) + ", gap " + std::to_string (gap);
+                const Levels sw = deliver<TapeMachineSwitcher> (downBack, block);
+                holdAtLeast (what, "lowest 10 ms below the quieter endpoint, dB", sw.hole, -2.0);
+                holdAtMost (what, "peak above the louder endpoint, dB", sw.burst, 0.5);
+                hold (what, fadesOf (downBack, block) == 1, "the deck change still starts a fade");
+            }
+    }
+}
+
+void checkPairedOutputWait()
+{
+    constexpr int block = 16;
+    const std::size_t at = kSwitchBlockAt, blocks = at + 12, first = at * block;
+    // At 2x, the delay to the Output gain is half the outer round trip, both
+    // local AA stages at the core rate, and the wow/flutter delay at the host rate.
+    const auto wait = static_cast<std::size_t> (std::lround (0.5f * duskaudio::Oversampler::kStageALatency
+                                                            + duskaudio::LocalAAStage::latency()))
+                      + duskaudio::WowFlutterProcessor::kBaseDelay;
+    for (const bool retargetInput : { true, false })
+    {
+        const auto render = [&] (bool raiseOutput) {
+            TapeMachineSwitcher sw;
+            hotUnlinked (sw);
+            sw.prepare (kRate, block);
+            Render out (blocks * block);
+            run (sw, out, block, 0, blocks, [&] (std::size_t b) {
+                if (b == at)
+                {
+                    sw.setInputGainDb (-9.1f);
+                    if (raiseOutput) sw.setOutputGainDb (9.1f);
+                }
+                if (b == at + 1)
+                {
+                    if (retargetInput) sw.setInputGainDb (-9.2f);
+                    else if (raiseOutput) sw.setOutputGainDb (8.9f);
+                }
+            });
+            return out;
+        };
+
+        const Render boost = render (true), held = render (false);
+        const char* what = retargetInput ? "paired Output rise, then Input retargeted on the next 16-sample block"
+                                         : "paired Output rise, then Output retargeted on the next 16-sample block";
+        const auto early = differing (boost, held, first, first + wait);
+        hold (what, early == 0, std::to_string (early) + " samples differ before the alignment wait has elapsed (must be 0)");
+        hold (what, differing (boost, held, first + wait, first + wait + block) != 0,
+              "the Output boost starts after the alignment wait");
+    }
+}
+
+// A large linked drop of Input during a fade is a second switch as well: the incoming path
 // keeps the Input it was started on, and the drop is the next fade.
 void checkInputDropInAFade()
 {
@@ -2865,21 +3481,20 @@ int main (int argc, char** argv)
     checkOnePath ("steady, mono", swissDeck, nothing, 64, 1);
     checkOnePath ("knobs on every block", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
         const float t = static_cast<float> (b % 200) / 200.0f;
-        d.setInputGainDb (3.0f + 4.0f * t); d.setBias (40.0f + 20.0f * t); d.setHighpassHz (20.0f + 100.0f * t);
+        d.setInputGainDb (3.0f + 1.5f * t); d.setBias (40.0f + 20.0f * t); d.setHighpassHz (20.0f + 100.0f * t);
         d.setLowpassHz (20000.0f - 8000.0f * t); d.setReproHf (6.0f * t - 3.0f); d.setNoiseAmount (20.0f * t); d.setAutoCal (b % 400 < 200);
     });
-    checkOnePath ("tape type, EQ standard, signal path and head width switched", americanDeck, [] (TapeMachineSettings& d, std::size_t b) {
-        if (b == 300) d.setTapeType (3);
+    checkOnePath ("EQ standard, Repro to Sync and head width switched", americanDeck, [] (TapeMachineSettings& d, std::size_t b) {
         if (b == 500) d.setEqStandard (1);
-        if (b == 700) d.setSignalPath (2);
+        if (b == 700) d.setSignalPath (duskaudio::TapeCore::Sync);
         if (b == 900) d.setHeadWidth (2);
     });
-    // Three steps of 4 dB down are three knob moves, though they add up to 12 dB: what counts
+    // Three small steps are three knob moves, though they add up to a large drop: what counts
     // is the drop from where the running path is, not from where it started. Up is never a switch.
-    checkOnePath ("Input down by 4 dB three times, then up by 21 dB", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
-        if (b == 300) d.setInputGainDb (-1.0f);
-        if (b == 500) d.setInputGainDb (-5.0f);
-        if (b == 700) d.setInputGainDb (-9.0f);
+    checkOnePath ("Input down by 1.5 dB three times, then up by 13.5 dB", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
+        if (b == 300) d.setInputGainDb (1.5f);
+        if (b == 500) d.setInputGainDb (0.0f);
+        if (b == 700) d.setInputGainDb (-1.5f);
         if (b == 900) d.setInputGainDb (12.0f);
     });
     // Unlinked, the levels are knobs whatever their size: a drop of Input is not a switch.
@@ -2889,12 +3504,21 @@ int main (int argc, char** argv)
         if (b == 500) d.setOutputGainDb (9.0f);
         if (b == 700) d.setInputGainDb (6.0f);
     });
-    checkOnePath ("Input down by exactly 6 dB", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
-        if (b == 500) d.setInputGainDb (-3.0f);
+    checkOnePath ("Input down by exactly 2 dB", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
+        if (b == 500) d.setInputGainDb (1.0f);
     });
     checkOnePath ("the Swiss deck switched from 15 to 3.75 IPS (the same speed there)", swissDeck, [] (TapeMachineSettings& d, std::size_t b) {
         if (b == 500) d.setTapeSpeed (3);
     });
+    checkLeavingInput();
+    checkPathOnlyTiming();
+    checkPathOnlyHeld();
+    checkPathOnlyFirstBlock();
+    checkPathOnlyReversal();
+    checkPathOnlyDeckOverlap();
+    checkMonitorReversalOnBass();
+    checkDeckAndMonitorOnFirstBlock();
+    checkMonitorDuringDeckFade();
 
     const Setting toAmerican = [] (TapeMachineSettings& d) { d.setTapeMachine (1); };
     const Setting toThirty   = [] (TapeMachineSettings& d) { d.setTapeSpeed (2); };
@@ -2904,6 +3528,12 @@ int main (int argc, char** argv)
     checkSwitch ("speed 15 to 30 IPS", swissDeck, { toThirty }, 1, 64, true);
     checkSwitch ("Swiss to American", swissDeck, { toAmerican }, 1, 64, true);
     checkSwitch ("Input down by 9 dB", swissDeck, { inputDown }, 1, 64, true);
+    const Setting linkedDrop = [] (TapeMachineSettings& d) { d.setInputGainDb (-1.7f); };
+    checkSwitch ("Swiss linked Input down by 4.7 dB", swissDeck, { linkedDrop }, 1, 64, true);
+    checkSwitch ("American linked Input down by 4.7 dB", americanDeck, { linkedDrop }, 1, 64, true);
+    const Setting toGP9 = [] (TapeMachineSettings& d) { d.setTapeType (1); };
+    checkSwitch ("Swiss tape type 456 to GP9", swissDeck, { toGP9 }, 1, 64, true);
+    checkSwitch ("American tape type 456 to GP9", americanDeck, { toGP9 }, 1, 64, true);
     checkSwitch ("calibration +6 to +9", americanDeck, { toPlusNine }, 1, 512, true);
     checkSwitch ("speed 15 to 30 IPS", americanDeck, { toThirty }, 1, 2048, true);
     checkSwitch ("a preset in one block", swissDeck, { [] (TapeMachineSettings& d) { presetDeck (d); presetLevel (d); presetTone (d); } }, 1);
@@ -2934,15 +3564,19 @@ int main (int argc, char** argv)
     checkThroughOnAndOff();
     checkThroughInAFade (false);
     checkThroughInAFade (true);
+    checkThroughInAPathFade();
     checkThroughAndBackInAFade();
     checkThroughDelayIsTakenPerFade();
     checkThroughTurnsRound();
     checkThroughFirstBlock();
     checkPathDelay();
+    checkFactoryPresetPhase();
     checkWaitsStartOver();
     checkLanding();
     checkKeptPath();
     checkUnlinked();
+    checkUnlinkedInputSteps();
+    checkPairedOutputWait();
     checkInputDropInAFade();
     checkResetInAFade();
     checkResetInTheWait();

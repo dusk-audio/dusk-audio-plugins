@@ -19,7 +19,7 @@
 //          3e38 overflows every mode's output and 1e20 overflows only squared
 //          detector powers, leaving a NaN detector behind a finite output
 //          (Opto held 0 dB of reduction until a host reset). Both are now
-//          stopped at the input ceiling (MultiCompHelpers.hpp, |x| >= 1024
+//          stopped at the input ceiling (MultiCompInput.hpp, |x| >= 1024
 //          becomes silence), so these rows assert the ceiling: every output
 //          sample finite, the first block after the burst audible, meters
 //          finite, and the tail within kBurstTailDb of the control. Opto's

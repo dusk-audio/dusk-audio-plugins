@@ -59,7 +59,8 @@ inline constexpr std::array<ParameterSpec, PARAM_COUNT> parameterSpecs {{
     {"detectedQuality", "Detected Quality", static_cast<float>(ChordQuality::Unknown), 0, true, false},
     {"detectedBass", "Detected Bass", 12, 0, true, false},
     {"detectedInversion", "Detected Inversion", kInversionSlashBass + 1, 0, true, false},
-    {"detectedChord", "Detected Chord", ChordAnalyzerText::maxLabelCode, 0, true, false}
+    // Chord Analyzer 2's own label code, which carries the written spelling.
+    {"detectedChord", "Detected Chord", ChordAnalyzerText::maxSpelledLabelCode, 0, true, false}
 }};
 static_assert(choices(detectedQualityLabels).count == static_cast<unsigned>(ChordQuality::Unknown) + 1);
 static_assert(choices(detectedInversionLabels).count == kInversionSlashBass + 2);

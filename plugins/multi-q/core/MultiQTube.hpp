@@ -2,518 +2,69 @@
 // Third-party components in the built plugins (DAF — ISC; Dear ImGui — MIT; and
 // others) are attributed in plugins/shared-daf/THIRD_PARTY_LICENSES.md.
 //
-// MultiQTube.hpp — framework-free (ZERO JUCE) port of the Multi-Q "Tube"
-// character. Verbatim transcription of TubeEQProcessor.h (InductorModel,
-// TubeEQTubeStage, TubeEqLFSection, TubeEQProcessor) with the JUCE facade
-// removed. Every magic number and the sample-level op-order are preserved.
+// MultiQTube.hpp — the Multi-Q 2 "Tube" character.
 //
-// JUCE → framework-free substitutions (see file header of this port branch):
-//   juce::dsp::IIR::Filter<float>  → TubeBiquad (DF2T mono biquad, per-channel)
-//   juce::MathConstants            → kTube{Pi,TwoPi,HalfPi}{F,D} (exact values)
-//   juce::jlimit(lo,hi,x)          → std::clamp(x,lo,hi)
-//   juce::jmap(v,0,1,a,b)          → a + (b-a)*v
-//   juce::Decibels::decibelsToGain → std::pow(10.f, db/20.f)
-//   juce::ScopedNoDenormals        → duskaudio::ScopedFlushDenormals
-//   juce::AudioBuffer<float>       → raw float* per channel
-//   juce::SpinLock/pendingParams   → removed; per-block change detection instead
-//                                     (preserves the JUCE "updateFilters only on
-//                                      change" semantics so the end-of-block HF
-//                                      inductor-Q remodulation persists — matters
-//                                      for the A/B). RNG seeds kept EXACTLY.
-//   AnalogEmulation DCBlocker / TransformerEmulation / initializeLibrary and the
-//   local JUCE-free ADAASaturation.h are reused as-is.
+// A passive program equalizer followed by a passive midrange equalizer, each a
+// network of resistors, capacitors and inductors with a makeup amplifier behind
+// it (MultiQTubeNetwork.hpp; values fitted to the reference units). The low
+// boost and low cut act on different corner frequencies and load each other, the
+// high boost resonates against the high cut's capacitor, the dip is shallower
+// where a peak lowers the impedance that feeds it: all of that comes from solving
+// the networks, not from per-control filters.
+//
+// The path runs at 88.2 kHz or above at every standard host rate from 22.05 kHz
+// up: four times the host rate below 40 kHz, twice it from 40 kHz (44.1, 48), the
+// host rate from 80 kHz (88.2 and up). The Oversampling setting can raise it
+// further.
+// Each unit has an IN switch, as on the reference: off, the program unit plays a fixed
+// out path and the midrange unit its network at rest; both amplifiers stay in. With the
+// mid section off (its power) the midrange unit is out of the path entirely.
 
 #pragma once
 
 #include "../SafeFloat.h"
-#include "../ADAASaturation.h"
-#include "../../shared/AnalogEmulation/AnalogEmulation.h"
-
 #include "../../shared-daf/dsp/DuskDenormals.hpp"
-#include "../../shared-daf/dsp/DuskOversampler.hpp"   // 2x/4x nonlinear-stage OS
+#include "../../shared-daf/dsp/DuskInputGuard.hpp"
+#include "../../shared-daf/dsp/DuskOversampler.hpp"
 #include "MultiQOversamplerDelay.hpp"
+#include "MultiQTubeAmp.hpp"
+#include "MultiQTubeNetwork.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdint>
-#include <algorithm>
-#include <random>
 
 namespace duskaudio
 {
 
-// Exact reproductions of juce::MathConstants<T>::{pi,twoPi,halfPi} (computed in
-// long double then cast, matching JUCE's definitions bit-for-bit).
-inline constexpr float  kTubePiF     = static_cast<float>(3.141592653589793238L);
-inline constexpr float  kTubeTwoPiF  = static_cast<float>(2.0L * 3.141592653589793238L);
-inline constexpr float  kTubeHalfPiF = static_cast<float>(3.141592653589793238L / 2.0L);
-inline constexpr double kTubePiD     = static_cast<double>(3.141592653589793238L);
-inline constexpr double kTubeTwoPiD  = static_cast<double>(2.0L * 3.141592653589793238L);
-
-// Helper for LC filter pre-warping (clamp omega to avoid tan() blowup near Nyquist).
-inline float tubeEQPreWarpFrequency(float freq, double sampleRate)
-{
-    float omega = kTubePiF * freq / static_cast<float>(sampleRate);
-    omega = std::min(omega, kTubeHalfPiF - 0.001f);
-    return static_cast<float>(sampleRate) / kTubePiF * std::tan(omega);
-}
-
-// Mono Direct-Form-II-Transposed biquad, byte-for-byte equivalent to
-// juce::dsp::IIR::Filter<float> for a 2nd-order section. Coefficients are
-// {b0,b1,b2,a1,a2} with a0 already divided out (as JUCE stores them).
-struct TubeBiquad
-{
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    float z1 = 0.0f, z2 = 0.0f;
-
-    void reset() { z1 = 0.0f; z2 = 0.0f; }
-
-    void setCoeffs(float nb0, float nb1, float nb2, float na1, float na2)
-    {
-        b0 = nb0; b1 = nb1; b2 = nb2; a1 = na1; a2 = na2;
-    }
-
-    inline float processSample(float x)
-    {
-        // JUCE IIR::Filter order-2: y = b0*x + z1; z1 = b1*x - a1*y + z2;
-        //                          z2 = b2*x - a2*y;
-        float y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        return y;
-    }
-};
-
-//==============================================================================
-/** Inductor model for LC network emulation with frequency-dependent Q,
-    core saturation, and hysteresis. (Verbatim from TubeEQProcessor.h.) */
-class TubeInductorModel
-{
-public:
-    void prepare(double sampleRate, uint32_t characterSeed = 0)
-    {
-        this->sampleRate = sampleRate;
-        computeDecayCoefficients(sampleRate);
-        reset();
-
-        uint32_t seed = (characterSeed != 0) ? characterSeed
-                                             : static_cast<uint32_t>(sampleRate * 1000.0);
-        std::mt19937 gen(seed);
-        std::uniform_real_distribution<float> qDist(0.95f, 1.05f);
-        std::uniform_real_distribution<float> satDist(0.98f, 1.02f);
-        componentQVariation = qDist(gen);
-        componentSatVariation = satDist(gen);
-    }
-
-    void reset()
-    {
-        prevInput = 0.0f;
-        prevOutput = 0.0f;
-        hysteresisState = 0.0f;
-        coreFlux = 0.0f;
-        rmsLevel = 0.0f;
-        currentSaturationLevel = 0.0f;
-    }
-
-    void updateSampleRate(double newRate)
-    {
-        sampleRate = newRate;
-        computeDecayCoefficients(newRate);
-        reset();
-    }
-
-    float getFrequencyDependentQ(float frequency, float baseQ) const
-    {
-        float logFreq = std::log10(std::max(frequency, 10.0f));
-        float centered = logFreq - 2.4f;
-        float qMultiplier = 1.0f - 0.22f * centered * centered - 0.04f * centered * centered * centered * centered;
-        qMultiplier = std::max(qMultiplier, 0.25f);
-
-        float rmsReduction = 1.0f - rmsLevel * 0.15f;
-        rmsReduction = std::max(rmsReduction, 0.75f);
-
-        return baseQ * qMultiplier * rmsReduction * componentQVariation;
-    }
-
-    float processNonlinearity(float input, float driveLevel)
-    {
-        if (!safeIsFinite(input))
-            return 0.0f;
-
-        rmsLevel = rmsLevel * rmsDecay + input * input * (1.0f - rmsDecay);
-        float rmsValue = std::sqrt(rmsLevel);
-
-        float dynamicThreshold = (0.65f - rmsValue * 0.15f) * componentSatVariation;
-        dynamicThreshold = std::max(dynamicThreshold, 0.35f);
-
-        float saturatedInput = input;
-        float absInput = std::abs(input);
-
-        if (absInput > dynamicThreshold)
-        {
-            float excess = (absInput - dynamicThreshold) / (1.0f - dynamicThreshold);
-            float langevin = std::tanh(excess * 2.5f * (1.0f + driveLevel));
-
-            float compressed = dynamicThreshold + langevin * (1.0f - dynamicThreshold) * 0.7f;
-            saturatedInput = std::copysign(compressed, input);
-
-            float h2Amount = 0.012f * driveLevel * excess;
-            saturatedInput += h2Amount * input * absInput;
-
-            float h3Amount = 0.018f * driveLevel * driveLevel * excess;
-            saturatedInput += h3Amount * input * input * input;
-
-            currentSaturationLevel = currentSaturationLevel * 0.95f + excess * 0.05f;
-        }
-        else
-        {
-            currentSaturationLevel *= 0.95f;
-        }
-
-        float deltaInput = saturatedInput - prevInput;
-        float hysteresisCoeff = 0.08f * driveLevel;
-
-        coreFlux = coreFlux * fluxDecay + deltaInput * hysteresisCoeff;
-        coreFlux = std::clamp(coreFlux, -0.15f, 0.15f);
-
-        hysteresisState = hysteresisState * hystDecay + coreFlux * (1.0f - hystDecay);
-        float output = saturatedInput + hysteresisState * 0.5f;
-
-        prevInput = input;
-        prevOutput = output;
-
-        return output;
-    }
-
-    float getSaturationLevel() const { return std::min(currentSaturationLevel, 1.0f); }
-    float getRmsLevel() const { return std::sqrt(rmsLevel); }
-
-private:
-    void computeDecayCoefficients(double sr)
-    {
-        rmsDecay = std::exp(-1.0f / (0.045f * static_cast<float>(sr)));
-        fluxDecay = std::exp(-1.0f / (0.00075f * static_cast<float>(sr)));
-        hystDecay = std::exp(-1.0f / (0.00028f * static_cast<float>(sr)));
-    }
-
-    double sampleRate = 44100.0;
-    float prevInput = 0.0f;
-    float prevOutput = 0.0f;
-    float hysteresisState = 0.0f;
-    float coreFlux = 0.0f;
-    float rmsLevel = 0.0f;
-    float currentSaturationLevel = 0.0f;
-
-    float rmsDecay = 0.9995f;
-    float fluxDecay = 0.97f;
-    float hystDecay = 0.92f;
-
-    float componentQVariation = 1.0f;
-    float componentSatVariation = 1.0f;
-};
-
-//==============================================================================
-/** Tube stage: polynomial waveshaper + LF transformer H3 (ADAA). Verbatim. */
-class TubeStage
-{
-public:
-    void prepare(double sampleRate, int /*numChannels*/)
-    {
-        this->sampleRate = sampleRate;
-        for (auto& dc : dcBlockers)
-            dc.prepare(sampleRate, 8.0f);
-        computeCoefficients(sampleRate);
-        reset();
-    }
-
-    void reset()
-    {
-        lfStates.fill(0.0f);
-        prevXd.fill(0.0f);
-        for (auto& dc : dcBlockers)
-            dc.reset();
-    }
-
-    void updateSampleRate(double newRate)
-    {
-        sampleRate = newRate;
-        computeCoefficients(newRate);
-        reset();
-    }
-
-    void setDrive(float newDrive)
-    {
-        drive = std::clamp(newDrive, 0.0f, 1.0f);
-    }
-
-    float processSample(float input, int channel)
-    {
-        if (!safeIsFinite(input))
-            return 0.0f;
-
-        int ch = std::clamp(channel, 0, maxChannels - 1);
-        float& lfState = lfStates[static_cast<size_t>(ch)];
-
-        lfState += lfCoeff * (input - lfState);
-
-        const float DRIVE_SCALE = 2.0f;
-        const float driveAmount = drive * DRIVE_SCALE;
-        const float xd_raw = input * driveAmount;
-        const float xd = xd_raw / std::sqrt(1.0f + xd_raw * xd_raw * 0.25f);
-
-        const float b = 0.015f;
-        const float c = 0.002f;
-        const float d = 0.0005f;
-
-        float& prevXdVal = prevXd[static_cast<size_t>(ch)];
-        float distortion = ADAASaturation::process(
-            xd, prevXdVal,
-            [b,c,d](float v) { return ADAASaturation::polyWaveshaper(v, b, c, d, 0.0f); },
-            [b,c,d](float v) { return ADAASaturation::polyAntideriv(v, b, c, d, 0.0f); });
-        prevXdVal = xd;
-
-        const float xd_lf_raw = lfState * driveAmount;
-        const float xd_lf = xd_lf_raw / std::sqrt(1.0f + xd_lf_raw * xd_lf_raw * 0.25f);
-        const float transformerH3 = 0.025f * xd_lf * xd_lf * xd_lf;
-
-        distortion += transformerH3;
-        float y = input + distortion / driveAmount;
-
-        y = dcBlockers[static_cast<size_t>(ch)].processSample(y);
-
-        return safeIsFinite(y) ? y : input;
-    }
-
-private:
-    void computeCoefficients(double sr)
-    {
-        lfCoeff = 1.0f - std::exp(-kTubeTwoPiF * 300.0f / static_cast<float>(sr));
-    }
-
-    static constexpr int maxChannels = 8;
-    double sampleRate = 44100.0;
-    float drive = 0.3f;
-    std::array<float, maxChannels> prevXd{};
-    float lfCoeff = 0.04f;
-
-    std::array<float, maxChannels> lfStates{};
-    std::array<AnalogEmulation::DCBlocker, maxChannels> dcBlockers;
-};
-
-//==============================================================================
-/** Passive-EQ-style LF section: dual-biquad boost/cut with inductor
-    nonlinearity between stages. Verbatim from TubeEqLFSection. */
-class TubePassiveLFSection
-{
-public:
-    static constexpr float kPeakGainScale = 1.4f;
-    static constexpr float kPeakInteraction = 0.08f;
-    static constexpr float kBaseQ = 0.55f;
-    static constexpr float kQInteraction = 0.015f;
-    static constexpr float kDipFreqBase = 1.0f;
-    static constexpr float kDipFreqRange = 0.0f;
-    static constexpr float kDipGainScale = 1.75f;
-    static constexpr float kDipInteraction = 0.06f;
-    static constexpr float kDipBaseQ = 0.65f;
-    static constexpr float kDipQScale = 0.03f;
-
-    void prepare(double sampleRate, uint32_t characterSeed = 0)
-    {
-        currentSampleRate = sampleRate;
-        for (size_t i = 0; i < maxChannels; ++i)
-            inductors[i].prepare(sampleRate, characterSeed + static_cast<uint32_t>(i));
-        reset();
-    }
-
-    void reset()
-    {
-        for (auto& ch : channels)
-        {
-            ch.peakZ1 = ch.peakZ2 = 0.0f;
-            ch.dipZ1 = ch.dipZ2 = 0.0f;
-        }
-    }
-
-    void updateSampleRate(double newRate)
-    {
-        currentSampleRate = newRate;
-        for (auto& ind : inductors)
-            ind.updateSampleRate(newRate);
-        reset();
-    }
-
-    void updateCoefficients(float boostGain, float attenGain, float frequency,
-                            double sampleRate)
-    {
-        const bool boostWasActive = cachedBoost > 0.01f;
-        const bool attenWasActive = cachedAtten > 0.01f;
-        cachedBoost = boostGain;
-        cachedAtten = attenGain;
-        cachedFreq = frequency;
-        const bool boostIsActive = cachedBoost > 0.01f;
-        const bool attenIsActive = cachedAtten > 0.01f;
-
-        // Clear recursive/inductor state when either passive arm crosses its
-        // exact neutral point. The identity coefficients below are exact, but
-        // without this reset they can emit state accumulated before bypass.
-        if (boostWasActive != boostIsActive)
-        {
-            for (auto& ch : channels) ch.peakZ1 = ch.peakZ2 = 0.0f;
-            for (auto& inductor : inductors) inductor.reset();
-        }
-        if (attenWasActive != attenIsActive)
-            for (auto& ch : channels) ch.dipZ1 = ch.dipZ2 = 0.0f;
-
-        float maxFreq = static_cast<float>(sampleRate) * 0.45f;
-        frequency = std::clamp(frequency, 10.0f, maxFreq);
-
-        // ---- Peak filter (resonant boost) ----
-        if (boostGain > 0.01f)
-        {
-            float peakGainDB = boostGain * kPeakGainScale + attenGain * boostGain * kPeakInteraction;
-            float effectiveQ = inductors[0].getFrequencyDependentQ(frequency, kBaseQ);
-            effectiveQ *= (1.0f + attenGain * kQInteraction);
-
-            float satLevel = inductors[0].getSaturationLevel();
-            effectiveQ *= (1.0f - satLevel * 0.25f);
-
-            effectiveQ = std::max(effectiveQ, 0.2f);
-
-            double fc  = std::max(1.0, std::min((double)frequency, sampleRate * 0.4998));
-            double bw  = fc / std::max(0.01, (double)effectiveQ);
-            double kbw = std::tan(kTubePiD * std::min(bw, sampleRate * 0.4998) / sampleRate);
-            double A   = std::pow(10.0, (double)peakGainDB / 40.0);
-            double cosW = std::cos(2.0 * kTubePiD * fc / sampleRate);
-
-            double pb0 = 1.0 + kbw * A,  pb2 = 1.0 - kbw * A;
-            double pa0 = 1.0 + kbw / A,  pa2 = 1.0 - kbw / A;
-            double pb1 = -2.0 * cosW;
-            double pa1 = -2.0 * cosW;
-
-            peakB0 = (float)(pb0/pa0); peakB1 = (float)(pb1/pa0); peakB2 = (float)(pb2/pa0);
-            peakA1 = (float)(pa1/pa0); peakA2 = (float)(pa2/pa0);
-        }
-        else
-        {
-            peakB0 = 1.0f; peakB1 = 0.0f; peakB2 = 0.0f;
-            peakA1 = 0.0f; peakA2 = 0.0f;
-        }
-
-        // ---- Dip shelf (attenuation with interaction) ----
-        if (attenGain > 0.01f)
-        {
-            float dipFreqRatio = kDipFreqBase + kDipFreqRange * (1.0f - attenGain / 10.0f);
-            float dipFreq = frequency * dipFreqRatio;
-            dipFreq = std::clamp(dipFreq, 10.0f, maxFreq);
-
-            float dipGainDB = -(attenGain * kDipGainScale + boostGain * attenGain * kDipInteraction);
-            float dipQ = kDipBaseQ + attenGain * kDipQScale;
-
-            double dfc  = std::max(1.0, std::min((double)dipFreq, sampleRate * 0.4998));
-            double dA   = std::pow(10.0, (double)dipGainDB / 40.0);
-            double dk   = std::tan(kTubePiD * dfc / sampleRate);
-            double dk2  = dk * dk;
-            double dsqA = std::sqrt(dA);
-            double dcq  = std::max(0.01, (double)dipQ);
-            double dcosW = (1.0 - dk2) / (1.0 + dk2);
-            double dsinW = 2.0 * dk / (1.0 + dk2);
-            double dalpha = dsinW / 2.0 * std::sqrt((dA + 1.0/dA) * (1.0/dcq - 1.0) + 2.0);
-
-            double db0 = dA * ((dA+1.0) - (dA-1.0)*dcosW + 2.0*dsqA*dalpha);
-            double db1 = 2.0*dA * ((dA-1.0) - (dA+1.0)*dcosW);
-            double db2 = dA * ((dA+1.0) - (dA-1.0)*dcosW - 2.0*dsqA*dalpha);
-            double da0 = (dA+1.0) + (dA-1.0)*dcosW + 2.0*dsqA*dalpha;
-            double da1 = -2.0 * ((dA-1.0) + (dA+1.0)*dcosW);
-            double da2 = (dA+1.0) + (dA-1.0)*dcosW - 2.0*dsqA*dalpha;
-
-            dipB0 = (float)(db0/da0); dipB1 = (float)(db1/da0); dipB2 = (float)(db2/da0);
-            dipA1 = (float)(da1/da0); dipA2 = (float)(da2/da0);
-        }
-        else
-        {
-            dipB0 = 1.0f; dipB1 = 0.0f; dipB2 = 0.0f;
-            dipA1 = 0.0f; dipA2 = 0.0f;
-        }
-    }
-
-    float processSample(float input, int channel)
-    {
-        int ch = std::clamp(channel, 0, maxChannels - 1);
-        auto& s = channels[ch];
-
-        float peakOut = peakB0 * input + s.peakZ1;
-        s.peakZ1 = peakB1 * input - peakA1 * peakOut + s.peakZ2;
-        s.peakZ2 = peakB2 * input - peakA2 * peakOut;
-
-        float interStage = (cachedBoost > 0.01f)
-            ? inductors[static_cast<size_t>(ch)].processNonlinearity(peakOut, cachedBoost * 0.3f)
-            : peakOut;
-
-        float dipOut = dipB0 * interStage + s.dipZ1;
-        s.dipZ1 = dipB1 * interStage - dipA1 * dipOut + s.dipZ2;
-        s.dipZ2 = dipB2 * interStage - dipA2 * dipOut;
-
-        auto clampState = [](float& v) { v = std::clamp(v, -8.0f, 8.0f); };
-        clampState(s.peakZ1); clampState(s.peakZ2);
-        clampState(s.dipZ1); clampState(s.dipZ2);
-
-        return safeIsFinite(dipOut) ? dipOut : input;
-    }
-
-    TubeInductorModel& getInductor() { return inductors[0]; }
-    float getInductorRmsLevel() const { return inductors[0].getRmsLevel(); }
-
-private:
-    static constexpr int maxChannels = 8;
-
-    float peakB0 = 1.0f, peakB1 = 0.0f, peakB2 = 0.0f;
-    float peakA1 = 0.0f, peakA2 = 0.0f;
-    float dipB0 = 1.0f, dipB1 = 0.0f, dipB2 = 0.0f;
-    float dipA1 = 0.0f, dipA2 = 0.0f;
-
-    struct ChannelState {
-        float peakZ1 = 0.0f, peakZ2 = 0.0f;
-        float dipZ1 = 0.0f, dipZ2 = 0.0f;
-    };
-    ChannelState channels[maxChannels] = {};
-
-    std::array<TubeInductorModel, maxChannels> inductors;
-    double currentSampleRate = 44100.0;
-    float cachedBoost = 0.0f, cachedAtten = 0.0f, cachedFreq = 60.0f;
-};
-
-//==============================================================================
-/** Framework-free port of TubeEQProcessor. Applies the full Tube signal path to
-    a set of channel buffers in place. Parameters mirror
-    TubeEQProcessor::Parameters exactly (resolved Hz for stepped freqs — the DAF
-    shell applies the choice-index → Hz LUTs before filling this, matching the
-    JUCE MultiQ shell at MultiQ.cpp:784-842). */
 class MultiQTube
 {
 public:
     struct Parameters
     {
-        float lfBoostGain = 0.0f;
-        float lfBoostFreq = 60.0f;
-        float lfAttenGain = 0.0f;
+        float lfBoostGain = 0.0f;        // knob 0..10
+        float lfBoostFreq = 60.0f;       // 20, 30, 60, 100 Hz
+        float lfAttenGain = 0.0f;        // knob 0..10
 
-        float hfBoostGain = 0.0f;
-        float hfBoostFreq = 8000.0f;
-        float hfBoostBandwidth = 0.5f;
+        float hfBoostGain = 0.0f;        // knob 0..10
+        float hfBoostFreq = 8000.0f;     // 3, 4, 5, 8, 10, 12, 16 kHz
+        float hfBoostBandwidth = 0.5f;   // 0 (sharp) .. 1 (broad)
 
-        float hfAttenGain = 0.0f;
-        float hfAttenFreq = 10000.0f;
+        float hfAttenGain = 0.0f;        // knob 0..10
+        float hfAttenFreq = 10000.0f;    // 5, 10, 20 kHz
+        bool  programIn = true;          // IN switch: off takes the network out, the amplifier stays
 
-        bool  midEnabled = true;
-        float midLowFreq = 500.0f;
-        float midLowPeak = 0.0f;
-        float midDipFreq = 700.0f;
-        float midDip = 0.0f;
-        float midHighFreq = 3000.0f;
-        float midHighPeak = 0.0f;
+        bool  midEnabled = true;         // the midrange unit in the path at all (its power)
+        bool  midIn = true;              // IN switch: off plays the network at rest, the amplifier stays
+        float midLowFreq = 500.0f;       // 200, 300, 500, 700, 1000 Hz
+        float midLowPeak = 0.0f;         // knob 0..10
+        float midDipFreq = 700.0f;       // 200 Hz .. 7 kHz, eleven positions
+        float midDip = 0.0f;             // knob 0..10
+        float midHighFreq = 3000.0f;     // 1.5, 2, 3, 4, 5 kHz
+        float midHighPeak = 0.0f;        // knob 0..10
 
-        float inputGain = 0.0f;
-        float outputGain = 0.0f;
+        float inputGain = 0.0f;          // dB
+        float outputGain = 0.0f;         // dB
         float tubeDrive = 0.3f;
         bool  bypass = false;
 
@@ -523,6 +74,7 @@ public:
                 && lfAttenGain == o.lfAttenGain && hfBoostGain == o.hfBoostGain
                 && hfBoostFreq == o.hfBoostFreq && hfBoostBandwidth == o.hfBoostBandwidth
                 && hfAttenGain == o.hfAttenGain && hfAttenFreq == o.hfAttenFreq
+                && programIn == o.programIn && midIn == o.midIn
                 && midEnabled == o.midEnabled && midLowFreq == o.midLowFreq
                 && midLowPeak == o.midLowPeak && midDipFreq == o.midDipFreq
                 && midDip == o.midDip && midHighFreq == o.midHighFreq
@@ -533,428 +85,470 @@ public:
         bool operator!=(const Parameters& o) const { return !(*this == o); }
     };
 
-    void prepare(double sampleRate, int samplesPerBlock, int numChannels)
+    // Switch positions, in Hz. A parameter's frequency selects the nearest position.
+    static constexpr float kLfHz[4] = { 20.0f, 30.0f, 60.0f, 100.0f };
+    static constexpr float kHfBoostHz[7] = { 3000.0f, 4000.0f, 5000.0f, 8000.0f, 10000.0f, 12000.0f, 16000.0f };
+    static constexpr float kHfAttenHz[3] = { 5000.0f, 10000.0f, 20000.0f };
+    static constexpr float kMidLowHz[5] = { 200.0f, 300.0f, 500.0f, 700.0f, 1000.0f };
+    static constexpr float kMidDipHz[11] = { 200.0f, 300.0f, 500.0f, 700.0f, 1000.0f, 1500.0f,
+                                             2000.0f, 3000.0f, 4000.0f, 5000.0f, 7000.0f };
+    static constexpr float kMidHighHz[5] = { 1500.0f, 2000.0f, 3000.0f, 4000.0f, 5000.0f };
+
+    static tubenet::EqpSettings programSettings(const Parameters& p) noexcept
+    {
+        tubenet::EqpSettings s;
+        s.lfFreq = nearest(kLfHz, 4, p.lfBoostFreq);
+        s.hfFreq = nearest(kHfBoostHz, 7, p.hfBoostFreq);
+        s.hfAttenFreq = nearest(kHfAttenHz, 3, p.hfAttenFreq);
+        s.lfBoost = knob(p.lfBoostGain);
+        s.lfAtten = knob(p.lfAttenGain);
+        s.hfBoost = knob(p.hfBoostGain);
+        s.hfBandwidth = knob(p.hfBoostBandwidth * 10.0f);
+        s.hfAtten = knob(p.hfAttenGain);
+        s.in = p.programIn;
+        return s;
+    }
+
+    static tubenet::MeqSettings midSettings(const Parameters& p) noexcept
+    {
+        tubenet::MeqSettings s;
+        s.lowFreq = nearest(kMidLowHz, 5, p.midLowFreq);
+        s.dipFreq = nearest(kMidDipHz, 11, p.midDipFreq);
+        s.highFreq = nearest(kMidHighHz, 5, p.midHighFreq);
+        s.lowPeak = knob(p.midLowPeak);
+        s.dip = knob(p.midDip);
+        s.highPeak = knob(p.midHighPeak);
+        s.in = p.midIn;
+        return s;
+    }
+
+    // Small-signal magnitude response in dB at each of `hz`, for curve displays. Runs the
+    // same networks the audio path does; not for the audio thread (it solves per frequency).
+    static void responseDb(const Parameters& p, const float* hz, int count, float* db) noexcept
+    {
+        tubenet::StateSpace eqp, meq;
+        const bool okE = tubenet::buildEqp(programSettings(p), eqp);
+        const bool okM = p.midEnabled && tubenet::buildMeq(midSettings(p), meq);
+        const double trim = static_cast<double>(p.inputGain) + static_cast<double>(p.outputGain);
+        for (int i = 0; i < count; ++i)
+        {
+            const double f = std::max(1.0, static_cast<double>(hz[i]));
+            double mag2 = 1.0;
+            if (okE)
+                mag2 *= tubenet::norm2(tubenet::analogResponse(eqp, f)
+                                       * tubenet::ampResponse(tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, f));
+            if (okM)
+                mag2 *= tubenet::norm2(tubenet::analogResponse(meq, f)
+                                       * tubenet::ampResponse(tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, f));
+            db[i] = static_cast<float>(10.0 * std::log10(std::max(mag2, 1e-30)) + trim);
+        }
+    }
+
+    void prepare(double sampleRate, int /*samplesPerBlock*/, int numChannels)
     {
         baseSampleRate = sampleRate;
-        currentSampleRate = sampleRate;
-        this->numChannels = std::min(numChannels, maxProcessChannels);
-
-        // Nonlinear-stage oversampling: start at 1x (transparent passthrough).
-        // setOversampling() re-prepares the internal DSP at the elevated rate when
-        // hq_enabled changes; at 1x the per-sample chain is called directly, so the
-        // Tube path is bit-identical to the pre-oversampling build when hq is Off.
-        osFactor = 1;
-        for (auto& os : oversamplers) { os.setFactor(1); os.reset(); }
+        channels = std::clamp(numChannels, 1, kChannels);
         for (int mode = 0; mode < 3; ++mode)
-            osDelay[(size_t)mode] = measureOversamplerDelay<Oversampler>(factorForMode(mode));
-
-        // deterministic character seed (kept EXACTLY as the JUCE build). Seeded off
-        // the BASE rate so the character is stable regardless of the hq setting.
-        characterSeed = static_cast<uint32_t>(sampleRate * 1000.0);
-        tubeStage.prepare(sampleRate, numChannels);
-        tubeEqLF.prepare(sampleRate, characterSeed);
-        hfInductorL.prepare(sampleRate, characterSeed + 1);
-        hfInductorR.prepare(sampleRate, characterSeed + 2);
-        hfQInductor.prepare(sampleRate, characterSeed + 1);
-
-        inputTransformer.prepare(sampleRate, numChannels);
-        outputTransformer.prepare(sampleRate, numChannels);
-
-        setupTransformerProfiles();
-        AnalogEmulation::initializeLibrary();
-
-        // Filters default to identity (passthrough) — equivalent to the JUCE
-        // build's initFilterCoefficients(1,0,0,1,0,0).
-        needsUpdate = true;   // force updateFilters on the first process block
+        {
+            const int f = factorForMode(mode);
+            osDelay[static_cast<size_t>(mode)] = (f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0)
+                                                 + static_cast<double>(tubeamp::Amp2x::kDelay + midPad(f)) / f;
+        }
+        osFactor = factorForMode(osMode);
+        for (auto& os : oversamplers) { os.setFactor(osFactor); os.reset(); }
+        configureRate();
         reset();
-        (void)samplesPerBlock;
     }
 
     void reset()
     {
-        hfBoostFilterL.reset(); hfBoostFilterR.reset();
-        hfAttenFilterL.reset(); hfAttenFilterR.reset();
-        midLowPeakFilterL.reset(); midLowPeakFilterR.reset();
-        midDipFilterL.reset(); midDipFilterR.reset();
-        midHighPeakFilterL.reset(); midHighPeakFilterR.reset();
-        tubeStage.reset();
-        tubeEqLF.reset();
-        hfInductorL.reset();
-        hfInductorR.reset();
-        inputTransformer.reset();
-        outputTransformer.reset();
+        for (auto& os : oversamplers) os.reset();
+        eqpFilter.reset();
+        meqFilter.reset();
+        eqpAmp.reset();
+        meqAmp.reset();
+        programLine.fill(Pair(0.0));
+        tailLine.fill(Pair(0.0));
+        programPos = tailPos = 0;
+        eqpFade = meqFade = 0.0;
+        driveRamp = 0;
+        snap = true;
+        untilUpdate = 0;   // the next sample lands on the targets, not on what was playing
     }
 
-    // Apply immediately, but only mark filters dirty when the values actually
-    // changed. This replicates the JUCE build's parametersNeedUpdate gate so the
-    // end-of-block HF inductor-Q remodulation persists across identical-param
-    // blocks (critical for a matching A/B).
     void setParameters(const Parameters& newParams)
     {
-        if (newParams != params)
-        {
-            params = newParams;
-            needsUpdate = true;
-        }
+        params = newParams;
     }
 
     const Parameters& getParameters() const { return params; }
 
-    // Nonlinear-stage oversampling. mode: 0=Off(1x), 1=2x, 2=4x. When the factor
-    // changes, the whole internal Tube DSP is re-prepared at the elevated rate
-    // (base*factor) — RT-safe: every component exposes an alloc-free
-    // updateSampleRate(). The per-sample chain then runs inside the polyphase
-    // halfband oversampler, so the drive polynomial + transformer H3 (the tube's
-    // dominant aliasing sources) are band-limited. Only re-prepares on change, so
-    // steady-state blocks pay nothing.
+    // Oversampling setting: 0 = Off, 1 = 2x, 2 = 4x. The path keeps to 88.2 kHz or above
+    // at every standard host rate (see the file comment), so Off and 2x are the same thing
+    // at 44.1 and 48 kHz, and all three are 4x below 40 kHz.
     void setOversampling(int mode)
     {
+        mode = std::clamp(mode, 0, 2);
+        if (mode == osMode)
+            return;
+        osMode = mode;
         const int f = factorForMode(mode);
         if (f == osFactor)
             return;
         osFactor = f;
-        updateSampleRate(baseSampleRate * (double)f);
-        for (auto& os : oversamplers) { os.setFactor(f); os.reset(); }
+        for (auto& os : oversamplers) os.setFactor(f);
+        configureRate();
+        reset();
     }
 
-    // Alloc-free sample-rate update (recomputes every coefficient + resets state at
-    // the new rate). Used by setOversampling; mirrors MultiQ::…updateSampleRate.
-    void updateSampleRate(double newRate)
-    {
-        currentSampleRate = newRate;
-        tubeStage.updateSampleRate(newRate);
-        tubeEqLF.updateSampleRate(newRate);
-        hfInductorL.updateSampleRate(newRate);
-        hfInductorR.updateSampleRate(newRate);
-        hfQInductor.updateSampleRate(newRate);
-        inputTransformer.updateSampleRate(newRate);
-        outputTransformer.updateSampleRate(newRate);
-        hfBoostFilterL.reset();    hfBoostFilterR.reset();
-        hfAttenFilterL.reset();    hfAttenFilterR.reset();
-        midLowPeakFilterL.reset(); midLowPeakFilterR.reset();
-        midDipFilterL.reset();     midDipFilterR.reset();
-        midHighPeakFilterL.reset();midHighPeakFilterR.reset();
-        needsUpdate = true;   // recompute biquad coeffs at the new rate
-    }
-
-    // Delay (base-rate samples) the nonlinear-stage oversampler renders at
-    // Oversampling `mode` (0=Off, 1=2x, 2=4x); 0 when Off. Measured in prepare()
-    // for every mode, so the latency of any setting is known before audio runs.
+    // Delay, in host-rate samples, the path renders at Oversampling `mode`: the oversampler's
+    // round trip plus one sample at the oversampled rate, which brings it to a whole number
+    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), plus the midrange amplifier's
+    // 2x stage (Amp2x::kDelay at the path's rate, padded to whole host samples: 5.5 + 0.5 at
+    // 2x, 2.75 + 0.25 at 4x, 11 at 1x), which the program unit's output waits out with the
+    // mid section in or out. So the reported latency is the rendered delay, not its rounding.
     double oversamplingDelay(int mode) const noexcept
     {
-        return osDelay[(size_t)(mode == 2 ? 2 : mode == 1 ? 1 : 0)];
+        return osDelay[static_cast<size_t>(std::clamp(mode, 0, 2))];
     }
 
-    // Process channel buffers in place. Mirrors TubeEQProcessor::process(buffer).
+    // Process channel buffers in place.
     void process(float* const* channelData, int numChans, int numSamples)
     {
         ScopedFlushDenormals noDenormals;
-
-        if (needsUpdate)
-        {
-            updateFilters();
-            tubeStage.setDrive(params.tubeDrive);
-            needsUpdate = false;
-        }
-
-        if (params.bypass)
+        if (params.bypass || numSamples <= 0)
             return;
 
-        const int channels = std::min(numChans, maxProcessChannels);
+        const int chans = std::min(numChans, channels);
+        const float inGain = std::abs(params.inputGain) > 0.01f ? std::pow(10.0f, params.inputGain / 20.0f) : 1.0f;
+        const float outGain = std::abs(params.outputGain) > 0.01f ? std::pow(10.0f, params.outputGain / 20.0f) : 1.0f;
 
-        // Apply input gain (buffer-wide, at base rate)
-        if (std::abs(params.inputGain) > 0.01f)
+        eqpTarget = programSettings(params);
+        meqTarget = midSettings(params);
+        midTarget = params.midEnabled ? 1.0 : 0.0;
+        driveTarget = driveScale(params.tubeDrive);
+
+        float phases[kChannels][4];
+        for (int i = 0; i < numSamples; ++i)
         {
-            float inputGainLinear = std::pow(10.0f, params.inputGain / 20.0f);
-            for (int ch = 0; ch < channels; ++ch)
+            // The input ceiling (DuskInputGuard.hpp): a sample that is not audio is silence. One
+            // finite sample near 1e38, at +12 dB input gain, overflowed the oversampler and left
+            // the networks' state NaN behind the amplifiers' clamps, which turn it into a finite,
+            // silent output that the check below never sees: the path played nothing from then on.
+            for (int ch = 0; ch < chans; ++ch)
+                oversamplers[static_cast<size_t>(ch)].upsampleSample(audioOrSilence(channelData[ch][i]) * inGain, phases[ch]);
+            for (int ph = 0; ph < osFactor; ++ph)
             {
-                float* d = channelData[ch];
-                for (int i = 0; i < numSamples; ++i) d[i] *= inputGainLinear;
-            }
-        }
-
-        for (int ch = 0; ch < channels; ++ch)
-        {
-            float* cd = channelData[ch];
-            bool isLeft = (ch % 2 == 0);
-            auto& os = oversamplers[static_cast<size_t>(ch)];
-
-            for (int i = 0; i < numSamples; ++i)
-            {
-                float in = cd[i];
-                if (!safeIsFinite(in))
+                if (untilUpdate <= 0)
+                    update();
+                --untilUpdate;
+                eqpFilter.advance();
+                const bool mid = midMix > 0.0 || midStep != 0.0;
+                if (mid)
+                    meqFilter.advance();
+                midMix = std::clamp(midMix + midStep, 0.0, 1.0);
+                eqpFade = std::max(0.0, eqpFade - fadeStep);
+                meqFade = std::max(0.0, meqFade - fadeStep);
+                // Smooth at both ends: a straight fade has a corner where it starts and stops.
+                const double eqpOldGain = eqpFade * eqpFade * (3.0 - 2.0 * eqpFade);
+                const double meqOldGain = meqFade * meqFade * (3.0 - 2.0 * meqFade);
+                if (driveRamp > 0)
                 {
-                    cd[i] = 0.0f;
-                    continue;
+                    driveNow = --driveRamp == 0 ? driveGoal : driveNow + driveStep;
+                    eqpAmp.setDrive(driveNow);
+                    meqAmp.setDrive(driveNow);
                 }
-                // The whole per-sample Tube chain runs at the oversampled rate.
-                cd[i] = os.processSample(in, [&](float sample) noexcept
+                // The networks and amplifiers run both channels at once, one in each lane (a
+                // mono path leaves the second lane at rest).
+                const Pair in(static_cast<double>(phases[0][ph]), chans > 1 ? static_cast<double>(phases[1][ph]) : 0.0);
+                Pair net = eqpFilter.tick(in);
+                if (eqpFade > 0.0)
+                    net = mulAdd(Pair(eqpOldGain), eqpOld.tick(in) - net, net);   // the design before the switch, fading out
+                Pair v = eqpAmp.process(net);
+                // The midrange amplifier's 2x stage returns its signal Amp2x::kDelay samples
+                // late; the program unit's output waits as long, mid section in or out.
+                const Pair dry = programLine[static_cast<size_t>(programPos)];
+                programLine[static_cast<size_t>(programPos)] = v;
+                programPos = programPos + 1 < tubeamp::Amp2x::kDelay ? programPos + 1 : 0;
+                if (mid)
                 {
-                    return processOneSample(sample, ch, isLeft);
-                });
+                    Pair mnet = meqFilter.tick(v);
+                    if (meqFade > 0.0)
+                        mnet = mulAdd(Pair(meqOldGain), meqOld.tick(v) - mnet, mnet);
+                    v = mulAdd(Pair(midMix), meqAmp.process(mnet) - dry, dry);
+                }
+                else
+                {
+                    v = dry;
+                }
+                // The last few oversampled samples (see oversamplingDelay()) bring the delay to
+                // a whole number of host samples.
+                if (tailLength > 0)
+                {
+                    tailLine[static_cast<size_t>(tailPos)] = v;
+                    v = tailLine[static_cast<size_t>((tailPos + kTailCap - tailLength) % kTailCap)];
+                }
+                tailPos = (tailPos + 1) % kTailCap;
+                for (int ch = 0; ch < chans; ++ch)
+                    phases[ch][ph] = static_cast<float>(v.lane(ch));
             }
-        }
-
-        // Per-block inductor Q modulation for HF boost (updates coeffs for the
-        // NEXT block — persists because updateFilters only runs on param change).
-        if (params.hfBoostGain > 0.01f)
-        {
-            float baseQ = 2.0f + (0.3f - 2.0f) * params.hfBoostBandwidth; // jmap(bw,0,1,2,0.3)
-            float freq = params.hfBoostFreq;
-
-            float satLevelL = hfInductorL.getSaturationLevel();
-            if (satLevelL > 0.01f)
+            for (int ch = 0; ch < chans; ++ch)
             {
-                float effectiveQL = hfQInductor.getFrequencyDependentQ(params.hfBoostFreq, baseQ);
-                effectiveQL *= (1.0f - satLevelL * 0.20f);
-                setTubeEQPeakCoeffs(hfBoostFilterL, currentSampleRate, freq, effectiveQL, params.hfBoostGain * 1.8f);
-            }
-
-            float satLevelR = hfInductorR.getSaturationLevel();
-            if (satLevelR > 0.01f)
-            {
-                float effectiveQR = hfQInductor.getFrequencyDependentQ(params.hfBoostFreq, baseQ);
-                effectiveQR *= (1.0f - satLevelR * 0.20f);
-                setTubeEQPeakCoeffs(hfBoostFilterR, currentSampleRate, freq, effectiveQR, params.hfBoostGain * 1.8f);
-            }
-        }
-
-        // Apply output gain (buffer-wide)
-        if (std::abs(params.outputGain) > 0.01f)
-        {
-            float outputGainLinear = std::pow(10.0f, params.outputGain / 20.0f);
-            for (int ch = 0; ch < channels; ++ch)
-            {
-                float* d = channelData[ch];
-                for (int i = 0; i < numSamples; ++i) d[i] *= outputGainLinear;
+                const float out = oversamplers[static_cast<size_t>(ch)].downsampleSample(phases[ch]) * outGain;
+                if (safeIsFinite(out))
+                {
+                    channelData[ch][i] = out;
+                }
+                else
+                {
+                    // A non-finite state cannot recover on its own: clear the path.
+                    channelData[ch][i] = 0.0f;
+                    reset();
+                }
             }
         }
     }
 
 private:
-    // The whole per-sample Tube signal path (input transformer → passive LF → HF
-    // inductor+boost → HF atten → mid section → tube drive stage → output
-    // transformer). Extracted from process() so it can be driven by the polyphase
-    // oversampler at the elevated rate. Byte-for-byte the same op order as before.
-    inline float processOneSample(float sample, int ch, bool isLeft) noexcept
+    static constexpr int kChannels = 2;
+    static_assert(kChannels == 2, "the networks and amplifiers run the two channels as one pair (tubenet::Pair)");
+    using Pair = tubenet::Pair;
+    // Time between control updates. While a knob moves, its network is redesigned once per
+    // interval and the coefficients ramp across it. Kept in time, not samples, so the cost
+    // of a moving control and the length of a ramp do not depend on the rate.
+    static constexpr double kUpdateSeconds = 0.0029;
+    static constexpr double kKnobSmoothingSeconds = 0.020;
+    static constexpr double kMidFadeSeconds = 0.010;
+    static constexpr double kSwitchFadeSeconds = 0.010;
+
+    // The amplifier behind each network (MultiQTubeAmp.hpp): its makeup gain and roll-off are
+    // part of the network filter's input FIR, its nonlinearity and coupling are tubeamp::Amp;
+    // the midrange unit's runs at twice the path's rate (tubeamp::Amp2x).
+
+    // Tube Drive: 0.3 is the reference units' own level. Above it the amplifiers are driven
+    // harder (+24 dB at 1), below it softer; 0 is a clean path.
+    static double driveScale(float drive) noexcept
     {
-        sample = inputTransformer.processSample(sample, ch);
-        sample = tubeEqLF.processSample(sample, ch);
+        if (! safeIsFinite(drive) || drive <= 0.005f)
+            return 0.0;
+        const double d = std::min(static_cast<double>(drive), 1.0);
+        return std::pow(10.0, (d - 0.3) * (24.0 / 0.7) / 20.0);
+    }
 
-        if (params.hfBoostGain > 0.01f)
+    static int nearest(const float* table, int count, float hz) noexcept
+    {
+        int best = 0;
+        for (int i = 1; i < count; ++i)
+            if (std::abs(table[i] - hz) < std::abs(table[best] - hz)) best = i;
+        return best;
+    }
+
+    static double knob(float v) noexcept
+    {
+        return safeIsFinite(v) ? std::clamp(static_cast<double>(v), 0.0, 10.0) : 0.0;
+    }
+
+    // Samples at the path's rate the midrange amplifier's 2x stage needs on top of its own
+    // delay to come to a whole number of host samples.
+    static constexpr int midPad(int factor) noexcept
+    {
+        return (factor - tubeamp::Amp2x::kDelay % factor) % factor;
+    }
+
+    // Samples the tail line delays the path by at a rate factor: the one oversampled sample
+    // that completes the oversampler's round trip, and the midrange stage's padding.
+    static constexpr int tailFor(int factor) noexcept
+    {
+        return (factor > 1 ? 1 : 0) + midPad(factor);
+    }
+
+    int factorForMode(int mode) const noexcept
+    {
+        const int user = mode == 2 ? 4 : mode == 1 ? 2 : 1;
+        const int minimum = baseSampleRate >= 80000.0 ? 1 : baseSampleRate >= 40000.0 ? 2 : 4;
+        return std::max(user, minimum);
+    }
+
+    void configureRate() noexcept
+    {
+        internalRate = baseSampleRate * osFactor;
+        updateInterval = std::max(16, static_cast<int>(std::lround(internalRate * kUpdateSeconds)));
+        knobCoeff = 1.0 - std::exp(-updateInterval / (internalRate * kKnobSmoothingSeconds));
+        fadeStep = 1.0 / (internalRate * kSwitchFadeSeconds);
+        eqpAmp.configure(internalRate, tubenet::kEqpAmp);
+        meqAmp.configure(internalRate, tubenet::kMeqAmp);   // runs at twice internalRate
+        // The line reads `tailLength` samples back from the one just written: a tail as long as
+        // the line would read that sample itself, with no delay. Every factor the path runs at
+        // (factorForMode: 1, 2 or 4) has to fit.
+        static_assert(tailFor(1) < kTailCap && tailFor(2) < kTailCap && tailFor(4) < kTailCap,
+                      "the tail line must be longer than the longest tail");
+        tailLength = tailFor(osFactor);
+        untilUpdate = 0;
+    }
+
+    static bool glide(double& now, double target, double coeff) noexcept
+    {
+        if (now == target)
+            return false;
+        now += (target - now) * coeff;
+        if (std::abs(target - now) < 1e-3)
+            now = target;
+        return true;
+    }
+
+    // Control-rate step: move the smoothed knob positions toward their targets and, when
+    // anything changed, redesign the network and ramp to it over the next interval.
+    void update() noexcept
+    {
+        untilUpdate = updateInterval;
+        const bool first = snap;
+        snap = false;
+
+        // A switch (a frequency switch or a unit's IN switch) moves the network to a different
+        // design outright. Ramping coefficients
+        // between two such designs is not safe (see NetworkFilter), and setting them steps
+        // the audio. So the design before the switch keeps running on a copy of the state
+        // and fades out under the new one, which starts from that same state. A switch
+        // turned while a fade is still running waits for it to end (at most 10 ms).
+        const bool eqpSwitched = eqpFade <= 0.0
+                              && (eqpNow.lfFreq != eqpTarget.lfFreq || eqpNow.hfFreq != eqpTarget.hfFreq
+                                  || eqpNow.hfAttenFreq != eqpTarget.hfAttenFreq || eqpNow.in != eqpTarget.in);
+        const bool meqSwitched = meqFade <= 0.0
+                              && (meqNow.lowFreq != meqTarget.lowFreq || meqNow.dipFreq != meqTarget.dipFreq
+                                  || meqNow.highFreq != meqTarget.highFreq || meqNow.in != meqTarget.in);
+        bool eqpMoved = first || eqpSwitched;
+        bool meqMoved = first || meqSwitched;
+        if (first)
         {
-            sample = isLeft ? hfInductorL.processNonlinearity(sample, params.hfBoostGain * 0.2f)
-                            : hfInductorR.processNonlinearity(sample, params.hfBoostGain * 0.2f);
+            eqpNow = eqpTarget;
+            meqNow = meqTarget;
+            midMix = midTarget;
+            midStep = 0.0;
+            driveNow = driveGoal = driveTarget;
+            driveRamp = 0;
+            eqpAmp.setDrive(driveNow);
+            meqAmp.setDrive(driveNow);
+        }
+        else
+        {
+            // Drive glides like a knob and ramps per sample across the interval.
+            driveNow = driveGoal;
+            if (glide(driveGoal, driveTarget, knobCoeff))
+            {
+                driveStep = (driveGoal - driveNow) / updateInterval;
+                driveRamp = updateInterval;
+            }
+            if (eqpSwitched)
+            {
+                eqpNow.lfFreq = eqpTarget.lfFreq;
+                eqpNow.hfFreq = eqpTarget.hfFreq;
+                eqpNow.hfAttenFreq = eqpTarget.hfAttenFreq;
+                eqpNow.in = eqpTarget.in;
+            }
+            eqpMoved |= glide(eqpNow.lfBoost, eqpTarget.lfBoost, knobCoeff);
+            eqpMoved |= glide(eqpNow.lfAtten, eqpTarget.lfAtten, knobCoeff);
+            eqpMoved |= glide(eqpNow.hfBoost, eqpTarget.hfBoost, knobCoeff);
+            eqpMoved |= glide(eqpNow.hfBandwidth, eqpTarget.hfBandwidth, knobCoeff);
+            eqpMoved |= glide(eqpNow.hfAtten, eqpTarget.hfAtten, knobCoeff);
+            if (meqSwitched)
+            {
+                meqNow.lowFreq = meqTarget.lowFreq;
+                meqNow.dipFreq = meqTarget.dipFreq;
+                meqNow.highFreq = meqTarget.highFreq;
+                meqNow.in = meqTarget.in;
+            }
+            meqMoved |= glide(meqNow.lowPeak, meqTarget.lowPeak, knobCoeff);
+            meqMoved |= glide(meqNow.dip, meqTarget.dip, knobCoeff);
+            meqMoved |= glide(meqNow.highPeak, meqTarget.highPeak, knobCoeff);
 
-            sample = isLeft ? hfBoostFilterL.processSample(sample)
-                            : hfBoostFilterR.processSample(sample);
+            // The mid section fades in and out; its filter is silent state while out.
+            if (midMix != midTarget)
+            {
+                if (midMix <= 0.0 && midTarget > 0.0)
+                {
+                    meqFilter.reset();
+                    meqFade = 0.0;
+                    meqAmp.reset();
+                    meqMoved = true;
+                    meqEntering = true;
+                }
+                midStep = (midTarget > midMix ? 1.0 : -1.0) / (internalRate * kMidFadeSeconds);
+            }
+            else
+            {
+                midStep = 0.0;
+            }
         }
 
-        if (params.hfAttenGain > 0.01f)
+        // With a unit's IN switch off its knobs move nothing: no redesign while they glide
+        // (they keep following, so IN comes back where they are).
+        if (! eqpNow.in && ! first && ! eqpSwitched)
+            eqpMoved = false;
+        if (! meqNow.in && ! first && ! meqSwitched && ! meqEntering)
+            meqMoved = false;
+
+        tubenet::StateSpace ss;
+        tubenet::Discrete d;
+        if (eqpMoved && tubenet::buildEqp(eqpNow, ss))
         {
-            sample = isLeft ? hfAttenFilterL.processSample(sample)
-                            : hfAttenFilterR.processSample(sample);
+            tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, d);
+            if (eqpSwitched && ! first)
+            {
+                eqpOld = eqpFilter;
+                eqpFade = 1.0;
+            }
+            eqpFilter.set(d, (first || eqpSwitched) ? 0 : updateInterval);
         }
-
-        if (params.midEnabled)
+        // Out of the path the mid section is not designed; coming back in always is.
+        if (meqMoved && (midMix > 0.0 || midTarget > 0.0 || first))
         {
-            if (params.midLowPeak > 0.01f)
-                sample = isLeft ? midLowPeakFilterL.processSample(sample)
-                                : midLowPeakFilterR.processSample(sample);
-
-            if (params.midDip > 0.01f)
-                sample = isLeft ? midDipFilterL.processSample(sample)
-                                : midDipFilterR.processSample(sample);
-
-            if (params.midHighPeak > 0.01f)
-                sample = isLeft ? midHighPeakFilterL.processSample(sample)
-                                : midHighPeakFilterR.processSample(sample);
+            if (tubenet::buildMeq(meqNow, ss))
+            {
+                tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, d);
+                if (meqSwitched && ! first && ! meqEntering)
+                {
+                    meqOld = meqFilter;
+                    meqFade = 1.0;
+                }
+                meqFilter.set(d, (first || meqSwitched || meqEntering) ? 0 : updateInterval);
+            }
+            meqEntering = false;
         }
-
-        if (params.tubeDrive > 0.01f)
-            sample = tubeStage.processSample(sample, ch);
-
-        sample = outputTransformer.processSample(sample, ch);
-
-        return safeIsFinite(sample) ? sample : 0.0f;
     }
 
     Parameters params;
-    bool needsUpdate = true;
-    double baseSampleRate = 44100.0;    // rate passed to prepare (pre-oversampling)
-    double currentSampleRate = 44100.0; // effective rate (base * osFactor)
-    int numChannels = 2;
-    int osFactor = 1;                   // 1 / 2 / 4 (nonlinear-stage oversampling)
-    uint32_t characterSeed = 0;
+    double baseSampleRate = 44100.0;
+    double internalRate = 88200.0;
+    int channels = kChannels;
+    int osMode = 0;
+    int osFactor = 2;
+    // The wide halfband: flat to 20 kHz at a 44.1 kHz host rate (the 47-tap one is 1 dB down there).
+    std::array<OversamplerWide, kChannels> oversamplers;
+    std::array<double, 3> osDelay {};
 
-    static int factorForMode(int mode) { return mode == 2 ? 4 : mode == 1 ? 2 : 1; }
+    tubenet::NetworkFilter eqpFilter, meqFilter;
+    tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
+    double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
+    tubeamp::Amp eqpAmp;
+    tubeamp::Amp2x meqAmp;
 
-    std::array<Oversampler, 8> oversamplers; // per-channel nonlinear-stage OS
-    std::array<double, 3> osDelay {};        // rendered OS delay per mode (see oversamplingDelay)
-
-    TubeBiquad hfBoostFilterL, hfBoostFilterR;
-    TubeBiquad hfAttenFilterL, hfAttenFilterR;
-    TubeBiquad midLowPeakFilterL, midLowPeakFilterR;
-    TubeBiquad midDipFilterL, midDipFilterR;
-    TubeBiquad midHighPeakFilterL, midHighPeakFilterR;
-
-    TubeStage tubeStage;
-    TubePassiveLFSection tubeEqLF;
-    TubeInductorModel hfInductorL;
-    TubeInductorModel hfInductorR;
-    TubeInductorModel hfQInductor;
-
-    static constexpr int maxProcessChannels = 8;
-
-    AnalogEmulation::TransformerEmulation inputTransformer;
-    AnalogEmulation::TransformerEmulation outputTransformer;
-
-    void setupTransformerProfiles()
-    {
-        AnalogEmulation::TransformerProfile inputProfile;
-        inputProfile.hasTransformer = true;
-        inputProfile.saturationAmount = 0.15f;
-        inputProfile.lowFreqSaturation = 1.3f;
-        inputProfile.highFreqRolloff = 1e7f;
-        inputProfile.dcBlockingFreq = 10.0f;
-        inputProfile.harmonics = { 0.005f, 0.015f, 0.002f };
-
-        inputTransformer.setProfile(inputProfile);
-        inputTransformer.setEnabled(true);
-
-        AnalogEmulation::TransformerProfile outputProfile;
-        outputProfile.hasTransformer = true;
-        outputProfile.saturationAmount = 0.12f;
-        outputProfile.lowFreqSaturation = 1.2f;
-        outputProfile.highFreqRolloff = 1e7f;
-        outputProfile.dcBlockingFreq = 8.0f;
-        outputProfile.harmonics = { 0.004f, 0.012f, 0.001f };
-
-        outputTransformer.setProfile(outputProfile);
-        outputTransformer.setEnabled(true);
-    }
-
-    void updateFilters()
-    {
-        tubeEqLF.updateCoefficients(params.lfBoostGain, params.lfAttenGain,
-                                     params.lfBoostFreq, currentSampleRate);
-        updateHFBoost();
-        updateHFAtten();
-        updateMidLowPeak();
-        updateMidDip();
-        updateMidHighPeak();
-    }
-
-    void updateHFBoost()
-    {
-        float freq = params.hfBoostFreq;
-        float gainDB = params.hfBoostGain * 1.8f;
-        float baseQ = 2.0f + (0.3f - 2.0f) * params.hfBoostBandwidth; // jmap(bw,0,1,2,0.3)
-        float effectiveQ = hfQInductor.getFrequencyDependentQ(params.hfBoostFreq, baseQ);
-
-        setTubeEQPeakCoeffs(hfBoostFilterL, currentSampleRate, freq, effectiveQ, gainDB);
-        setTubeEQPeakCoeffs(hfBoostFilterR, currentSampleRate, freq, effectiveQ, gainDB);
-    }
-
-    void updateHFAtten()
-    {
-        float freq = params.hfAttenFreq;
-        float gainDB = -params.hfAttenGain * 1.6f;
-        setHighShelfCoeffs(hfAttenFilterL, currentSampleRate, freq, 0.6f, gainDB);
-        setHighShelfCoeffs(hfAttenFilterR, currentSampleRate, freq, 0.6f, gainDB);
-    }
-
-    void updateMidLowPeak()
-    {
-        float freq = params.midLowFreq;
-        float gainDB = params.midLowPeak * 1.2f;
-        float q = 1.2f;
-        setTubeEQPeakCoeffs(midLowPeakFilterL, currentSampleRate, freq, q, gainDB);
-        setTubeEQPeakCoeffs(midLowPeakFilterR, currentSampleRate, freq, q, gainDB);
-    }
-
-    void updateMidDip()
-    {
-        float freq = params.midDipFreq;
-        float gainDB = -params.midDip * 1.0f;
-        float q = 0.8f;
-        setTubeEQPeakCoeffs(midDipFilterL, currentSampleRate, freq, q, gainDB);
-        setTubeEQPeakCoeffs(midDipFilterR, currentSampleRate, freq, q, gainDB);
-    }
-
-    void updateMidHighPeak()
-    {
-        float freq = params.midHighFreq;
-        float gainDB = params.midHighPeak * 1.2f;
-        float q = 1.4f;
-        setTubeEQPeakCoeffs(midHighPeakFilterL, currentSampleRate, freq, q, gainDB);
-        setTubeEQPeakCoeffs(midHighPeakFilterR, currentSampleRate, freq, q, gainDB);
-    }
-
-    // Tube EQ peak filter (cramping-free). Verbatim math from setTubeEQPeakCoeffs.
-    void setTubeEQPeakCoeffs(TubeBiquad& filter, double sampleRate, float freq,
-                             float q, float gainDB) const
-    {
-        double tubeEQQ = std::max(0.01, (double)q * 0.85);
-        double fc  = std::max(1.0, std::min((double)freq, sampleRate * 0.4998));
-        double bw  = fc / tubeEQQ;
-        double kbw = std::tan(kTubePiD * std::min(bw, sampleRate * 0.4998) / sampleRate);
-        double A   = std::pow(10.0, (double)gainDB / 40.0);
-        double cosW = std::cos(2.0 * kTubePiD * fc / sampleRate);
-
-        const double b0 = 1.0 + kbw * A,  b2 = 1.0 - kbw * A;
-        const double a0 = 1.0 + kbw / A,  a2 = 1.0 - kbw / A;
-        const double b1 = -2.0 * cosW;
-        const double a1 = -2.0 * cosW;
-        filter.setCoeffs((float)(b0/a0), (float)(b1/a0), (float)(b2/a0),
-                         (float)(a1/a0), (float)(a2/a0));
-    }
-
-    void setLowShelfCoeffs(TubeBiquad& filter, double sampleRate, float freq,
-                           float q, float gainDB) const
-    {
-        double fc  = std::max(1.0, std::min((double)freq, sampleRate * 0.4998));
-        double cq  = std::max(0.01, (double)q);
-        double A   = std::pow(10.0, (double)gainDB / 40.0);
-        double sqA = std::sqrt(A);
-        double k   = std::tan(kTubePiD * fc / sampleRate);
-        double k2  = k * k;
-        double cosW  = (1.0 - k2) / (1.0 + k2);
-        double sinW  = 2.0 * k   / (1.0 + k2);
-        double alpha = sinW / 2.0 * std::sqrt((A + 1.0/A) * (1.0/cq - 1.0) + 2.0);
-
-        double b0 =  A * ((A+1.0) - (A-1.0)*cosW + 2.0*sqA*alpha);
-        double b1 =  2.0*A * ((A-1.0) - (A+1.0)*cosW);
-        double b2 =  A * ((A+1.0) - (A-1.0)*cosW - 2.0*sqA*alpha);
-        double a0 = (A+1.0) + (A-1.0)*cosW + 2.0*sqA*alpha;
-        double a1 = -2.0 * ((A-1.0) + (A+1.0)*cosW);
-        double a2 = (A+1.0) + (A-1.0)*cosW - 2.0*sqA*alpha;
-        filter.setCoeffs((float)(b0/a0), (float)(b1/a0), (float)(b2/a0),
-                         (float)(a1/a0), (float)(a2/a0));
-    }
-
-    void setHighShelfCoeffs(TubeBiquad& filter, double sampleRate, float freq,
-                            float q, float gainDB) const
-    {
-        double fc  = std::max(1.0, std::min((double)freq, sampleRate * 0.4998));
-        double cq  = std::max(0.01, (double)q);
-        double A   = std::pow(10.0, (double)gainDB / 40.0);
-        double sqA = std::sqrt(A);
-        double k   = std::tan(kTubePiD * fc / sampleRate);
-        double k2  = k * k;
-        double cosW  = (1.0 - k2) / (1.0 + k2);
-        double sinW  = 2.0 * k   / (1.0 + k2);
-        double alpha = sinW / 2.0 * std::sqrt((A + 1.0/A) * (1.0/cq - 1.0) + 2.0);
-
-        double b0 =  A * ((A+1.0) + (A-1.0)*cosW + 2.0*sqA*alpha);
-        double b1 = -2.0*A * ((A-1.0) + (A+1.0)*cosW);
-        double b2 =  A * ((A+1.0) + (A-1.0)*cosW - 2.0*sqA*alpha);
-        double a0 = (A+1.0) - (A-1.0)*cosW + 2.0*sqA*alpha;
-        double a1 =  2.0 * ((A-1.0) - (A+1.0)*cosW);
-        double a2 = (A+1.0) - (A-1.0)*cosW - 2.0*sqA*alpha;
-        filter.setCoeffs((float)(b0/a0), (float)(b1/a0), (float)(b2/a0),
-                         (float)(a1/a0), (float)(a2/a0));
-    }
+    tubenet::EqpSettings eqpTarget, eqpNow;
+    tubenet::MeqSettings meqTarget, meqNow;
+    double midTarget = 1.0, midMix = 1.0, midStep = 0.0;
+    double driveTarget = 1.0, driveGoal = 1.0, driveNow = 1.0, driveStep = 0.0;
+    int driveRamp = 0;
+    double knobCoeff = 1.0;
+    int updateInterval = 256;
+    int untilUpdate = 0;
+    // The program unit's output while the midrange amplifier's 2x stage catches up, and the
+    // samples that make the path's delay a whole number of host samples (see
+    // oversamplingDelay()).
+    static constexpr int kTailCap = 4;
+    std::array<Pair, tubeamp::Amp2x::kDelay> programLine {};
+    std::array<Pair, kTailCap> tailLine {};
+    int programPos = 0, tailPos = 0, tailLength = 0;
+    bool snap = true;          // next update lands on the targets without a ramp
+    bool meqEntering = false;  // mid section coming back in: no ramp from stale coefficients
 };
 
 } // namespace duskaudio
