@@ -132,11 +132,13 @@ public:
         const uint32_t faces = modeMask & kAllHostFaces;
         hostFaceMask.store(faces != 0u ? faces : kAllHostFaces, std::memory_order_relaxed);
     }
-    // ioChanged() for a host that holds the instance itself: a main layout of 1 or 2 channels, no sidechain.
-    void setHostChannels(int channels) noexcept
+    // ioChanged() for a host that holds the instance itself: a main layout of 1 or 2 channels and an external key of
+    // 0 to 2 channels on the ports after the main ones.
+    void setHostLayout(int channels, int sidechainChannels) noexcept
     {
         const uint16_t width = channels == 1 ? 1 : 2;
-        ioChanged(width, width);
+        const uint16_t key = static_cast<uint16_t>(std::clamp(sidechainChannels, 0, 2));
+        ioChanged(static_cast<uint16_t>(width + key), width);
     }
     // The state deactivate() leaves, for a host that stops calling run() without deactivating: the DSP, the meters
     // and the needles at rest, the parameters, the layout and the prepared buffers kept. Everything it reaches
@@ -584,7 +586,9 @@ float multiCompGetParameterValue(void* p, uint32_t index) noexcept
 void multiCompSetHostFaces(void* p, uint32_t modeMask) noexcept { if (p) asMultiComp(p)->setHostFaces(modeMask); }
 uint32_t multiCompGetHostFaces(void* p) noexcept
 { return p ? asMultiComp(p)->hostFaces() : DAF_NAMESPACE::MultiCompPlugin::kAllHostFaces; }
-void multiCompSetHostChannels(void* p, int channels) noexcept { if (p) asMultiComp(p)->setHostChannels(channels); }
+void multiCompSetHostChannels(void* p, int channels) noexcept { if (p) asMultiComp(p)->setHostLayout(channels, 0); }
+void multiCompSetHostLayout(void* p, int channels, int sidechainChannels) noexcept
+{ if (p) asMultiComp(p)->setHostLayout(channels, sidechainChannels); }
 void multiCompResetHost(void* p) noexcept { if (p) asMultiComp(p)->resetHost(); }
 
 #endif // MULTICOMP_PLUGIN_LOGIC_TEST

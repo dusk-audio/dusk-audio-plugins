@@ -170,6 +170,42 @@ void hostChannels()
     }
 }
 
+struct Keyed { float reduction; float peak; bool keyed; bool finite; };
+
+// Blocks of a quiet 1 kHz tone through `channels` main channels while a loud 100 Hz key plays on the key ports a
+// host feeds (keyPorts of them, 0 to 2, from inputs[2]); keyPorts 0 passes null key pointers. keyRight scales the
+// right key port, so a stereo key can sit on its left side alone.
+Keyed runKeyed(DAF_NAMESPACE::PluginExporter& plugin, int channels, int keyPorts, float keyRight, int blocks)
+{
+    std::vector<float> in(kBlock), keyLeft(kBlock), keyRightSide(kBlock), out[2];
+    for (auto& channel : out) channel.assign(kBlock, 0.0f);
+    const float* inputs[4] = {in.data(), channels == 2 ? in.data() : nullptr,
+                              keyPorts >= 1 ? keyLeft.data() : nullptr, keyPorts == 2 ? keyRightSide.data() : nullptr};
+    float* outputs[2] = {out[0].data(), channels == 2 ? out[1].data() : nullptr};
+    Keyed result{0.0f, 0.0f, false, true};
+    uint32_t n = 0;
+    for (int block = 0; block < blocks; ++block)
+    {
+        for (uint32_t i = 0; i < kBlock; ++i, ++n)
+        {
+            in[i] = 0.02f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 1000.0 * n / kSampleRate));
+            keyLeft[i] = 0.9f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 100.0 * n / kSampleRate));
+            keyRightSide[i] = keyRight * keyLeft[i];
+        }
+        plugin.run(inputs, outputs, kBlock);
+        for (int ch = 0; ch < channels; ++ch)
+            for (const float sample : out[ch])
+            {
+                result.finite = result.finite && std::isfinite(sample);
+                if (block == blocks - 1) result.peak = std::max(result.peak, std::fabs(sample));
+            }
+    }
+    void* const instance = plugin.getInstancePointer();
+    result.reduction = multiCompGetGainReduction(instance);
+    result.keyed = multiCompGetExternalSidechainActive(instance) > 0.5f;
+    return result;
+}
+
 struct Rendered { std::vector<float> left, right; };
 
 // Stereo blocks through the instance, every output sample kept: a 1 kHz tone at `level` from phase zero, or silence.
@@ -203,6 +239,75 @@ float peakOf(const Rendered& r)
 }
 
 bool sameSamples(const Rendered& a, const Rendered& b) { return a.left == b.left && a.right == b.right; }
+
+// multiCompSetHostLayout: a host that holds the instance declares an external key beside the main layout and feeds
+// it block by block. A loud key ducks a quiet programme the instance would leave alone on its own key; null key
+// pointers, or External Sidechain off, key it from its input again. A mono key keys a stereo instance, a stereo key
+// a mono one by its mid, and a layout with no key runs as multiCompSetHostChannels does.
+void hostLayout()
+{
+    const auto plugin = makePlugin();
+    void* const instance = plugin->getInstancePointer();
+    plugin->setParameterValue(pid(ParamId::Mode), 2.0f);
+    plugin->setParameterValue(pid(ParamId::ExternalSidechain), 1.0f);
+
+    struct Case { int channels; int keyChannels; int fedPorts; float keyRight; const char* name; };
+    static constexpr Case cases[] = {
+        {2, 2, 2, 1.0f, "stereo instance, stereo key"},
+        {2, 1, 1, 0.0f, "stereo instance, mono key"},
+        {1, 2, 2, 1.0f, "mono instance, stereo key"},
+        {1, 2, 2, 0.0f, "mono instance, stereo key on its left side"},
+        {1, 1, 1, 0.0f, "mono instance, mono key"},
+    };
+    for (const auto& c : cases)
+    {
+        multiCompSetHostLayout(instance, c.channels, c.keyChannels);
+        plugin->activate();
+        const Keyed fed = runKeyed(*plugin, c.channels, c.fedPorts, c.keyRight, 120);
+        plugin->deactivate();
+        plugin->activate();
+        const Keyed unfed = runKeyed(*plugin, c.channels, 0, c.keyRight, 120);
+        plugin->deactivate();
+        std::printf("host layout %s: fed key %.2f dB (peak %.4f, external %d), no key fed %.2f dB (peak %.4f, "
+                    "external %d)\n", c.name, static_cast<double>(fed.reduction), static_cast<double>(fed.peak),
+                    fed.keyed, static_cast<double>(unfed.reduction), static_cast<double>(unfed.peak), unfed.keyed);
+        check(fed.finite && unfed.finite && fed.keyed && fed.reduction < -6.0f && fed.peak < 0.5f * unfed.peak,
+              "a key the host feeds ducks the programme");
+        check(!unfed.keyed && unfed.reduction > -0.5f, "null key pointers key the instance from its own input");
+    }
+
+    multiCompSetHostLayout(instance, 2, 2);
+    plugin->setParameterValue(pid(ParamId::ExternalSidechain), 0.0f);
+    plugin->activate();
+    const Keyed off = runKeyed(*plugin, 2, 2, 1.0f, 120);
+    plugin->deactivate();
+    check(!off.keyed && off.reduction > -0.5f, "with External Sidechain off a fed key reaches no detector");
+
+    // No key declared: exactly the samples multiCompSetHostChannels gives, key requested or not.
+    plugin->setParameterValue(pid(ParamId::ExternalSidechain), 1.0f);
+    plugin->setParameterValue(pid(ParamId::Mode), 0.0f);
+    plugin->setParameterValue(pid(ParamId::OptoPeakReduction), 80.0f);
+    const auto renderLayout = [&plugin, instance](bool declared) {
+        if (declared) multiCompSetHostLayout(instance, 2, 0);
+        else multiCompSetHostChannels(instance, 2);
+        plugin->activate();
+        const Rendered tone = render(*plugin, 0.5f, 40);
+        plugin->deactivate();
+        return tone;
+    };
+    check(sameSamples(renderLayout(true), renderLayout(false)), "a layout without a key is multiCompSetHostChannels");
+
+    for (const int keyChannels : {-1, 5})
+    {
+        multiCompSetHostLayout(instance, 2, keyChannels);
+        plugin->activate();
+        const Keyed held = runKeyed(*plugin, 2, keyChannels < 0 ? 0 : 2, 1.0f, 40);
+        plugin->deactivate();
+        check(held.finite && (keyChannels < 0 ? !held.keyed : held.keyed),
+              "a key width past 0..2 is held to that range");
+    }
+    multiCompSetHostLayout(nullptr, 2, 2);
+}
 
 // multiCompResetHost between two run() calls, as a host that stops running a compressor switched off: the instance
 // is where activate() puts it, with nothing allocated on the way and the reported latency where it was. Silence and
@@ -285,6 +390,7 @@ int main()
 {
     faceMask();
     hostChannels();
+    hostLayout();
     hostReset();
     std::printf("host access failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
