@@ -25,6 +25,7 @@
 #include "../core/MultiQTubeTransfer.hpp"
 #include "MultiQTubeReferenceFixtures.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -124,15 +125,18 @@ double magnitudeDb(const std::vector<float>& h, double hz, double rate)
 
 // Every row against the reference measured at 48 kHz, or, with `family`, against the same rows
 // measured at the rate of another of the reference's sample-rate families.
-void responseRows(double rate, double topHz, const tubefixture::FamilyRow* family = nullptr)
+void responseRows(double rate, double topHz, const tubefixture::FamilyResponse* family = nullptr)
 {
+    if (family != nullptr)
+        topHz = std::min(topHz, family->maxMeasuredHz);
+
     double worst = 0.0;
     int worstRow = -1;
     double worstHz = 0.0;
     int row = 0;
     for (const auto& r : tubefixture::kTubeResponse)
     {
-        const double* reference = family != nullptr ? family[row].db : r.db;
+        const double* reference = family != nullptr ? family->rows[row].db : r.db;
         MultiQTube tube;
         tube.prepare(rate, 256, 2);
         auto p = paramsFor(r);
@@ -960,12 +964,9 @@ int main()
     responseRows(48000.0, 21000.0);
     responseRows(96000.0, 21000.0);
     responseRows(44100.0, 21000.0);
-    // The reference's other sample-rate families, each against the reference measured at that
-    // rate (it plays them a little differently toward the top of the band). At 44.1 kHz the
-    // band edge it has there (0.14 dB down at 20 kHz, 3.3 dB at 21 kHz), which the plug-in does
-    // not follow, is left out; at 32 kHz the 48 kHz table is not what the reference plays.
-    responseRows(44100.0, 19500.0, tubefixture::kTubeResponse44100);
-    responseRows(32000.0, 14000.0, tubefixture::kTubeResponse32000);   // the path oversamples 4x below 40 kHz
+    // Use the reference measured at each host rate, capped to its measured band in responseRows.
+    responseRows(44100.0, 20000.0, &tubefixture::kTubeResponse44100);
+    responseRows(32000.0, 20000.0, &tubefixture::kTubeResponse32000);
     harmonicRows(48000.0, 0);
     harmonicRows(192000.0, 2);
     driveZeroIsLinear();

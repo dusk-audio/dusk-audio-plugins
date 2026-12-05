@@ -53,6 +53,7 @@ struct AmpFit
     double t2p, w2p, t2n, w2n;              // second stage's limits
     double kc, kd, r, cathodeHz;            // bias: charge and discharge rates (1/s), slow-gain ratio, bypass corner
     double highPassHz;                      // output coupling
+    double fluxTap;                         // share of what the stages add (DC included) the core's flux integrates
 };
 
 #include "MultiQTubeFit.inc"
