@@ -7,7 +7,9 @@
 // the same settings through MultiQTube (the whole path: oversampler, both networks, both
 // amplifiers) and holds it to:
 //
-//   response   every point within 0.5 dB of the reference, at 44.1, 48 and 96 kHz
+//   response   every point within 0.5 dB of the reference, at 44.1, 48 and 96 kHz against
+//              the reference at 48 kHz, and at 44.1 and 32 kHz against the reference at
+//              that rate
 //   harmonics  second and third within 3 dB of the reference wherever the reference is
 //              above -100 dBc, at 48 kHz and at 192 kHz with 4x oversampling (the
 //              highest internal rate, where an unconstrained input FIR once boosted
@@ -120,7 +122,9 @@ double magnitudeDb(const std::vector<float>& h, double hz, double rate)
     return 10.0 * std::log10(std::max(re * re + im * im, 1e-30));
 }
 
-void responseRows(double rate, double topHz)
+// Every row against the reference measured at 48 kHz, or, with `family`, against the same rows
+// measured at the rate of another of the reference's sample-rate families.
+void responseRows(double rate, double topHz, const tubefixture::FamilyRow* family = nullptr)
 {
     double worst = 0.0;
     int worstRow = -1;
@@ -128,6 +132,7 @@ void responseRows(double rate, double topHz)
     int row = 0;
     for (const auto& r : tubefixture::kTubeResponse)
     {
+        const double* reference = family != nullptr ? family[row].db : r.db;
         MultiQTube tube;
         tube.prepare(rate, 256, 2);
         auto p = paramsFor(r);
@@ -141,13 +146,14 @@ void responseRows(double rate, double topHz)
             const double hz = tubefixture::kTubeFixtureHz[k];
             if (hz > topHz)
                 continue;
-            double err = std::abs(magnitudeDb(h, hz, rate) - r.db[k]);
+            double err = std::abs(magnitudeDb(h, hz, rate) - reference[k]);
             if (! std::isfinite(err)) err = std::numeric_limits<double>::infinity();
             if (err > worst) { worst = err; worstRow = row; worstHz = hz; }
         }
         ++row;
     }
-    std::printf("response at %.0f Hz: worst %.3f dB (row %d at %.0f Hz) over %d rows\n", rate, worst, worstRow, worstHz, row);
+    std::printf("response at %.0f Hz%s: worst %.3f dB (row %d at %.0f Hz) over %d rows\n", rate,
+                family != nullptr ? " (reference at this rate)" : "", worst, worstRow, worstHz, row);
     check(worst <= 0.5, "response within 0.5 dB of the reference");
 }
 
@@ -954,7 +960,12 @@ int main()
     responseRows(48000.0, 21000.0);
     responseRows(96000.0, 21000.0);
     responseRows(44100.0, 21000.0);
-    responseRows(32000.0, 15000.0);   // four times the host rate: below 40 kHz the path oversamples 4x
+    // The reference's other sample-rate families, each against the reference measured at that
+    // rate (it plays them a little differently toward the top of the band). At 44.1 kHz the
+    // band edge it has there (0.14 dB down at 20 kHz, 3.3 dB at 21 kHz), which the plug-in does
+    // not follow, is left out; at 32 kHz the 48 kHz table is not what the reference plays.
+    responseRows(44100.0, 19500.0, tubefixture::kTubeResponse44100);
+    responseRows(32000.0, 14000.0, tubefixture::kTubeResponse32000);   // the path oversamples 4x below 40 kHz
     harmonicRows(48000.0, 0);
     harmonicRows(192000.0, 2);
     driveZeroIsLinear();

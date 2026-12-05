@@ -20,6 +20,9 @@
 //                            by least squares, removes what the hold leaves over
 //                            the audio band and carries the amplifier's gain and
 //                            roll-off (and is held near the analog response above it).
+//                            At a host rate of another family than the fit's (44.1 or
+//                            32 kHz) the curve is first moved to where the reference
+//                            plays it at that rate (Voicing).
 //   3. NetworkFilter         x[n+1] = P x[n] + g u[n],  y[n] = c x[n] + d u[n],
 //                            both channels at once (one in each lane of a Pair)
 //
@@ -523,12 +526,10 @@ inline double fitHz(int i, double rate) noexcept
     if (i < kFitPoints) return 3000.0 + 1000.0 * (i - 6);
     return 20000.0 * std::pow(0.5 * rate / 20000.0, (i - kFitPoints + 1) / static_cast<double>(kGuardPoints));
 }
-} // namespace detail
 
-// Discrete realisation of a network at `rate`, times an amplifier response.
-inline void design(const StateSpace& ss, double rate, double ampGain, double ampLowPassHz, Discrete& out) noexcept
+// P, g, c and d of a network at `rate`: exact pole mapping, first-order hold.
+inline void realise(const StateSpace& ss, double rate, Discrete& out) noexcept
 {
-    using namespace detail;
     const int n = ss.n;
     const double T = 1.0 / rate;
 
@@ -561,9 +562,15 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
         out.c[i] = ss.C[i];
         out.d += ss.C[i] * gNext[i];
     }
+}
 
-    // Input FIR: least squares on the relative error against the analog response times
-    // the amplifier, over the audio band.
+// Input FIR of a realised network (n states): least squares on the relative error against
+// goal(hz), the curve it is to play (the analog response times the amplifier), over the
+// audio band.
+template <class Goal>
+inline void fitInputFir(int n, double rate, Goal&& goal, Discrete& out) noexcept
+{
+    const double T = 1.0 / rate;
     double R[kFitRows][kFirTaps];
     double t[kFitRows];
     for (int i = 0; i < kFitPoints + kGuardPoints; ++i)
@@ -572,7 +579,7 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
         const double w = 2.0 * kPi * hz * T;
         const Cx z { std::cos(w), std::sin(w) };
         const Cx held = resolvent(out.P, out.g, out.c, out.d, n, z);
-        const Cx target = analogResponse(ss, hz) * ampResponse(ampGain, ampLowPassHz, hz);
+        const Cx target = goal(hz);
         const double weight = (i < kFitPoints ? 1.0 : kGuardWeight) / std::sqrt(std::max(norm2(target), 1e-300));
         const Cx zinv { z.re, -z.im };
         Cx basis { held.re * weight, held.im * weight };
@@ -586,6 +593,236 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
         t[2 * i + 1] = target.im * weight;
     }
     leastSquares(R, t, kFitRows, out.fir);
+}
+
+// M X = Y for n x n M and n x cols Y, in place (Y becomes X): Gaussian elimination with
+// partial pivoting. False if M is singular or the result is not finite.
+inline bool solve(double M[kMaxStates][kMaxStates], double Y[kMaxStates][kMaxStates], int n, int cols) noexcept
+{
+    for (int k = 0; k < n; ++k)
+    {
+        int piv = k;
+        for (int i = k + 1; i < n; ++i)
+            if (std::abs(M[i][k]) > std::abs(M[piv][k])) piv = i;
+        if (std::abs(M[piv][k]) < 1e-300)
+            return false;
+        if (piv != k)
+        {
+            for (int j = 0; j < n; ++j) std::swap(M[k][j], M[piv][j]);
+            for (int j = 0; j < cols; ++j) std::swap(Y[k][j], Y[piv][j]);
+        }
+        for (int i = k + 1; i < n; ++i)
+        {
+            const double f = M[i][k] / M[k][k];
+            if (f == 0.0) continue;
+            for (int j = k + 1; j < n; ++j) M[i][j] -= f * M[k][j];
+            for (int j = 0; j < cols; ++j) Y[i][j] -= f * Y[k][j];
+        }
+    }
+    for (int k = n - 1; k >= 0; --k)
+        for (int j = 0; j < cols; ++j)
+        {
+            double v = Y[k][j];
+            for (int i = k + 1; i < n; ++i) v -= M[k][i] * Y[i][j];
+            Y[k][j] = v / M[k][k];
+            if (! std::isfinite(Y[k][j]))
+                return false;
+        }
+    return true;
+}
+} // namespace detail
+
+// Discrete realisation of a network at `rate`, times an amplifier response.
+inline void design(const StateSpace& ss, double rate, double ampGain, double ampLowPassHz, Discrete& out) noexcept
+{
+    detail::realise(ss, rate, out);
+    detail::fitInputFir(ss.n, rate, [&](double hz) noexcept
+    {
+        return analogResponse(ss, hz) * ampResponse(ampGain, ampLowPassHz, hz);
+    }, out);
+}
+
+// ------------------------------------------------------------------ host-rate family
+//
+// The reference plays each unit's network as a bilinear-transform design at four times a
+// base rate would (measured, the tools harness's fit_family.py): the base is the host rate
+// at 32, 44.1 and 48 kHz and half or a quarter of it at 88.2/96 and 176.4/192 kHz, so a unit
+// plays one curve at every rate of a family (88.2 and 176.4 kHz play the 44.1 kHz curve, 96
+// and 192 kHz the 48 kHz one, to 0.005 dB up to 18 kHz) and, toward the top of the band, a
+// slightly different one in each.
+// The fit is the 48 kHz family's. At a host rate of the 44.1 or the 32 kHz family the
+// networks are played as the reference plays them there:
+//   - each curve is read at warpHz(f): where the bilinear transform at 4 x 48 kHz puts what
+//     the one at 4 x base puts at f (0.66 % above f at 20 kHz in the 44.1 kHz family);
+//   - the program unit with its IN switch in also falls by kEqpDroopDb (f / 2 base)^2, less
+//     what it falls at 48 kHz: a stage of the reference whose response follows the rate;
+//   - the program unit's out path (IN off) moves whole, f -> f x 48 kHz / base: on the
+//     reference a filter whose coefficients do not follow the rate.
+// Against the reference at each rate (283 settings, below 20 kHz and 0.45 of the rate), the
+// median worst error goes from 0.21 to 0.06 dB at 32 kHz (max 0.87 -> 0.43), 0.13 -> 0.09 at
+// 44.1 kHz and 0.15 -> 0.10 at 88.2 kHz. Not followed: the band edge the reference has at a
+// 44.1 kHz host rate, steeper than the input FIR can carry (0.14 dB down at 20 kHz, 3.3 dB at
+// 21 kHz; at 88.2 kHz it lies above the band).
+inline constexpr double kFitBaseHz = 48000.0;
+inline constexpr double kNetworkRateMultiple = 4.0;
+inline constexpr double kEqpDroopDb = 7.674;
+
+// What a unit plays at a host rate, against the fit (all zero / one: the fit as it is).
+struct Voicing
+{
+    double networkRate = 0.0;     // the reference's bilinear rate at this host rate (0: the fit's)
+    double droopDbPerHz2 = 0.0;   // the program unit's extra droop: dB per Hz squared
+    double scale = 1.0;           // the out path: the whole curve read at f x scale
+
+    bool asFitted() const noexcept { return networkRate == 0.0 && droopDbPerHz2 == 0.0 && scale == 1.0; }
+};
+
+enum class Unit { program, programOut, midrange };
+
+// The reference's base rate at a host rate: the host rate halved down to 48 kHz or below.
+inline double familyBase(double hostRate) noexcept
+{
+    double base = hostRate;
+    while (base > kFitBaseHz * 1.0001)
+        base *= 0.5;
+    return base;
+}
+
+// The families measured on the reference are 44.1 kHz (44.1, 88.2 and 176.4) and 32 kHz; every
+// other host rate (the fit's own family, and rates the reference was not measured at) plays
+// the fit as it is.
+inline Voicing voicingFor(double hostRate, Unit unit) noexcept
+{
+    Voicing v;
+    const double base = familyBase(hostRate);
+    if (std::abs(base - 44100.0) > 0.5 && std::abs(base - 32000.0) > 0.5)
+        return v;
+    if (unit == Unit::programOut)
+    {
+        v.scale = kFitBaseHz / base;
+        return v;
+    }
+    v.networkRate = kNetworkRateMultiple * base;
+    if (unit == Unit::program)
+        v.droopDbPerHz2 = kEqpDroopDb * (1.0 / (4.0 * base * base) - 1.0 / (4.0 * kFitBaseHz * kFitBaseHz));
+    return v;
+}
+
+// Where the fit's curve is read for f at a host rate whose network rate is `networkRate`; f
+// itself from 0.45 of that rate up, past any band the reference passes.
+inline double warpHz(double hz, double networkRate) noexcept
+{
+    const double fitRate = kNetworkRateMultiple * kFitBaseHz;
+    if (hz >= 0.45 * networkRate)
+        return hz;
+    return fitRate / kPi * std::atan(networkRate / fitRate * std::tan(kPi * hz / networkRate));
+}
+
+// The same warp on the state space, so the realisation has the moved resonances and notches
+// before the input FIR trims what is left. To third order the warp is s -> s - k s^3 with
+// k = (1 / networkRate^2 - 1 / fitRate^2) / 12: a pole lambda moves to lambda + k lambda^3
+// and its residue scales by 1 + 3 k lambda^2. Both are taken as rational functions of A,
+// the poles as A (I + 2X)(I + X)^-1 and the output as C (I + 6X)(I + 3X)^-1 with X = k A^2:
+// the same to first order, and a fast pole (a rheostat at the end of its travel, megahertz)
+// is doubled, its residue with it, where the cubic would throw it about. D then keeps the
+// gain at DC. False, with the state space as it was, if a solve fails.
+inline bool warpStates(StateSpace& ss, double k) noexcept
+{
+    using detail::solve;
+    const int n = ss.n;
+    double A2[kMaxStates][kMaxStates] = {}, A3[kMaxStates][kMaxStates] = {};
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            for (int q = 0; q < n; ++q) A2[i][j] += ss.A[i][q] * ss.A[q][j];
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            for (int q = 0; q < n; ++q) A3[i][j] += ss.A[i][q] * A2[q][j];
+
+    // (I + X) Aw = A + 2 k A^3 (all of them functions of A, so the order does not matter).
+    double M[kMaxStates][kMaxStates], Aw[kMaxStates][kMaxStates];
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+        {
+            M[i][j] = (i == j ? 1.0 : 0.0) + k * A2[i][j];
+            Aw[i][j] = ss.A[i][j] + 2.0 * k * A3[i][j];
+        }
+    if (! solve(M, Aw, n, n))
+        return false;
+
+    // c (I + 3X) = C (I + 6X), as (I + 3X)^T c^T = (I + 6X)^T C^T.
+    double c[kMaxStates][kMaxStates] = {};
+    for (int i = 0; i < n; ++i)
+    {
+        double v = ss.C[i];
+        for (int j = 0; j < n; ++j)
+        {
+            M[i][j] = (i == j ? 1.0 : 0.0) + 3.0 * k * A2[j][i];
+            v += 6.0 * k * A2[j][i] * ss.C[j];
+        }
+        c[i][0] = v;
+    }
+    if (! solve(M, c, n, 1))
+        return false;
+
+    // DC gain D - C A^-1 B, kept: D' = D - C A^-1 B + c Aw^-1 B.
+    double y[kMaxStates][kMaxStates] = {}, yw[kMaxStates][kMaxStates] = {}, Awc[kMaxStates][kMaxStates];
+    for (int i = 0; i < n; ++i)
+    {
+        y[i][0] = yw[i][0] = ss.B[i];
+        for (int j = 0; j < n; ++j) { M[i][j] = ss.A[i][j]; Awc[i][j] = Aw[i][j]; }
+    }
+    if (! solve(M, y, n, 1) || ! solve(Awc, yw, n, 1))
+        return false;
+    double d = ss.D;
+    for (int i = 0; i < n; ++i) d += c[i][0] * yw[i][0] - ss.C[i] * y[i][0];
+    if (! std::isfinite(d))
+        return false;
+
+    for (int i = 0; i < n; ++i)
+    {
+        for (int j = 0; j < n; ++j) ss.A[i][j] = Aw[i][j];
+        ss.C[i] = c[i][0];
+    }
+    ss.D = d;
+    return true;
+}
+
+// Discrete realisation of a network at `rate`, times an amplifier response, as the reference
+// plays it at the host rate `voicing` was made for.
+inline void design(const StateSpace& ss, double rate, double ampGain, double ampLowPassHz,
+                   const Voicing& voicing, Discrete& out) noexcept
+{
+    if (voicing.asFitted())
+    {
+        design(ss, rate, ampGain, ampLowPassHz, out);
+        return;
+    }
+    StateSpace played = ss;
+    if (voicing.scale != 1.0)
+    {
+        // H(j w scale) = C (j w I - A / scale)^-1 (B / scale) + D: exact.
+        const double inv = 1.0 / voicing.scale;
+        for (int i = 0; i < ss.n; ++i)
+        {
+            for (int j = 0; j < ss.n; ++j) played.A[i][j] *= inv;
+            played.B[i] *= inv;
+        }
+    }
+    if (voicing.networkRate > 0.0)
+    {
+        const double fitRate = kNetworkRateMultiple * kFitBaseHz;
+        const double k = (1.0 / (voicing.networkRate * voicing.networkRate) - 1.0 / (fitRate * fitRate)) / 12.0;
+        warpStates(played, k);   // if it fails, the input FIR carries the warp alone
+    }
+    detail::realise(played, rate, out);
+    detail::fitInputFir(ss.n, rate, [&](double hz) noexcept
+    {
+        const double f = voicing.networkRate > 0.0 ? warpHz(hz, voicing.networkRate) : hz * voicing.scale;
+        Cx goal = analogResponse(ss, f) * ampResponse(ampGain, ampLowPassHz, f);
+        if (voicing.droopDbPerHz2 != 0.0)
+            goal = goal * Cx { std::pow(10.0, -voicing.droopDbPerHz2 * hz * hz / 20.0), 0.0 };
+        return goal;
+    }, out);
 }
 
 // ------------------------------------------------------------------ realtime filter
