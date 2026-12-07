@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -131,6 +132,17 @@ public:
     {
         const uint32_t faces = modeMask & kAllHostFaces;
         hostFaceMask.store(faces != 0u ? faces : kAllHostFaces, std::memory_order_relaxed);
+    }
+    // The host's mode-row button (MultiCompAccess.hpp). The editor alone reads it, on its own thread.
+    MultiCompHostButton hostButton() const noexcept
+    {
+        const std::lock_guard<std::mutex> lock(hostButtonLock);
+        return hostButtonValue;
+    }
+    void setHostButton(const MultiCompHostButton* button) noexcept
+    {
+        const std::lock_guard<std::mutex> lock(hostButtonLock);
+        hostButtonValue = button != nullptr && button->state != nullptr ? *button : MultiCompHostButton{};
     }
     // ioChanged() for a host that holds the instance itself: a main layout of 1 or 2 channels and an external key of
     // 0 to 2 channels on the ports after the main ones.
@@ -537,6 +549,8 @@ private:
     int activeInputs = DAF_PLUGIN_NUM_INPUTS;
     int activeChannels = DAF_PLUGIN_NUM_OUTPUTS;
     std::atomic<uint32_t> hostFaceMask{kAllHostFaces};   // setHostFaces(): the editor's mode tabs
+    mutable std::mutex hostButtonLock;                  // setHostButton() and the editor; never run()
+    MultiCompHostButton hostButtonValue{};
     std::array<std::atomic<float>, multicompp::kTotalParamCount> values{};
     int lastLatency = -1;
     long needleMode = -1;   // the mode the needles last moved in (run() snaps them on a switch)
@@ -586,6 +600,10 @@ float multiCompGetParameterValue(void* p, uint32_t index) noexcept
 void multiCompSetHostFaces(void* p, uint32_t modeMask) noexcept { if (p) asMultiComp(p)->setHostFaces(modeMask); }
 uint32_t multiCompGetHostFaces(void* p) noexcept
 { return p ? asMultiComp(p)->hostFaces() : DAF_NAMESPACE::MultiCompPlugin::kAllHostFaces; }
+void multiCompSetHostButton(void* p, const MultiCompHostButton* button) noexcept
+{ if (p) asMultiComp(p)->setHostButton(button); }
+MultiCompHostButton multiCompGetHostButton(void* p) noexcept
+{ return p ? asMultiComp(p)->hostButton() : MultiCompHostButton{}; }
 void multiCompSetHostChannels(void* p, int channels) noexcept { if (p) asMultiComp(p)->setHostLayout(channels, 0); }
 void multiCompSetHostLayout(void* p, int channels, int sidechainChannels) noexcept
 { if (p) asMultiComp(p)->setHostLayout(channels, sidechainChannels); }

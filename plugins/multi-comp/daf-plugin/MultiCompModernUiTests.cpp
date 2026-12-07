@@ -6,12 +6,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define MULTICOMP_UI_TEST_HOST
 #define START_NAMESPACE_DAF namespace DAF {
 #define END_NAMESPACE_DAF }
 #include "DafPluginInfo.h"   // DAF_UI_DEFAULT_WIDTH and DAF_UI_DEFAULT_HEIGHT, the window this build opens
+#include "MultiCompAccess.hpp"
 using GLint = int;
 constexpr int GL_MAX_TEXTURE_SIZE = 0x0D33;
 inline void glGetIntegerv(int, GLint* p) { p[0] = 16384; }   // the editor asks only for GL_MAX_TEXTURE_SIZE
@@ -22,6 +24,7 @@ struct TestInstance
     std::array<float, 256> parameters{};
     bool externalActive = false;
     uint32_t faces = 0xFFu;   // the host's face mask (multiCompGetHostFaces)
+    MultiCompHostButton button{};   // the host's mode-row button (multiCompGetHostButton)
 };
 class UI
 {
@@ -91,6 +94,7 @@ float multiCompGetExternalSidechainActive(void* p) noexcept
     return p != nullptr && static_cast<DAF::TestInstance*>(p)->externalActive ? 1.0f : 0.0f;
 }
 uint32_t multiCompGetHostFaces(void* p) noexcept { return static_cast<DAF::TestInstance*>(p)->faces; }
+MultiCompHostButton multiCompGetHostButton(void* p) noexcept { return static_cast<DAF::TestInstance*>(p)->button; }
 
 namespace
 {
@@ -718,6 +722,126 @@ void hostFaces()
     check(blue.writes(pid(ParamId::FetBlueHeadroom)) > 0, "a mode outside the mask still shows its face");
 }
 
+// A host's button in the mode row, as a test host sets it (multiCompSetHostButton): its caption and lit state as the
+// host gives them, and every press it was handed.
+struct HostButtonProbe
+{
+    std::string caption = "SIDECHAIN";
+    bool lit = false;
+    std::vector<std::array<float, 4>> presses;   // x, y, window width, window height
+    static bool state(void* context, char* caption, std::size_t size)
+    {
+        const auto& self = *static_cast<HostButtonProbe*>(context);
+        std::snprintf(caption, size, "%s", self.caption.c_str());
+        return self.lit;
+    }
+    static void pressed(void* context, float x, float y, float width, float height)
+    {
+        static_cast<HostButtonProbe*>(context)->presses.push_back({{x, y, width, height}});
+    }
+    MultiCompHostButton button()
+    {
+        MultiCompHostButton b;
+        b.context = this;
+        b.state = state;
+        b.pressed = pressed;
+        return b;
+    }
+};
+
+// The vertices of `colour` the last frame drew inside a canvas rectangle, the window at its design size.
+int drawnInside(ImU32 colour, float x0, float y0, float x1, float y1)
+{
+    const float top = multicompp::ui_detail::kCanvasTop;
+    int n = 0;
+    const ImDrawData* const drawn = ImGui::GetDrawData();
+    for (int list = 0; list < drawn->CmdListsCount; ++list)
+        for (const ImDrawVert& v : drawn->CmdLists[list]->VtxBuffer)
+            n += v.col == colour && v.pos.x >= x0 && v.pos.x <= x1 && v.pos.y >= y0 - top && v.pos.y <= y1 - top;
+    return n;
+}
+
+// The host's button (multiCompSetHostButton): none by default, for an editor without the plugin, with an empty caption
+// or with no room left of AUTO MAKEUP. Set, it sits right of the last tab and left of AUTO MAKEUP, a press hands the
+// host a point inside it and the window's size and writes no parameter, lit it fills red, and a caption too long for
+// it is shortened inside it.
+void hostButton()
+{
+    using Row = At::Row;
+    const uint32_t autoMakeup = pid(ParamId::AutoMakeup);
+    const float top = multicompp::ui_detail::kCanvasTop, y0 = Row::y0, y1 = Row::y1, y = At::rowY;
+    const float x0 = Row::hostButtonX0(3), x1 = Row::hostButtonX1, x = 0.5f * (x0 + x1);
+    check(Row::hostButtonX0(0) == x0 && x0 > Row::tabX0(2) + Row::tabWidth && x1 < Row::autoMakeupX0
+              && !Row::hostButtonFits(8),
+          "the host button sits between a strip's three tabs and AUTO MAKEUP, and has no room beside eight");
+    struct Case { const char* name; bool reachable, set; uint32_t faces; const char* caption; size_t presses; };
+    const Case cases[] = {
+        {"no button", true, false, 0x07u, "SIDECHAIN", 0},
+        {"set", true, true, 0x07u, "SIDECHAIN", 1},
+        {"one mode", true, true, 0x08u, "SC 6: Drumloop", 1},
+        {"empty caption", true, true, 0x07u, "", 0},
+        {"editor without the plugin", false, true, 0x07u, "SIDECHAIN", 0},
+        {"every mode", true, true, 0xFFu, "SIDECHAIN", 0},
+    };
+    for (const Case& c : cases)
+    {
+        HostButtonProbe probe;
+        probe.caption = c.caption;
+        Host h(c.faces == 0x08u ? 3 : 0);
+        h.ui.state.faces = c.faces;
+        if (c.set) h.ui.state.button = probe.button();
+        if (c.reachable) h.ui.instance = &h.ui.state;
+        h.frame();
+        const int drawn = drawnInside(DAF::kRowSwitchFill, x0, y0, x1, y1);
+        h.canvasClick(x, y);
+        const size_t writes = h.ui.writes.size();
+        bool inside = true;
+        for (const auto& p : probe.presses)
+            inside = inside && p[0] >= x0 && p[0] <= x1 && p[1] >= y0 - top && p[1] <= y1 - top
+                  && p[2] == static_cast<float>(h.ui.width) && p[3] == static_cast<float>(h.ui.height);
+        h.canvasClick(At::autoMakeupX, y);
+        std::printf("host button %s: fill vertices=%d presses=%zu inside=%d writes=%zu AUTO MAKEUP writes=%d\n", c.name,
+                    drawn, probe.presses.size(), inside, writes, h.writes(autoMakeup));
+        check((drawn > 0) == (c.presses > 0), "the host button is drawn only when a host set one with room for it");
+        check(probe.presses.size() == c.presses && inside, "a press on the host button hands the host a point in it");
+        if (c.presses > 0) check(writes == 0, "a press on the host button writes no parameter");
+        check(h.writes(autoMakeup) == 1, "AUTO MAKEUP answers beside the host button");
+    }
+    {
+        HostButtonProbe probe;
+        Host h(0);
+        h.ui.state.faces = 0x07u;
+        h.ui.state.button = probe.button();
+        h.ui.instance = &h.ui.state;
+        h.frame();
+        const int unlitRed = drawnInside(DAF::kHostButtonLit, x0, y0, x1, y1);
+        const int unlitFill = drawnInside(DAF::kRowSwitchFill, x0, y0, x1, y1);
+        probe.lit = true;
+        h.frame();
+        const int litRed = drawnInside(DAF::kHostButtonLit, x0, y0, x1, y1);
+        const int litFill = drawnInside(DAF::kRowSwitchFill, x0, y0, x1, y1);
+        std::printf("host button fill: unlit %d switch / %d red vertices, lit %d switch / %d red\n", unlitFill, unlitRed,
+                    litFill, litRed);
+        check(unlitFill > 0 && unlitRed == 0, "an unlit host button fills as the row's switches do");
+        check(litRed > 0 && litFill == 0, "a lit host button fills red");
+    }
+    {
+        HostButtonProbe probe;
+        probe.caption = "SC 24: A track name far too long for the button to hold";
+        Host h(0);
+        h.ui.state.faces = 0x07u;
+        h.ui.state.button = probe.button();
+        h.ui.instance = &h.ui.state;
+        h.frame();
+        const ImU32 dim = duskdaf::Palette{}.whiteDim;
+        const int in = drawnInside(dim, x0, y0, x1, y1);
+        const int left = drawnInside(dim, Row::tabX0(2) + Row::tabWidth + 1.0f, y0, x0 - 1.0f, y1);
+        const int right = drawnInside(dim, x1 + 1.0f, y0, Row::autoMakeupX0 - 1.0f, y1);
+        std::printf("host button long caption: %d glyph vertices inside, %d left of it, %d right of it\n", in, left, right);
+        check(in > 0 && left == 0 && right == 0, "a long caption is shortened to fit the host button");
+    }
+}
+
 // The editor a host builds into its own window (MULTICOMP2_EMBEDDED_UI, the MultiCompEmbeddedUi build of this file):
 // the window is the canvas without the header, the mode row at its top at any window size, and there is no SETTINGS,
 // no drawer and no resize grip. Every other test here but the drawer's runs against that build too: the faces answer
@@ -822,6 +946,7 @@ int main(int argc, char** argv)
     if (embedded && run("embedded")) embeddedWindow();
     if (run("numeric")) numericOwnership();
     if (run("host-faces")) hostFaces();
+    if (run("host-button")) hostButton();
     if (run("restore")) restoredFace();
     if (run("default-font")) defaultFontIsTheValueFace();
     std::printf("modern UI failures=%d\n", failures);

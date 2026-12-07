@@ -48,7 +48,9 @@ inline constexpr float kCanvasTop = kEmbeddedUi ? kHeaderHeight : 0.0f;   // the
 inline constexpr float kWindowHeight = kDesignHeight - kCanvasTop;        // the window's design height
 
 // The mode row under the header: the mode tabs, then AUTO MAKEUP, BYPASS and SETTINGS (16 px captions). A tab's slot
-// is its mode, unless a host narrows the modes on offer (modeTabSlot).
+// is its mode, unless a host narrows the modes on offer (modeTabSlot). A host's button (multiCompSetHostButton) sits
+// left of AUTO MAKEUP: hostButtonWidth wide, or as wide as the room right of the last tab, and not drawn in less
+// room than a tab's width.
 struct ModeRowLayout
 {
     static constexpr float y0 = 46.0f, y1 = 70.0f;
@@ -56,7 +58,14 @@ struct ModeRowLayout
     static constexpr float autoMakeupX0 = 790.0f, autoMakeupX1 = 912.0f;
     static constexpr float bypassX0 = 918.0f, bypassX1 = 1004.0f;
     static constexpr float settingsX0 = 1010.0f, settingsX1 = kDesignWidth - 16.0f;
+    static constexpr float buttonGap = 6.0f;
+    static constexpr float hostButtonX1 = autoMakeupX0 - buttonGap, hostButtonWidth = 220.0f;
     static constexpr float tabX0(int slot) noexcept { return tabLeft + static_cast<float>(slot) * (tabWidth + tabGap); }
+    static constexpr float hostButtonX0(int tabs) noexcept
+    {
+        return std::max(tabs > 0 ? tabX0(tabs - 1) + tabWidth + buttonGap : tabLeft, hostButtonX1 - hostButtonWidth);
+    }
+    static constexpr bool hostButtonFits(int tabs) noexcept { return hostButtonX1 - hostButtonX0(tabs) >= tabWidth; }
     static constexpr float centreY = 0.5f * (y0 + y1);
 };
 
@@ -319,6 +328,15 @@ constexpr int modeTabSlot(uint32_t mask, int mode) noexcept
     for (int earlier = 0; earlier < mode; ++earlier)
         slot += static_cast<int>((faces >> earlier) & 1u);
     return slot;
+}
+
+// The tabs the mode row draws under a host's face mask: one a mode allowed, none where only one is.
+constexpr int modeTabCount(uint32_t mask) noexcept
+{
+    int tabs = 0;
+    for (int mode = 0; mode < static_cast<int>(kModeTabLabels.size()); ++mode)
+        tabs += modeTabSlot(mask, mode) >= 0 ? 1 : 0;
+    return tabs;
 }
 
 inline float vcaSidechainSwitchTarget(bool currentlyEngaged,
@@ -694,6 +712,13 @@ constexpr ImU32 kHeaderGreen = IM_COL32(76, 103, 48, 255);
 constexpr ImU32 kHeaderGreenDark = IM_COL32(39, 57, 24, 255);
 constexpr ImU32 kTabLitOutline = IM_COL32(103, 132, 75, 255);
 constexpr ImU32 kEngagedLamp = IM_COL32(96, 208, 96, 255);
+// The mode row's switches as DuskPanel::toggle draws them, unlit and with BYPASS lit, and a host's button lit: the red
+// of a BYPASSED switch.
+constexpr ImU32 kRowSwitchFill = IM_COL32(40, 40, 43, 255);
+constexpr ImU32 kRowSwitchEdge = IM_COL32(90, 90, 94, 255);
+constexpr ImU32 kRowSwitchLitEdge = IM_COL32(200, 60, 45, 255);
+constexpr ImU32 kHostButtonLit = IM_COL32(150, 60, 48, 255);
+constexpr size_t kHostCaptionSize = 64;   // a host button's caption, its NUL included
 constexpr ImU32 kOptoInk = IM_COL32(31, 32, 31, 255);
 constexpr ImU32 kOptoRed = IM_COL32(151, 25, 31, 255);
 constexpr ImU32 kVcaInk = IM_COL32(228, 229, 224, 255);
@@ -968,6 +993,12 @@ protected:
                     .add(multiCompGetOutputChannelLevel(instance, channel));
         if (multiCompGetHostFaces != nullptr)
             hash.add(multiCompGetHostFaces(instance));
+        MultiCompHostButton button{};
+        char caption[kHostCaptionSize];
+        bool lit = false;
+        hash.add(hostButtonState(button, caption, lit)).add(lit);
+        for (const char* c = caption; *c != '\0'; ++c)
+            hash.add(*c);
         return hash.value;
     }
 
@@ -1638,7 +1669,7 @@ private:
 
     // The mode row under the header, in design coordinates: the eight mode tabs, then AUTO MAKEUP, BYPASS and
     // SETTINGS (the drawer). 16 px captions, the legend floor at the minimum window. A host that embeds the editor
-    // can narrow the tabs (hostFaces) and has no SETTINGS.
+    // can narrow the tabs (hostFaces), add a button of its own before AUTO MAKEUP, and has no SETTINGS.
     void drawModeRow(ImDrawList* dl)
     {
         constexpr int modeCount = static_cast<int>(
@@ -1664,6 +1695,7 @@ private:
                 if (!active) setValue(P_MODE, static_cast<float>(mode));
             }
         }
+        drawHostButton(dl, multicompp::ui_detail::modeTabCount(faces));
         // Five factory presets engage Auto Makeup, which bypasses each face's
         // manual makeup / output control; it needs a switch the user can see.
         // Lit green, as the mode tab is: it is engaged. BYPASS lit takes the compressor out, and stays red.
@@ -1672,6 +1704,64 @@ private:
         modeRowToggle(dl, "mc_bypass", P_BYPASS, Row::bypassX0, Row::bypassX1, "BYPASS");
         if (!kEmbedded && rowTab(dl, "##mc_settings", Row::settingsX0, Row::settingsX1, "SETTINGS", showSettings))
             showSettings = !showSettings;
+    }
+
+    // The button a host that builds the plug-in into its own binary adds to the mode row (multiCompSetHostButton),
+    // with the caption it gives now and whether it is lit. False, and nothing to draw, without one or its caption.
+    bool hostButtonState(MultiCompHostButton& button, char (&caption)[kHostCaptionSize], bool& lit) const
+    {
+        caption[0] = '\0';
+        lit = false;
+        void* const instance = getPluginInstancePointer();
+        if (instance == nullptr || multiCompGetHostButton == nullptr) return false;
+        button = multiCompGetHostButton(instance);
+        if (button.state == nullptr) return false;
+        lit = button.state(button.context, caption, sizeof(caption));
+        caption[sizeof(caption) - 1] = '\0';
+        return caption[0] != '\0';
+    }
+
+    // The host's button, right of the last tab and left of AUTO MAKEUP, drawn as the row's switches are; lit, in the
+    // red of a BYPASSED switch. A press hands the host the pointer's place in the window.
+    void drawHostButton(ImDrawList* dl, int tabs)
+    {
+        using Row = multicompp::ui_detail::ModeRowLayout;
+        MultiCompHostButton button{};
+        char caption[kHostCaptionSize];
+        bool lit = false;
+        if (!hostButtonState(button, caption, lit) || !Row::hostButtonFits(tabs)) return;
+        const float x0 = Row::hostButtonX0(tabs), x1 = Row::hostButtonX1;
+        const ImVec2 b0 = panel.P(x0, kModeRowY0), b1 = panel.P(x1, kModeRowY1);
+        ImGui::SetCursorScreenPos(b0);
+        if (ImGui::InvisibleButton("##mc_host_button", ImVec2(b1.x - b0.x, b1.y - b0.y)) && button.pressed != nullptr)
+        {
+            const ImVec2 at = ImGui::GetIO().MousePos;
+            button.pressed(button.context, at.x, at.y, static_cast<float>(getWidth()), static_cast<float>(getHeight()));
+        }
+        const float s = panel.scale();
+        dl->AddRectFilled(b0, b1, lit ? kHostButtonLit : kRowSwitchFill, 3.0f * s);
+        dl->AddRect(b0, b1, lit ? kRowSwitchLitEdge : kRowSwitchEdge, 3.0f * s, 0, 1.4f * s);
+        fitCaption(caption, x1 - x0 - 12.0f, 16.0f);
+        const duskdaf::Palette palette{};
+        textCentred(dl, 0.5f * (x0 + x1), Row::centreY, 16.0f, lit ? palette.white : palette.whiteDim, caption, lit);
+    }
+
+    // Shortens `caption` in place to end in "..." where it is wider than `width` design px at `size`.
+    void fitCaption(char (&caption)[kHostCaptionSize], float width, float size) const
+    {
+        const float px = size * panel.scale();
+        ImFont* const font = panel.pickFont(px);
+        const auto wide = [&](const char* text)
+        { return font->CalcTextSizeA(px, FLT_MAX, 0.0f, text).x > width * panel.scale(); };
+        if (!wide(caption)) return;
+        for (size_t length = std::strlen(caption); length > 0;)
+        {
+            do --length;
+            while (length > 0 && (static_cast<unsigned char>(caption[length]) & 0xC0u) == 0x80u);
+            if (length + 4 > sizeof(caption)) continue;
+            std::memcpy(caption + length, "...", 4);
+            if (!wide(caption)) return;
+        }
     }
 
     // The modes the mode row offers: every one, unless a host that builds the plug-in into its own binary narrowed

@@ -1,5 +1,6 @@
 #pragma once
 #include "DuskAccessBridge.hpp"
+#include <cstddef>
 #include <cstdint>
 DUSK_ACCESS_DECL(float, multiCompGetGainReduction);
 DUSK_WEAK float multiCompGetBandGainReduction(void* pluginInstancePointer, int band) noexcept;
@@ -39,3 +40,21 @@ DUSK_WEAK void multiCompSetHostLayout(void* pluginInstancePointer, int channels,
 // Real-time safe (no allocation, no lock, no I/O, time bounded by the prepared buffers): it may be called on the
 // audio thread between two run() calls, never concurrently with run(). It does not move the reported latency.
 DUSK_WEAK void multiCompResetHost(void* pluginInstancePointer) noexcept;
+// A button a host adds to the editor's mode row, left of AUTO MAKEUP, for a host that builds the plug-in and its
+// editor into its own binary. The plug-in's own formats never set one, and the editor draws none until a host does.
+// The editor calls both functions on its own thread, the one that runs its idle and draw: state as it draws and as
+// its idle checks whether to redraw, pressed when the button is pressed. It hands back `context` unchanged. Take the
+// button away on that thread, or while no editor exists, and keep `context` valid until then.
+struct MultiCompHostButton
+{
+    void* context = nullptr;
+    // Writes the caption, NUL-terminated within captionSize bytes, and returns true while the button is lit (drawn
+    // red). An empty caption hides the button.
+    bool (*state)(void* context, char* caption, std::size_t captionSize) = nullptr;
+    // The button was pressed at (x, y), in pixels of the editor's window, which is width x height pixels.
+    void (*pressed)(void* context, float x, float y, float width, float height) = nullptr;
+};
+// Copies the button into the instance. A null button, or one without a state function, takes it away.
+DUSK_WEAK void multiCompSetHostButton(void* pluginInstancePointer, const MultiCompHostButton* button) noexcept;
+// The button the host set; an empty one (no state function) when there is none or no instance.
+DUSK_WEAK MultiCompHostButton multiCompGetHostButton(void* pluginInstancePointer) noexcept;

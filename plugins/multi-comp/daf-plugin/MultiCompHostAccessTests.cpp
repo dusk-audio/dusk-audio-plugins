@@ -98,6 +98,52 @@ void faceMask()
     check(sameState && everyMode, "the mask leaves the state and the Mode parameter alone");
 }
 
+// The host's mode-row button: none on a new instance, kept as set with its context and both functions, taken away by
+// a null button or one without a state function, and nothing without an instance. The state the plug-in saves and
+// the parameters ignore it.
+bool probeState(void*, char* caption, std::size_t size)
+{
+    std::snprintf(caption, size, "SIDECHAIN");
+    return false;
+}
+void probePressed(void*, float, float, float, float) {}
+
+void hostButton()
+{
+    const auto plugin = makePlugin();
+    void* const instance = plugin->getInstancePointer();
+    const MultiCompHostButton initial = multiCompGetHostButton(instance);
+    const std::string before = plugin->getStateValue("parameters").buffer();
+    int context = 0;
+    MultiCompHostButton set;
+    set.context = &context;
+    set.state = probeState;
+    set.pressed = probePressed;
+    multiCompSetHostButton(instance, &set);
+    const MultiCompHostButton kept = multiCompGetHostButton(instance);
+    const bool sameState = before == plugin->getStateValue("parameters").buffer();
+    multiCompSetHostButton(instance, nullptr);
+    const MultiCompHostButton cleared = multiCompGetHostButton(instance);
+    multiCompSetHostButton(instance, &set);
+    MultiCompHostButton stateless = set;
+    stateless.state = nullptr;
+    multiCompSetHostButton(instance, &stateless);
+    const MultiCompHostButton dropped = multiCompGetHostButton(instance);
+    multiCompSetHostButton(nullptr, &set);
+    const MultiCompHostButton none = multiCompGetHostButton(nullptr);
+    const auto empty = [](const MultiCompHostButton& b)
+    { return b.context == nullptr && b.state == nullptr && b.pressed == nullptr; };
+    std::printf("host button: new empty=%d, kept=%d, null clears=%d, stateless clears=%d, no instance empty=%d\n",
+                empty(initial), kept.context == &context && kept.state == probeState && kept.pressed == probePressed,
+                empty(cleared), empty(dropped), empty(none));
+    check(empty(initial), "a new instance has no host button");
+    check(kept.context == &context && kept.state == probeState && kept.pressed == probePressed,
+          "the host button reads back as it was set");
+    check(empty(cleared) && empty(dropped), "a null button, or one without a state function, takes it away");
+    check(empty(none), "no instance: no host button, and setting one does nothing");
+    check(sameState, "the host button leaves the state alone");
+}
+
 struct Run { float peak[2]; bool finite; };
 
 // Blocks of a 1 kHz tone through `channels` main channels and nothing else: every other port is a null pointer, so
@@ -389,6 +435,7 @@ void hostReset()
 int main()
 {
     faceMask();
+    hostButton();
     hostChannels();
     hostLayout();
     hostReset();
