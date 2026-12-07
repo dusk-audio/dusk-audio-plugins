@@ -7,13 +7,16 @@
 // the same settings through MultiQTube (the whole path: oversampler, both networks, both
 // amplifiers) and holds it to:
 //
-//   response   every point within 0.5 dB of the reference, at 44.1, 48 and 96 kHz
+//   response   every point within 0.5 dB of the reference, at 44.1, 48 and 96 kHz against
+//              the reference at 48 kHz, and at 44.1 and 32 kHz against the reference at
+//              that rate
 //   harmonics  second and third within 3 dB of the reference wherever the reference is
 //              above -100 dBc, at 48 kHz and at 192 kHz with 4x oversampling (the
 //              highest internal rate, where an unconstrained input FIR once boosted
 //              the oversampler's images into the amplifier)
 //
-// It also checks what the model promises on its own: Drive 0 is a linear path; a knob
+// It also checks what the model promises on its own: the curve display reads the response
+// the path plays at the host rate, in every sample-rate family; Drive 0 is a linear path; a knob
 // jump, a switch turn and a Drive jump leave no step in the audio; a frequency switch on
 // a sharp resonance does not burst; the mid section leaves the path when it is off; with
 // a unit's IN switch off its knobs do nothing, and turning IN leaves no step; a sample
@@ -23,7 +26,9 @@
 #include "../core/MultiQTubeTransfer.hpp"
 #include "MultiQTubeReferenceFixtures.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -55,6 +60,15 @@ constexpr double kTransferResonanceBoundDb = 7.0;
 // on 5 kHz).
 constexpr double kTransferCornerSweepBoundDb = 8.0;
 constexpr double kDriveJumpCurvatureRatio = 2.0;
+// Tube curve display (responseDb) against the path's rendered response, over every fixture
+// row. With Oversampling Off the 95th percentile measures 0.047 dB at 48 kHz, 0.048 at 44.1,
+// 0.050 at 88.2 and 0.016 at 32; read without the host rate's voicing, 0.072 at 44.1 and
+// 88.2 and 0.152 at 32. The worst point is what the input FIR leaves of a sharp high boost
+// (row 61), 0.300 dB at 48 kHz and up to 0.331 at 88.2; without the voicing, 0.842 dB at
+// 32 kHz (row 28). Where the path runs faster (2x at 88.2 kHz, 4x everywhere) the FIR leaves
+// less: 95th percentile 0.011 to 0.020 dB, worst 0.030 to 0.143 dB.
+constexpr double kDisplayP95BoundDb = 0.06;
+constexpr double kDisplayWorstBoundDb = 0.35;
 
 void check(bool ok, const char* what)
 {
@@ -108,26 +122,39 @@ std::vector<float> render(MultiQTube& tube, const std::vector<float>& in)
     return l;
 }
 
+// Magnitude in dB of `h` at `hz`: one DFT bin, its phasor advanced by a rotation each sample
+// rather than read from cos and sin (in double, it drifts by about 1e-10 over a few hundred
+// thousand samples).
 double magnitudeDb(const std::vector<float>& h, double hz, double rate)
 {
     const double w = 2.0 * 3.14159265358979323846 * hz / rate;
-    double re = 0.0, im = 0.0;
-    for (size_t i = 0; i < h.size(); ++i)
+    const double stepRe = std::cos(w), stepIm = -std::sin(w);
+    double zRe = 1.0, zIm = 0.0, re = 0.0, im = 0.0;
+    for (const float x : h)
     {
-        re += h[i] * std::cos(w * static_cast<double>(i));
-        im -= h[i] * std::sin(w * static_cast<double>(i));
+        re += x * zRe;
+        im += x * zIm;
+        const double nextRe = zRe * stepRe - zIm * stepIm;
+        zIm = zRe * stepIm + zIm * stepRe;
+        zRe = nextRe;
     }
     return 10.0 * std::log10(std::max(re * re + im * im, 1e-30));
 }
 
-void responseRows(double rate, double topHz)
+// Every row against the reference measured at 48 kHz, or, with `family`, against the same rows
+// measured at the rate of another of the reference's sample-rate families.
+void responseRows(double rate, double topHz, const tubefixture::FamilyResponse* family = nullptr)
 {
+    if (family != nullptr)
+        topHz = std::min(topHz, family->maxMeasuredHz);
+
     double worst = 0.0;
     int worstRow = -1;
     double worstHz = 0.0;
     int row = 0;
     for (const auto& r : tubefixture::kTubeResponse)
     {
+        const double* reference = family != nullptr ? family->rows[row].db : r.db;
         MultiQTube tube;
         tube.prepare(rate, 256, 2);
         auto p = paramsFor(r);
@@ -141,14 +168,81 @@ void responseRows(double rate, double topHz)
             const double hz = tubefixture::kTubeFixtureHz[k];
             if (hz > topHz)
                 continue;
-            double err = std::abs(magnitudeDb(h, hz, rate) - r.db[k]);
+            double err = std::abs(magnitudeDb(h, hz, rate) - reference[k]);
             if (! std::isfinite(err)) err = std::numeric_limits<double>::infinity();
             if (err > worst) { worst = err; worstRow = row; worstHz = hz; }
         }
         ++row;
     }
-    std::printf("response at %.0f Hz: worst %.3f dB (row %d at %.0f Hz) over %d rows\n", rate, worst, worstRow, worstHz, row);
+    std::printf("response at %.0f Hz%s: worst %.3f dB (row %d at %.0f Hz) over %d rows\n", rate,
+                family != nullptr ? " (reference at this rate)" : "", worst, worstRow, worstHz, row);
     check(worst <= 0.5, "response within 0.5 dB of the reference");
+}
+
+// The `q` quantile of `v` (a non-finite entry reads as infinite; so does an empty `v`, which
+// measured nothing).
+double quantile(std::vector<double> v, double q)
+{
+    if (v.empty())
+        return std::numeric_limits<double>::infinity();
+    for (double& x : v)
+        if (! std::isfinite(x)) x = std::numeric_limits<double>::infinity();
+    const auto at = v.begin() + static_cast<std::ptrdiff_t>(q * static_cast<double>(v.size() - 1));
+    std::nth_element(v.begin(), at, v.end());
+    return *at;
+}
+
+// The Tube curve display and Transfer to Digital (responseDb) read the response the path
+// plays at the host rate, in each of the reference's sample-rate families: every fixture
+// row, 20 Hz to 20 kHz or 0.45 of the rate, at every Oversampling setting (the display does
+// not depend on it; the path designs its networks at the rate it runs at, which is 1x, 2x or
+// 4x of the host rate depending on both). Read without the rate (the 48 kHz family's curve,
+// as the display once did at every rate) is printed alongside, for the record.
+void displayIsThePathsResponse()
+{
+    constexpr int kDisplayPoints = 40;
+    for (const double rate : { 48000.0, 44100.0, 32000.0, 88200.0 })
+        for (int mode = 0; mode < 3; ++mode)
+        {
+            const double topHz = std::min(20000.0, 0.45 * rate);
+            float hz[kDisplayPoints];
+            for (int k = 0; k < kDisplayPoints; ++k)
+                hz[k] = static_cast<float>(20.0 * std::pow(topHz / 20.0, k / (kDisplayPoints - 1.0)));
+            std::vector<double> errors, unvoicedErrors;
+            double worst = 0.0, worstHz = hz[0];
+            int row = 0, worstRow = 0;
+            for (const auto& r : tubefixture::kTubeResponse)
+            {
+                auto p = paramsFor(r);
+                p.tubeDrive = 0.0f;   // the display is the small-signal response
+                MultiQTube tube;
+                tube.prepare(rate, 256, 2);
+                tube.setOversampling(mode);
+                tube.setParameters(p);
+                std::vector<float> in(static_cast<size_t>(rate * 2.0), 0.0f);
+                in[0] = 1.0f;
+                const auto h = render(tube, in);
+                float shown[kDisplayPoints], unvoiced[kDisplayPoints];
+                MultiQTube::responseDb(p, rate, hz, kDisplayPoints, shown);
+                MultiQTube::responseDb(p, 48000.0, hz, kDisplayPoints, unvoiced);
+                for (int k = 0; k < kDisplayPoints; ++k)
+                {
+                    const double played = magnitudeDb(h, hz[k], rate);
+                    const double err = std::abs(played - shown[k]);
+                    if (! (err <= worst)) { worstRow = row; worstHz = hz[k]; }
+                    worst = worstOf(worst, err);
+                    errors.push_back(err);
+                    unvoicedErrors.push_back(std::abs(played - unvoiced[k]));
+                }
+                ++row;
+            }
+            const double p95 = quantile(errors, 0.95);
+            std::printf("display against the path at %.0f Hz, Oversampling %d: 95th percentile %.3f dB, worst %.3f dB"
+                        " (row %d at %.0f Hz); read without the rate %.3f / %.3f dB\n", rate, mode, p95, worst, worstRow,
+                        worstHz, quantile(unvoicedErrors, 0.95), quantile(unvoicedErrors, 1.0));
+            check(p95 <= kDisplayP95BoundDb && worst <= kDisplayWorstBoundDb,
+                  "the Tube display is the response the path plays at the host rate");
+        }
 }
 
 struct Tone { double h1, h2, h3; };
@@ -740,11 +834,11 @@ void inSwitchTurnIsCrossfaded()
     check(mid <= kSwitchTurnCurvatureRatio, "the mid IN switch is crossfaded, not stepped");
 }
 
-float curveAtRest(const MultiQTube::Parameters& p)
+float curveAtRest(const MultiQTube::Parameters& p, double rate)
 {
     const float hz = 1000.0f;
     float db = 0.0f;
-    MultiQTube::responseDb(p, &hz, 1, &db);
+    MultiQTube::responseDb(p, rate, &hz, 1, &db);
     return db;
 }
 
@@ -762,8 +856,8 @@ double transferError(const MultiQTube::Parameters& p, double rate, double* atHz 
     {
         const float hz = tt::gridHz(i);
         float a = 0.0f, b = 0.0f;
-        MultiQTube::responseDb(p, &hz, 1, &a);
-        MultiQTube::responseDb(rest, &hz, 1, &b);
+        MultiQTube::responseDb(p, rate, &hz, 1, &a);
+        MultiQTube::responseDb(rest, rate, &hz, 1, &b);
         double err = std::abs(static_cast<double>(tt::realisedDb(r, hz, rate)) - static_cast<double>(a - b));
         if (! std::isfinite(err)) err = std::numeric_limits<double>::infinity();
         if (err > worst) { worst = err; if (atHz) *atHz = hz; }
@@ -784,7 +878,7 @@ void transferReadsTheNetworks()
     tt::Result r = tt::fromTube(p, rate);
     check(! r.lowShelf.on && ! r.lowDip.on && ! r.highPeak.on && ! r.highShelf.on && ! r.midLow.on
           && ! r.midDip.on && ! r.midHigh.on, "transfer: a path at rest gets no band");
-    check(std::abs(r.masterDb - curveAtRest(p)) < 0.01f && r.masterDb > 2.5f,
+    check(std::abs(r.masterDb - curveAtRest(p, rate)) < 0.01f && r.masterDb > 2.5f,
           "transfer: master carries the level of the path at rest and the trims");
 
     struct Case { const char* name; MultiQTube::Parameters p; double bound; };
@@ -832,7 +926,7 @@ void transferReadsTheNetworks()
     r = tt::fromTube(p, rate);
     check(! r.lowShelf.on && ! r.lowDip.on && ! r.highPeak.on && ! r.highShelf.on && ! r.midLow.on
           && ! r.midDip.on && ! r.midHigh.on, "transfer: units with IN off get no band");
-    check(std::abs(r.masterDb - curveAtRest(p)) < 0.01f, "transfer: master carries the out path's level");
+    check(std::abs(r.masterDb - curveAtRest(p, rate)) < 0.01f, "transfer: master carries the out path's level");
     for (double sr : { 44100.0, 48000.0, 96000.0 })
     {
         MultiQTube::Parameters q = p;
@@ -954,7 +1048,10 @@ int main()
     responseRows(48000.0, 21000.0);
     responseRows(96000.0, 21000.0);
     responseRows(44100.0, 21000.0);
-    responseRows(32000.0, 15000.0);   // four times the host rate: below 40 kHz the path oversamples 4x
+    // Use the reference measured at each host rate, capped to its measured band in responseRows.
+    responseRows(44100.0, 20000.0, &tubefixture::kTubeResponse44100);
+    responseRows(32000.0, 20000.0, &tubefixture::kTubeResponse32000);
+    displayIsThePathsResponse();
     harmonicRows(48000.0, 0);
     harmonicRows(192000.0, 2);
     driveZeroIsLinear();

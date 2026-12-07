@@ -123,23 +123,28 @@ public:
     }
 
     // Small-signal magnitude response in dB at each of `hz`, for curve displays. Runs the
-    // same networks the audio path does; not for the audio thread (it solves per frequency).
-    static void responseDb(const Parameters& p, const float* hz, int count, float* db) noexcept
+    // same networks the audio path does, voiced as update() voices them at `hostRate` (the
+    // rate prepare() is given); not for the audio thread (it solves per frequency).
+    static void responseDb(const Parameters& p, double hostRate, const float* hz, int count, float* db) noexcept
     {
+        const tubenet::EqpSettings program = programSettings(p);
         tubenet::StateSpace eqp, meq;
-        const bool okE = tubenet::buildEqp(programSettings(p), eqp);
+        const bool okE = tubenet::buildEqp(program, eqp);
         const bool okM = p.midEnabled && tubenet::buildMeq(midSettings(p), meq);
+        const tubenet::Voicing eqpVoicing = tubenet::voicingFor(
+            hostRate, program.in ? tubenet::Unit::program : tubenet::Unit::programOut);
+        const tubenet::Voicing meqVoicing = tubenet::voicingFor(hostRate, tubenet::Unit::midrange);
         const double trim = static_cast<double>(p.inputGain) + static_cast<double>(p.outputGain);
         for (int i = 0; i < count; ++i)
         {
             const double f = std::max(1.0, static_cast<double>(hz[i]));
             double mag2 = 1.0;
             if (okE)
-                mag2 *= tubenet::norm2(tubenet::analogResponse(eqp, f)
-                                       * tubenet::ampResponse(tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, f));
+                mag2 *= tubenet::norm2(tubenet::voicedResponse(eqp, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz,
+                                                               eqpVoicing, f));
             if (okM)
-                mag2 *= tubenet::norm2(tubenet::analogResponse(meq, f)
-                                       * tubenet::ampResponse(tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, f));
+                mag2 *= tubenet::norm2(tubenet::voicedResponse(meq, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz,
+                                                               meqVoicing, f));
             db[i] = static_cast<float>(10.0 * std::log10(std::max(mag2, 1e-30)) + trim);
         }
     }
@@ -383,6 +388,11 @@ private:
         static_assert(tailFor(1) < kTailCap && tailFor(2) < kTailCap && tailFor(4) < kTailCap,
                       "the tail line must be longer than the longest tail");
         tailLength = tailFor(osFactor);
+        // How the reference plays its networks at this host rate (tubenet::Voicing): its
+        // family, not the path's rate, decides.
+        eqpVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::program);
+        eqpOutVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::programOut);
+        meqVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::midrange);
         untilUpdate = 0;
     }
 
@@ -491,7 +501,8 @@ private:
         tubenet::Discrete d;
         if (eqpMoved && tubenet::buildEqp(eqpNow, ss))
         {
-            tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz, d);
+            tubenet::design(ss, internalRate, tubenet::kEqpAmpGain, tubenet::kEqpAmpLowPassHz,
+                            eqpNow.in ? eqpVoicing : eqpOutVoicing, d);
             if (eqpSwitched && ! first)
             {
                 eqpOld = eqpFilter;
@@ -504,7 +515,7 @@ private:
         {
             if (tubenet::buildMeq(meqNow, ss))
             {
-                tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, d);
+                tubenet::design(ss, internalRate, tubenet::kMeqAmpGain, tubenet::kMeqAmpLowPassHz, meqVoicing, d);
                 if (meqSwitched && ! first && ! meqEntering)
                 {
                     meqOld = meqFilter;
@@ -528,6 +539,7 @@ private:
 
     tubenet::NetworkFilter eqpFilter, meqFilter;
     tubenet::NetworkFilter eqpOld, meqOld;   // the design before a switch, while it fades out
+    tubenet::Voicing eqpVoicing, eqpOutVoicing, meqVoicing;
     double eqpFade = 0.0, meqFade = 0.0, fadeStep = 0.0;
     tubeamp::Amp eqpAmp;
     tubeamp::Amp2x meqAmp;
