@@ -3026,14 +3026,15 @@ private:
     //========================================================================
     // TUBE — passive tube program EQ
     //========================================================================
-    // Read-only response, computed by the networks the audio path runs
-    // (MultiQTube::responseDb), so the curve is the small-signal response of the
-    // sound. Recomputed only when a Tube control changes.
+    // Read-only response, computed by the networks the audio path runs, voiced for
+    // the host rate (MultiQTube::responseDb), so the curve is the small-signal
+    // response of the sound. Recomputed only when a Tube control or the rate changes.
     static constexpr int kTubeCurveN = 300;
     static constexpr int kTubeCurveKeys = 20;   // the 18 Tube controls and the two IN switches
     struct TubeCurves
     {
         float key[kTubeCurveKeys] = {};
+        double rate = 0.0;
         bool valid = false;
         float lf[kTubeCurveN], hf[kTubeCurveN], mid[kTubeCurveN], total[kTubeCurveN];
     };
@@ -3072,9 +3073,12 @@ private:
         for (int i = 0; i < 18; ++i) key[i] = values[kParamTubeEqLfBoostGain + i];
         key[18] = values[kParamTubeEqProgramIn];
         key[19] = values[kParamTubeEqMidIn];
-        if (tubeCurves_.valid && std::equal(key, key + kTubeCurveKeys, tubeCurves_.key))
+        const double rate = digitalSampleRate();
+        if (tubeCurves_.valid && tubeCurves_.rate == rate
+            && std::equal(key, key + kTubeCurveKeys, tubeCurves_.key))
             return;
         std::copy(key, key + kTubeCurveKeys, tubeCurves_.key);
+        tubeCurves_.rate = rate;
         tubeCurves_.valid = true;
 
         float hz[kTubeCurveN], rest[kTubeCurveN];
@@ -3090,11 +3094,11 @@ private:
         flat.midLowPeak = flat.midDip = flat.midHighPeak = 0.f;
         flat.inputGain = flat.outputGain = 0.f;
         flat.midEnabled = false;
-        Tube::responseDb(flat, hz, kTubeCurveN, rest);
+        Tube::responseDb(flat, rate, hz, kTubeCurveN, rest);
 
         auto relative = [&](const Tube::Parameters& p, float* out)
         {
-            Tube::responseDb(p, hz, kTubeCurveN, out);
+            Tube::responseDb(p, rate, hz, kTubeCurveN, out);
             for (int i = 0; i < kTubeCurveN; ++i) out[i] -= rest[i];
         };
         Tube::Parameters p = flat;
@@ -3107,7 +3111,7 @@ private:
         p.midEnabled = full.midEnabled;
         p.midLowPeak = full.midLowPeak; p.midDip = full.midDip; p.midHighPeak = full.midHighPeak;
         relative(p, tubeCurves_.mid);
-        Tube::responseDb(full, hz, kTubeCurveN, tubeCurves_.total);
+        Tube::responseDb(full, rate, hz, kTubeCurveN, tubeCurves_.total);
     }
 
     void drawTube(ImDrawList* dl, bool graphVisible)

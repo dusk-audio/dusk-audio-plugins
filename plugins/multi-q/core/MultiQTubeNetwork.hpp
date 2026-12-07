@@ -691,10 +691,12 @@ inline double familyBase(double hostRate) noexcept
 
 // The families measured on the reference are 44.1 kHz (44.1, 88.2 and 176.4) and 32 kHz; every
 // other host rate (the fit's own family, and rates the reference was not measured at) plays
-// the fit as it is.
+// the fit as it is, and so does a rate that is not a rate (zero, negative, not finite).
 inline Voicing voicingFor(double hostRate, Unit unit) noexcept
 {
     Voicing v;
+    if (! (hostRate > 0.0) || ! std::isfinite(hostRate))
+        return v;
     const double base = familyBase(hostRate);
     if (std::abs(base - 44100.0) > 0.5 && std::abs(base - 32000.0) > 0.5)
         return v;
@@ -788,6 +790,19 @@ inline bool warpStates(StateSpace& ss, double k) noexcept
     return true;
 }
 
+// A network times an amplifier response at hz, as the reference plays it at the host rate
+// `voicing` was made for: the curve design() fits its input FIR to, and the one a display
+// of the path draws.
+inline Cx voicedResponse(const StateSpace& ss, double ampGain, double ampLowPassHz,
+                         const Voicing& voicing, double hz) noexcept
+{
+    const double f = voicing.networkRate > 0.0 ? warpHz(hz, voicing.networkRate) : hz * voicing.scale;
+    Cx response = analogResponse(ss, f) * ampResponse(ampGain, ampLowPassHz, f);
+    if (voicing.droopDbPerHz2 != 0.0)
+        response = response * Cx { std::pow(10.0, -voicing.droopDbPerHz2 * hz * hz / 20.0), 0.0 };
+    return response;
+}
+
 // Discrete realisation of a network at `rate`, times an amplifier response, as the reference
 // plays it at the host rate `voicing` was made for.
 inline void design(const StateSpace& ss, double rate, double ampGain, double ampLowPassHz,
@@ -818,11 +833,7 @@ inline void design(const StateSpace& ss, double rate, double ampGain, double amp
     detail::realise(played, rate, out);
     detail::fitInputFir(ss.n, rate, [&](double hz) noexcept
     {
-        const double f = voicing.networkRate > 0.0 ? warpHz(hz, voicing.networkRate) : hz * voicing.scale;
-        Cx goal = analogResponse(ss, f) * ampResponse(ampGain, ampLowPassHz, f);
-        if (voicing.droopDbPerHz2 != 0.0)
-            goal = goal * Cx { std::pow(10.0, -voicing.droopDbPerHz2 * hz * hz / 20.0), 0.0 };
-        return goal;
+        return voicedResponse(ss, ampGain, ampLowPassHz, voicing, hz);
     }, out);
 }
 
