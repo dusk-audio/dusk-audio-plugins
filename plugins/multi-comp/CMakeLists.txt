@@ -65,6 +65,13 @@ juce_add_plugin(MultiComp
 
 # Generate JuceHeader.h
 apply_clap_extension(MultiComp multi-comp audio-effect compressor dynamics mono stereo)
+dusk_clap_use_custom_adapter(MultiComp MultiCompClapWrapper)
+if(TARGET MultiComp_CLAP AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(MultiCompClapLatencyTest tests/test_clap_latency.cpp)
+    target_link_libraries(MultiCompClapLatencyTest PRIVATE clap-core ${CMAKE_DL_LIBS})
+    add_dependencies(MultiCompClapLatencyTest MultiComp_CLAP)
+    add_test(NAME MultiCompClapLatency COMMAND MultiCompClapLatencyTest $<TARGET_FILE:MultiComp_CLAP>)
+endif()
 
 juce_generate_juce_header(MultiComp)
 
