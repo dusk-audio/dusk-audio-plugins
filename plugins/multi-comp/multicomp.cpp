@@ -7,6 +7,7 @@
 #include "HardwareEmulation/TransformerEmulation.h"
 #include "HardwareEmulation/TubeEmulation.h"
 #include "HardwareEmulation/ConvolutionEngine.h"
+#include <algorithm>
 #include <cmath>
 
 // Helper utilities for DSP operations (scalar implementations for cross-platform compatibility)
@@ -371,9 +372,7 @@ public:
 
     int getMaxLatency() const
     {
-        return oversampler4x
-            ? static_cast<int>(std::lround(oversampler4x->getLatencyInSamples()))
-            : 0;
+        return maxOversamplerLatency;
     }
 
     bool isOversamplingEnabled() const { return oversampler2x != nullptr || oversampler4x != nullptr; }
@@ -1076,9 +1075,9 @@ public:
         if (channel < 0 || channel >= numChannels || maxLookaheadSamples <= 0)
             return input;
 
-        // Calculate lookahead delay in samples
+        // The ring is read before it is written, so one full ring of delay is valid.
         int lookaheadSamples = static_cast<int>(std::round((lookaheadMs / 1000.0f) * static_cast<float>(sampleRate)));
-        lookaheadSamples = juce::jlimit(0, maxLookaheadSamples - 1, lookaheadSamples);
+        lookaheadSamples = std::clamp(lookaheadSamples, 0, maxLookaheadSamples);
 
         // Update current lookahead for latency reporting
         if (channel == 0)
@@ -3523,7 +3522,7 @@ public:
         lookaheadBuffer.clear();
 
         // Initialize write positions per channel
-        lookaheadWritePos.resize(static_cast<size_t>(numCh), 0);
+        lookaheadWritePos.assign(static_cast<size_t>(numCh), 0);
 
         // Reset current lookahead samples
         currentLookaheadSamples = 0;
@@ -3540,7 +3539,7 @@ public:
 
         // Calculate lookahead delay in samples (clamped to valid range)
         int lookaheadSamples = static_cast<int>(std::round((lookaheadMs / 1000.0f) * static_cast<float>(sampleRate)));
-        lookaheadSamples = juce::jlimit(0, maxLookaheadSamples - 1, lookaheadSamples);
+        lookaheadSamples = std::clamp(lookaheadSamples, 0, maxLookaheadSamples);
 
         // Update current lookahead for latency reporting (use max across channels)
         if (channel == 0)
@@ -3721,7 +3720,7 @@ public:
             return input;
 
         int lookaheadSamples = static_cast<int>(std::round((lookaheadMs / 1000.0f) * static_cast<float>(sampleRate)));
-        lookaheadSamples = juce::jlimit(0, maxLookaheadSamples - 1, lookaheadSamples);
+        lookaheadSamples = std::clamp(lookaheadSamples, 0, maxLookaheadSamples);
 
         if (lookaheadSamples <= 0)
             return input;
@@ -3746,7 +3745,7 @@ public:
         if (channel >= numChannels || maxLookaheadSamples <= 0 || delaySamples <= 0)
             return input;
 
-        delaySamples = juce::jlimit(1, maxLookaheadSamples - 1, delaySamples);
+        delaySamples = std::clamp(delaySamples, 1, maxLookaheadSamples);
 
         int& writePos = lookaheadWritePos[static_cast<size_t>(channel)];
         int bufferSize = maxLookaheadSamples;
@@ -5115,6 +5114,11 @@ UniversalCompressor::UniversalCompressor()
       currentSampleRate(0.0),  // Set by prepareToPlay from DAW
       currentBlockSize(512)
 {
+    modeValue = parameters.getRawParameterValue("mode");
+    globalLookaheadValue = parameters.getRawParameterValue("global_lookahead");
+    digitalLookaheadValue = parameters.getRawParameterValue("digital_lookahead");
+    sidechainListenValue = parameters.getRawParameterValue("global_sidechain_listen");
+
     // Initialize atomic values explicitly with relaxed ordering
     inputMeter.store(-60.0f, std::memory_order_relaxed);
     outputMeter.store(-60.0f, std::memory_order_relaxed);
@@ -5298,8 +5302,11 @@ void UniversalCompressor::prepareToPlay(double sampleRate, int samplesPerBlock)
     if (antiAliasing)
         antiAliasing->setOversamplingFactor(currentOversamplingFactor);
 
-    // Report actual current latency (oversampling + lookahead) for correct DAW PDC
-    updateLatencyReport();
+    appliedTiming = requestedTiming();
+    if (latchLatency)
+        activationLatency = computeLatencySamples(appliedTiming);
+    else
+        updateLatencyReport();
 
     // GR meter delay only needs to match oversampling latency
     int oversamplingLatency = antiAliasing ? antiAliasing->getLatency() : 0;
@@ -5338,10 +5345,9 @@ void UniversalCompressor::prepareToPlay(double sampleRate, int samplesPerBlock)
     dryWetMixer.setAdditionalLatency(0);
     {
         int digitalDelay = 0;
-        if (getCurrentMode() == CompressorMode::Digital && sampleRate > 0)
+        if (appliedTiming.mode == CompressorMode::Digital && sampleRate > 0)
         {
-            auto* dlParam = parameters.getRawParameterValue("digital_lookahead");
-            float dlMs = (dlParam != nullptr) ? dlParam->load() : 0.0f;
+            const float dlMs = appliedTiming.digitalMs;
             digitalDelay = static_cast<int>(std::round(
                 (dlMs / 1000.0f) * static_cast<float>(sampleRate)));
         }
@@ -5453,6 +5459,13 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     if (!bypassParam)
         return;
 
+    // Keep processing the previous timing until CLAP reactivates us. Changes
+    // with the same delay (including ordinary compressor mode switches) can
+    // take effect in this block.
+    const Timing requested = requestedTiming();
+    if (!latchLatency || computeLatencySamples(requested) == activationLatency)
+        appliedTiming = requested;
+
     // Feed the input-history ring every block so the bypass / 0% mix passthrough can emit dry audio
     // delayed by the CONSTANT reported latency, preserving parallel-bus alignment without changing
     // setLatencySamples from the audio thread (issue #106). preWp = per-channel write position BEFORE
@@ -5487,7 +5500,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     auto emitLatencyAlignedDry = [this, alignPreWp0, alignPreWp1](juce::AudioBuffer<float>& buf)
     {
         const int ns = buf.getNumSamples();
-        const int D = juce::jlimit(0, juce::jmax(0, bypassAlignSize - 1), getLatencySamples());
+        const int D = juce::jlimit(0, juce::jmax(0, bypassAlignSize - 1), processingLatencySamples());
         // Undelayed fallback when the ring is unsized, or this block is larger than it was sized for
         // (an out-of-spec / offline block exceeding prepareToPlay's samplesPerBlock). Delaying it
         // would read history the same block's top-of-block write already overwrote. buf still holds
@@ -5530,9 +5543,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
             // Global lookahead buffer (all modes, native rate)
             if (lookaheadBuffer)
             {
-                float lookaheadMs = 0.0f;
-                if (auto* laParam = parameters.getRawParameterValue("global_lookahead"))
-                    lookaheadMs = laParam->load();
+                const float lookaheadMs = appliedTiming.globalMs;
                 if (lookaheadMs > 0.0f)
                     for (int ch = 0; ch < nc; ++ch)
                         for (int i = 0; i < ns; ++i)
@@ -5596,7 +5607,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
 
         // Cache active mode params once (mirrors the switch below in the
         // standard path but only reads what THIS mode needs).
-        const CompressorMode fastMode = getCurrentMode();
+        const CompressorMode fastMode = appliedTiming.mode;
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, p4 = 0.0f, p5 = 0.0f, p6 = 0.0f, p7 = Constants::FET_THRESHOLD_DB;
         switch (fastMode)
         {
@@ -5636,7 +5647,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
         // computeLatencySamples() already returns 0 while minimal is active.
         // updateLatencyReport() defers the actual setLatencySamples() to the
         // message thread (never from the audio thread — issue #106 / CLAP).
-        if (getLatencySamples() != 0)
+        if (processingLatencySamples() != 0)
             updateLatencyReport();
 
         // Keep the global-lookahead ring + the bypass-fade delay line warm
@@ -5652,9 +5663,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
 
             if (lookaheadBuffer)
             {
-                float lookaheadMs = 0.0f;
-                if (auto* laParam = parameters.getRawParameterValue("global_lookahead"))
-                    lookaheadMs = laParam->load();
+                const float lookaheadMs = appliedTiming.globalMs;
                 if (lookaheadMs > 0.0f)
                     for (int ch = 0; ch < nc; ++ch)
                         for (int i = 0; i < ns; ++i)
@@ -5754,11 +5763,9 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
         // runs at oversampled rate), so stale samples persist for up to 10ms.
         // Extending the fade masks them entirely.
         bypassFadeActualLength = bypassFadeLengthSamples;
-        if (getCurrentMode() == CompressorMode::Digital && digitalCompressor)
+        if (appliedTiming.mode == CompressorMode::Digital && digitalCompressor)
         {
-            float digitalLaMs = 0.0f;
-            if (auto* p = parameters.getRawParameterValue("digital_lookahead"))
-                digitalLaMs = p->load();
+            const float digitalLaMs = appliedTiming.digitalMs;
             if (digitalLaMs > 0.0f)
             {
                 int digitalLaSamples = static_cast<int>(getSampleRate() * digitalLaMs * 0.001);
@@ -5812,9 +5819,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
         // Check for active global lookahead. Digital lookahead is only relevant
         // in Digital mode and operates at the oversampled rate — we can't align
         // against it at native rate (handled by extending the fade instead).
-        float globalLaMs = 0.0f;
-        if (auto* p = parameters.getRawParameterValue("global_lookahead"))
-            globalLaMs = p->load();
+        const float globalLaMs = appliedTiming.globalMs;
 
         int delaySamples = 0;
         if (globalLaMs > 0.0f && bypassFadeDelaySize > 1)
@@ -5870,7 +5875,7 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     // (and an external/global quality switch) can flip it off via
     // setInternalOversamplingEnabled(false).
     bool oversample = internalOversamplingEnabled.load (std::memory_order_relaxed);
-    CompressorMode mode = getCurrentMode();
+    CompressorMode mode = appliedTiming.mode;
 
     // Reset auto-gain state on mode change
     int currentModeInt = static_cast<int>(mode);
@@ -6034,17 +6039,16 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
             auto* p3 = parameters.getRawParameterValue("digital_knee");
             auto* p4 = parameters.getRawParameterValue("digital_attack");
             auto* p5 = parameters.getRawParameterValue("digital_release");
-            auto* p6 = parameters.getRawParameterValue("digital_lookahead");
             auto* p7 = parameters.getRawParameterValue("digital_mix");
             auto* p8 = parameters.getRawParameterValue("digital_output");
             auto* p9 = parameters.getRawParameterValue("digital_adaptive");
-            if (p1 && p2 && p3 && p4 && p5 && p6 && p7 && p8 && p9) {
+            if (p1 && p2 && p3 && p4 && p5 && p7 && p8 && p9) {
                 cachedParams[0] = p1->load();  // threshold
                 cachedParams[1] = p2->load();  // ratio
                 cachedParams[2] = p3->load();  // knee
                 cachedParams[3] = p4->load();  // attack
                 cachedParams[4] = p5->load();  // release
-                cachedParams[5] = p6->load();  // lookahead
+                cachedParams[5] = appliedTiming.digitalMs;  // lookahead
                 cachedParams[6] = p7->load();  // mix
                 // When auto-makeup is enabled, force output to 0dB (unity)
                 cachedParams[7] = autoMakeup ? 0.0f : p8->load();  // output
@@ -6111,8 +6115,6 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     // Get global parameters (autoMakeup already read early for parameter caching)
     auto* distortionTypeParam = parameters.getRawParameterValue("distortion_type");
     auto* distortionAmountParam = parameters.getRawParameterValue("distortion_amount");
-    auto* globalLookaheadParam = parameters.getRawParameterValue("global_lookahead");
-    auto* globalSidechainListenParam = parameters.getRawParameterValue("global_sidechain_listen");
     auto* sidechainEnableParam = parameters.getRawParameterValue("sidechain_enable");
     bool useExternalSidechain = (sidechainEnableParam != nullptr) ? (sidechainEnableParam->load() > 0.5f) : false;
     auto* stereoLinkModeParam = parameters.getRawParameterValue("stereo_link_mode");
@@ -6125,8 +6127,8 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     auto* truePeakQualityParam = parameters.getRawParameterValue("true_peak_quality");
     DistortionType distType = (distortionTypeParam != nullptr) ? static_cast<DistortionType>(static_cast<int>(distortionTypeParam->load())) : DistortionType::Off;
     float distAmount = (distortionAmountParam != nullptr) ? (distortionAmountParam->load() / 100.0f) : 0.0f;
-    float globalLookaheadMs = (globalLookaheadParam != nullptr) ? globalLookaheadParam->load() : 0.0f;
-    bool globalSidechainListen = (globalSidechainListenParam != nullptr) ? (globalSidechainListenParam->load() > 0.5f) : false;
+    const float globalLookaheadMs = appliedTiming.globalMs;
+    const bool globalSidechainListen = appliedTiming.listen;
     // External sidechain auto-detected from signal on the bus (see below)
     int stereoLinkMode = (stereoLinkModeParam != nullptr) ? static_cast<int>(stereoLinkModeParam->load()) : 0;
     int oversamplingFactor = (oversamplingParam != nullptr) ? static_cast<int>(oversamplingParam->load()) : 0;
@@ -6346,15 +6348,10 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
     {
         int globalLookaheadSamples = static_cast<int>(std::round((globalLookaheadMs / 1000.0f) * static_cast<float>(currentSampleRate)));
 
-        // Digital mode's internal lookahead creates a processing delay between dry and wet.
-        // IMPORTANT: The Digital compressor is ALWAYS prepared at 4x rate (for thread safety),
-        // so its internal delay is round(lookaheadMs * baseRate * 4) iterations, regardless of
-        // the current OS factor. When running at < 4x, each iteration = more base-rate time.
         int digitalLookaheadBaseSamples = 0;
         if (mode == CompressorMode::Digital)
         {
-            auto* digitalLookaheadParam = parameters.getRawParameterValue("digital_lookahead");
-            float digitalLookaheadMs = (digitalLookaheadParam != nullptr) ? digitalLookaheadParam->load() : 0.0f;
+            const float digitalLookaheadMs = appliedTiming.digitalMs;
             digitalLookaheadBaseSamples = static_cast<int>(std::round(
                 (digitalLookaheadMs / 1000.0f) * static_cast<float>(currentSampleRate)));
         }
@@ -6364,12 +6361,11 @@ void UniversalCompressor::processBlock(juce::AudioBuffer<float>& hostBuffer, juc
         if (totalLookaheadSamples != lastReportedLookaheadSamples)
         {
             lastReportedLookaheadSamples = totalLookaheadSamples;
-            // Global lookahead is already applied to the buffer before dry capture,
-            // so it doesn't cause dry/wet offset. Only Digital's internal lookahead
-            // (applied inside process()) creates a timing mismatch needing compensation.
-            dryWetMixer.setProcessingLatency(digitalLookaheadBaseSamples);
             updateLatencyReport();
         }
+        // The two lookaheads can change while their sum stays constant. Only the
+        // Digital delay is downstream of dry capture and needs mix compensation.
+        dryWetMixer.setProcessingLatency(digitalLookaheadBaseSamples);
     }
 
     // Apply global lookahead to main input signal (delays audio for look-ahead compression)
@@ -7165,13 +7161,8 @@ juce::AudioProcessorEditor* UniversalCompressor::createEditor()
 
 CompressorMode UniversalCompressor::getCurrentMode() const
 {
-    auto* modeParam = parameters.getRawParameterValue("mode");
-    if (modeParam)
-    {
-        int mode = static_cast<int>(*modeParam);
-        return static_cast<CompressorMode>(juce::jlimit(0, kMaxCompressorModeIndex, mode));  // 8 modes: 0-7 (including Multiband)
-    }
-    return CompressorMode::Opto; // Default fallback
+    const int index = static_cast<int>(modeValue->load(std::memory_order_relaxed));
+    return static_cast<CompressorMode>(std::clamp(index, 0, kMaxCompressorModeIndex));
 }
 
 void UniversalCompressor::fillModeMixCurve(float target, float span, double rate, int numSamples)
@@ -7262,14 +7253,31 @@ void UniversalCompressor::applyAutoGain(juce::AudioBuffer<float>& buffer, int nu
     }
 }
 
-int UniversalCompressor::computeLatencySamples() const
+UniversalCompressor::Timing UniversalCompressor::requestedTiming() const noexcept
 {
-    const auto mode = getCurrentMode();
+    return {getCurrentMode(), globalLookaheadValue->load(std::memory_order_relaxed),
+            digitalLookaheadValue->load(std::memory_order_relaxed),
+            sidechainListenValue->load(std::memory_order_relaxed) > 0.5f};
+}
 
-    // Minimal-processing fast path (Opto/FET/VCA only) skips internal
-    // oversampling AND all lookahead, so it reports ZERO latency. Computing it
-    // here (message thread) keeps the reported PDC in sync WITHOUT the audio
-    // thread ever having to force it to 0 mid-process.
+int UniversalCompressor::requestedLatencySamples() const noexcept
+{
+    return computeLatencySamples(requestedTiming());
+}
+
+int UniversalCompressor::processingLatencySamples() const noexcept
+{
+    return latchLatency ? activationLatency : getLatencySamples();
+}
+
+int UniversalCompressor::computeLatencySamples(const Timing& timing) const noexcept
+{
+    if (latchLatency && timing.listen)
+        return 0;  // Listen outputs the key ahead of the lookahead and oversampling stages.
+
+    const auto mode = timing.mode;
+
+    // The embedded mixer can run these three modes without oversampling or lookahead.
     const bool minimalEffective =
         minimalProcessingMode.load(std::memory_order_relaxed)
         && (mode == CompressorMode::Opto || mode == CompressorMode::FET || mode == CompressorMode::VCA);
@@ -7287,10 +7295,9 @@ int UniversalCompressor::computeLatencySamples() const
     // which may be stale if processSample() hasn't run yet with the new value)
     if (lookaheadBuffer && currentSampleRate > 0)
     {
-        auto* globalLookaheadParam = parameters.getRawParameterValue("global_lookahead");
-        float globalLookaheadMs = (globalLookaheadParam != nullptr) ? globalLookaheadParam->load() : 0.0f;
+        const float globalLookaheadMs = timing.globalMs;
         int globalLookaheadSamples = static_cast<int>(std::round((globalLookaheadMs / 1000.0f) * static_cast<float>(currentSampleRate)));
-        globalLookaheadSamples = juce::jlimit(0, lookaheadBuffer->getMaxLookaheadSamples() - 1, globalLookaheadSamples);
+        globalLookaheadSamples = std::clamp(globalLookaheadSamples, 0, lookaheadBuffer->getMaxLookaheadSamples());
         latency += globalLookaheadSamples;
     }
 
@@ -7299,8 +7306,7 @@ int UniversalCompressor::computeLatencySamples() const
     // to base-rate samples regardless of internal oversampling factor.
     if (mode == CompressorMode::Digital && digitalCompressor && currentSampleRate > 0)
     {
-        auto* digitalLookaheadParam = parameters.getRawParameterValue("digital_lookahead");
-        float digitalLookaheadMs = (digitalLookaheadParam != nullptr) ? digitalLookaheadParam->load() : 0.0f;
+        const float digitalLookaheadMs = timing.digitalMs;
         int digitalLookaheadSamples = static_cast<int>(std::round((digitalLookaheadMs / 1000.0f) * static_cast<float>(currentSampleRate)));
         latency += digitalLookaheadSamples;
     }
@@ -7310,15 +7316,13 @@ int UniversalCompressor::computeLatencySamples() const
 
 void UniversalCompressor::updateLatencyReport()
 {
-    const int latency = computeLatencySamples();
+    // The CLAP adapter publishes activationLatency after prepareToPlay returns.
+    if (latchLatency)
+        return;
+    const int latency = requestedLatencySamples();
     pendingLatencySamples_.store(latency, std::memory_order_relaxed);
 
-    // setLatencySamples() must not run on the audio thread during process() — the
-    // CLAP wrapper turns it into a host latency-changed / restart request, which
-    // is illegal mid-process (clap-validator: "Activated != Processing"; issue
-    // #106 lineage). Apply immediately when on the message thread; otherwise
-    // defer to the AsyncUpdater. PDC is a host-side compensation, so applying it
-    // a message-loop tick later than the audio-thread detection is fine.
+    // Other formats publish from the message thread when a block detects a change.
     if (inProcessBlock_.load(std::memory_order_relaxed))
         triggerAsyncUpdate();          // inside process() — defer to the message thread
     else
@@ -7357,7 +7361,7 @@ void UniversalCompressor::processBlockBypassed(juce::AudioBuffer<float>& buffer,
 
 double UniversalCompressor::getTailLengthSeconds() const
 {
-    return currentSampleRate > 0 ? static_cast<double>(getLatencySamples()) / currentSampleRate : 0.0;
+    return currentSampleRate > 0 ? static_cast<double>(processingLatencySamples()) / currentSampleRate : 0.0;
 }
 
 bool UniversalCompressor::isBusesLayoutSupported(const BusesLayout& layouts) const

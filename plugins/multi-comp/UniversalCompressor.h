@@ -7,6 +7,7 @@
 #include <memory>
 #include "../shared/DryWetMixer.h"
 #include "AutoGainMatcher.h"
+#include "MultiCompActivationLatency.h"
 
 enum class CompressorMode : int
 {
@@ -37,6 +38,7 @@ enum class DistortionType : int
 };
 
 class UniversalCompressor : public juce::AudioProcessor,
+                            public MultiCompActivationLatency,
                             private juce::AsyncUpdater
 {
     // FIRST member, deliberately ahead of the public section. Members are
@@ -64,10 +66,8 @@ public:
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override;
-    // Recompute the reported plugin latency and publish it to the host. Safe to
-    // call from ANY thread: applies immediately on the message thread, defers to
-    // an AsyncUpdater when called from the audio thread (CLAP — and clean host
-    // behaviour — forbids setLatencySamples() during process()).
+    // CLAP publishes during activation. Other wrappers receive the processor
+    // latency directly during prepare and asynchronously after an audio block.
     void updateLatencyReport();
     juce::AudioProcessorParameter* getBypassParameter() const override;
 
@@ -346,9 +346,23 @@ private:
     // Parameter creation
     juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     
-    // Pure computation of the current reported latency (no host call) — shared by
-    // updateLatencyReport() and the deferred async apply.
-    int computeLatencySamples() const;
+    struct Timing
+    {
+        CompressorMode mode = CompressorMode::Opto;
+        float globalMs = 0.0f;
+        float digitalMs = 0.0f;
+        bool listen = false;
+    };
+    const std::atomic<float>* modeValue = nullptr;
+    const std::atomic<float>* globalLookaheadValue = nullptr;
+    const std::atomic<float>* digitalLookaheadValue = nullptr;
+    const std::atomic<float>* sidechainListenValue = nullptr;
+    // Active configuration survives a DSP reset. Only reactivation may change CLAP PDC.
+    Timing appliedTiming;
+    Timing requestedTiming() const noexcept;
+    int computeLatencySamples(const Timing&) const noexcept;
+    int requestedLatencySamples() const noexcept override;
+    int processingLatencySamples() const noexcept;
 
     // RMS of a block across all channels, used by the auto-gain matcher.
     static float blockRms(const juce::AudioBuffer<float>& buffer, int numChannels, int numSamples);
