@@ -32,6 +32,7 @@ on:
       - 'multi-comp-2-v*'
       - 'duskverb-2-v*'
       - 'ring-out-v*'
+      - 'de-esser-v*'
       - 'chord-analyzer-2-v*'
       - 'chord-analyzer-midi-2-v*'
   workflow_dispatch:
@@ -50,6 +51,7 @@ on:
           - 'multi-comp-2'
           - 'duskverb-2'
           - 'ring-out'
+          - 'de-esser'
           - 'chord-analyzer-2'
           - 'chord-analyzer-midi-2'
   pull_request:
@@ -183,6 +185,7 @@ jobs:
             ,{"key":"multi-comp-2","dir":"plugins/multi-comp/daf-plugin","base":"multi-comp-2","project":"MultiComp2DAF","au":"DsMc","uri":"https://dusk-audio.github.io/plugins/multi-comp-2","name":"Multi-Comp 2","tag":"multi-comp-2-v","asset":"multi-comp-2"}
             ,{"key":"duskverb-2","dir":"plugins/DuskVerb/daf-plugin","base":"duskverb-2","project":"DuskVerb2DAF","au":"DsDv","uri":"https://dusk-audio.github.io/plugins/duskverb-2","name":"DuskVerb 2","tag":"duskverb-2-v","asset":"duskverb-2"}
             ,{"key":"ring-out","dir":"plugins/ring-out/daf-plugin","base":"ring-out","project":"RingOutDAF","au":"DsRO","uri":"https://dusk-audio.github.io/plugins/ring-out","name":"Ring Out","tag":"ring-out-v","asset":"ring-out"}
+            ,{"key":"de-esser","dir":"plugins/de-esser/daf-plugin","base":"de-esser","project":"DeEsserDAF","au":"DsEs","uri":"https://dusk-audio.github.io/plugins/de-esser","name":"De-Esser","tag":"de-esser-v","asset":"de-esser"}
             ,{"key":"chord-analyzer-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-2","project":"ChordAnalyzerDAF","au":"DsCA","au_type":"aumu","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-2","name":"Chord Analyzer 2","tag":"chord-analyzer-2-v","asset":"chord-analyzer-2"}
             ,{"key":"chord-analyzer-midi-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-midi-2","project":"ChordAnalyzerDAF","au":"DsCM","au_type":"aumi","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-midi-2","name":"Chord Analyzer MIDI 2","tag":"chord-analyzer-midi-2-v","asset":"chord-analyzer-midi-2"}
           ]
@@ -877,7 +880,7 @@ jobs:
                      "${PLUGIN_BASE}-clap" "${PLUGIN_BASE}-lv2"
 
       - name: Run core and ABI tests (macOS)
-        if: startsWith(matrix.plugin.key, 'chord-analyzer-') || matrix.plugin.key == 'duskverb-2'
+        if: startsWith(matrix.plugin.key, 'chord-analyzer-') || matrix.plugin.key == 'duskverb-2' || matrix.plugin.key == 'de-esser'
         working-directory: ${{ env.PLUGIN_DIR }}
         run: |
           cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
@@ -1154,7 +1157,7 @@ jobs:
             --target "$env:PLUGIN_BASE-vst3" "$env:PLUGIN_BASE-clap"
 
       - name: Build and run core and ABI tests (MSVC)
-        if: startsWith(matrix.plugin.key, 'chord-analyzer-') || matrix.plugin.key == 'duskverb-2'
+        if: startsWith(matrix.plugin.key, 'chord-analyzer-') || matrix.plugin.key == 'duskverb-2' || matrix.plugin.key == 'de-esser'
         working-directory: ${{ env.PLUGIN_DIR }}
         shell: pwsh
         run: |
@@ -1162,8 +1165,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build -C Release --no-tests=error --output-on-failure
 
-      - name: Verify DuskVerb has no external VC++ runtime dependency
-        if: matrix.plugin.key == 'duskverb-2'
+      - name: Verify no external VC++ runtime dependency (DuskVerb 2, De-Esser)
+        if: matrix.plugin.key == 'duskverb-2' || matrix.plugin.key == 'de-esser'
         working-directory: ${{ env.PLUGIN_DIR }}
         shell: pwsh
         run: |

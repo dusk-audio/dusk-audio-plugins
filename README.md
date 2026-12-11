@@ -131,6 +131,16 @@ Feedback eliminator for ringing out stage monitors and PA before soundcheck (DAF
 
 See `plugins/ring-out/README.md` for the engine design and the state model.
 
+### De-Esser - IN DEVELOPMENT
+Split-band de-esser for vocals and other sibilant sources (DAF):
+- A detector compares the sibilance band (ESS FREQ to HI FREQ) with the body of the signal below 1.2 kHz
+- ESS DEPTH cuts the sibilance band and HI DEPTH the band above HI FREQ, each up to 12 dB, only while the band is louder than the body and above THRESHOLD
+- ATTACK sets how fast the cut follows; LISTEN plays either detector band on its own
+- Band edges drag on the graph, which shows the full-depth cut, the cut at the present gate and the input spectrum
+- Mono and stereo (one detector for both channels), 2x oversampled below 80 kHz with 23 samples of latency
+
+See `plugins/de-esser/README.md` for the engine design and the state model.
+
 ### GrooveMind - IN DEVELOPMENT
 > ⚠️ Early development - not functional yet.
 ML-powered intelligent drum pattern generator:
