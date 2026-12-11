@@ -203,10 +203,10 @@ int MultiQDSP::getLatencySamples(const Params& p) const noexcept
     if (eqType != EQType::Digital)
         return limiterLatency;   // process() passes such a block through undelayed
 
-    // The saturating bands' oversamplers sit in series: sum their delays before
-    // rounding (two bands at 2x render 125 samples, not 2 x 63). Each delays
-    // both channels whatever its routing. Solo is left out: process() keeps a
-    // silenced band's delay (see satRefL).
+    // The saturating bands' oversamplers sit in series, each a whole number of
+    // samples (63 at 2x, 66 at 4x). Each delays both channels whatever its
+    // routing. Solo is left out: process() keeps a silenced band's delay (see
+    // satRefL).
     const auto enabled = enabledBands(p);
     int saturating = 0;
     for (int band = 1; band < 7; ++band)

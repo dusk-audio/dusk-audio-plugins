@@ -156,7 +156,7 @@ public:
         for (int mode = 0; mode < 3; ++mode)
         {
             const int f = factorForMode(mode);
-            osDelay[static_cast<size_t>(mode)] = (f > 1 ? measureOversamplerDelay<OversamplerWide>(f) + 1.0 / f : 0.0)
+            osDelay[static_cast<size_t>(mode)] = measureOversamplerDelay<OversamplerWide>(f)
                                                  + static_cast<double>(tubeamp::Amp2x::kDelay + midPad(f)) / f;
         }
         osFactor = factorForMode(osMode);
@@ -207,11 +207,11 @@ public:
     }
 
     // Delay, in host-rate samples, the path renders at Oversampling `mode`: the oversampler's
-    // round trip plus one sample at the oversampled rate, which brings it to a whole number
-    // of host samples (62.5 + 0.5 at 2x, 65.75 + 0.25 at 4x), plus the midrange amplifier's
-    // 2x stage (Amp2x::kDelay at the path's rate, padded to whole host samples: 5.5 + 0.5 at
-    // 2x, 2.75 + 0.25 at 4x, 11 at 1x), which the program unit's output waits out with the
-    // mid section in or out. So the reported latency is the rendered delay, not its rounding.
+    // round trip, a whole number of host samples (63 at 2x, 66 at 4x), plus the midrange
+    // amplifier's 2x stage (Amp2x::kDelay at the path's rate, padded to whole host samples:
+    // 5.5 + 0.5 at 2x, 2.75 + 0.25 at 4x, 11 at 1x), which the program unit's output waits
+    // out with the mid section in or out. So the reported latency is the rendered delay, not
+    // its rounding.
     double oversamplingDelay(int mode) const noexcept
     {
         return osDelay[static_cast<size_t>(std::clamp(mode, 0, 2))];
@@ -354,17 +354,10 @@ private:
     }
 
     // Samples at the path's rate the midrange amplifier's 2x stage needs on top of its own
-    // delay to come to a whole number of host samples.
+    // delay to come to a whole number of host samples: what the tail line delays the path by.
     static constexpr int midPad(int factor) noexcept
     {
         return (factor - tubeamp::Amp2x::kDelay % factor) % factor;
-    }
-
-    // Samples the tail line delays the path by at a rate factor: the one oversampled sample
-    // that completes the oversampler's round trip, and the midrange stage's padding.
-    static constexpr int tailFor(int factor) noexcept
-    {
-        return (factor > 1 ? 1 : 0) + midPad(factor);
     }
 
     int factorForMode(int mode) const noexcept
@@ -385,9 +378,9 @@ private:
         // The line reads `tailLength` samples back from the one just written: a tail as long as
         // the line would read that sample itself, with no delay. Every factor the path runs at
         // (factorForMode: 1, 2 or 4) has to fit.
-        static_assert(tailFor(1) < kTailCap && tailFor(2) < kTailCap && tailFor(4) < kTailCap,
+        static_assert(midPad(1) < kTailCap && midPad(2) < kTailCap && midPad(4) < kTailCap,
                       "the tail line must be longer than the longest tail");
-        tailLength = tailFor(osFactor);
+        tailLength = midPad(osFactor);
         // How the reference plays its networks at this host rate (tubenet::Voicing): its
         // family, not the path's rate, decides.
         eqpVoicing = tubenet::voicingFor(baseSampleRate, tubenet::Unit::program);

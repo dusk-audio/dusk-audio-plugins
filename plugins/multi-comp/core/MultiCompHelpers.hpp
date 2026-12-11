@@ -428,13 +428,21 @@ inline void delayLineBlock(float* line, int size, int& write, int delay,
 class MultiCompAntiAliasing
 {
 public:
+    // The latency this stage reports at every factor: 67 samples, as Multi-Comp has
+    // always reported. The wide stage's round trips are whole numbers (63 at 2x, 66 at
+    // 4x) and the base-rate compensation makes up the rest, so the output is what it was
+    // when phase-rate padding had to fill in the half and quarter samples the decimators
+    // used to leave.
+    static constexpr int kLatency = 67;
+    static_assert(OversamplerT<hbtaps::StageAwide>::latencyFor(4) <= static_cast<float>(kLatency)
+                      && OversamplerT<hbtaps::StageAwide>::latencyFor(2) <= static_cast<float>(kLatency),
+                  "the anti-aliasing latency must cover the longest round trip");
+
     void prepare(int maxBlock) noexcept
     {
         blockScratch.assign(static_cast<size_t>(MultiCompOversamplerWide::blockScratch(std::max(1, maxBlock))), 0.0f);
         decimated.assign(static_cast<size_t>(std::max(1, maxBlock)), 0.0f);
-        MultiCompOversamplerWide maxOversampler;
-        maxOversampler.setFactor(4);
-        maxLatency = static_cast<int>(std::lround(maxOversampler.latency()));
+        maxLatency = kLatency;
         compensation.assign(static_cast<size_t>(std::max(1, maxLatency + 1)), 0.0f);
         writePosition = 0;
         setFactor(factor);
@@ -445,43 +453,18 @@ public:
         oversamplingOff = factorValue <= 1;
         use4x = factorValue >= 4;
         oversampler.setFactor(oversamplingOff ? 1 : (use4x ? 4 : 2));
-        // The streaming decimators emit their odd polyphase sample, making the
-        // rendered delays 62.5 (2x) and 65.75 (4x) with the 127-tap wide stage
-        // (22.5 / 25.75 with the classic 47-tap set). Exact phase-rate padding
-        // brings both paths to the helper's integer 67-sample contract.
-        const int requiredPhaseDelay = oversamplingOff ? 0 : (use4x ? 5 : 1);
-        if (requiredPhaseDelay != phaseDelaySamples)
-        {
-            phaseDelaySamples = requiredPhaseDelay;
-            phaseDelay.fill(0.0f);
-            phaseWritePosition = 0;
-        }
         compensationDelay = std::clamp(maxLatency - (oversamplingOff ? 0
-            : static_cast<int>(std::lround(oversampler.latency()))), 0, maxLatency);
+            : static_cast<int>(oversampler.latency())), 0, maxLatency);
     }
     void reset() noexcept
     {
         oversampler.reset();
         std::fill(compensation.begin(), compensation.end(), 0.0f);
-        phaseDelay.fill(0.0f);
         writePosition = 0;
-        phaseWritePosition = 0;
     }
     template <class Fn> float process(float input, Fn&& fn) noexcept
     {
-        if (phaseDelaySamples <= 0)
-        {
-            const float wet = oversampler.processSample(input, static_cast<Fn&&>(fn));
-            return compensateBaseRate(wet);
-        }
-        const float wet = oversampler.processSample(input, [this, &fn](float sample) noexcept {
-            const float processed = fn(sample);
-            const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
-            phaseDelay[static_cast<size_t>(phaseWritePosition)] = processed;
-            phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
-            return delayed;
-        });
-        return compensateBaseRate(wet);
+        return compensateBaseRate(oversampler.processSample(input, static_cast<Fn&&>(fn)));
     }
     template <class Fn> float processSample(float input, Fn&& fn) noexcept { return process(input, static_cast<Fn&&>(fn)); }
     // process() over a block, for a phase function that does not feed back
@@ -499,22 +482,13 @@ public:
         downsampleBlock(phases, n, output);
     }
     // upsampleSample() / downsampleSample() for n samples; phases interleaved,
-    // getFactor() per sample. downsampleBlock() consumes `phases`.
+    // getFactor() per sample.
     void upsampleBlock(const float* input, int n, float* phases) noexcept
     {
         oversampler.upsampleBlock(input, n, phases, blockScratch.data());
     }
-    void downsampleBlock(float* phases, int n, float* output) noexcept
+    void downsampleBlock(const float* phases, int n, float* output) noexcept
     {
-        // downsampleSample()'s phase delay, phase by phase in order.
-        if (phaseDelaySamples > 0)
-            for (int k = 0; k < n * oversampler.getFactor(); ++k)
-            {
-                const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
-                phaseDelay[static_cast<size_t>(phaseWritePosition)] = phases[k];
-                phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
-                phases[k] = delayed;
-            }
         // compensateBaseRate() for every sample: delayLineBlock() is the same ring a block at a time. At 1x the
         // phases are the host-rate samples already.
         if (oversampler.getFactor() == 1)
@@ -530,17 +504,8 @@ public:
     {
         oversampler.upsampleSample(input, phases);
     }
-    float downsampleSample(float* phases) noexcept
+    float downsampleSample(const float* phases) noexcept
     {
-        const int phaseCount = oversampler.getFactor();
-        if (phaseDelaySamples > 0)
-            for (int phase = 0; phase < phaseCount; ++phase)
-            {
-                const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
-                phaseDelay[static_cast<size_t>(phaseWritePosition)] = phases[phase];
-                phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
-                phases[phase] = delayed;
-            }
         return compensateBaseRate(oversampler.downsampleSample(phases));
     }
     float latency() const noexcept { return static_cast<float>(maxLatency); }
@@ -589,8 +554,6 @@ private:
     int compensationDelay = 0;   // maxLatency minus the current factor's FIR latency (setFactor)
     std::vector<float> blockScratch;   // processBlock()
     std::vector<float> decimated;      // downsampleBlock(): the host-rate samples before compensateBaseRateBlock()
-    std::array<float, 5> phaseDelay{};
-    int phaseDelaySamples = 1, phaseWritePosition = 0;
 };
 
 // An upsample-only detector feed whose phases only some modes read (the BUS

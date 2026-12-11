@@ -2,7 +2,7 @@
 // #148: soloing a band never changes Multi-Q 2's latency or its output timing.
 //
 // With Oversampling at 2x or 4x, every band with saturation on delays the
-// output by its oversamplers' round trip (62.5 or 65.75 samples). A solo
+// output by its oversamplers' round trip (63 or 66 samples). A solo
 // silences the other bands; if their delay went with them, the reported
 // latency would change on every solo click (a CLAP host would restart the
 // plugin each time) or the soloed output would move in time against the rest
@@ -11,7 +11,7 @@
 //   * the reported latency is the same with and without solo, in every mode
 //     and setting, at activation and while running (no restart request);
 //   * a soloed band (plain or delta) lines up with the unsoloed output to the
-//     sample, including the fractional part of the oversamplers' delay;
+//     sample;
 //   * engaging and releasing solo stays a click-free crossfade, also when a
 //     silenced band saturates and boosts or cuts, and so does switching a
 //     saturating band on or off;

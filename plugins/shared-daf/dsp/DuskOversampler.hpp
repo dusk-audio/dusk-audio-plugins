@@ -17,6 +17,9 @@
 // The functor is called `factor` times per input sample, at the oversampled
 // rate, and must return the processed sample. Latency (fixed group delay of
 // the up+down FIR round trip) is reported in base-rate samples by latency().
+// With the default decimator reads it is a whole number at every factor: the
+// round trip is linear phase and a host that compensates latency() lines it up
+// exactly with a dry copy.
 
 #pragma once
 
@@ -87,6 +90,30 @@ private:
     int   pos = 0;
 };
 
+// Feeds a halfband decimator one pair of fast-rate samples, in order, and returns its
+// slow-rate output, read either between the two pushes (kReadEarly) or after both.
+// Both reads see the same stopband, so they alias alike, but reading early delays the
+// output by one fast-rate sample more: a zero-stuffed up/down pair with centre tap C
+// delays by 2C fast-rate samples read early and by 2C - 1 read late. OversamplerT
+// below picks the read for each stage (DecimatorReads) so that, by default, every
+// round trip is a whole number of slow-rate samples.
+template <bool kReadEarly, int L, int NSide>
+inline float decimatePair(HalfbandFIR<L, NSide>& fir, const float* taps, float first, float second) noexcept
+{
+    fir.push(first);
+    if constexpr (kReadEarly)
+    {
+        const float y = fir.out(taps);
+        fir.push(second);
+        return y;
+    }
+    else
+    {
+        fir.push(second);
+        return fir.out(taps);
+    }
+}
+
 // Halfband tap sets (scipy remez; halfband-exact).
 namespace hbtaps
 {
@@ -111,10 +138,10 @@ namespace hbtaps
         -0.0000735499f, 0.0000254803f, -0.0000063102f,
     };
     // stage A-wide: 127-tap halfband, transition 0.042, stopband -90 dB. Passband
-    // flat to within 0.001 dB up to 20 kHz at a 44.1 kHz base rate (kA sags 1.18 dB
-    // there: its passband ends at 0.86 Nyquist). Costs 63 base samples of latency
-    // instead of 23; use it where the host compensates latency and the reference
-    // being matched is flat to 20 kHz (Multi-Comp 2). Round trip -11.6 dB at Nyquist.
+    // flat to within 0.001 dB up to 20 kHz at a 44.1 kHz base rate (kA's round trip
+    // sags 1.14 dB there: its passband ends at 0.86 Nyquist). Costs 63 base samples of
+    // latency instead of 23; use it where the host compensates latency and the reference
+    // being matched is flat to 20 kHz (Multi-Comp 2). Round trip -6 dB at Nyquist.
     static constexpr float kAwide[32] = {
         0.3180152602f, -0.1052223122f, 0.0622032639f, -0.0434505883f,
         0.0328014530f, -0.0258512876f, 0.0209085984f, -0.0171858670f,
@@ -137,10 +164,20 @@ namespace hbtaps
     struct StageAdeep { static constexpr int L = 71;  static constexpr int NSide = 18; static constexpr const float* taps = kAdeep; };
 }
 
+// Which read each decimator of an OversamplerT takes (see decimatePair()).
+//   WholeSample: every round trip is a whole number of base samples, exactly what
+//                latency() reports. Use this one.
+//   Late:        every decimator reads after both pushes, as the class always did
+//                before. The round trip is then half a base sample under latency() at
+//                2x and three quarters under it at 4x (22.5 and 25.75 with the 47-tap
+//                stage, reported as 23 and 26.5: each halfband counted by its centre
+//                tap). Kept for TapeMachine 2, whose reported latency and Input path
+//                delay were measured on top of this schedule and its figures.
+enum class DecimatorReads { WholeSample, Late };
+
 // Streaming oversampler parameterised on its base<->2x halfband (stage A). The
-// 2x<->4x inner stage is always the 15-tap kB set. `Oversampler` below is the
-// original 47-tap instantiation and is byte-identical to the pre-template class.
-template <class StageA>
+// 2x<->4x inner stage is always the 15-tap kB set.
+template <class StageA, DecimatorReads kReads = DecimatorReads::WholeSample>
 class OversamplerT
 {
 public:
@@ -158,16 +195,27 @@ public:
     // For a caller that restarts the path behind the interpolators and wants no cut.
     void resetInterpolators() noexcept { upA.reset(); upB.reset(); }
 
-    // Fixed group delay of the up+down FIR round trip, in base-rate samples.
-    // 2x stage (L taps): L-1 samples @2x = (L-1)/2 base (23 for the 47-tap set,
-    // 63 for the 127-tap set). 4x stage (15-tap): 14 @4x = 3.5 base.
+    // Fixed group delay of the up+down FIR round trip, in base-rate samples. With
+    // WholeSample reads (see decimatePair() for the two reads):
+    //   2x: the stage-A decimator reads early, L-1 samples @2x = (L-1)/2 base (23 for
+    //       the 47-tap set, 63 for the 127-tap set).
+    //   4x: the inner 15-tap decimator reads early, 14 @4x = 3.5 base, and the outer
+    //       one late, half a base sample under the 2x figure, so the two add up to
+    //       (L-1)/2 + 3 (26 and 66). With the outer decimator read early, neither
+    //       inner read gives a whole number: the inner pair adds 3.25 or 3.5.
+    // With Late reads, the figures this class has always reported: (L-1)/2 at 2x and
+    // (L-1)/2 + 3.5 at 4x, over the round trip by 0.5 and 0.75 (see DecimatorReads).
+    // DuskOversamplerTest measures each round trip against this.
+    static constexpr bool  kLateReads = kReads == DecimatorReads::Late;
     static constexpr float kStageALatency = static_cast<float>(StageA::L - 1) / 2.0f;
-    float latency() const noexcept
+    static constexpr float kStageBLatency = 3.5f;
+    static constexpr float latencyFor(int f) noexcept
     {
-        if (factor == 4) return kStageALatency + 3.5f;
-        if (factor == 2) return kStageALatency;
+        if (f == 4) return (kLateReads ? kStageALatency : kStageALatency - 0.5f) + kStageBLatency;
+        if (f == 2) return kStageALatency;
         return 0.0f;
     }
+    float latency() const noexcept { return latencyFor(factor); }
 
     template <class Fn>
     float processSample(float x, Fn&& f) noexcept
@@ -175,10 +223,10 @@ public:
         if (factor == 1)
             return f(x);
         if (factor == 2)
-            return process2x(x, static_cast<Fn&&>(f));
+            return process2x<!kLateReads>(x, static_cast<Fn&&>(f));
 
         // 4x = 2x nested inside 2x. Outer works base<->2x; inner works 2x<->4x.
-        return process2x(x, [this, &f](float s) noexcept { return process4xInner(s, f); });
+        return process2x<false>(x, [this, &f](float s) noexcept { return process4xInner(s, f); });
     }
 
     // Split form for a caller that must process multiple channels in lockstep.
@@ -218,44 +266,35 @@ public:
     {
         if (factor == 1) return phases[0];
         if (factor == 2)
-        {
-            downA.push(phases[0]);
-            downA.push(phases[1]);
-            return downA.out(StageA::taps);
-        }
+            return decimatePair<!kLateReads>(downA, StageA::taps, phases[0], phases[1]);
 
-        downB.push(phases[0]);
-        downB.push(phases[1]);
-        const float a0 = downB.out(hbtaps::kB);
-        downB.push(phases[2]);
-        downB.push(phases[3]);
-        const float a1 = downB.out(hbtaps::kB);
-        downA.push(a0);
-        downA.push(a1);
-        return downA.out(StageA::taps);
+        const float a0 = decimatePair<!kLateReads>(downB, hbtaps::kB, phases[0], phases[1]);
+        const float a1 = decimatePair<!kLateReads>(downB, hbtaps::kB, phases[2], phases[3]);
+        return decimatePair<false>(downA, StageA::taps, a0, a1);
     }
 
 private:
-    // base <-> 2x via stage A.
-    template <class Fn>
+    // base <-> 2x via stage A. kReadEarly: the decimator's read, see latency().
+    template <bool kReadEarly, class Fn>
     float process2x(float x, Fn&& f) noexcept
     {
         upA.push(x);        const float a0 = 2.0f * upA.out(StageA::taps);
         upA.push(0.0f);     const float a1 = 2.0f * upA.outAfterStuffedZeroExact();
-        downA.push(f(a0));
-        downA.push(f(a1));
-        return downA.out(StageA::taps);
+        const float y0 = f(a0);
+        const float y1 = f(a1);
+        return decimatePair<kReadEarly>(downA, StageA::taps, y0, y1);
     }
 
-    // one 2x-rate sample -> 4x, process, -> back to 2x, via stage B.
+    // one 2x-rate sample -> 4x, process, -> back to 2x, via stage B (read early
+    // unless kLateReads).
     template <class Fn>
     float process4xInner(float s, Fn&& f) noexcept
     {
         upB.push(s);        const float b0 = 2.0f * upB.out(hbtaps::kB);
         upB.push(0.0f);     const float b1 = 2.0f * upB.outAfterStuffedZeroExact();
-        downB.push(f(b0));
-        downB.push(f(b1));
-        return downB.out(hbtaps::kB);
+        const float y0 = f(b0);
+        const float y1 = f(b1);
+        return decimatePair<!kLateReads>(downB, hbtaps::kB, y0, y1);
     }
 
     int factor = 2;

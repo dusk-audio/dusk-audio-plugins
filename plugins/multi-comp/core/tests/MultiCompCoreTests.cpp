@@ -4000,6 +4000,9 @@ struct ClassicOversamplerReference
     ClassicReferenceFir<47, 12> upA, downA;
     ClassicReferenceFir<15, 4> upB, downB;
 
+    // Each decimator is read either right after the first sample of its pair or after
+    // both: the first at 2x and for the 4x inner stage, both for the 4x outer stage,
+    // which is what makes every round trip a whole number of samples.
     float process(float input, int factor)
     {
         if (factor == 1) return input;
@@ -4009,20 +4012,24 @@ struct ClassicOversamplerReference
             upA.push(phase == 0 ? input : 0.0f);
             outer[phase] = 2.0f * upA.convolve(stageA);
         }
-        for (float sample : outer)
+        const int outerReadAfter = factor == 2 ? 0 : 1;
+        float result = 0.0f;
+        for (int k = 0; k < 2; ++k)
         {
+            float sample = outer[static_cast<size_t>(k)];
             if (factor == 4)
             {
                 for (int phase = 0; phase < 2; ++phase)
                 {
                     upB.push(phase == 0 ? sample : 0.0f);
                     downB.push(2.0f * upB.convolve(stageB));
+                    if (phase == 0) sample = downB.convolve(stageB);
                 }
-                sample = downB.convolve(stageB);
             }
             downA.push(sample);
+            if (k == outerReadAfter) result = downA.convolve(stageA);
         }
-        return downA.convolve(stageA);
+        return result;
     }
 };
 
@@ -4053,12 +4060,12 @@ void testClassicOversamplerByteIdentity()
                 if (std::memcmp(&expected[i], &rendered[i], sizeof(float)) != 0)
                     ++differingSamples;
             }
-            const float expectedLatency = factor == 1 ? 0.0f : factor == 2 ? 23.0f : 26.5f;
+            const float expectedLatency = factor == 1 ? 0.0f : factor == 2 ? 23.0f : 26.0f;
             std::printf("classic FIR: factor=%d pass=%d differing_samples=%zu/4096 latency=%.1f\n",
                         factor, pass, differingSamples, actual.latency());
             require(std::memcmp(expected.data(), rendered.data(), sizeof(expected)) == 0,
                     "classic alias is byte-identical to independent 47-tap reference (0 ULP)");
-            require(actual.latency() == expectedLatency, "classic latency remains 0/23/26.5");
+            require(actual.latency() == expectedLatency, "classic latency remains 0/23/26");
         }
     }
 }
@@ -4125,11 +4132,11 @@ void testWideOversamplerResponse()
         for (double frequency : {1000.0, 10000.0, 15000.0, 19000.0, 20000.0, 21000.0})
             std::printf("wide FIR: factor=%d Hz=%.0f standalone=%+.9f helper=%+.9f dB\n",
                         factor, frequency, measured.magnitudeDb(frequency), integrated.magnitudeDb(frequency));
-        require(std::abs(measured.centroid - (factor == 2 ? 62.5 : 65.75))
-                    <= (factor == 2 ? 0.05 : 0.1), "wide FIR energy centroid matches rendered delay");
-        require(measured.latency == (factor == 2 ? 63.0f : 66.5f),
-                "wide FIR reports 63/66.5 samples");
-        require(std::abs(control.magnitudeDb(20000.0) + 1.18) <= 0.05,
+        require(std::abs(measured.centroid - (factor == 2 ? 63.0 : 66.0)) <= 1.0e-3,
+                "wide FIR energy centroid matches rendered delay");
+        require(measured.latency == (factor == 2 ? 63.0f : 66.0f),
+                "wide FIR reports 63/66 samples");
+        require(std::abs(control.magnitudeDb(20000.0) + 1.14) <= 0.05,
                 "classic control retains its 20 kHz droop at 44.1 kHz");
         for (double frequency : {1000.0, 10000.0, 15000.0, 19000.0, 20000.0})
         {
@@ -4185,9 +4192,9 @@ void testWideDigitalLatencyContract()
 // in whole host samples. Rounded at the mode rate, the delay missed the report by a quarter or half a host sample
 // wherever the lookahead does not round to the same thing at both rates (2x / 4x: 24 of the 75 settings below, e.g.
 // 0.1 ms at 44.1 kHz delayed 4.5 samples against a report of 4), while the bypass and listen paths sit at the report.
-// With Ratio 1 the Digital path is linear, and every stage in it (the halfband FIRs, their phase-rate padding, the
-// delay lines) is a symmetric FIR or a pure delay, so the response is linear phase and its first moment is its delay
-// exactly: 4.5e-13 samples from the report on every setting that matched, against 0.25 for the smallest miss.
+// With Ratio 1 the Digital path is linear, and every stage in it (the halfband FIRs, the delay lines) is a symmetric
+// FIR or a pure delay, so the response is linear phase and its first moment is its delay exactly: 4.5e-13 samples
+// from the report on every setting that matched, against 0.25 for the smallest miss.
 void testDigitalLookaheadDelayMatchesReportedLatency()
 {
     constexpr int kImpulseAt = 3000, kTotal = kImpulseAt + 12000, kBlock = 512;

@@ -131,16 +131,26 @@ public:
         phase1 = 2.0f * (0.5f * upHistory.at(NSide - 1) + 0.0f);
     }
 
-    // Decimate one pair of phases (pushed in order) to one sample.
-    float down(float phase0, float phase1, const float* taps) noexcept
+    // Decimate one pair of phases (pushed in order) to one sample: OversamplerT's
+    // decimatePair(), read after both pushes (downLate) or between them (downEarly).
+    // Late, the centre is a phase-0 sample and the side taps run over phase 1; early,
+    // the other way round, with the centre taken before phase 1 is pushed.
+    float downLate(float phase0, float phase1, const float* taps) noexcept
     {
         downEven.push(phase0);
         downOdd.push(phase1);
         return halfbandSum<NSide>(0.5f * downEven.at(NSide - 1), downOdd.nearHalf(), downOdd.farHalf(), taps);
     }
+    float downEarly(float phase0, float phase1, const float* taps) noexcept
+    {
+        downEven.push(phase0);
+        const float y = halfbandSum<NSide>(0.5f * downOdd.at(NSide - 1), downEven.nearHalf(), downEven.farHalf(), taps);
+        downOdd.push(phase1);
+        return y;
+    }
 
-    // up() for each of n samples into phases[2i], phases[2i + 1], and down()
-    // for each of n interleaved pairs: the same sums on the same values, read
+    // up() for each of n samples into phases[2i], phases[2i + 1], and downLate() /
+    // downEarly() for each of n interleaved pairs: the same sums on the same values, read
     // from linear copies of the history and the block (halfbandSums()), so no
     // window load waits on a sample just stored. Scratch: blockScratch(n) floats.
     static constexpr int kSpan = 2 * NSide;
@@ -163,12 +173,23 @@ public:
         keepTail(upHistory, x, n);
     }
 
+    void downBlockLate(const float* pairs, int n, const float* taps, float* out, float* scratch) noexcept
+    {
+        downBlock<false>(pairs, n, taps, out, scratch);
+    }
+    void downBlockEarly(const float* pairs, int n, const float* taps, float* out, float* scratch) noexcept
+    {
+        downBlock<true>(pairs, n, taps, out, scratch);
+    }
+
+private:
+    template <bool kReadEarly>
     void downBlock(const float* pairs, int n, const float* taps, float* out, float* scratch) noexcept
     {
         const int m = n + kSpan;
         float* even = scratch;
         float* odd = scratch + m;
-        float* start = scratch + 2 * m;      // the centre terms, 0.5 x the even phase
+        float* start = scratch + 2 * m;      // the centre terms
         for (int i = 0; i < n; ++i)
         {
             even[kSpan + i] = pairs[2 * i];
@@ -176,13 +197,22 @@ public:
         }
         fillHistory(downEven, even);
         fillHistory(downOdd, odd);
-        for (int i = 0; i < n; ++i) start[i] = 0.5f * even[kSpan + i - (NSide - 1)];
-        halfbandSums<NSide>(start, odd, n, taps, out);
+        if constexpr (kReadEarly)
+        {
+            // 0.5 x the phase-1 sample NSide pairs back; the side taps over phase 0.
+            for (int i = 0; i < n; ++i) start[i] = 0.5f * odd[kSpan + i - NSide];
+            halfbandSums<NSide>(start, even, n, taps, out);
+        }
+        else
+        {
+            // 0.5 x the phase-0 sample NSide - 1 pairs back; the side taps over phase 1.
+            for (int i = 0; i < n; ++i) start[i] = 0.5f * even[kSpan + i - (NSide - 1)];
+            halfbandSums<NSide>(start, odd, n, taps, out);
+        }
         keepTail(downEven, even + kSpan, n);
         keepTail(downOdd, odd + kSpan, n);
     }
 
-private:
     static void fillHistory(const HalfbandHistory<NSide>& history, float* linear) noexcept
     {
         for (int age = kSpan - 1; age >= 0; --age) linear[kSpan - 1 - age] = history.at(age);
@@ -221,13 +251,9 @@ public:
     int getFactor() const noexcept { return factor; }
     void reset() noexcept { outer.reset(); inner.reset(); }
 
-    static constexpr float kStageALatency = static_cast<float>(Stage::L - 1) / 2.0f;
-    float latency() const noexcept
-    {
-        if (factor == 4) return kStageALatency + 3.5f;
-        if (factor == 2) return kStageALatency;
-        return 0.0f;
-    }
+    // OversamplerT's figure, a whole number at every factor: its decimators are read
+    // the same way (early at 2x; at 4x early for the inner stage, late for the outer).
+    float latency() const noexcept { return OversamplerT<Stage>::latencyFor(factor); }
 
     template <class Fn>
     float processSample(float x, Fn&& f) noexcept
@@ -239,11 +265,11 @@ public:
         {
             const float y0 = f(a0);
             const float y1 = f(a1);
-            return outer.down(y0, y1, Stage::taps);
+            return outer.downEarly(y0, y1, Stage::taps);
         }
         const float y0 = processInner(a0, f);
         const float y1 = processInner(a1, f);
-        return outer.down(y0, y1, Stage::taps);
+        return outer.downLate(y0, y1, Stage::taps);
     }
 
     void upsampleSample(float x, float* phases) noexcept
@@ -297,21 +323,21 @@ public:
         }
         if (factor == 2)
         {
-            outer.downBlock(phases, n, Stage::taps, out, scratch);
+            outer.downBlockEarly(phases, n, Stage::taps, out, scratch);
             return;
         }
         float* stream = scratch;   // the decimated 2x samples, in order
-        inner.downBlock(phases, 2 * n, hbtaps::kB, stream, scratch + 2 * n);
-        outer.downBlock(stream, n, Stage::taps, out, scratch + 2 * n);
+        inner.downBlockEarly(phases, 2 * n, hbtaps::kB, stream, scratch + 2 * n);
+        outer.downBlockLate(stream, n, Stage::taps, out, scratch + 2 * n);
     }
 
     float downsampleSample(const float* phases) noexcept
     {
         if (factor == 1) return phases[0];
-        if (factor == 2) return outer.down(phases[0], phases[1], Stage::taps);
-        const float a0 = inner.down(phases[0], phases[1], hbtaps::kB);
-        const float a1 = inner.down(phases[2], phases[3], hbtaps::kB);
-        return outer.down(a0, a1, Stage::taps);
+        if (factor == 2) return outer.downEarly(phases[0], phases[1], Stage::taps);
+        const float a0 = inner.downEarly(phases[0], phases[1], hbtaps::kB);
+        const float a1 = inner.downEarly(phases[2], phases[3], hbtaps::kB);
+        return outer.downLate(a0, a1, Stage::taps);
     }
 
 private:
@@ -324,7 +350,7 @@ private:
         inner.up(s, hbtaps::kB, b0, b1);
         const float y0 = f(b0);
         const float y1 = f(b1);
-        return inner.down(y0, y1, hbtaps::kB);
+        return inner.downEarly(y0, y1, hbtaps::kB);
     }
 
     int factor = 2;

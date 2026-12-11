@@ -398,10 +398,10 @@ std::vector<double> oversamplerImpulse(int factor)
 
 // The delay the core's oversampling renders, measured, in base-rate samples:
 // the centroid of the round trip's impulse response, sum(n h[n]) / sum(h[n]),
-// its group delay at DC. The halfbands are linear phase, so it is the delay at
-// every frequency (testLatencyIsTheRenderedDelay checks that). It lies on a
-// quarter-sample grid, and is snapped to 1/64 so float noise cannot move 22.5
-// (2x) off its half before it is rounded.
+// its group delay at DC. The round trip is linear phase, so it is the delay at
+// every frequency (testLatencyIsTheRenderedDelay checks that). It is a whole
+// number of samples, snapped to 1/64 so float noise cannot move it before it is
+// rounded.
 double renderedDelay(int factor)
 {
     if (factor <= 1)
@@ -416,7 +416,7 @@ double renderedDelay(int factor)
     return std::round(moment / sum * 64.0) / 64.0;
 }
 
-// The latency the core must report at a factor: that delay rounded, half up.
+// The latency the core must report at a factor: that delay, rounded.
 int renderedLatency(int factor)
 {
     return (int)std::lround(renderedDelay(factor));
@@ -496,7 +496,8 @@ void testReferenceRateIsBitIdentical()
             CHECK(same, "%s at %.0f Hz x%d is not bit-identical to the reference core", names[p], rate.host, factor);
             // The meter as the frozen core's. The latency as the delay the
             // core renders (testLatencyIsTheRenderedDelay): the frozen core
-            // reported the oversampler's latency(), 27 at 4x for 25.75.
+            // reports the oversampler's latency(), which the live core once
+            // could not use (it counted 26.5 at 4x for a rendered 25.75).
             CHECK(live.latency == renderedLatency(factor)
                       && std::memcmp(&live.outPeakL, &ref.outPeakL, sizeof(float)) == 0,
                   "%s at %.0f Hz x%d: latency %d (the rendered delay rounds to %d) or meter differ", names[p],
@@ -585,6 +586,9 @@ void testReferenceRateIsBitIdentical()
 // them. These aggregates of the 4x sound at 48 kHz, dial API, both voicings,
 // can. Aggregates rather than bits, so they hold across compilers and
 // architectures; re-measure them only when the 4x sound is meant to change.
+// Last re-measured when the 4x round trip became a whole 26 samples (it was
+// 25.75): the output moved a quarter sample later, which moves the sampled
+// peaks by up to 1.4% and the RMS by up to 0.12%.
 // The tolerances sit well above what fused multiply-add moves them (4e-6 RMS,
 // 2e-5 peak) and below what a 0.1% change to a peaking band's bandwidth or a
 // 1e-4 change to the first halfband tap does (1e-4 RMS and up). The LF shelf
@@ -606,8 +610,8 @@ void testFourTimesSoundIsPinned()
 
     struct Golden { const char* name; Settings s; double peak, rms; };
     const Golden goldens[] = {
-        { "Brown", brown, 1.91320848, 0.529754799 },
-        { "Black", black, 2.1849072, 1.10863099 },
+        { "Brown", brown, 1.90316784, 0.529518733 },
+        { "Black", black, 2.15362883, 1.10993993 },
     };
     const auto in = makeProgramme((int)(48000.0 * 0.35), 48000.0);
     std::printf("[1b] 48 kHz 4x, dial API: peak / RMS against the pinned aggregates\n");
@@ -1522,16 +1526,15 @@ NeutralRun neutralImpulse(double fs, int mode)
 }
 
 // The core's one delay is the oversampler's FIR round trip. Measured on the
-// oversampler alone it renders 22.5 base samples at 2x and 25.75 at 4x at
-// every frequency, where its latency() counts 23 and 26.5 (it leaves out the
-// decimators' phase). The whole core at neutral settings adds exactly that to
-// the group delay it has at 1x, at every host rate and mode. That 1x group
-// delay, 0.012 samples at 1 kHz at 44.1 kHz, is phase, not latency: it comes
-// from the 5 Hz DC blocker on the console saturator's wet branch, whose long
-// negative tail also swamps the core's DC centroid (-794 samples in Brown at
-// 48 kHz, for a DC gain of 0.65), so the core is measured by its group delay
-// instead. The core reports the rendered delay rounded half up (23 at 2x, 26
-// at 4x), after prepare(), after processing, when the Oversampling mode
+// oversampler alone it renders 23 base samples at 2x and 26 at 4x at every
+// frequency, what its latency() reports. The whole core at neutral settings
+// adds exactly that to the group delay it has at 1x, at every host rate and
+// mode. That 1x group delay, 0.012 samples at 1 kHz at 44.1 kHz, is phase, not
+// latency: it comes from the 5 Hz DC blocker on the console saturator's wet
+// branch, whose long negative tail also swamps the core's DC centroid (-794
+// samples in Brown at 48 kHz, for a DC gain of 0.65), so the core is measured
+// by its group delay instead. The core reports the rendered delay (23 at 2x,
+// 26 at 4x) after prepare(), after processing, when the Oversampling mode
 // changes between blocks and after a bypass is undone, and
 // latencySamplesFor() gives the same number. The numbers are also pinned as
 // literals at every rate and mode, so a regression that chooseFactor shares
@@ -1543,7 +1546,7 @@ void testLatencyIsTheRenderedDelay()
     for (int factor : { 2, 4 })
     {
         const double delay = renderedDelay(factor);
-        const double pinned = factor == 2 ? 22.5 : 25.75;
+        const double pinned = factor == 2 ? 23.0 : 26.0;
         CHECK(delay == pinned, "%dx: the oversampler renders %.6f samples, measured before as %.2f", factor, delay,
               pinned);
         const std::vector<double> h = oversamplerImpulse(factor);
@@ -1557,6 +1560,8 @@ void testLatencyIsTheRenderedDelay()
         os.setFactor(factor);
         std::printf("  %dx: the oversampler renders %.4f samples; its latency() counts %.4f\n", factor, delay,
                     (double)os.latency());
+        CHECK(delay == (double)os.latency(), "%dx: the oversampler renders %.6f samples, its latency() reports %.6f",
+              factor, delay, (double)os.latency());
     }
 
     struct Pinned { double fs; int latency[3]; };   // by Oversampling mode: 1x, 2x, 4x

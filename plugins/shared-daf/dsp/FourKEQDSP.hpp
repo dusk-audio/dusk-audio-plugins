@@ -424,9 +424,9 @@ public:
 
     // The latency this core reports at a host rate and an Oversampling mode
     // (0 = 1x, 1 = 2x, 2 = 4x, capped as chooseFactor caps it), in base-rate
-    // samples: the delay its oversampling renders, rounded half up. 0 at 1x,
-    // 23 at 2x (22.5 rendered) and 26 at 4x (25.75 rendered), which runs only
-    // below 88.2 kHz (44.1 and 48 kHz). prepare() and processBlock() publish
+    // samples: the delay its oversampling renders, a whole number. 0 at 1x,
+    // 23 at 2x and 26 at 4x, which runs only below 88.2 kHz (44.1 and
+    // 48 kHz). prepare() and processBlock() publish
     // it; a shell that runs this core and needs its latency before the core
     // has processed calls it directly, so the two agree whenever the core is
     // not bypassed (getLatencySamples() reports 0 once a bypass has settled).

@@ -2,10 +2,10 @@
 //
 // MultiQOversamplerDelay.hpp — the delay a DuskOversampler round trip renders.
 //
-// DuskOversampler's latency() is the sum of its up and down FIR delays. The
-// rendered delay is shorter by the decimation phase: 62.5 base samples rather
-// than 63 for the 127-tap 2x stage, 65.75 rather than 66.5 at 4x. Multi-Q 2
-// reports the rendered delay, so hosts line its output up to the sample.
+// The round trip renders a whole number of base samples, what DuskOversampler's
+// latency() reports (63 for the 127-tap 2x stage, 66 at 4x). Multi-Q 2 reports
+// the rendered delay as measured here, so hosts line its output up to the
+// sample whatever the oversampler's arrangement.
 
 #pragma once
 
@@ -17,10 +17,9 @@ namespace duskaudio
 // Base-rate delay of an oversampler's up/down round trip at `factor` with an
 // identity stage in between: the group delay at DC of its impulse response,
 // sum(n * h[n]) / sum(h[n]). The halfbands are linear phase, so this is the
-// delay at every frequency. It lies on a quarter-sample grid; the result is
-// snapped to 1/64 sample so float noise cannot flip how a caller rounds a sum
-// that lands on a half sample. Allocation-free, but it renders 512 samples:
-// call it from prepare(), not per block.
+// delay at every frequency. The result is snapped to 1/64 sample so float
+// noise cannot flip how a caller rounds it. Allocation-free, but it renders
+// 512 samples: call it from prepare(), not per block.
 template <class Oversampler>
 double measureOversamplerDelay(int factor) noexcept
 {

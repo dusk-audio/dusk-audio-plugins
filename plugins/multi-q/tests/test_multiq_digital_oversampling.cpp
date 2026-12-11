@@ -52,11 +52,10 @@ void response(double sr, int setting, int channels, int bands)
             irR[offset + i] = outR[i];
         }
     }
-    // Measured rendered delay per saturating band (the decimation phase makes it
-    // half a 2x sample shorter than the filters' 63 / 66.5 samples).
-    const double renderedPerBand = setting == 0 ? 0.0 : setting == 1 ? 62.5 : 65.75;
+    // Rendered delay per saturating band: the wide stage's whole-sample round trip.
+    const double renderedPerBand = setting == 0 ? 0.0 : setting == 1 ? 63.0 : 66.0;
     check(dsp.getLatencySamples(p) == (int)std::lround(bands * renderedPerBand),
-          "Digital reports the summed rendered saturation-filter delay, rounded once");
+          "Digital reports the summed rendered saturation-filter delay");
     for (int channel = 0; channel < channels; ++channel)
     {
         const auto& ir = channel == 0 ? irL : irR;

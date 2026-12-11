@@ -11,11 +11,15 @@
 // a normal float, so each of those bit checks runs with and without it.
 //
 // Two more checks, run once: LocalAAStage keeps its own interpolation image out of the
-// nonlinearity (checkImageRejection), and its delay matches latency() (checkLatency).
+// nonlinearity (checkImageRejection), and each round trip's delay against latency()
+// (checkLatency): with whole-sample reads exactly the whole number reported, with late
+// reads and in LocalAAStage the fixed amount under it that their comments give.
 #include "DuskDenormals.hpp"
 #include "DuskOversampler.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -151,11 +155,14 @@ void checkStage (const char* name)
     }
 }
 
-// OversamplerT with the full FIR on every phase, both entry points.
+// OversamplerT with the full FIR on every phase, both entry points, its decimators read
+// as OversamplerT reads them but written out here rather than through decimatePair().
+// Whole-sample reads: between the two samples of a pair at 2x and for the inner stage at
+// 4x, after both for the outer stage at 4x. Late reads: after both, everywhere.
 // Only its base<->2x stage can show the -0 / +0 case: the 2x<->4x stage's centre is always
 // an output of the first stage, which is 2.0f times a float, so its half cannot underflow
 // to zero. The 4x runs below therefore fail through the first stage or not at all.
-template <class StageA>
+template <class StageA, bool kLate>
 class FullFirOversampler
 {
 public:
@@ -165,8 +172,8 @@ public:
     float processSample (float x, Fn&& f) noexcept
     {
         if (factor == 2)
-            return process2x (x, f);
-        return process2x (x, [this, &f] (float s) noexcept { return process4xInner (s, f); });
+            return process2x (x, f, ! kLate);
+        return process2x (x, [this, &f] (float s) noexcept { return process4xInner (s, f); }, false);
     }
 
     void upsampleSample (float x, float* phases) noexcept
@@ -182,12 +189,20 @@ public:
 
 private:
     template <class Fn>
-    float process2x (float x, Fn&& f) noexcept
+    float process2x (float x, Fn&& f, bool readEarly) noexcept
     {
         upA.push (x);       const float a0 = 2.0f * upA.out (StageA::taps);
         upA.push (0.0f);    const float a1 = 2.0f * upA.out (StageA::taps);
-        downA.push (f (a0));
-        downA.push (f (a1));
+        const float y0 = f (a0);
+        const float y1 = f (a1);
+        downA.push (y0);
+        if (readEarly)
+        {
+            const float y = downA.out (StageA::taps);
+            downA.push (y1);
+            return y;
+        }
+        downA.push (y1);
         return downA.out (StageA::taps);
     }
 
@@ -196,9 +211,17 @@ private:
     {
         upB.push (s);       const float b0 = 2.0f * upB.out (duskaudio::hbtaps::kB);
         upB.push (0.0f);    const float b1 = 2.0f * upB.out (duskaudio::hbtaps::kB);
-        downB.push (f (b0));
-        downB.push (f (b1));
-        return downB.out (duskaudio::hbtaps::kB);
+        const float y0 = f (b0);
+        const float y1 = f (b1);
+        downB.push (y0);
+        if (kLate)
+        {
+            downB.push (y1);
+            return downB.out (duskaudio::hbtaps::kB);
+        }
+        const float y = downB.out (duskaudio::hbtaps::kB);
+        downB.push (y1);
+        return y;
     }
 
     int factor = 2;
@@ -214,17 +237,18 @@ float decayingBurst (long i, std::mt19937& rng, std::uniform_real_distribution<f
     return phase > 3600 ? 0.0f : env * uni (rng);
 }
 
-template <class StageA>
+template <class StageA, duskaudio::DecimatorReads kReads>
 void checkOversampler (int factor, const char* name)
 {
     const auto signReader = [] (float v) noexcept { return std::copysign (0.25f, v) + v; };
-    duskaudio::OversamplerT<StageA> os, split;
-    FullFirOversampler<StageA> reference, splitReference;
+    constexpr bool kLate = kReads == duskaudio::DecimatorReads::Late;
+    duskaudio::OversamplerT<StageA, kReads> os, split;
+    FullFirOversampler<StageA, kLate> reference, splitReference;
     os.setFactor (factor); split.setFactor (factor);
     reference.setFactor (factor); splitReference.setFactor (factor);
     std::mt19937 rng (11u);
     std::uniform_real_distribution<float> uni (-1.0f, 1.0f);
-    long bad = 0, badPhases = 0;
+    long bad = 0, badPhases = 0, badSplit = 0;
     const long n = 200000;
     for (long i = 0; i < n; ++i)
     {
@@ -234,32 +258,42 @@ void checkOversampler (int factor, const char* name)
         if (! same (got, want) && bad++ < 4)
             std::printf ("FAIL %s: sample %ld  full FIR %08x  OversamplerT %08x\n", name, i,
                          static_cast<unsigned> (bitsOf (want)), static_cast<unsigned> (bitsOf (got)));
-        // The split entry point: the upsampled phases themselves, before any functor.
+        // The split entry point: the upsampled phases themselves, before any functor, and
+        // then, with the functor run on each phase, the same output as processSample().
         float p[4] = {}, q[4] = {};
         split.upsampleSample (x, p);
         splitReference.upsampleSample (x, q);
         for (int k = 0; k < factor; ++k)
+        {
             if (! same (p[k], q[k]))
                 ++badPhases;
-        (void) split.downsampleSample (p);
+            p[k] = signReader (p[k]);
+        }
+        const float splitOut = split.downsampleSample (p);
+        if (! same (splitOut, got) && badSplit++ < 4)
+            std::printf ("FAIL %s: sample %ld  processSample %08x  split %08x\n", name, i,
+                         static_cast<unsigned> (bitsOf (got)), static_cast<unsigned> (bitsOf (splitOut)));
     }
-    if (bad != 0 || badPhases != 0)
+    if (bad != 0 || badPhases != 0 || badSplit != 0)
     {
         ++failures;
-        std::printf ("FAIL %s: %ld of %ld outputs and %ld upsampled phases differ from the full-FIR oversampler\n",
-                     name, bad, n, badPhases);
+        std::printf ("FAIL %s: %ld of %ld outputs and %ld upsampled phases differ from the full-FIR oversampler,"
+                     " %ld split outputs from processSample()\n", name, bad, n, badPhases, badSplit);
     }
 }
 
 void runOversamplers (const char* mode)
 {
+    using duskaudio::DecimatorReads;
     char name[96];
     for (const int factor : { 2, 4 })
     {
         std::snprintf (name, sizeof name, "Oversampler %dx, %s", factor, mode);
-        checkOversampler<duskaudio::hbtaps::StageA> (factor, name);
+        checkOversampler<duskaudio::hbtaps::StageA, DecimatorReads::WholeSample> (factor, name);
         std::snprintf (name, sizeof name, "OversamplerWide %dx, %s", factor, mode);
-        checkOversampler<duskaudio::hbtaps::StageAwide> (factor, name);
+        checkOversampler<duskaudio::hbtaps::StageAwide, DecimatorReads::WholeSample> (factor, name);
+        std::snprintf (name, sizeof name, "Oversampler, late reads, %dx, %s", factor, mode);
+        checkOversampler<duskaudio::hbtaps::StageA, DecimatorReads::Late> (factor, name);
     }
 }
 
@@ -292,31 +326,86 @@ void checkImageRejection()
     }
 }
 
-// latency() counts each halfband by its centre tap. The stage's real delay at low
-// frequencies, the centroid of its impulse response through an identity functor
-// (sum of n*h[n] over sum of h[n]), is 0.75 samples lower (see the comment on latency()).
-// Pinning that difference means a change of tap set that moves the delay must move
-// latency() with it.
-void checkLatency()
+// A round trip through an identity functor. `reported` is what latency() must return,
+// the number the plugins report to their hosts, so a change of tap set or of reads that
+// moves it has to be made here on purpose too. `delay` is where the round trip must
+// centre: its DC group delay, the centroid of its impulse response (sum of n*h[n] over
+// sum of h[n]). With whole-sample reads the two are one number and the response is
+// symmetric about that sample and ends twice as far out, so the delay is the same at
+// every frequency and a host that compensates latency() lines the output up with a dry
+// copy exactly. Late reads and LocalAAStage centre between samples, under the figure
+// they report.
+template <class Process>
+void checkRoundTrip (const char* name, double latency, double reported, double delay, Process&& process)
 {
-    duskaudio::LocalAAStage stage;
-    const auto identity = [] (float v) noexcept { return v; };
-    double sum = 0.0, moment = 0.0;
-    for (int i = 0; i < 512; ++i)
+    std::vector<double> h (1024);
+    double sum = 0.0, moment = 0.0, peak = 0.0;
+    for (std::size_t i = 0; i < h.size(); ++i)
     {
-        const double y = stage.process (i == 0 ? 1.0f : 0.0f, identity);
-        sum += y;
-        moment += y * static_cast<double> (i);
+        h[i] = process (i == 0 ? 1.0f : 0.0f);
+        sum += h[i];
+        moment += h[i] * static_cast<double> (i);
+        peak = std::max (peak, std::abs (h[i]));
     }
     const double centroid = moment / sum;
-    const double expected = static_cast<double> (duskaudio::LocalAAStage::latency()) - 0.75;
-    std::printf ("LocalAAStage delay: centroid %.4f samples, latency() %.2f\n", centroid,
-                 static_cast<double> (duskaudio::LocalAAStage::latency()));
-    if (! (std::abs (centroid - expected) <= 0.01))      // written so that a NaN centroid fails
+    const bool whole = delay == std::floor (delay);
+    double asymmetry = 0.0;
+    if (whole)
+    {
+        const auto centre = static_cast<std::size_t> (delay);
+        for (std::size_t k = 1; k <= centre; ++k)
+            asymmetry = std::max (asymmetry, std::abs (h[centre + k] - h[centre - k]));
+        for (std::size_t i = 2 * centre + 1; i < h.size(); ++i)
+            asymmetry = std::max (asymmetry, std::abs (h[i]));
+    }
+    std::printf ("%s round trip: latency() %.2f, centroid %.6f samples, asymmetry %.1e of the peak\n", name, latency,
+                 centroid, asymmetry / peak);
+    // Written so that a NaN fails.
+    if (! (latency == reported && std::abs (centroid - delay) <= 1.0e-4 && asymmetry <= 1.0e-6 * peak))
     {
         ++failures;
-        std::printf ("FAIL latency: impulse centroid %.4f, expected latency() - 0.75 = %.4f\n", centroid, expected);
+        std::printf ("FAIL latency: %s reports %.2f (pinned %.2f); its impulse response centres on %.6f (pinned"
+                     " %.2f) with an asymmetry of %.1e of its peak\n", name, latency, reported, centroid, delay,
+                     asymmetry / peak);
     }
+}
+
+template <class StageA, duskaudio::DecimatorReads kReads>
+void checkOversamplerRoundTrip (const char* type, int factor, double reported, double delay)
+{
+    const auto identity = [] (float v) noexcept { return v; };
+    char name[96];
+    duskaudio::OversamplerT<StageA, kReads> os;
+    os.setFactor (factor);
+    std::snprintf (name, sizeof name, "%s %dx", type, factor);
+    checkRoundTrip (name, os.latency(), reported, delay, [&] (float x) { return os.processSample (x, identity); });
+
+    duskaudio::OversamplerT<StageA, kReads> split;
+    split.setFactor (factor);
+    std::snprintf (name, sizeof name, "%s %dx split", type, factor);
+    checkRoundTrip (name, split.latency(), reported, delay, [&] (float x) {
+        float phases[4] = {};
+        split.upsampleSample (x, phases);
+        return split.downsampleSample (phases);
+    });
+}
+
+void checkLatency()
+{
+    using duskaudio::DecimatorReads;
+    using duskaudio::hbtaps::StageA;
+    using duskaudio::hbtaps::StageAwide;
+    // latency() counts each halfband by its centre tap; the stage's real delay is 0.75
+    // samples lower (see the comment on LocalAAStage::latency()).
+    duskaudio::LocalAAStage stage;
+    checkRoundTrip ("LocalAAStage", duskaudio::LocalAAStage::latency(), 38.5, 37.75,
+                    [&] (float x) { return stage.process (x, [] (float v) noexcept { return v; }); });
+    checkOversamplerRoundTrip<StageA, DecimatorReads::WholeSample> ("Oversampler", 2, 23.0, 23.0);
+    checkOversamplerRoundTrip<StageA, DecimatorReads::WholeSample> ("Oversampler", 4, 26.0, 26.0);
+    checkOversamplerRoundTrip<StageAwide, DecimatorReads::WholeSample> ("OversamplerWide", 2, 63.0, 63.0);
+    checkOversamplerRoundTrip<StageAwide, DecimatorReads::WholeSample> ("OversamplerWide", 4, 66.0, 66.0);
+    checkOversamplerRoundTrip<StageA, DecimatorReads::Late> ("Oversampler, late reads,", 2, 23.0, 22.5);
+    checkOversamplerRoundTrip<StageA, DecimatorReads::Late> ("Oversampler, late reads,", 4, 26.5, 25.75);
 }
 
 void runAll (const char* mode)

@@ -2629,7 +2629,12 @@ private:
     // --- per-channel DSP ---
     TapeCore   coreL, coreR;
     WowFlutterProcessor sharedWowFlutter;
-    Oversampler osL, osR;
+    // Late decimator reads: the schedule activeLatencySamples() and kPathDelaySec were
+    // measured on (a 22.5-sample round trip at 2x for the 23 osL.latency() counts).
+    // Whole-sample reads would put every path half a sample later, and the two decks'
+    // best delays (86.8 to 87.4 samples at 44.1 kHz, 87.0 to 87.8 at 48 kHz) would no
+    // longer round to one figure.
+    OversamplerT<hbtaps::StageA, DecimatorReads::Late> osL, osR;
     DuskSVF hpL, hpR, lpL, lpR;
 
     // --- smoothers ---
