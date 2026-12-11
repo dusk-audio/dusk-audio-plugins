@@ -401,8 +401,11 @@ macro(dusk_daf_add_ui_drag_test _dusk_ui_plugin _dusk_ui_knob_x _dusk_ui_knob_y)
                          ${_dusk_ui_knob_x} ${_dusk_ui_knob_y})
         # The editor is opened, swept over a grid and dragged twice; well under
         # this on a normal machine, but a loaded CI runner is slower and a hang
-        # must fail rather than block the job forever.
-        set_tests_properties(${_dusk_ui_plugin}UiDrag PROPERTIES TIMEOUT 300)
+        # must fail rather than block the job forever. The lock keeps `ctest -j`
+        # from running it beside the resize guard: both drive the one X display,
+        # and run side by side either can fail.
+        set_tests_properties(${_dusk_ui_plugin}UiDrag PROPERTIES
+            TIMEOUT 300 RESOURCE_LOCK dusk_daf_x11_display)
     endif()
 endmacro()
 
@@ -449,7 +452,9 @@ macro(dusk_daf_add_resize_test _dusk_rs_plugin)
 
         add_test(NAME ${_dusk_rs_plugin}Resize
                  COMMAND ${_dusk_rs_plugin}ResizeTest "$<TARGET_FILE:${_dusk_rs_plugin}-clap>" ${ARGN})
-        set_tests_properties(${_dusk_rs_plugin}Resize PROPERTIES TIMEOUT 300)
+        # Same display lock as the drag guard (see dusk_daf_add_ui_drag_test).
+        set_tests_properties(${_dusk_rs_plugin}Resize PROPERTIES
+            TIMEOUT 300 RESOURCE_LOCK dusk_daf_x11_display)
     endif()
 endmacro()
 
