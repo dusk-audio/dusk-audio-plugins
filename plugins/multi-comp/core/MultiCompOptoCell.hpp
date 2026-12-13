@@ -281,11 +281,13 @@ inline float optoElementStrength(float prNormalised) noexcept
 // -> -1.0007); pooled music +0.0013, eleven +0.007, short +0.005, E1 +0.006 dB; worst holdout / E1 / blind2 +0.007 /
 // +0.038 / +0.009, from hot 1 kHz notes, which read 0.004-0.014 dB deeper settled and 0.07-0.13 dB deeper in their
 // first 40 ms (not traced: the next OPTO item). Accepted by the owner under the patch-53 precedent.
-// kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn
-inline constexpr std::array<float, 106> kOptoCellDefaults{{
+// The 2026-12-10 settled-response check adjusted lfTermGainDb by +0.01 dB.
+// Both modes retained their limits on 54 held-out bass and 42 subsonic tones.
+// kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn, photoRateBoost
+inline constexpr std::array<float, 107> kOptoCellDefaults{{
     2.11744767e-06f, 0.0f, 8.05137539f, 2.89539862f, 4.60660553f, 23.5234127f,
     0.586750925f, 0.00118519559f, 0.999977779f, 0.990760822f, 0.0365957224f, 2.38673383e-05f,
-    19.8983517f, 0.326484203f, 1.0f, 1.0f, -1.21699251f, 379.874676f,
+    19.8983517f, 0.326484203f, 1.0f, 1.0f, -1.20699251f, 379.874676f,
     40.0f, 0.0f, 2.51558924f, 92.4281616f, 10.2401028f, 6.85569138f,
     0.0f, 0.0193125313f, 0.020685854f, -28.593274f, 42.5204821f, 0.985030591f,
     1.0f, 0.0f, 0.0f, 2.0f, 0.01f, 0.357124388f,
@@ -299,7 +301,7 @@ inline constexpr std::array<float, 106> kOptoCellDefaults{{
     27.87475932f, 0.0003f, 0.01f, 0.25f, 0.0005f, 1.0f,
     1.0f, 0.1630389988f, 16.31156673f, 0.1077029333f, 17.38801884f, 0.2356715649f,
     5.404491238e-18f, 5.0f, 1.734882487f, 1.2f, 0.05f, 2.5f,
-    -33.3f, 6.0f, 7.5f, 3.0f, 2.0f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f
+    -33.3f, 6.0f, 7.5f, 3.0f, 2.0f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f, 0.15f
 }};
 
 inline constexpr std::array<float, 37> kOptoCellLightTable{{
@@ -384,6 +386,7 @@ struct OptoCellParams
     // measurement of the shape without it, shipped the way the cell's other lab switches are (inputCouplingOn,
     // conductanceTableOn, hChargeOnly).
     float emitConserveOn;
+    float photoRateBoost;
     const float* lightTable;
     int lightTableSize;
     float lightTableStartDb, lightTableStepDb, lightSlopeAbove;
@@ -467,6 +470,7 @@ inline OptoCellParams optoCellParamsFrom(
     p.emitPeakExp = values[99]; p.emitRiseGain = values[100]; p.emitFadeLoKHz = values[101]; p.emitFadeHiKHz = values[102];
     p.emitFadeTopLoKHz = values[103]; p.emitFadeTopHiKHz = values[104];
     p.emitConserveOn = values[105];
+    p.photoRateBoost = values[106];
     return p;
 }
 
@@ -698,10 +702,13 @@ public:
         D light, lawLight, s, floorDrive;
         F floorPower, inputPower;
         bool inert;
+        F ownInputPower = L::f(0.0f), ownInputLowPower = L::f(0.0f);
         // The emission's shape (prepareLight): the faded weight, the sine prior (raw: emitLight fades it with its
         // per-cycle scale) and the fade, applied behind the charge stores (emitLight); clockLight is the emission
         // without the shape: the release side's clock.
         D emitWeight = L::d(1.0), emitPrior = L::d(1.0), emitFade = L::d(0.0), clockLight = L::d(0.0);
+        // Rate weight of the panel whose light reaches the populations.
+        D photoRateWeight = L::d(0.0);
         // timeScale() of the two lights emitLight's charge sums already evaluated, with the lights they were
         // evaluated at (NaN: none): advanceLight reuses a value whose light has not changed since (linkedFrame
         // can replace the light with the partner's).
@@ -840,6 +847,13 @@ public:
         inputPower = inputPower + Kf(floorPowerStep) * (base * base - inputPower);
         put<L>(ch, &CellState::floorPower, floorPower);
         put<L>(ch, &CellState::inputPower, inputPower);
+        F ownInputPower = get<L>(ch, &CellState::ownInputPower);
+        F ownInputLowPower = get<L>(ch, &CellState::ownInputLowPower);
+        ownInputPower = ownInputPower + Kf(floorPowerStep) * (base * base - ownInputPower);
+        ownInputLowPower = ownInputLowPower + Kf(floorPowerStep)
+            * (floorHighPassLow * floorHighPassLow - ownInputLowPower);
+        put<L>(ch, &CellState::ownInputPower, ownInputPower);
+        put<L>(ch, &CellState::ownInputLowPower, ownInputLowPower);
 
         // Colour-stage level: pre-gain weighted detector through a 50 us / 40 ms peak follower.
         F levelSignal = base;
@@ -1110,6 +1124,7 @@ public:
             }
         }
         D estimatedFrequencyHz = Kd(1000.0);
+        D photoRateWeight = Kd(0.0);
         if (cellParams.elFreqExponent != 0.0f && cellParams.elRevHysteresis > 0.0f)
         {
             // EL light is emitted at polarity reversals: the last completed half-cycle between significant
@@ -1201,6 +1216,13 @@ public:
                 put<L>(ch, &CellState::satRaw, satRaw);
                 put<L>(ch, &CellState::satDrive, satDrive);
                 const D level = vmax(satDrive, Kd(1.0e-30));
+                if (cellParams.photoRateBoost > 0.0f)
+                {
+                    // satRaw / level is the squared slew ratio to a 1 kHz sine.
+                    constexpr double cornerKHz = 1.5;
+                    const D highRateShare = satRaw / (satRaw + Kd(cornerKHz * cornerKHz) * level);
+                    photoRateWeight = highRateShare * highRateShare;
+                }
                 const double cornerKHz = cellParams.elFreqCorner > 0.0f ? 1.0e-3 * static_cast<double>(cellParams.elFreqCorner) : 1.0e3;
                 const D fast = vmin(satSlew / level, Kd(1.0 + cornerKHz * cornerKHz))
                     - Kd(1.0) - Kd(static_cast<double>(cellParams.elSatMargin));
@@ -1222,6 +1244,9 @@ public:
         }
         put<L>(ch, &CellState::estimatedFrequencyHz, estimatedFrequencyHz);
         FrameT<L> frame{light, lawLight, s, floorDrive, floorPower, inputPower, inert};
+        frame.ownInputPower = ownInputPower;
+        frame.ownInputLowPower = vmin(ownInputLowPower, ownInputPower);
+        frame.photoRateWeight = photoRateWeight;
         frame.emitWeight = emitWeight;
         frame.emitPrior = emitPriorValue;
         frame.emitFade = emitFadeValue;
@@ -1537,8 +1562,23 @@ public:
                 }
             }
         }
-        const D chargeStep = step * rateScale * darkScale;
-        const D releaseStep = releaseBase * darkScale;
+        D chargeStep = step * rateScale * darkScale;
+        D releaseStep = releaseBase * darkScale;
+        if (cellParams.photoRateBoost > 0.0f)
+        {
+            // Short bright exposures charge the cell faster while the fast
+            // population and the slow traps have room. The same multiplier on
+            // charge and loss preserves constant-light equilibrium. It drops
+            // to one in the dark and tends to one as the traps fill.
+            const D brightness = light / (light + Kd(cellParams.timeScaleLight));
+            const D vacancy = Kd(1.0) / (Kd(1.0) + population[0]);
+            const D trapVacancy = vmax(Kd(0.0), Kd(1.0) - trap * Kd(invTrapCapacity));
+            const D trapVacancySquared = trapVacancy * trapVacancy;
+            const D acceleration = Kd(1.0) + Kd(cellParams.photoRateBoost)
+                * brightness * vacancy * frame.photoRateWeight * trapVacancySquared * trapVacancySquared;
+            chargeStep = chargeStep * acceleration;
+            releaseStep = releaseStep * acceleration;
+        }
         const D trapStep = Kd(dt) * darkScale;
         population[0] = (population[0] + chargeStep * light)
             / (Kd(1.0) + releaseStep * (Kd(cellParams.fastRelease) + Kd(cellParams.fastBimolecular) * population[0]));
@@ -1669,11 +1709,33 @@ public:
                   bool external, float optoDetector, bool useOptoDetector,
                   bool limit, float peakReduction) noexcept
     {
-        return advanceLight<withApplied>(ch, emitLight(ch, prepareLight(ch, input, compressed,
-            sidechain, external, optoDetector, useOptoDetector, limit, peakReduction)), limit);
+        auto frame = emitLight(ch, prepareLight(ch, input, compressed,
+            sidechain, external, optoDetector, useOptoDetector, limit, peakReduction));
+        if (limit)
+            frame.inputPower = frame.ownInputPower;
+        return advanceLight<withApplied>(ch, frame, limit);
     }
 
     bool linked() const noexcept { return linkWeight > 0.0f; }
+
+    template <class L>
+    typename L::F linkedLimitInputPower(typename L::F ownPower, typename L::F ownLow,
+                                         typename L::F partnerPower, typename L::F partnerLow) const noexcept
+    {
+        using lanes::vmax; using lanes::vmin;
+        using F = typename L::F;
+        const F weight = L::f(linkWeight * linkWeight);
+        const F weightedPower = weight * partnerPower;
+        const F weightedLow = weight * partnerLow;
+        const F lowDifference = ownLow - weightedLow;
+        const F highDifference = (ownPower - ownLow) - (weightedPower - weightedLow);
+        // Integrate before taking the dominant channel. Complementary bands let a low tone in one channel and
+        // a high tone in the other both contribute. The additional power vanishes for a pair with equal spectra
+        // and power, preserving the dual-mono identity even during an onset.
+        const F extra = vmax(L::f(0.0f), vmin(lowDifference, -highDifference))
+                      + vmax(L::f(0.0f), vmin(-lowDifference, highDifference));
+        return vmax(ownPower, weightedPower) + extra;
+    }
 
     // What a linked cell is lit by: the larger of its own panel's emission and its partner's, the partner's scaled
     // by the link amount. One law for every link amount: at 0 a cell sees only its own panel, at 1 both cells see
@@ -1683,7 +1745,11 @@ public:
     {
         const double w = static_cast<double>(linkWeight);
         LightFrame frame = own;
-        frame.light = std::max(own.light, w * partner.light);
+        const double partnerLight = w * partner.light;
+        frame.light = std::max(own.light, partnerLight);
+        const double rateAtTie = std::max(own.photoRateWeight, partner.photoRateWeight);
+        frame.photoRateWeight = own.light == partnerLight ? rateAtTie
+            : own.light < partnerLight ? partner.photoRateWeight : own.photoRateWeight;
         frame.lawLight = std::max(own.lawLight, w * partner.lawLight);
         frame.clockLight = std::max(own.clockLight, w * partner.clockLight);
         frame.floorDrive = std::max(own.floorDrive, w * partner.floorDrive);
@@ -1712,17 +1778,28 @@ public:
         linkFrameT<P>(frame);
         // The floor's input-power history is shared in the same proportion before its next update.
         put<P>(0, &CellState::inputPower, frame.inputPower);
+        if (limit)
+            frame.inputPower = linkedLimitInputPower<P>(frame.ownInputPower, frame.ownInputLowPower,
+                P::swap(frame.ownInputPower), P::swap(frame.ownInputLowPower));
         advanceLightT<P>(0, frame, limit);
 #else
         const auto ownLeft = emitLight(0, prepareLight(0, input[0], 0.0f, sidechain[0], external, detector[0], true,
                                                        limit, peakReduction));
         const auto ownRight = emitLight(1, prepareLight(1, input[1], 0.0f, sidechain[1], external, detector[1], true,
                                                         limit, peakReduction));
-        const auto frameLeft = linkedFrame(ownLeft, ownRight);
-        const auto frameRight = linkedFrame(ownRight, ownLeft);
+        auto frameLeft = linkedFrame(ownLeft, ownRight);
+        auto frameRight = linkedFrame(ownRight, ownLeft);
         // The floor's input-power history is shared in the same proportion before its next update.
         state.inputPower[0] = frameLeft.inputPower;
         state.inputPower[1] = frameRight.inputPower;
+        if (limit)
+        {
+            using L = lanes::Lane1;
+            frameLeft.inputPower = linkedLimitInputPower<L>(ownLeft.ownInputPower, ownLeft.ownInputLowPower,
+                ownRight.ownInputPower, ownRight.ownInputLowPower);
+            frameRight.inputPower = linkedLimitInputPower<L>(ownRight.ownInputPower, ownRight.ownInputLowPower,
+                ownLeft.ownInputPower, ownLeft.ownInputLowPower);
+        }
         advanceLight(0, frameLeft, limit);
         advanceLight(1, frameRight, limit);
 #endif
@@ -1736,7 +1813,13 @@ public:
     {
         using lanes::vmax;
         const auto w = L::d(static_cast<double>(linkWeight));
-        frame.light = vmax(frame.light, w * L::swap(frame.light));
+        const auto partnerLight = w * L::swap(frame.light);
+        const auto partnerRate = L::swap(frame.photoRateWeight);
+        const auto equalLight = frame.light == partnerLight;
+        const auto linkWins = frame.light < partnerLight;
+        frame.photoRateWeight = L::sel(equalLight, vmax(frame.photoRateWeight, partnerRate),
+                                      L::sel(linkWins, partnerRate, frame.photoRateWeight));
+        frame.light = vmax(frame.light, partnerLight);
         frame.lawLight = vmax(frame.lawLight, w * L::swap(frame.lawLight));
         frame.clockLight = vmax(frame.clockLight, w * L::swap(frame.clockLight));
         frame.floorDrive = vmax(frame.floorDrive, w * L::swap(frame.floorDrive));
@@ -2150,6 +2233,7 @@ private:
         OptoPair<double> elementTaken{0.0}, elementPower{0.0};   // meterGain(): running means, see elementTerm()
         OptoPair<float> floorHighPassLow{0.0f}, floorLow{0.0f}, floorBandLow{0.0f};
         OptoPair<float> floorPower{0.0f}, inputPower{0.0f};
+        OptoPair<float> ownInputPower{0.0f}, ownInputLowPower{0.0f};
     };
 
     double sideChainGain(double prNorm) const noexcept
@@ -2157,7 +2241,16 @@ private:
         const double position = (prNorm - cellParams.prStart) / cellParams.prStep;
         double db;
         if (position <= 0.0)
-            db = cellParams.prGainDb[0] + cellParams.prSlopeBelow * (prNorm - cellParams.prStart);
+        {
+            const double belowStart = cellParams.prStart - prNorm;
+            db = cellParams.prGainDb[0] - cellParams.prSlopeBelow * belowStart;
+            // Fit the low end of the Peak Reduction taper to the reference's
+            // 1 dB crossings in Compress and Limit. The fit covers PR 16–30
+            // and meets the existing gain table at PR 31.25.
+            constexpr double lowTaperSpan = 0.3125 - 0.15;
+            const double distance = belowStart / lowTaperSpan;
+            db += distance * (2.25726186 + distance * (-5.95695884 + distance * 1.94355544));
+        }
         else if (position >= cellParams.prGainRows - 1)
             db = cellParams.prGainDb[cellParams.prGainRows - 1];
         else

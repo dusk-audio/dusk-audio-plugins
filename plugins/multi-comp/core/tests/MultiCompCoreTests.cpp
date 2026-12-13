@@ -584,13 +584,14 @@ void testOptoInactivePeakReduction()
 
 void testOptoMeasuredOnsets()
 {
-    constexpr std::array<float, 9> peakReductions{{20, 30, 40, 50, 60, 70, 80, 90, 100}};
+    constexpr std::array<float, 12> peakReductions{{17, 19, 20, 22.5f, 30, 40, 50, 60, 70, 80, 90, 100}};
     // 2026-10-14 fixture gate (patch 55b): stale constants re-read at this test's 0.5 s render (old: the settled reference).
-    constexpr std::array<float, 9> compressOnsets{{
-        -3.6686f, -10.3813f, -16.5440f, -21.0063f, -25.3599f,
+    // PR17, PR19 and PR22.5 are independent LA-2A captures held out of the low-taper fit.
+    constexpr std::array<float, peakReductions.size()> compressOnsets{{
+        -1.2589f, -2.9289f, -3.6686f, -5.6591f, -10.3813f, -16.5440f, -21.0063f, -25.3599f,
         -33.4137f, -39.7785f, -43.9102f, -44.9450f}};
-    constexpr std::array<float, 9> limitOnsets{{
-        -3.8990f, -10.6432f, -16.7974f, -21.2592f, -25.6219f,
+    constexpr std::array<float, peakReductions.size()> limitOnsets{{
+        -1.4594f, -3.1458f, -3.8990f, -5.9036f, -10.6432f, -16.7974f, -21.2592f, -25.6219f,
         -33.6797f, -40.0406f, -44.1802f, -45.2174f}};
     for (const bool limit : {false, true})
     {
@@ -601,7 +602,7 @@ void testOptoMeasuredOnsets()
             float hi = expected[row] + 1.0f;
             const float lowGr = measureOptoStaticGr(lo, peakReductions[row], limit);
             const float highGr = measureOptoStaticGr(hi, peakReductions[row], limit);
-            std::printf("opto onset bracket: limit=%d PR=%.1f lowGR=%.4f highGR=%.4f dB\n",
+            std::printf("opto onset bracket: limit=%d PR=%.3f lowGR=%.4f highGR=%.4f dB\n",
                         limit ? 1 : 0, peakReductions[row] * 0.01f, lowGr, highGr);
             require(lowGr < 1.0f && highGr > 1.0f, "Opto measured 1 dB onset is bracketed");
             for (int iteration = 0; iteration < 7; ++iteration)
@@ -612,7 +613,7 @@ void testOptoMeasuredOnsets()
             }
             const float measured = 0.5f * (lo + hi);
             const float delta = measured - expected[row];
-            std::printf("opto onset: limit=%d PR=%.1f target=%.4f measured=%.4f delta=%+.4f dB\n",
+            std::printf("opto onset: limit=%d PR=%.3f target=%.4f measured=%.4f delta=%+.4f dB\n",
                         limit ? 1 : 0, peakReductions[row] * 0.01f,
                         expected[row], measured, delta);
             require(std::abs(delta) < 0.14f, "Opto 1 dB onset matches measured reference");
@@ -1896,7 +1897,9 @@ measureOptoShortEventTrace(int eventSamples, float peakDbfs,
                            float preEventFloorDbfs = -200.0f,
                            int repeatGapSamples = 0,
                            float repeatGapFloorDbfs = -200.0f,
-                           int oversamplingSetting = kOversampling2xSetting)
+                           int oversamplingSetting = kOversampling2xSetting,
+                           float firstLobeSign = 0.0f,
+                           bool reverseSecondLobe = false)
 {
     // One event from reset, immediately followed by a -48 dBFS probe. The
     // matched PR=0 control removes Gain/output-stage response; one complete
@@ -1916,7 +1919,17 @@ measureOptoShortEventTrace(int eventSamples, float peakDbfs,
     prepareOptoDynamicsDsp(active, 70.0f, oversamplingSetting);
     control.setParameter(MultiCompDSP::Parameter::OptoGain, 23.754f);
     active.setParameter(MultiCompDSP::Parameter::OptoGain, 23.754f);
-    const int latency = control.getLatencySamples();
+    const bool polarityProbe = firstLobeSign != 0.0f;
+    if (polarityProbe)
+    {
+        constexpr float gain = 23.7548828125f;
+        control.setParameter(MultiCompDSP::Parameter::OptoGain, gain);
+        active.setParameter(MultiCompDSP::Parameter::OptoGain, gain);
+        active.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, 70.001220703125f);
+        control.setHostLatencyPadding(true);
+        active.setHostLatencyPadding(true);
+    }
+    const int latency = polarityProbe ? control.getHostLatencySamples() : control.getLatencySamples();
     const int tailSamples = latency + kOptoShortEventTraceOffsets.back()
         + kProbeSamples;
     const int totalSamples = eventEnd + tailSamples;
@@ -1936,19 +1949,32 @@ measureOptoShortEventTrace(int eventSamples, float peakDbfs,
         input[static_cast<size_t>(sample)] = amplitude * std::sin(
             2.0f * kPi * 1000.0f * static_cast<float>(sample) / kSampleRate);
     }
+    if (polarityProbe)
+    {
+        const int lobeSamples = eventSamples / 2;
+        for (int i = 0; i < lobeSamples; ++i)
+        {
+            const double lobe = std::sin(3.14159265358979323846 * i / lobeSamples);
+            const float wave = firstLobeSign * static_cast<float>(eventAmplitude * lobe * lobe);
+            input[static_cast<size_t>(kEventStart + i)] = wave;
+            input[static_cast<size_t>(kEventStart + lobeSamples + i)] = reverseSecondLobe ? -wave : wave;
+        }
+    }
 
     std::vector<float> controlOutput(static_cast<size_t>(totalSamples));
     std::vector<float> activeOutput(static_cast<size_t>(totalSamples));
     std::array<float, kBlockSize> controlBlock{};
     std::array<float, kBlockSize> activeBlock{};
+    std::array<float, kBlockSize> rightBlock{};
     for (int blockStart = 0; blockStart < totalSamples; blockStart += kBlockSize)
     {
         const int count = std::min(kBlockSize, totalSamples - blockStart);
-        const float* inputs[] = {input.data() + blockStart};
-        float* controlOutputs[] = {controlBlock.data()};
-        float* activeOutputs[] = {activeBlock.data()};
-        control.processBlock(inputs, controlOutputs, 1, count);
-        active.processBlock(inputs, activeOutputs, 1, count);
+        const float* inputs[] = {input.data() + blockStart, input.data() + blockStart};
+        float* controlOutputs[] = {controlBlock.data(), rightBlock.data()};
+        float* activeOutputs[] = {activeBlock.data(), rightBlock.data()};
+        const int channels = polarityProbe ? 2 : 1;
+        control.processBlock(inputs, controlOutputs, channels, count);
+        active.processBlock(inputs, activeOutputs, channels, count);
         std::copy_n(controlBlock.data(), count, controlOutput.data() + blockStart);
         std::copy_n(activeBlock.data(), count, activeOutput.data() + blockStart);
     }
@@ -1976,6 +2002,34 @@ measureOptoShortEventTrace(int eventSamples, float peakDbfs,
             / fundamentalAmplitude(activeOutput, start)));
     }
     return trace;
+}
+
+bool reportOptoAdjacentLobePolarity()
+{
+    // Average the two first-lobe signs. The second hot lobe is the only
+    // part of the stimulus whose polarity changes within each pair.
+    // UADx LA-2A, Dec 10 capture, Compress, PR 70, offsets 0/1/2 ms.
+    constexpr std::array<double, 3> reference{{1.793, 0.436, 0.019}};
+    std::array<double, reference.size()> contrast{};
+    for (float sign : {1.0f, -1.0f})
+    {
+        const auto same = measureOptoShortEventTrace(48, -0.25f, -200.0f, 0, -200.0f,
+            kOversampling2xSetting, sign, false);
+        const auto opposite = measureOptoShortEventTrace(48, -0.25f, -200.0f, 0, -200.0f,
+            kOversampling2xSetting, sign, true);
+        for (size_t i = 0; i < contrast.size(); ++i)
+            contrast[i] += 0.5 * (opposite[i] - same[i]);
+    }
+    for (size_t i = 0; i < contrast.size(); ++i)
+    {
+        const double error = reference[i] - contrast[i];
+        std::printf("Opto adjacent-lobe polarity (report only): +%zu ms UADx %+.3f dB "
+                    "MC-2 %+.3f dB residual %+.3f dB\n", i, reference[i], contrast[i], error);
+    }
+    const bool withinTarget = std::abs(reference[0] - contrast[0]) <= 0.5;
+    std::printf("Opto adjacent-lobe polarity (report only): %s at event end (0.5 dB target)\n",
+                withinTarget ? "PASS" : "FAIL");
+    return withinTarget;
 }
 
 void testOptoNoiseFloorDoesNotPrechargeEvent()
@@ -4839,14 +4893,15 @@ void testOptoInternalStereoLinkUsesSignedMaximum()
     }
 }
 
-// Output level of the left channel of a fully linked Opto pair at Limit, settled, for a 40 Hz tone at -12 dBFS
+// Output level of the left channel of a fully linked Opto pair at Limit, settled, for a low tone at -12 dBFS
 // on both channels with the right one rightPhase radians behind. `rightRms`, when given, receives the right
 // channel's output level over the same window.
-float renderOptoLinkedLowTone(float peakReduction, double rightPhase, float* rightRms = nullptr)
+float renderOptoLinkedLowTone(float peakReduction, double rightPhase, float* rightRms = nullptr,
+                             double frequencyHz = 40.0)
 {
     constexpr int kSampleRate = 48000;
     constexpr int kSamples = 3 * kSampleRate;
-    constexpr int kMeasureSamples = kSampleRate;   // forty whole cycles
+    constexpr int kMeasureSamples = kSampleRate;   // whole cycles at the fixture frequencies
     constexpr int kBlockSize = 256;
     MultiCompDSP dsp;
     dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
@@ -4866,7 +4921,7 @@ float renderOptoLinkedLowTone(float peakReduction, double rightPhase, float* rig
     dsp.prepare(static_cast<double>(kSampleRate), kBlockSize);
 
     const double amplitude = static_cast<double>(duskaudio::decibelsToGain(-12.0f));
-    const double step = 2.0 * 3.141592653589793 * 40.0 / kSampleRate;
+    const double step = 2.0 * 3.141592653589793 * frequencyHz / kSampleRate;
     double power = 0.0;
     double rightPower = 0.0;
     std::array<float, kBlockSize> inputLeft{}, inputRight{};
@@ -4943,6 +4998,34 @@ void testOptoLinkedAntiphaseLowTone()
     // After every left-channel check, so a right-channel failure cannot hide one.
     require(worstSymmetryDb < kLinkSymmetryDb,
             "linked Opto pair applies the same gain to both channels of an equal low tone");
+}
+
+void testOptoLinkedQuadratureLowTone()
+{
+    // LA-2A reference at Limit, Peak Reduction 81.25, 48 kHz, measured over the third second.
+    // The added reduction is relative to the same tone and settings with the channels in phase.
+    struct Row { double frequency; std::array<float, 2> referenceAddedDb; };
+    constexpr std::array<Row, 2> rows{{
+        {40.0, {{2.218857f, 2.218829f}}},
+        {60.0, {{2.765731f, 2.765708f}}}
+    }};
+    for (const auto& row : rows)
+    {
+        std::array<float, 2> inPhase{}, quadrature{};
+        inPhase[0] = renderOptoLinkedLowTone(81.25f, 0.0, &inPhase[1], row.frequency);
+        quadrature[0] = renderOptoLinkedLowTone(81.25f, 1.5707963267948966, &quadrature[1], row.frequency);
+        for (size_t ch = 0; ch < inPhase.size(); ++ch)
+        {
+            const float addedDb = duskaudio::gainToDecibels(inPhase[ch])
+                                - duskaudio::gainToDecibels(quadrature[ch]);
+            const float error = addedDb - row.referenceAddedDb[ch];
+            std::printf("opto quadrature low tone %.0f Hz channel %zu reference %.6f measured %.6f error %+.6f dB\n",
+                        row.frequency, ch, static_cast<double>(row.referenceAddedDb[ch]),
+                        static_cast<double>(addedDb), static_cast<double>(error));
+            require(std::abs(error) < 0.5f,
+                    "Opto Limit quadrature bass follows the reference within the stereo routing envelope");
+        }
+    }
 }
 
 void testDigitalLookaheadMixAlignment()
@@ -10298,13 +10381,15 @@ void testFetProgrammeRecovery()
             worst = std::max(worst, error);
             std::printf("FET programme recovery row %zu time %.0f ms native %.6f measured %.6f error %.6f dB\n",
                 row, times[t] / 48.0, p.gr[t], gr, error);
+            if (p.ratio == 4 && p.release >= 0.85f && times[t] == 2400)
+                require(error < 1.0, "FET All-buttons fast release matches reference at 50 ms");
         }
     }
     std::printf("FET programme recovery maximum error %.9f dB (partial-regression bound 4.0)\n", worst);
     require(worst < 4.0, "FET fast programme recovery retains the measured partial improvement");
 }
 
-void testFetDenseStartupRecoveryParity()
+void testFetDenseStartupRecoveryParity(bool lateRecoveryOnly = false)
 {
     // Wave 27's equal 8 s sources, rescored against the current binary. These
     // are absolute reference H1 levels in the five declared 250 ms windows; the
@@ -10392,6 +10477,7 @@ void testFetDenseStartupRecoveryParity()
     const auto quiet96At4k = renderFetRecoveryH1Db(
         96000.0, 4000.0, -72.0f, 0.5f, 0, 0.0f, true);
     float worstResidual = 0.0f;
+    float worstDeepLateResidual = 0.0f;
     for (const auto& row : rows)
     {
         const auto burst = renderFetRecoveryH1Db(
@@ -10410,6 +10496,8 @@ void testFetDenseStartupRecoveryParity()
             const float residual = (burst[window] - row.referenceBurstH1Db[window])
                 - (quiet[window] - referenceQuiet[window]);
             worstResidual = std::max(worstResidual, std::abs(residual));
+            if (row.ratio == 0 && row.loudDbfs == -6.0f && window >= 2)
+                worstDeepLateResidual = std::max(worstDeepLateResidual, std::abs(residual));
             std::printf("FET dense recovery: rate %.0f carrier %.0f level %.0f "
                         "attack %.1f ratio %d phase %.0f window %zu "
                         "candidate-minus-reference residual %+.9f dB\n",
@@ -10418,6 +10506,13 @@ void testFetDenseStartupRecoveryParity()
                         window, residual);
         }
     }
+    // Deep 4:1 rows still carry measured release memory from +3.25 s.
+    std::printf("FET deep 4:1 late recovery: worst absolute residual %.9f dB\n",
+                worstDeepLateResidual);
+    require(worstDeepLateResidual < 0.150f,
+            "FET 4:1 preserves measured late recovery below the detector knee");
+    if (lateRecoveryOnly)
+        return;
     std::printf("FET dense recovery: worst absolute residual %.9f dB\n",
                 worstResidual);
     require(worstResidual < 0.150f,
@@ -10661,10 +10756,15 @@ std::vector<double> quadratureEnvelope(const std::vector<double>& signal,
     return envelope;
 }
 
-FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.5f,
-                                      int ratio = 0, double sampleRate = 48000.0,
-                                      std::vector<double>* reductionOut = nullptr,
-                                      double carrierHz = 1000.0)
+struct FetAttackRender
+{
+    std::vector<double> output;
+    int latency = 0;
+    double peak = 0.0;
+};
+
+FetAttackRender renderFetAttack(float driveDbfs, float attackPosition, int ratio,
+                                double sampleRate, double carrierHz, float pilotAmplitude = 0.0f)
 {
     constexpr int blockSize = 256;
     constexpr double quietSeconds = 1.0;
@@ -10677,6 +10777,8 @@ FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.
     MultiCompDSP dsp;
     prepareReferenceFet(dsp, sampleRate, blockSize, 0.8f, 0.625915527f, ratio);
     dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(attackPosition));
+    const bool readPilot = pilotAmplitude != 0.0f;
+    dsp.setHostLatencyPadding(readPilot);
     const float quietAmplitude = duskaudio::decibelsToGain(
         static_cast<float>(quietPeakDbfs));
     const float loudAmplitude = duskaudio::decibelsToGain(driveDbfs);
@@ -10685,8 +10787,9 @@ FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.
     std::vector<float> right(static_cast<size_t>(blockSize));
     std::vector<float> outLeft(static_cast<size_t>(blockSize));
     std::vector<float> outRight(static_cast<size_t>(blockSize));
-    std::vector<double> mono(static_cast<size_t>(totalSamples));
-    double peak = 0.0;
+    FetAttackRender result;
+    result.output.resize(static_cast<size_t>(totalSamples));
+    constexpr std::array<float, 4> pilotCycle{{0.0f, 1.0f, 0.0f, -1.0f}};
     for (int offset = 0; offset < totalSamples; offset += blockSize)
     {
         const int count = std::min(blockSize, totalSamples - offset);
@@ -10699,26 +10802,39 @@ FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.
                 * std::sin(2.0f * kPi * static_cast<float>(carrierHz)
                     * static_cast<float>(absolute) / static_cast<float>(sampleRate));
             left[static_cast<size_t>(sample)] = value;
-            right[static_cast<size_t>(sample)] = value;
+            right[static_cast<size_t>(sample)] = readPilot
+                ? pilotAmplitude * pilotCycle[static_cast<size_t>(absolute) % pilotCycle.size()] : value;
         }
         const float* inputs[] = {left.data(), right.data()};
         float* outputs[] = {outLeft.data(), outRight.data()};
         dsp.processBlock(inputs, outputs, 2, count);
         for (int sample = 0; sample < count; ++sample)
         {
-            mono[static_cast<size_t>(offset + sample)] = 0.5
+            result.output[static_cast<size_t>(offset + sample)] = readPilot
+                ? outRight[static_cast<size_t>(sample)] : 0.5
                 * (static_cast<double>(outLeft[static_cast<size_t>(sample)])
                     + static_cast<double>(outRight[static_cast<size_t>(sample)]));
-            peak = std::max(peak, std::max(
+            result.peak = std::max(result.peak, std::max(
                 std::abs(static_cast<double>(outLeft[static_cast<size_t>(sample)])),
                 std::abs(static_cast<double>(outRight[static_cast<size_t>(sample)]))));
         }
     }
+    result.latency = readPilot ? dsp.getHostLatencySamples() : dsp.getLatencySamples();
+    return result;
+}
 
-    const auto envelope = quadratureEnvelope(mono, sampleRate, carrierHz);
+FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.5f,
+                                      int ratio = 0, double sampleRate = 48000.0,
+                                      std::vector<double>* reductionOut = nullptr,
+                                      double carrierHz = 1000.0)
+{
+    constexpr double quietSeconds = 1.0;
+    constexpr double quietPeakDbfs = -72.0;
+    const auto render = renderFetAttack(driveDbfs, attackPosition, ratio, sampleRate, carrierHz);
+    const auto envelope = quadratureEnvelope(render.output, sampleRate, carrierHz);
     // The core's own latency (2026-11-03): 67 host samples at every rate and oversampling setting, where the
     // former 67 scaled by the rate was right at 48 kHz only (62 at 44.1 kHz, 134 at 96 kHz).
-    const int latency = dsp.getLatencySamples();
+    const int latency = render.latency;
     const auto gainDb = [&envelope](int index, double referencePeakDbfs) {
         return 20.0 * std::log10(std::max(envelope[static_cast<size_t>(index)], 1.0e-30))
             - referencePeakDbfs;
@@ -10731,7 +10847,7 @@ FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.
 
     const int onset = static_cast<int>(std::lround(quietSeconds * sampleRate)) + latency;
     const int stop = onset + static_cast<int>(std::lround(0.060 * sampleRate));
-    require(stop < totalSamples, "attack window fits inside the rendered burst");
+    require(stop < static_cast<int>(render.output.size()), "attack window fits inside the rendered burst");
     std::vector<double> reductionDb, times;
     for (int n = onset; n < stop; ++n)
     {
@@ -10750,7 +10866,7 @@ FetAttackMeasurement measureFetAttack(float driveDbfs, float attackPosition = 0.
     FetAttackMeasurement result;
     result.driveDbfs = driveDbfs;
     result.plateauGrDb = medianOf(plateauSamples);
-    result.outputPeak = peak;
+    result.outputPeak = render.peak;
 
     // The scan starts where the fit does, half a carrier period in. Before
     // that the centred boxcar still straddles the pre-step carrier and the
@@ -11159,6 +11275,29 @@ void testFetStartupPeakSurface()
                 worstErrorDb);
     require(worstErrorDb < 0.75,
             "vintage FET first-cycle peaks match the installed-unit surface");
+}
+
+void reportFetQuietChannelAttack()
+{
+    // The right channel carries only a -80 dBFS pilot. Its odd component
+    // cancels bleed from the left channel's 4 kHz step in the measurement.
+    constexpr int sampleRate = 48000;
+    constexpr double pilotHz = 12000.0;
+    constexpr double referenceGrDb = 15.218;  // UADx 1176, two identical AU captures
+    const auto positive = renderFetAttack(-18.0f, 0.25f, 0, sampleRate, 4000.0, 0.0001f);
+    const auto negative = renderFetAttack(-18.0f, 0.25f, 0, sampleRate, 4000.0, -0.0001f);
+    std::vector<double> pilot(positive.output.size());
+    for (size_t i = 0; i < pilot.size(); ++i)
+        pilot[i] = 0.5 * (positive.output[i] - negative.output[i]);
+    const auto envelope = quadratureEnvelope(pilot, sampleRate, pilotHz);
+    const int onset = sampleRate + positive.latency;
+    const double before = medianOf({envelope.begin() + onset - sampleRate / 2,
+                                    envelope.begin() + onset - sampleRate / 10});
+    const double after = envelope[static_cast<size_t>(onset + sampleRate / 1000)];
+    const double reduction = 20.0 * std::log10(before / after);
+    std::printf("FET quiet-channel attack (report only): +1 ms UADx %.3f dB GR "
+                "MC-2 %.3f dB GR residual %+.3f dB\n",
+                referenceGrDb, reduction, reduction - referenceGrDb);
 }
 
 void testFetStartupStateLifecycleAndCounterSaturation()
@@ -12247,16 +12386,18 @@ void testFetDenseShallowLowFrequencyH3()
         2.053218000, 2.177897000, 2.306217000, 2.438209000,
         2.573831000,
     }};
-    constexpr std::array<double, 33> baselineH1Dbfs{{
+    // H1 targets from -10.25 through -6 dB drive are matched UADx 1176
+    // captures at 100 Hz and Release .5. Earlier rows keep the original snapshots.
+    constexpr std::array<double, 33> expectedH1Dbfs{{
         -22.496537658, -22.246673574, -21.996804345, -21.746943677,
         -21.497090638, -21.247246594, -20.997416812, -20.747591069,
         -20.497775771, -20.247971719, -19.998178429, -19.748401800,
-        -19.498637910, -19.248887899, -19.006292297, -18.799579958,
-        -18.622183521, -18.465959854, -18.325868822, -18.197173672,
-        -18.079384276, -17.964186878, -17.856295228, -17.754070356,
-        -17.656118086, -17.562759545, -17.471273139, -17.382992399,
-        -17.297746059, -17.207974139, -17.127298960, -17.048447606,
-        -16.971918080,
+        -19.498637910, -19.248887899, -19.006292297, -18.754731659,
+        -18.553006854, -18.384549566, -18.230322261, -18.092610370,
+        -17.965985475, -17.848114217, -17.736749865, -17.631406762,
+        -17.531236754, -17.435690886, -17.344406617, -17.255345222,
+        -17.169700605, -17.087013128, -16.999570336, -16.921788272,
+        -16.846196166,
     }};
     constexpr std::array<double, 33> baselineH2RelativeDb{{
         -68.573348542, -68.327756445, -68.082536071, -67.837636070,
@@ -12332,7 +12473,7 @@ void testFetDenseShallowLowFrequencyH3()
             std::abs(measured.reductionDbMean
                 - baselineRawReductionDb[index]));
         worstH1MovementDb = std::max(worstH1MovementDb,
-            std::abs(measured.h1Dbfs - baselineH1Dbfs[index]));
+            std::abs(measured.h1Dbfs - expectedH1Dbfs[index]));
         worstH2MovementDb = std::max(worstH2MovementDb,
             std::abs(measured.h2RelativeDb
                 - baselineH2RelativeDb[index]));
@@ -12463,10 +12604,11 @@ void testFetDenseBroadbandComplexH3()
     // quietest rows moved most (-10 dB drive, H5 near -113 dBc: 0.077 dB at
     // 48 kHz, 0.035 dB at 96 kHz), the others up to 0.007 dB; GR, H1 and H2
     // stayed within 0.0015 dB and keep their values.
+    // The first 3 H1 targets use matched UADx 1176 knee captures.
     constexpr std::array<Neighbour, 17> neighbours48{{
-        {0.846330, -18.626315520, -64.733591397, -113.339707887},
-        {1.001968, -18.215407559, -64.185391462, -101.216025051},
-        {2.585082, -16.985933187, -65.915616216, -91.553256624},
+        {0.846330, -18.555539628, -64.733591397, -113.339707887},
+        {1.001968, -18.269670871, -64.185391462, -101.216025051},
+        {2.585082, -16.848399243, -65.915616216, -91.553256624},
         {6.901692, -15.421306350, -70.132739922, -83.757721461},
         {8.990163, -14.911900936, -66.162815085, -77.467777361},
         {11.861432, -14.396672708, -66.841464286, -81.026503897},
@@ -12482,9 +12624,10 @@ void testFetDenseBroadbandComplexH3()
         {33.372190, -9.673668439, -42.711553716, -72.367938286},
         {34.616144, -9.585632681, -42.694097087, -76.522369189},
     }};
+    // The first 2 H1 targets use matched UADx 1176 knee captures.
     constexpr std::array<Neighbour, 13> neighbours96{{
-        {0.846309, -18.626575479, -64.734096081, -113.503360201},
-        {2.585125, -16.986264041, -65.916143685, -91.555071995},
+        {0.846309, -18.551410813, -64.734096081, -113.503360201},
+        {2.585125, -16.829566769, -65.916143685, -91.555071995},
         {6.901361, -15.421257574, -70.133076143, -83.760328873},
         {8.990847, -14.912876624, -66.138390216, -77.474851838},
         {11.860670, -14.396187393, -66.841424176, -81.027682914},
@@ -14213,6 +14356,7 @@ int runParityTests()
     testVcaLawOutputVoicing();
     testOptoShortEventRelease();
     testOptoShortEventCharge();
+    reportOptoAdjacentLobePolarity();
     testOptoCrestSweep();
     testOptoBroadbandStaticLaw();
     testOptoBurstRateSweep();
@@ -14242,6 +14386,7 @@ int runParityTests()
     testFetProgrammeRecovery();
     testFetAttackMatchesReferenceCurve();
     testFetHighCarrierAttackKnobAxis();
+    reportFetQuietChannelAttack();
     testFetStartupPeakSurface();
     testFetBroadbandHarmonicSurface();
     testFetBroadbandOddHarmonicSurface();
@@ -14654,6 +14799,8 @@ int main(int argc, char** argv)
     }
     if (argc == 2 && std::strcmp(argv[1], "--opto-link-antiphase") == 0)
     { testOptoLinkedAntiphaseLowTone(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-link-quadrature") == 0)
+    { testOptoLinkedQuadratureLowTone(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--high-rate-filters") == 0)
     { testHighRateLowCornerFiltersStayStable(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--long-release") == 0)
@@ -14664,6 +14811,13 @@ int main(int argc, char** argv)
     { testOversamplingRiseDoesNotReplayStaleAudio(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--parity") == 0)
         return runParityTests();
+    if (argc == 2 && std::strcmp(argv[1], "--opto-adjacent-lobe") == 0)
+        return reportOptoAdjacentLobePolarity() ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1], "--fet-quiet-channel-attack") == 0)
+    {
+        reportFetQuietChannelAttack();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--hidden-controls") == 0)
     { testHiddenControlsStayOutOfModesWithoutThem(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--global-lookahead-scope") == 0)
@@ -14848,6 +15002,12 @@ int main(int argc, char** argv)
     {
         testFetProgrammeRecovery();
         std::puts("Multi-Comp FET programme recovery regression test: PASS");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-c6-late-recovery") == 0)
+    {
+        testFetDenseStartupRecoveryParity(true);
+        std::puts("Multi-Comp FET C6 late recovery test: PASS");
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--fet-recovery-dense") == 0)
@@ -15180,6 +15340,7 @@ int main(int argc, char** argv)
     testLinkedBusResetDeterminism(true, true, 0);
     testOptoInternalStereoLinkUsesSignedMaximum();
     testOptoLinkedAntiphaseLowTone();
+    testOptoLinkedQuadratureLowTone();
     testDigitalLookaheadMixAlignment();
     testMultibandMixAlignment();
     testSidechainEq();
