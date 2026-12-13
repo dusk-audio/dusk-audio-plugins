@@ -312,14 +312,14 @@ jobs:
       # manifest helper too), and the test executable compiles its own copy of the
       # JUCE modules, which the VST3 build's cache entries cannot serve, so a cold
       # cache adds a few minutes. Headless: needs no display.
-      - name: Multi-Comp host input test
+      - name: Multi-Comp host input and CLAP latency tests
         if: matrix.plugin == 'MultiComp'
         env:
           CCACHE_MAXSIZE: 350M
         run: |
           set -euo pipefail
-          cmake --build build --config Release --target MultiCompHostInputTest -j"$(nproc)"
-          ctest --test-dir build -C Release -R '^MultiCompHostInput$' --no-tests=error --output-on-failure
+          cmake --build build --config Release --target MultiCompHostInputTest MultiCompClapLatencyTest -j"$(nproc)"
+          ctest --test-dir build -C Release -R '^MultiComp(HostInput|ClapLatency)$' --no-tests=error --output-on-failure
 
       # lv2info comes from lilv-utils, which is the same lilv the reporting
       # host (Jalv on Zynthian) loads the bundle with. Stock Ubuntu package,
