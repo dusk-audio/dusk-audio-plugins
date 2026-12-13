@@ -253,6 +253,13 @@ jobs:
           fi
           echo "Built: $found"
 
+      - name: Multi-Q CLAP project restore
+        if: matrix.plugin == 'MultiQ'
+        run: |
+          cmake --build build --config Release --target MultiQClapRestoreTest -j"$(nproc)"
+          # Fill fresh allocations with nonzero bytes to expose first-block reads.
+          MALLOC_PERTURB_=128 ctest --test-dir build -C Release -R '^MultiQClapRestore$' --no-tests=error --output-on-failure
+
       # Chord Analyzer has numeric-core, unit and host tests. The original two
       # targets are EXCLUDE_FROM_ALL and previously no workflow
       # named them, so the unit checks and the host-side checks that guard #267
