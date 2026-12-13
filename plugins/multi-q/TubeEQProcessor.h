@@ -365,6 +365,8 @@ public:
 
     void reset()
     {
+        for (auto& ind : inductors)
+            ind.reset();
         for (auto& ch : channels)
         {
             ch.peakZ1 = ch.peakZ2 = 0.0f;
