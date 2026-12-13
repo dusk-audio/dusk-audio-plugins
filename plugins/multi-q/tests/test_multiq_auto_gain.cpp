@@ -63,6 +63,10 @@ public:
         dsp->process(in, out, channels, frames, params);
 #endif
     }
+#if defined(MULTIQ_TEST_JUCE)
+    void hostReset() { dsp->reset(); }
+    void reprepare(double sr) { dsp->prepareToPlay(sr, 512); }
+#endif
 private:
 #if defined(MULTIQ_TEST_JUCE)
     std::unique_ptr<MultiQ> dsp = std::make_unique<MultiQ>();
@@ -127,6 +131,60 @@ void atRate(int sr, int channels)
     measure(3.0f, false, 3.0, "disabled auto-gain preserves the requested master gain");
     measure(0.0f, true, 0.0, "re-enabling auto-gain starts from unity after disable");
 }
+
+#if defined(MULTIQ_TEST_JUCE)
+// Hosts reset the processor at transport changes (JUCE calls reset() on every
+// AU Reset and on VST3 setProcessing(false)). A reset must keep the learned
+// compensation, as 0.10.10 did; only a new prepareToPlay starts from unity.
+void acrossReset(int sr, int channels)
+{
+    Processor processor(sr, channels);
+    std::mt19937 rng(469);
+    std::uniform_real_distribution<float> noise(-0.125f, 0.125f);
+    std::array<float, 512> left{}, right{};
+    // Gain over [from, to) samples of a run of `length` samples of noise.
+    auto run = [&](int length, int from, int to)
+    {
+        double inputEnergy = 0.0, outputEnergy = 0.0;
+        bool finite = true;
+        for (int pos = 0; pos < length; pos += 512)
+        {
+            const int frames = std::min(512, length - pos);
+            std::array<float, 512> dry{};
+            for (int i = 0; i < frames; ++i)
+                left[i] = right[i] = dry[i] = noise(rng);
+            processor.process(left.data(), right.data(), channels, frames);
+            for (int i = 0; i < frames; ++i)
+            {
+                finite &= std::isfinite(left[i]) && (channels == 1 || std::isfinite(right[i]));
+                if (pos + i >= from && pos + i < to)
+                {
+                    inputEnergy += double(dry[i]) * dry[i] * channels;
+                    outputEnergy += double(left[i]) * left[i];
+                    if (channels == 2) outputEnergy += double(right[i]) * right[i];
+                }
+            }
+        }
+        check(finite && inputEnergy > 1.0 && outputEnergy > 1.0,
+              "reset measurement contains finite, excited input and output");
+        return 10.0 * std::log10(outputEnergy / inputEnergy);
+    };
+    // +6 dB master with auto-gain on settles to 0 dB (see atRate).
+    processor.setGain(6.0f, true);
+    const double settled = run(sr * 8, sr * 7, sr * 8);
+    // Read between 20 ms (past the compensation delay the reset clears) and
+    // 1.5 s (before the next two-second window can move the gain).
+    processor.hostReset();
+    const double afterReset = run(sr * 3 / 2, sr / 50, sr * 3 / 2);
+    processor.reprepare(sr);
+    const double afterPrepare = run(sr * 3 / 2, sr / 50, sr * 3 / 2);
+    std::printf("Auto-gain across reset: sr=%d channels=%d settled=%+.3f after reset=%+.3f after prepare=%+.3f dB\n",
+                sr, channels, settled, afterReset, afterPrepare);
+    check(std::abs(settled) < 0.03, "auto-gain settles before the reset");
+    check(std::abs(afterReset - settled) < 0.1, "a host reset keeps the learned auto-gain compensation");
+    check(std::abs(afterPrepare - 6.0) < 0.1, "prepareToPlay starts auto-gain from unity again");
+}
+#endif
 }
 
 int main()
@@ -136,6 +194,10 @@ int main()
 #endif
     for (int sr : {44100, 48000, 96000})
         for (int channels : {1, 2}) atRate(sr, channels);
+#if defined(MULTIQ_TEST_JUCE)
+    for (int sr : {44100, 48000, 96000})
+        for (int channels : {1, 2}) acrossReset(sr, channels);
+#endif
     std::printf("Multi-Q auto-gain: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

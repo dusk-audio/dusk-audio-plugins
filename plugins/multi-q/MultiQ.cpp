@@ -401,6 +401,8 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     // 2s ramp: gain can't follow individual transients, only long-term loudness shifts
     autoGainCompensation.reset(sampleRate, 2.0);
+    // A new preparation starts from unity; reset() keeps the learned value.
+    autoGainCompensation.setCurrentAndTargetValue(1.0f);
 
     outputLimiter.prepare(sampleRate, samplesPerBlock);
 
@@ -492,7 +494,9 @@ void MultiQ::reset()
     matchConvolution.reset();
     outputLimiter.requestReset();
 
-    autoGainCompensation.setCurrentAndTargetValue(1.0f);
+    // Hosts reset at transport changes (AU Reset, VST3 setProcessing(false)), so
+    // keep the learned auto-gain compensation and restart only its measurement
+    // window: the filters and delay lines cleared above would bias the current one.
     inputRmsSum = outputRmsSum = 0.0f;
     inputPeakMax = outputPeakMax = 0.0f;
     rmsSampleCount = 0;
