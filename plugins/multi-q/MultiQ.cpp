@@ -278,7 +278,10 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     // Allocate compensation delay buffer (max latency we'd ever need to compensate)
     if (maxOversamplerLatency > 0)
-        osCompDelayBuffer.setSize(2, maxOversamplerLatency + 1, false, false, true);
+    {
+        osCompDelayBuffer.setSize(2, maxOversamplerLatency + 1, false, true, true);
+        osCompDelayWritePos = 0;
+    }
 
     // Pre-allocate scratch buffer for British/Tube EQ processing
     // Size: 2 channels, max oversampled block size (4x input block size for max oversampling)
@@ -300,6 +303,12 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
     // Prepare HPF
     hpfFilter.prepare(spec);
 
+    // Reset SVF filters (bands 2-7) — no allocation needed, SVFs are state-only
+    for (auto& filter : svfFilters)
+        filter.reset();
+    for (auto& filter : svfDynGainFilters)
+        filter.reset();
+
     // Compute SVF smoothing coefficient: ~1ms transition time
     svfSmoothCoeff = 1.0f - std::exp(-1.0f / (0.001f * static_cast<float>(currentSampleRate)));
     for (auto& f : svfFilters)
@@ -309,6 +318,10 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     // Prepare LPF
     lpfFilter.prepare(spec);
+
+    // Reset HPF/LPF filters
+    hpfFilter.reset();
+    lpfFilter.reset();
 
     // Pre-allocate coefficient objects for HPF/LPF cascaded IIR filters
     auto makeBiquadIdentity = []() {
@@ -326,6 +339,19 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
     filtersNeedUpdate.store(true);
     updateAllFilters();
 
+    // dynamicEQ.prepare() below resets every band's dynamic gain to 0 dB. Aim
+    // every band's dynamic-gain filter there before the snap, dynamics on or
+    // off, or a re-prepared band would start from its old reduction, at once or
+    // when its dynamics are switched on again.
+    for (int band = 1; band < 7; ++band)
+        updateDynGainFilter(band, 0.0f);
+
+    // Snap SVF filters to target (no interpolation at startup)
+    for (auto& f : svfFilters)
+        f.snapToTarget();
+    for (auto& f : svfDynGainFilters)
+        f.snapToTarget();
+
     // Initialize per-band smoothing state
     prevBandPhaseInvertGain.fill(1.0f);
     prevBandPanVal.fill(0.0f);
@@ -342,6 +368,7 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
     dynamicEQ.prepare(currentSampleRate, 2);
     dynamicParamsChanged.store(true);
     dynUpdateInterval = juce::jmax(1, static_cast<int>(std::lround(kDynGainUpdateSeconds * currentSampleRate)));
+    dynUpdateCountdown = 0;
 
     // Pre-allocate FFT objects for all 3 resolutions (avoids RT allocation in processBlock)
     {
@@ -376,6 +403,7 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
         matchSpec.maximumBlockSize = static_cast<juce::uint32>(samplesPerBlock);
         matchSpec.numChannels = 2;
         matchConvolution.prepare(matchSpec);
+        matchConvolution.reset();
     }
     // Clear learned spectra and correction data only if sample rate changed —
     // they were captured at the old rate and would be invalid.
@@ -401,10 +429,15 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     // 2s ramp: gain can't follow individual transients, only long-term loudness shifts
     autoGainCompensation.reset(sampleRate, 2.0);
+    autoGainCompensation.setCurrentAndTargetValue(1.0f);
+    inputRmsSum = 0.0f;
+    outputRmsSum = 0.0f;
+    rmsSampleCount = 0;
 
     outputLimiter.prepare(sampleRate, samplesPerBlock);
 
     bypassSmoothed.reset(sampleRate, 0.005);
+    bypassSmoothed.setCurrentAndTargetValue(safeGetParam(bypassParam, 0.0f) > 0.5f ? 1.0f : 0.0f);
     dryBuffer.setSize(2, samplesPerBlock, false, false, true);
 
     // Bypass delay: sized to max possible latency (4x oversampler + max limiter lookahead).
@@ -412,6 +445,8 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
     // later, and bypassDelayBuffer is never resized after this point.
     const int MAX_BYPASS_DELAY = maxOversamplerLatency + outputLimiter.getMaxLookaheadSamples() + 1;
     bypassDelayBuffer.setSize(2, juce::jmax(1, MAX_BYPASS_DELAY), false, true, true);
+    bypassDelayWritePos = 0;
+    bypassDelayFillCount = 0;
     bypassDelayLength = getLatencySamples();
 
     for (int i = 0; i < NUM_BANDS; ++i)
@@ -422,10 +457,16 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
     }
 
     eqTypeCrossfade.reset(sampleRate, 0.02);
+    eqTypeCrossfade.setCurrentAndTargetValue(1.0f);
+    previousEQType = static_cast<EQType>(static_cast<int>(safeGetParam(eqTypeParam, 0.0f)));
+    eqTypeChanging = false;
+    eqXfadeHold = {{0.0f, 0.0f}};
     presetModeGuardSamples.store(0, std::memory_order_relaxed);
     presetModeGuardTarget.store(-1, std::memory_order_relaxed);
 
     osCrossfade.reset(sampleRate, 0.005);
+    osCrossfade.setCurrentAndTargetValue(1.0f);
+    osChanging = false;
     prevOsBuffer.setSize(2, samplesPerBlock, false, false, true);
 
     // Compute initial compensation delay using the effective osFactor.
@@ -437,65 +478,8 @@ void MultiQ::prepareToPlay(double sampleRate, int samplesPerBlock)
         currentOsLatency = static_cast<int>(std::lround(oversampler2x->getLatencyInSamples()));
     osCompDelaySamples = maxOversamplerLatency - currentOsLatency;
 
-    reset();
-
     // Report constant latency to host (always max oversampler latency)
     setLatencySamples(getLatencySamples());
-}
-
-// CLAP can reactivate without releaseResources(), or reset while active.
-// setSize() preserves the old samples when the dimensions are unchanged.
-void MultiQ::reset()
-{
-    if (oversampler2x) oversampler2x->reset();
-    if (oversampler4x) oversampler4x->reset();
-    osCompDelayBuffer.clear();
-    osCompDelayWritePos = 0;
-
-    // State restoration can change oversampling before the first audio block.
-    // Never blend from uninitialised samples or the previous transport run.
-    prevOsBuffer.clear();
-    osCrossfade.setCurrentAndTargetValue(1.0f);
-    osChanging = false;
-    eqXfadeHold = {};
-    eqTypeCrossfade.setCurrentAndTargetValue(1.0f);
-    eqTypeChanging = false;
-    previousEQType = static_cast<EQType>(static_cast<int>(safeGetParam(eqTypeParam, 0.0f)));
-
-    bypassDelayBuffer.clear();
-    bypassDelayWritePos = 0;
-    bypassDelayFillCount = 0;
-    bypassSmoothed.setCurrentAndTargetValue(safeGetParam(bypassParam, 0.0f) > 0.5f ? 1.0f : 0.0f);
-
-    hpfFilter.reset();
-    lpfFilter.reset();
-    for (auto& filter : svfFilters)
-    {
-        filter.reset();
-        filter.snapToTarget();
-    }
-
-    // Clear the gain filters along with the detectors, even on disabled bands.
-    // Otherwise the first milliseconds after reset still carry old reduction.
-    dynamicEQ.reset();
-    dynUpdateCountdown = 0;
-    for (int band = 1; band < 7; ++band)
-        updateDynGainFilter(band, 0.0f);
-    for (auto& filter : svfDynGainFilters)
-    {
-        filter.reset();
-        filter.snapToTarget();
-    }
-
-    britishEQ.reset();
-    tubeEQ.reset();
-    matchConvolution.reset();
-    outputLimiter.requestReset();
-
-    autoGainCompensation.setCurrentAndTargetValue(1.0f);
-    inputRmsSum = outputRmsSum = 0.0f;
-    inputPeakMax = outputPeakMax = 0.0f;
-    rmsSampleCount = 0;
 }
 
 void MultiQ::releaseResources()
