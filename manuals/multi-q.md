@@ -1,7 +1,7 @@
 ---
 slug: multi-q
-version: 0.10.10
-last_updated: 2026-11-15
+version: 0.10.11
+last_updated: 2026-12-13
 tagline: Universal EQ with three modes (Digital, British, Tube)
 ---
 
