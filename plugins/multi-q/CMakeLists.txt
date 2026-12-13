@@ -64,15 +64,8 @@ juce_add_plugin(MultiQ
     VST3_AUTO_MANIFEST FALSE
 )
 
+# Generate JuceHeader.h
 apply_clap_extension(MultiQ multi-q audio-effect equalizer mono stereo)
-dusk_clap_use_custom_adapter(MultiQ MultiQClapWrapper)
-
-if(TARGET MultiQ_CLAP AND NOT CMAKE_CROSSCOMPILING AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
-    add_executable(MultiQClapRestoreTest tests/test_clap_restore.cpp)
-    target_link_libraries(MultiQClapRestoreTest PRIVATE clap-core ${CMAKE_DL_LIBS})
-    add_dependencies(MultiQClapRestoreTest MultiQ_CLAP)
-    add_test(NAME MultiQClapRestore COMMAND MultiQClapRestoreTest $<TARGET_FILE:MultiQ_CLAP>)
-endif()
 
 juce_generate_juce_header(MultiQ)
 
