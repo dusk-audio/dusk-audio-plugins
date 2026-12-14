@@ -278,11 +278,11 @@ inline Result fromTube(const MultiQTube::Parameters& settings, double sampleRate
     flat.midLowPeak = flat.midDip = flat.midHighPeak = 0.0f;
     flat.midEnabled = false;
     flat.inputGain = flat.outputGain = 0.0f;
-    MultiQTube::responseDb(flat, hz, kPoints, rest);
+    MultiQTube::responseDb(flat, sampleRate, hz, kPoints, rest);
 
     auto section = [&](const MultiQTube::Parameters& p) noexcept
     {
-        MultiQTube::responseDb(p, hz, kPoints, curve);
+        MultiQTube::responseDb(p, sampleRate, hz, kPoints, curve);
         for (int i = 0; i < kPoints; ++i) curve[i] -= rest[i];
     };
     // What a band leaves of the curve for the next band to carry.
@@ -301,10 +301,10 @@ inline Result fromTube(const MultiQTube::Parameters& settings, double sampleRate
         MultiQTube::Parameters mid = flat;
         mid.midEnabled = true;
         float midRest[kPoints];
-        MultiQTube::responseDb(mid, hz, kPoints, midRest);
+        MultiQTube::responseDb(mid, sampleRate, hz, kPoints, midRest);
         auto midSection = [&](const MultiQTube::Parameters& q) noexcept
         {
-            MultiQTube::responseDb(q, hz, kPoints, curve);
+            MultiQTube::responseDb(q, sampleRate, hz, kPoints, curve);
             for (int i = 0; i < kPoints; ++i) curve[i] -= midRest[i];
         };
         p = mid; p.midLowPeak = full.midLowPeak;   midSection(p); r.midLow = detail::bell(curve);
@@ -407,7 +407,7 @@ inline Result fromTube(const MultiQTube::Parameters& settings, double sampleRate
     level.midEnabled = full.midEnabled;
     level.inputGain = full.inputGain; level.outputGain = full.outputGain;
     const float oneK = 1000.0f;
-    MultiQTube::responseDb(level, &oneK, 1, &r.masterDb);
+    MultiQTube::responseDb(level, sampleRate, &oneK, 1, &r.masterDb);
     if (! std::isfinite(r.masterDb))
         r.masterDb = 0.0f;
     return r;
