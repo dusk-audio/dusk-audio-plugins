@@ -33,6 +33,10 @@ struct MultiCompDSPTestAccess
     // out of Multiband), so the switch tests count them too.
     static unsigned duckedSwitches(const MultiCompDSP& dsp) noexcept { return dsp.switchDuckSwitches; }
     static float mix(const MultiCompDSP& dsp) noexcept { return dsp.globalMixSmoother.value(); }
+    static float bandEnvelope(const MultiCompDSP& dsp, int band, int channel) noexcept
+    {
+        return dsp.multibandEnvelopes[static_cast<size_t>(band * MultiCompDSP::kMaxChannels + channel)];
+    }
     static float vcaReduction(const MultiCompDSP& dsp, int channel) noexcept
     {
         return dsp.modes.gainReduction(MultiCompMode::VCA, channel);
@@ -8760,6 +8764,58 @@ void testSidechainListenCrossfadeIsLatencyAligned()
             "Listen crossfade does not collapse when lookahead and oversampling latency are engaged");
 }
 
+void testMultibandBlockPeakMeters()
+{
+    // A burst on just one side, followed by enough silence to recover. Read
+    // the raw envelope one sample at a time as an independent meter oracle.
+    constexpr int frames = 2048;
+    using Band = MultiCompDSP::MultibandParameter;
+    for (int driven : {0, 1})
+    {
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Multiband));
+        for (int b = 0; b < duskaudio::kMultiCompBands; ++b)
+        {
+            dsp.setMultibandParameter(b, Band::Threshold, -48.0f);
+            dsp.setMultibandParameter(b, Band::Ratio, 8.0f);
+            dsp.setMultibandParameter(b, Band::Attack, 0.1f);
+            dsp.setMultibandParameter(b, Band::Release, 10.0f);
+        }
+        dsp.prepare(48000.0, frames);
+        float input[2][frames]{}, output[2][frames]{};
+        for (int i = 0; i < 256; ++i)
+            input[driven][i] = (i % 3 == 0 ? -0.5f : 0.5f) + 0.3f * std::sin(0.13f * i);
+        std::array<float, duskaudio::kMultiCompBands> peaks{};
+        for (int i = 0; i < frames; ++i)
+        {
+            const float* in[]{input[0] + i, input[1] + i};
+            float* out[]{output[0] + i, output[1] + i};
+            dsp.processBlock(in, out, 2, 1);
+            for (int b = 0; b < duskaudio::kMultiCompBands; ++b)
+            {
+                const float env = duskaudio::MultiCompDSPTestAccess::bandEnvelope(dsp, b, driven);
+                peaks[b] = std::min(peaks[b], duskaudio::gainToDecibels(env));
+            }
+        }
+        dsp.reset();
+        const float* in[]{input[0], input[1]};
+        float* out[]{output[0], output[1]};
+        dsp.processBlock(in, out, 2, frames);
+        for (int b = 0; b < duskaudio::kMultiCompBands; ++b)
+        {
+            const float tail = duskaudio::MultiCompDSPTestAccess::bandEnvelope(dsp, b, driven);
+            std::printf("multiband ch %d band %d peak %.5f meter %.5f tail %.5f\n",
+                        driven, b, peaks[b], dsp.getBandGainReduction(b), duskaudio::gainToDecibels(tail));
+            require(peaks[b] < -1.0f && duskaudio::gainToDecibels(tail) > peaks[b] + 1.0f,
+                    "each band compresses and recovers within the block");
+            require(std::abs(dsp.getBandGainReduction(b) - peaks[b]) < 1.0e-4f,
+                    "band meter retains the strongest reduction on either channel");
+        }
+        require(std::abs(dsp.getGainReduction() - *std::min_element(peaks.begin(), peaks.end())) < 1.0e-4f,
+                "master meter retains the strongest reduction across all bands");
+    }
+}
+
 void testSettledBypassClearsGainReductionMeters()
 {
     MultiCompDSP dsp;
@@ -14806,7 +14862,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--golden-multiband") == 0)
     { testGoldenVectors(static_cast<int>(duskaudio::MultiCompMode::Multiband)); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--multiband-topology") == 0)
-    { testMultibandEnabledTopology(); return 0; }
+    { testMultibandEnabledTopology(); testMultibandBlockPeakMeters(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--same-rate-reprepare") == 0)
     { testSameRateReprepare(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--settled-glides") == 0)
@@ -15368,6 +15424,7 @@ int main(int argc, char** argv)
     testOversamplingBlockSizeInvariance();
     testBypassCompletesDuringSidechainListen();
     testMultibandSoloMasksDryReference();
+    testMultibandBlockPeakMeters();
     testInputMeterWithAliasedBuffers();
     testSingleBandModeClearsMultibandGainReductionMeters();
     testMultibandMidSideMixAndAutoMakeupDomains();
