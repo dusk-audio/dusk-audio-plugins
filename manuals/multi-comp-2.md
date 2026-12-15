@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-11-06
+last_updated: 2026-12-14
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
@@ -292,7 +292,7 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 - **AUTO MAKEUP** dims and locks the manual gain knob on all eight faces. The knob becomes editable again when you turn AUTO MAKEUP off or use an external key. Five factory presets enable AUTO MAKEUP.
 - **Latency is fixed.** MC-2 reports the same latency in every mode and in bypass: 73 samples at 44.1 and 48 kHz (about 1.5 ms), 79 at 88.2 and 96 kHz, 91 at 176.4 and 192 kHz. Switching modes never shifts the track. Only the lookaheads in DIGITAL and MULTIBAND add to it; set them before you record or bounce, because some hosts read a new latency only when playback restarts.
 - **Switches duck.** A mode change, an OVERSAMPLING change and FET BLACK's RATIO moving into or out of ALL dip the output for a few milliseconds, and a newly entered mode (or ALL) starts from rest. Avoid automating them under exposed material.
-- **Factory presets leave SETTINGS alone,** apart from FET BLACK presets, which return the drawer's FET BLACK group to its defaults. User presets restore everything except BYPASS.
+- **Factory presets keep BYPASS and SETTINGS as you left them**, including when you select one from an LV2 host's preset menu. FET BLACK presets return the drawer's FET BLACK group to its defaults. User presets restore everything except BYPASS.
 - **FET automation readouts.** Your host shows FET Attack and FET Release as the face's 1 to 7 dial readings, 7 the fastest, and takes typed dial readings (FET Attack also takes SLO). LV2 hosts cannot show custom text: there they read as plain numbers, Attack 0 to 1 and Release 50 to 1100, rising toward the fast end of the dial. They are not times.
 
 ### Known differences from the reference units
@@ -352,4 +352,4 @@ MC-2 ships with 13 factory presets, listed in the header in the order below. A f
 
 **Bass pumps the whole mix.** Raise SC HP, SC FILTER or PULL/SC on faces that have one. In FET BLACK, FET BLUE and STUDIO VCA, cut LOW GAIN in SETTINGS instead (FET BLUE also has its SC button).
 
-**An LV2 host's preset menu resets my settings.** In an LV2 host, a factory preset chosen from the host's own preset menu also returns every control the preset does not own (BYPASS, OVERSAMPLING, EXTERNAL KEY, LOOKAHEAD, LINK and the rest of SETTINGS) to its default. Choose presets from MC-2's own list to keep them.
+**An older LV2 preset resets my settings.** Presets saved from an alpha build can include every control. Choose the factory preset from the current bundle or from MC-2's list to keep your global settings.
