@@ -1,3 +1,4 @@
+#include "../../../shared-daf/tests/DuskTestGroups.hpp"
 #include "MultiCompFetProgrammeFixtures.hpp"
 #include "../MultiCompDSP.hpp"
 #include "../MultiCompPresets.hpp"
@@ -14569,9 +14570,8 @@ void testStudioVcaRunsAtHostRate()
 // the mixed tests whose reference assertions use requireParity().
 void testFetBlueReleasesWithoutDeepening();   // FET BLUE's tests follow below
 
-int runParityTests()
+static void runOptoParity()
 {
-    assertMode = AssertMode::ReportRun;
     testOptoMeasuredGainTaper();
     testOptoMeasuredOutputCeiling();
     testVcaSidechainTiltEngagementLifecycle();
@@ -14593,8 +14593,16 @@ int runParityTests()
     testOptoLimitTopBrickWall();
     testOptoOverloadCompression();
     testOptoRecoveryParity();
+}
+
+static void runSettledParity()
+{
     testOptoSettledFrequencyParity();
     testOptoSoftKneeParity();
+}
+
+static void runFetParity()
+{
     testFetMeasuredControlTapers();
     testFetMeasuredStaticSurface();
     testFetKneeOnsetMatchesReference();
@@ -14611,6 +14619,10 @@ int runParityTests()
     testFetHighCarrierAttackKnobAxis();
     reportFetQuietChannelAttack();
     testFetStartupPeakSurface();
+}
+
+static void runColourParity()
+{
     testFetBroadbandHarmonicSurface();
     testFetBroadbandOddHarmonicSurface();
     testFetDenseBroadbandComplexH5();
@@ -14629,6 +14641,13 @@ int runParityTests()
     testFetDenseShallowLowFrequencyH3();
     testFetDenseBroadbandComplexH3();
     testFetBlueReleasesWithoutDeepening();
+}
+
+int runParityTests(int argc, char** argv)
+{
+    assertMode = AssertMode::ReportRun;
+    if (!DuskTests::runGroups(argc, argv, {runOptoParity, runSettledParity, runFetParity, runColourParity}))
+        return 2;
     std::printf("Multi-Comp parity (report-only): %d failed assertion(s)\n", reportedFailures);
     return reportedFailures == 0 ? 0 : 1;
 }
@@ -14953,6 +14972,8 @@ void testFetBlueScFilterTiltsTheDetector()
     }
 }
 
+static int runCoreTests(int argc, char** argv);
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::strcmp(argv[1], "--golden-digital") == 0)
@@ -15036,8 +15057,8 @@ int main(int argc, char** argv)
     { testModeReentryStartsFromRest(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--oversampling-rise") == 0)
     { testOversamplingRiseDoesNotReplayStaleAudio(); return 0; }
-    if (argc == 2 && std::strcmp(argv[1], "--parity") == 0)
-        return runParityTests();
+    if (argc >= 2 && std::strcmp(argv[1], "--parity") == 0)
+        return runParityTests(argc - 1, argv + 1);
     if (argc == 2 && std::strcmp(argv[1], "--opto-adjacent-lobe") == 0)
         return reportOptoAdjacentLobePolarity() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--fet-quiet-channel-attack") == 0)
@@ -15480,7 +15501,11 @@ int main(int argc, char** argv)
         std::puts("Multi-Comp mode-switch duck edge test: PASS");
         return 0;
     }
-    assertMode = AssertMode::GateRun;
+    return runCoreTests(argc, argv);
+}
+
+static void runOptoGates()
+{
     testOptoDriveApplicability();
     testVcaSidechainTilt();
     testVcaLawParityGates();
@@ -15507,6 +15532,10 @@ int main(int argc, char** argv)
     testOptoSampleRateParity();
     testOptoResetClearsSpectralAndEventState();
     testAtomicControlSnapshotsAreSingleLoad();
+}
+
+static void runFetGates()
+{
     testFetMeasuredCurveAllButtons();
     testFetBlockSizeInvariance();
     testFetBlockOutputRamp();
@@ -15519,6 +15548,10 @@ int main(int argc, char** argv)
     testFetSampleRateFlatGain();
     testFetDenseShallowLowFrequencyH3();
     testFetDenseBroadbandComplexH3();
+}
+
+static void runSignalGates()
+{
     testPublishedGainReductionRange();
     testAllModesAreMonoSafe();
     testOversamplingBlockSizeInvariance();
@@ -15589,6 +15622,10 @@ int main(int argc, char** argv)
     testSettledGlides();
     testHighRateLowCornerFiltersStayStable();
     testLongReleaseSettlesAtHighRates();
+}
+
+static void runSwitchAndVoiceGates()
+{
     testModeReentryStartsFromRest();
     testOversamplingRiseDoesNotReplayStaleAudio();
     testEveryModeSwitchIsDucked();
@@ -15622,6 +15659,13 @@ int main(int argc, char** argv)
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
     testFetBlueReleasesWithoutDeepening();
+}
+
+static int runCoreTests(int argc, char** argv)
+{
+    assertMode = AssertMode::GateRun;
+    if (!DuskTests::runGroups(argc, argv, {runOptoGates, runFetGates, runSignalGates, runSwitchAndVoiceGates}))
+        return 2;
     std::puts("Multi-Comp core tests: PASS");
     return 0;
 }

@@ -236,6 +236,37 @@ The container/CI path (`./docker/build_release.sh sunset`,
 from clean. It builds the dusk-audio/DAF revision named in `.github/daf-ref`
 (normally `main`, resolved to one commit per build and recorded in the release notes).
 
+### Running DAF tests locally
+
+Use CMake 3.19 or newer and the sibling DAF checkout. Pass plugin directory
+names, or use `--all` for every DAF project. These commands build Release
+targets under `build-daf-tests/` with local installation disabled.
+
+```sh
+./tests/run_daf_tests.sh multi-comp TapeMachine
+./tests/run_daf_tests.sh --all
+```
+
+The runner reuses builds and detects Ninja and ccache. It uses four CTest
+workers and eight build workers by default. Set `CTEST_PARALLEL_LEVEL` and
+`CMAKE_BUILD_PARALLEL_LEVEL` to adjust them. GUI, host, preset and unclassified
+checks run exclusively. The runner finishes the other plugins after a failure.
+It runs all registered tests, including Multi-Comp's report-only comparisons,
+and returns nonzero for any failure. Linux CI continues to exclude only the
+report-only label from its required tests.
+
+For an existing build, configure with `-DDUSK_DAF_PARALLEL_TESTS=ON`,
+rebuild, then run `ctest -C Release -j4 --output-on-failure` from that build directory.
+The slow suites use numbered groups. Use a prefix such as `-R '^MultiCompCore'`
+to select every group. For the original single-process tests and exact test
+names, configure with the option off (the default).
+
+Host validators and standalone suites still run separately. The existing
+`tests/run_plugin_tests.sh` runs offline analyzers in batches of four, and
+Sunset Circuits' `core/tests/run_all.sh` uses four isolated render processes
+before its CPU benchmark. Set `DUSK_AUDIO_JOBS=1` or `SC_GATE_JOBS=1` for
+serial execution of those checks.
+
 ### Installation Paths
 - **macOS AU**: `~/Library/Audio/Plug-Ins/Components/`
 - **macOS VST3**: `~/Library/Audio/Plug-Ins/VST3/`

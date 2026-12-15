@@ -100,12 +100,20 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_features(TapeMachine2OversamplerTest PRIVATE cxx_std_17)
     add_test(NAME TapeMachine2Oversampler COMMAND TapeMachine2OversamplerTest)
 
+    # OversizeBlock must still instrument its own DSP under ASan. The
+    # switcher also has separate includes.
+    add_library(TapeMachine2TestDSP OBJECT ../core/TapeMachineDSP.cpp)
+    target_include_directories(TapeMachine2TestDSP PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
+    target_compile_features(TapeMachine2TestDSP PRIVATE cxx_std_17)
+
     # Gain Link is the exact inverse of Input Gain (a linked instance gives the bits of an
     # unlinked one with Output = -Input), and a preset-sized change starts from a clean
     # state: no burst, no hole, no click. Links the core directly, no plugin or host.
     add_executable(TapeMachine2CleanChangeTest
         ../core/tests/CleanChangeTest.cpp
-        ../core/TapeMachineDSP.cpp)
+        $<TARGET_OBJECTS:TapeMachine2TestDSP>)
     target_include_directories(TapeMachine2CleanChangeTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
@@ -116,7 +124,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # one's settings renders the same bits, setter by setter. Links the core directly.
     add_executable(TapeMachine2SettingsCopyTest
         ../core/tests/SettingsCopyTest.cpp
-        ../core/TapeMachineDSP.cpp)
+        $<TARGET_OBJECTS:TapeMachine2TestDSP>)
     target_include_directories(TapeMachine2SettingsCopyTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
@@ -127,7 +135,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # prepared afresh, bit for bit) and does not allocate. Links the core directly.
     add_executable(TapeMachine2RestartTest
         ../core/tests/RestartTest.cpp
-        ../core/TapeMachineDSP.cpp)
+        $<TARGET_OBJECTS:TapeMachine2TestDSP>)
     target_include_directories(TapeMachine2RestartTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
@@ -166,5 +174,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
     target_compile_features(TapeMachine2SwitcherTest PRIVATE cxx_std_17)
-    add_test(NAME TapeMachine2Switcher COMMAND TapeMachine2SwitcherTest)
+    dusk_daf_test_groups(TapeMachine2Switcher TapeMachine2SwitcherTest 5)
+    dusk_daf_parallel_tests(TapeMachine2Oversampler TapeMachine2CleanChange
+        TapeMachine2SettingsCopy TapeMachine2Restart)
 endif()

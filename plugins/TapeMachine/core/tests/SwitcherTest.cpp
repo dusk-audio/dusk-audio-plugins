@@ -48,6 +48,7 @@
 //
 //   SwitcherTest            prints failures and a summary
 //   SwitcherTest --print    every reading
+#include "../../../shared-daf/tests/DuskTestGroups.hpp"
 #include "TapeMachineSwitcher.hpp"
 #include "TapeMachineParamMapping.hpp"
 #include "TapeMachinePresets.hpp"
@@ -3469,12 +3470,8 @@ void checkNoAllocation()
     hold ("processing through two switches and a bypass", allocated == 0 && switcher.fadesStarted() == 2,
           std::to_string (allocated) + " allocations (must be 0), " + std::to_string (switcher.fadesStarted()) + " fades (must be 2)");
 }
-} // namespace
-
-int main (int argc, char** argv)
+void checkSwitches()
 {
-    printAll = argc > 1 && std::string (argv[1]) == "--print";
-
     const auto nothing = [] (TapeMachineSettings&, std::size_t) {};
     checkOnePath ("steady, Swiss", swissDeck, nothing);
     checkOnePath ("steady, American, block 512", americanDeck, nothing, 512);
@@ -3569,12 +3566,18 @@ int main (int argc, char** argv)
     checkThroughDelayIsTakenPerFade();
     checkThroughTurnsRound();
     checkThroughFirstBlock();
-    checkPathDelay();
+}
+
+void checkPresetsAndLanding()
+{
     checkFactoryPresetPhase();
     checkWaitsStartOver();
     checkLanding();
     checkKeptPath();
-    checkUnlinked();
+}
+
+void checkRecoveryAndBuffers()
+{
     checkUnlinkedInputSteps();
     checkPairedOutputWait();
     checkInputDropInAFade();
@@ -3585,6 +3588,16 @@ int main (int argc, char** argv)
     checkBuffers();
     checkMeters();
     checkNoAllocation();
+}
+} // namespace
+
+int main (int argc, char** argv)
+{
+    printAll = argc > 1 && std::string (argv[1]) == "--print";
+
+    if (! DuskTests::runGroups (printAll ? 1 : argc, argv,
+                                { checkSwitches, checkPathDelay, checkPresetsAndLanding, checkUnlinked, checkRecoveryAndBuffers }))
+        return 2;
 
     if (failures == 0) std::printf ("SwitcherTest: all checks passed\n");
     else               std::printf ("SwitcherTest: %d check(s) FAILED\n", failures);
