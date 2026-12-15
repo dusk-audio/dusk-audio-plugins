@@ -2735,20 +2735,16 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                                     float* const* output, int nCh, int nSamples, int linkMode)
 {
     updateCrossoverTargets();
-    std::array<float, 3> coefficientFrequencies{{crossoverRamps[0].value(),
-                                                 crossoverRamps[1].value(),
-                                                 crossoverRamps[2].value()}};
     // A 20 ms sample ramp removes the parameter step; coefficient designs are
-    // refreshed every 8 samples to keep the control path bounded and reusable.
+    // refreshed every 8 samples. Advance every ramp even between design ticks.
     for (int i = 0; i < nSamples; ++i)
     {
-        std::array<float, 3> smoothed{};
-        for (int boundary = 0; boundary < 3; ++boundary)
-            smoothed[static_cast<size_t>(boundary)] = crossoverRamps[static_cast<size_t>(boundary)].next();
-        if (i % kCrossoverCoefficientInterval == 0)
-            coefficientFrequencies = smoothed;
-        for (int boundary = 0; boundary < 3; ++boundary)
-            crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)] = coefficientFrequencies[static_cast<size_t>(boundary)];
+        for (size_t boundary = 0; boundary < crossoverRamps.size(); ++boundary)
+        {
+            const float frequency = crossoverRamps[boundary].next();
+            if (i % kCrossoverCoefficientInterval == 0)
+                crossoverCurves[boundary][static_cast<size_t>(i)] = frequency;
+        }
     }
 
     std::uint8_t desiredMask = 0;
@@ -2773,13 +2769,14 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
 
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    std::array<float, kMultiCompBands> maxGr{{0, 0, 0, 0}};
+    std::array<float, kMultiCompBands> minimumGain;
+    minimumGain.fill(1.0f);
     std::array<bool, kMultiCompBands> solos{};
     std::array<bool, kMultiCompBands> bypassed{};
     std::array<float, kMultiCompBands> thresholds{};
     std::array<float, kMultiCompBands> ratios{};
-    std::array<float, kMultiCompBands> attacks{};
-    std::array<float, kMultiCompBands> releases{};
+    std::array<float, kMultiCompBands> attackCoeffs{};
+    std::array<float, kMultiCompBands> releaseCoeffs{};
     std::array<float, kMultiCompBands> makeupGains{};
     bool anySolo = false;
     for (int band = 0; band < kMultiCompBands; ++band)
@@ -2789,8 +2786,10 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         bypassed[bandIndex] = params.mbBypass[bandIndex].load(std::memory_order_relaxed);
         thresholds[bandIndex] = params.mbThreshold[bandIndex].load(std::memory_order_relaxed);
         ratios[bandIndex] = std::max(1.0f, params.mbRatio[bandIndex].load(std::memory_order_relaxed));
-        attacks[bandIndex] = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
-        releases[bandIndex] = std::max(0.001f, params.mbRelease[bandIndex].load(std::memory_order_relaxed) * 0.001f);
+        const float attack = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
+        const float release = std::max(0.001f, params.mbRelease[bandIndex].load(std::memory_order_relaxed) * 0.001f);
+        attackCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (attack * sampleRate)));
+        releaseCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (release * sampleRate)));
         makeupGains[bandIndex] = decibelsToGain(params.mbMakeup[bandIndex].load(std::memory_order_relaxed));
         // Restored or automated state can retain Solo on a disabled band. An
         // inaudible band must not mute every band that is actually present.
@@ -2831,11 +2830,15 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     {
         for (int i = 0; i < nSamples; ++i)
         {
-            for (int boundary = 0; boundary < 3; ++boundary)
+            const bool updateCoefficients = i % kCrossoverCoefficientInterval == 0;
+            if (updateCoefficients)
             {
-                const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
-                crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
-                crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                for (int boundary = 0; boundary < 3; ++boundary)
+                {
+                    const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
+                    crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
+                    crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                }
             }
             float running = input[ch][i];
             for (int stage = 0; stage < numActiveStages; ++stage)
@@ -2849,7 +2852,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                     float phaseLow, phaseHigh;
                     const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
                     auto& phase = multibandPhase[band][boundary][static_cast<size_t>(ch)];
-                    phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
+                    if (updateCoefficients)
+                        phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
                     phase.processStandard(low, phaseLow, phaseHigh);
                     low = phaseLow + phaseHigh;
                 }
@@ -2874,7 +2878,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                         float phaseLow, phaseHigh;
                         const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
                         auto& phase = sidechainMultibandPhase[band][boundary][static_cast<size_t>(ch)];
-                        phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
+                        if (updateCoefficients)
+                            phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
                         phase.processStandard(low, phaseLow, phaseHigh);
                         low = phaseLow + phaseHigh;
                     }
@@ -2921,8 +2926,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
             }
             const float threshold = thresholds[bandIndex];
             const float ratio = ratios[bandIndex];
-            const float attack = attacks[bandIndex];
-            const float release = releases[bandIndex];
+            const float attack = attackCoeffs[bandIndex];
+            const float release = releaseCoeffs[bandIndex];
             const float makeupGain = makeupGains[bandIndex];
             for (int i = 0; i < nSamples; ++i)
             {
@@ -2948,11 +2953,11 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                         reduction = over * (1.0f - 1.0f / ratio);
                     }
                 }
-                const float target = decibelsToGain(-reduction);
-                const float c = std::exp(-1.0f / ((target < envelope ? attack : release) * sampleRate));
+                const float target = reduction == 0.0f ? 1.0f : decibelsToGain(-reduction);
+                const float c = target < envelope ? attack : release;
                 envelope = c * envelope + (1.0f - c) * target;
                 bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)] *= envelope * makeupGain;
-                maxGr[static_cast<size_t>(band)] = std::min(maxGr[static_cast<size_t>(band)], gainToDecibels(envelope));
+                minimumGain[bandIndex] = std::min(minimumGain[bandIndex], envelope);
             }
         }
         for (int i = 0; i < nSamples; ++i)
@@ -2967,8 +2972,15 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                                                 distortionType, distortionAmount);
         }
     }
-    for (int band = 0; band < kMultiCompBands; ++band) bandGR[static_cast<size_t>(band)].store(maxGr[static_cast<size_t>(band)], std::memory_order_relaxed);
-    masterGR.store(*std::min_element(maxGr.begin(), maxGr.end()), std::memory_order_relaxed);
+    // dB is monotonic, so convert only the lowest gain across frames and channels.
+    float master = 0.0f;
+    for (size_t band = 0; band < minimumGain.size(); ++band)
+    {
+        const float gr = gainToDecibels(minimumGain[band]);
+        bandGR[band].store(gr, std::memory_order_relaxed);
+        master = std::min(master, gr);
+    }
+    masterGR.store(master, std::memory_order_relaxed);
 }
 
 std::array<float, 3> MultiCompDSP::crossoverTargets() const noexcept
