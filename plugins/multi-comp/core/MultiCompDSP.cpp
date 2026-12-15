@@ -810,6 +810,10 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         if (nCh == 1)
             vcaScResponse[1].reset();
     }
+    // Keep the original EQ path for Listen (including its fade), so
+    // switching modes never changes the sound of a shared monitor feed.
+    const bool flatMultibandKey = mode == MultiCompMode::Multiband && !useExternalSidechain
+        && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
     {
         // VCA stereo: the same three stages per channel (detector coupling, SC
@@ -844,7 +848,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
             sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
         }
-        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples);
+        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples, flatMultibandKey);
     }
     else
     for (int ch = 0; ch < nCh; ++ch)
@@ -853,7 +857,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         sidechainFilters[ch].setFrequency(sidechainHP, mode == MultiCompMode::Bus ? 0.5f : 0.707f);
         sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
         sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
-        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].isIdentity())
+        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(flatMultibandKey))
         {
             std::copy_n(source, nSamples, processedSidechain[ch].data());
             continue;

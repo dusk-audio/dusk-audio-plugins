@@ -8861,11 +8861,8 @@ void testMultibandDetectorHistory()
     using Band = MultiCompDSP::MultibandParameter;
     MultiCompDSP shared, reference;
     constexpr int frames = 127;
-    // Pick a flat shelf whose normalised numerator is exactly unity on
-    // this platform. Even at 0 dB the reciprocal can round one ulp low.
-    float shelf = 8000.0f;
-    while (shelf < 16000.0f && duskaudio::Biquad::shelfSlope1(44100.0, shelf, 0.0f, true).b0 != 1.0f)
-        shelf += 100.0f;
+    // At 48 kHz, reciprocal multiplication can round the default 0 dB
+    // high shelf one ulp below unity and split the detector immediately.
     for (auto* dsp : {&shared, &reference})
     {
         dsp->setMode(static_cast<int>(duskaudio::MultiCompMode::Multiband));
@@ -8874,8 +8871,7 @@ void testMultibandDetectorHistory()
             dsp->setMultibandParameter(b, Band::Threshold, -38.0f);
             dsp->setMultibandParameter(b, Band::Attack, 0.1f);
         }
-        dsp->setParameter(MultiCompDSP::Parameter::ScHighFreq, shelf);
-        dsp->prepare(44100.0, frames);
+        dsp->prepare(48000.0, frames);
     }
     float left[frames], right[frames], key[frames], a[2][frames], b[2][frames];
     const float* input[]{left, right};
