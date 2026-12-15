@@ -251,14 +251,22 @@ in 1bea349e by the owner's ruling to duck every switch:
     Release 1 to 2; they now set the dials their names call for (3898f2cd, `--fet-preset-dials`; owner 2026-11-06).
   - AU: disposing the unit while the host kept its view ran the view's idle timer into the deleted plugin (heap use
     after free under ASan; Multi-Comp 2's `uiIdle` reads the plugin). Fixed in DAF on
-    `fix/au-view-timer-after-dispose` with `tests/AUViewDispose.cpp`; a DAF PR before the release.
+    `fix/au-view-timer-after-dispose` with `tests/AUViewDispose.cpp`, merged in DAF #110.
+
+### 2026-12-14 release review
+
+- Same-rate prepare (#476) retained audio in Digital. At 48 kHz with both lookaheads at 10 ms the peak
+  difference from fresh fell from 0.0546078756 to 0. The regression now fills the delay lines first
+  (`MultiCompCoreTest --same-rate-reprepare`). The mode cache reuses coefficients and resets histories.
+- LV2 (#475) previously exported all 106 control ports and a full state per preset. The bundle now carries
+  only the program's own ports. `MultiCompLv2` checks all 13 presets on a fresh instance and over changed
+  settings with bypass both on and off. Session restore still uses the full state.
+- The plugin-layer source lookup now handles backslashes (#477), tested with a remapped source path on macOS.
 
 ### Still open
 
 - FET Curve Measured with All: the small-signal gain sits 1.20 dB under the reference (pinned by
   `testFetMeasuredCurveAllButtons`). A known issue in the 1.0.0 notes.
-- From code review, not yet measured: `MultiCompDSP::prepare()` at the same rate keeps most modes' state (the
-  plugin masks it: the framework deactivates first; the same-rate test runs no audio between the two prepares).
 - User manual: `manuals/multi-comp-2.md` and `manuals/screenshots/multi-comp-2/` landed on 2026-11-06 (a5171c1f).
   The release writes `/assets/manuals/multi-comp-2-manual.pdf`; until then the website's page links a PDF that does
   not exist.
@@ -272,12 +280,9 @@ in 1bea349e by the owner's ruling to duck every switch:
   in alpha1 too; on 2026-10-21 the duck took about half of it). Not changed.
 - `getLatencySamples()` reports the requested mode from the request on, also while the duck still holds the old one
   (with the lookaheads at 0 the host report, `getHostLatencySamples()`, is the same in every mode).
-- Windows: `MultiCompPluginLayer` fails its `__FILE__` path check on backslashes (CI runs only `MultiCompCore` on
-  Windows). On Windows ARM64 (`_M_ARM64`) `ScopedFlushDenormals` does nothing.
-- Known issues by ruling or by design, in the 1.0.0 notes. LV2 factory preset recall resets the globals (Bypass,
-  Oversampling, external key, lookahead, link): DAF writes each LV2 preset from a fresh instance with every input
-  port, and the factory walker leaves the globals at their defaults there (owner 2026-11-05: a known issue for
-  1.0.0). A lookahead change on its own applies at once and can step 3-11x (pre-existing; ducking it gated 99 % of
+- Windows CI now selects `MultiCompCore` and `MultiCompPluginLayer`. On Windows ARM64
+  (`_M_ARM64`) `ScopedFlushDenormals` does nothing.
+- A lookahead change on its own applies at once and can step 3-11x (pre-existing; ducking it gated 99 % of
   an automated ramp). A switch that moves the latency mutes the bypass and dry paths with the wet path: 128 samples
   between 1 ms fades, plus Digital's own lookahead when entering Digital (12.7 ms of silence at 10 ms, 48 kHz).
 - From the 2026-11-05 release review, deferred: the VST3 wrapper caches the latency at construction (0 before the

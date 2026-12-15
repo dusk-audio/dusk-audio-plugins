@@ -1,13 +1,22 @@
 # Multi-Comp 2 1.0.0: release notes (draft)
 
-Draft of 2026-11-06 for the owner to review, then paste into the GitHub release and the Patreon post. Everything
-below the line is written to be pasted as it stands; a line marked [check] needs a fact confirmed at release time.
+Draft reviewed 2026-12-14. Before publishing the text below the line, check the following.
 
-Sources: the branch `mc2/release-1.0.0` (`git log origin/main..HEAD`), DAF main through #109 (c74776b4), and for the
-measured differences the 2026-11-03 baseline (tools repo, `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`;
-`parity-playbook.md`). The DSP changes since that baseline (bypass at activation, the switch duck, Digital's lookahead
-rounding, the sidechain low shelf in double) leave every default render unchanged and the parity report at its 37, so
-its counts stand for 1.0.0.
+- Keep the live page hidden through early access. For the first public release, set `published: true` in
+  `_plugins/multi-comp-2.md` on the website release branch. Set the page and catalog versions, mark the catalog
+  entry released and featured, add the dated changelog and build the manual PDF. In the isolated rehearsal,
+  catalog changes alone passed manual preflight but left the page hidden (#473). Check both Multi-Comp pages
+  in the generated site, including `_site/plugins/multi-comp-2/index.html`, its screenshot, manual, install
+  paths and four download links. Verify the actual archives against the release assets before going live.
+- Confirm a CLAP bounce in REAPER and the mono AU sidechain in Logic. The automated tests exercise the
+  plug-in binaries directly. The local DAF build at 60395366 includes the AU view disposal fix (DAF #110).
+- Review the reference differences (#474). At a5c95a56 the report-only `MultiCompParity` suite recorded
+  27 failed assertions (14 Opto, 13 FET Black). The candidate failed the same assertions on macOS arm64.
+  Opto short-event charge missed by up to 1.758343 dB on the fitted grid. FET Black's dense broadband
+  third harmonic missed by up to 1.066832 dB in level and 9.445235 degrees in phase, against limits of
+  0.25 dB and 3 degrees. The November 3 audit below counted individual readings
+  over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
+  the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
 
 ---
 
@@ -18,6 +27,14 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 ### What's new since alpha 3
 
+- **CLAP and AU reset.** A host reset clears the compressor and delay lines in place. CLAP no longer
+  asks the host to restart the plug-in at the beginning of a bounce.
+- **Mono AU tracks with a stereo key.** Invalid samples on one side of the key no longer produce a loud
+  spike in SC Listen or silence the other side.
+- **LV2 factory presets** now leave Bypass and unrelated settings alone when selected in the host.
+- **Reset and automation.** Preparing the compressor again at the same rate clears old audio. A reset
+  after selecting a new mode starts the gain reduction needles at rest. Mix and Auto Makeup now reach
+  their final values even when the last few steps used to round away.
 - **Settings drawer.** SETTINGS, at the right end of the new mode row, opens a drawer with the 18 settings that
   were only reachable from your host's automation list: External Key, SC Listen and the sidechain EQ; Oversampling,
   True Peak and its quality, and Analog Noise; Stereo Link and Link Mode; Drive and its amount; the Lookahead for
@@ -65,8 +82,8 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
   Anchor, Funk Rhythm Guitar and EDM Pump all loaded with slow attack and release dials (about Attack 2, Release 1
   to 2), so Room Nuke and EDM Pump did not pump. They now set the dials they were meant to: Room Nuke at Attack 6,
   Release 7, for example.
-- **Closing a plugin window no longer risks a crash in AU hosts.** A host that removed the plugin while keeping its
-  window could crash or misbehave a moment later. [check: the DAF fix is merged and in the release build]
+- **AU window handling.** Removing the plug-in while its window was still open could leave the window's
+  timer reading a deleted instance. The window now detaches when the host removes the plug-in.
 - **Digital's lookahead lines up exactly** with the latency the host is told, at 2x and 4x oversampling as well;
   before, the processed signal could sit a fraction of a sample off.
 - **The sidechain EQ's low shelf keeps its shape at very high rates** (192 kHz with oversampling, or hosts running
@@ -89,9 +106,8 @@ distortion) and 30 music clips at many settings. A reading compares the gain red
 the reference's or, on the distortion tests, the level of a harmonic, and it counts as a difference when the two are
 more than 1 dB apart.
 
-On the music clips, every measured mode stays within 1 dB of its reference in every reading but one (FET Blue,
-1.15 dB, one reading of 1,800). The differences below show up on the test signals. Readings more than 1 dB apart,
-measured on November 3, 2026:
+In the November 3, 2026 development build, every music reading stayed within 1 dB of the reference except one
+in FET Blue (1.15 dB, one reading of 1,800). The following counts are from that same audit.
 
 - **VCA:** none (0 of 13,192 test readings at five sample rates, 0 of 270 music readings).
 - **Studio VCA:** none (0 of 540 music readings, and no test trace over).
@@ -119,11 +135,6 @@ measured on November 3, 2026:
 
 #### Other known issues
 
-- **LV2 hosts: a factory preset resets the global settings.** A factory preset chosen from an LV2 host's own preset
-  list also sets Bypass and the Settings drawer (Oversampling, External Key, Lookahead, Stereo Link and the rest)
-  back to their defaults. The plugin's own preset menu, and the AU, VST3 and CLAP versions, leave those settings as
-  they are, apart from a FET Black preset, which returns the drawer's FET Black settings (Threshold, Curve and
-  Transient) to their defaults from every preset list.
 - **Lookahead changes the latency.** A Lookahead adds latency in Digital and Multiband, so changing one there, or
   switching between those modes and another mode while one is set, changes the plugin's latency. VST3 and CLAP hosts
   restart the plugin to take the new latency, which resets the compressor for a moment; AU hosts are told and adjust
@@ -140,7 +151,6 @@ measured on November 3, 2026:
 - **VST3 preset names.** In VST3 hosts, a session or preset saved after you changed a factory preset can reopen
   showing a factory preset's name in the host's preset list (the first preset, or the one the plugin was on). The
   sound is what you saved; only the name is off.
-- [check: delete this line if the manual ships with 1.0.0] There is no user manual yet.
 
 ### Feedback
 

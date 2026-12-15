@@ -1197,15 +1197,15 @@ jobs:
           }
 
       # #271 was invisible here because only plugin targets were compiled.
-      - name: Build and run Multi-Comp core tests (MSVC)
+      - name: Build and run Multi-Comp core and plugin-layer tests (MSVC)
         if: matrix.plugin.key == 'multi-comp-2'
         working-directory: ${{ env.PLUGIN_DIR }}
         shell: pwsh
         run: |
           cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS `
-            --target MultiCompCoreTest
+            --target MultiCompCoreTest MultiCompPluginLayerTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release -R '^MultiCompCore$' `
+          ctest --test-dir build -C Release -R '^MultiComp(Core|PluginLayer)$' `
             --no-tests=error --output-on-failure
 
       - name: Package

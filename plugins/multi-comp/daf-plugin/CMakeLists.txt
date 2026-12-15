@@ -41,6 +41,22 @@ if(APPLE)
   # AUHostingService. Resolve from code linked into this component instead.
   target_sources(multi-comp-2-au PRIVATE MultiCompAUComponentBundlePath.mm)
 endif()
+if(TARGET multi-comp-2-lv2)
+  # DAF writes full sessions for factory presets. Keep its manifest and preset
+  # URIs, but write only the ports the corresponding program changes (#475).
+  add_executable(MultiCompLv2Presets MultiCompLv2Presets.cpp)
+  set_property(TARGET multi-comp-2-lv2 APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/MultiCompLv2Presets.cpp")
+  # Use the same emulator command as DAF's preceding lv2_ttl_generator
+  # (including toolchains which pass a space-separated command line).
+  set(_mc2_emulator "${CMAKE_CROSSCOMPILING_EMULATOR}")
+  separate_arguments(_mc2_emulator)
+  add_custom_command(TARGET multi-comp-2-lv2 POST_BUILD
+    COMMAND ${_mc2_emulator} "$<TARGET_FILE:MultiCompLv2Presets>"
+            "$<TARGET_FILE_DIR:multi-comp-2-lv2>/presets.ttl"
+    COMMENT "Writing Multi-Comp 2 LV2 factory preset ports"
+    VERBATIM)
+endif()
 dusk_daf_install_local(multi-comp-2 LV2_PROGRAMS)
 
 if(NOT CMAKE_CROSSCOMPILING)
