@@ -72,6 +72,71 @@ void testAttackRange()
           "every advertised Digital attack follows the one-pole time constant, including 0.01..0.09 ms");
 }
 
+void testTimingChanges()
+{
+    MultiCompModes modes;
+    modes.prepare(48000.0, 256, 1);
+    MultiCompParameterState p;
+    configure(p);
+    // A 0 dB key is 20 dB over threshold. At 4:1 its target is -15 dB.
+    // Keep the envelope running through both automation and rate changes.
+    double reference = 1.0, maxError = 0.0;
+    const auto cycle = [&](double rate, int factor, float attackMs, float releaseMs) {
+        modes.setRate(rate, factor);
+        p.digitalAttack.store(attackMs);
+        p.digitalRelease.store(releaseMs);
+        for (bool attacking : {true, false})
+        {
+            const double target = attacking ? std::pow(10.0, -15.0 / 20.0) : 1.0;
+            const double seconds = (attacking ? attackMs : releaseMs) * 0.001;
+            const double start = reference;
+            for (int n = 1; n <= 256; ++n)
+            {
+                reference = target + (start - target) * std::exp(-n / (seconds * rate * factor));
+                const float output = modes.process(MultiCompMode::Digital, 1.0f, 0, attacking ? 1.0f : 0.0f, p);
+                const double error = std::abs(output - reference);
+                maxError = std::isfinite(error) ? std::max(maxError, error) : 1.0;
+            }
+        }
+    };
+    cycle(48000.0, 1, 0.1f, 1.0f);
+    cycle(48000.0, 1, 2.0f, 3.0f);
+    cycle(48000.0, 4, 2.0f, 3.0f);
+    cycle(96000.0, 4, 2.0f, 3.0f);
+    std::printf("Digital timing changes max_sample_error=%.9g\n", maxError);
+    check(maxError < 1.0e-6, "Digital attack and release follow automation, oversampling and rate changes");
+}
+
+void testAdaptiveRateChange()
+{
+    // Start from rest so only the rate setup differs. A short high crest
+    // followed by a quieter plateau exercises both peak and RMS decay.
+    const auto render = [](int initialFactor, bool adaptive) {
+        MultiCompModes modes;
+        modes.prepare(48000.0, 256, initialFactor);
+        modes.setRate(48000.0, 4);
+        MultiCompParameterState p;
+        configure(p);
+        p.digitalAdaptive.store(adaptive);
+        p.digitalRelease.store(80.0f);
+        std::vector<float> result(32000);
+        for (size_t i = 0; i < result.size(); ++i)
+        {
+            const float key = i < 512 ? 1.0f : i < 16000 ? 0.4f : 0.0f;
+            result[i] = modes.process(MultiCompMode::Digital, 1.0f, 0, key, p);
+        }
+        return result;
+    };
+    const auto fresh = render(4, true);
+    const auto switched = render(1, true);
+    const auto fixed = render(4, false);
+    const float effect = std::abs(fresh.back() - fixed.back());
+    std::printf("Digital Adaptive release fresh=%.9g switched=%.9g fixed=%.9g\n",
+                fresh.back(), switched.back(), fixed.back());
+    check(effect > 0.01f && fresh == switched,
+          "Digital Adaptive release after an oversampling change matches fresh preparation");
+}
+
 float staticReduction(float levelDb, float threshold, float knee, float ratio)
 {
     MultiCompModes modes;
@@ -278,6 +343,8 @@ void testAdaptiveLink()
 int main()
 {
     testAttackRange();
+    testTimingChanges();
+    testAdaptiveRateChange();
     testSoftKnee();
     testAdaptiveLink();
     std::printf("Digital regression checks: %d failures\n", failures);

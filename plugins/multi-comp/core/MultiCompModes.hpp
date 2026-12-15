@@ -1922,6 +1922,7 @@ private:
     static constexpr float busAudioControlSmoothingHz2 = 12000.0f;
     float busAudioControlSmoothingStep = 0;
     float busAudioControlSmoothingStep2 = 0;
+    float digitalPeakCoeff = 0, digitalRmsCoeff = 0;
     // The gain envelopes are double for the reason the FET slow populations
     // are: at high processing rates one step of a long release is below the
     // float spacing near unity gain, and a float envelope settles short of its
@@ -1931,6 +1932,23 @@ private:
     {
         double envelope = 1;
         float peak = 0, rms = 0, crest = 1;
+
+        // Key by the full time in samples, including rate, oversampling and
+        // adaptive release. Keep the two directions independent on transients.
+        struct TimeCoefficient
+        {
+            double samples = -1.0, value = 0.0;
+            double get(double duration) noexcept
+            {
+                if (duration != samples)
+                {
+                    samples = duration;
+                    value = std::exp(-1.0 / duration);
+                }
+                return value;
+            }
+        };
+        TimeCoefficient attack, release;
     };
 
     double fs = 48000.0;
@@ -2090,6 +2108,8 @@ private:
 
     void updateRateCoefficients(float sr) noexcept
     {
+        digitalPeakCoeff = std::exp(-1.0f / (0.1f * sr));
+        digitalRmsCoeff = std::exp(-1.0f / (0.3f * sr));
         // Match trial B's float arithmetic: processing rate divided by OS,
         // then a host-rate pole. Cache only the coefficient, never its history.
         const float busControlRate = sr / static_cast<float>(osFactor);
@@ -7707,7 +7727,6 @@ private:
     float processDigital(float input, int ch, float sidechain, const MultiCompParameterState& p, float mix, bool /*external*/) noexcept
     {
         auto& d = digital[ch];
-        const float sr = static_cast<float>(fs * osFactor);
         const float lookahead = std::clamp(p.digitalLookahead.load(std::memory_order_relaxed), 0.0f, 10.0f);
         auto& delayLine = digitalDelay[static_cast<size_t>(ch)];
         // Whole host samples, as the latency report counts them, scaled to the mode rate.
@@ -7746,20 +7765,22 @@ private:
             // that same signal, so a common key gets a common release even
             // after the main channels have had different crest histories.
             const float absolute = detect;
-            const float peakCoeff = std::exp(-1.0f / (0.1f * sr));
-            d.peak = absolute > d.peak ? absolute : peakCoeff * d.peak + (1.0f - peakCoeff) * absolute;
-            const float rmsCoeff = std::exp(-1.0f / (0.3f * sr));
-            d.rms = rmsCoeff * d.rms + (1.0f - rmsCoeff) * absolute * absolute;
+            d.peak = absolute > d.peak ? absolute : digitalPeakCoeff * d.peak + (1.0f - digitalPeakCoeff) * absolute;
+            d.rms = digitalRmsCoeff * d.rms + (1.0f - digitalRmsCoeff) * absolute * absolute;
             const float rms = std::sqrt(std::max(d.rms, 0.0f));
             d.crest = std::clamp(rms > 0.0001f ? d.peak / rms : 1.0f, 1.0f, 20.0f);
             const float multiplier = d.crest < 6.0f ? 1.0f + (6.0f - d.crest) / 5.0f
                                                      : 1.0f - std::min(1.0f, (d.crest - 6.0f) / 6.0f) * 0.67f;
             release *= multiplier;
         }
-        const float target = decibelsToGain(-reduction), attack = std::max(0.00001f, p.digitalAttack.load(std::memory_order_relaxed) * 0.001f);
-        const double c = std::exp(-1.0 / (static_cast<double>(target < d.envelope ? attack : release) * fs * osFactor));
+        const float target = reduction == 0.0f ? 1.0f : decibelsToGain(-reduction);
+        const float attack = std::max(0.00001f, p.digitalAttack.load(std::memory_order_relaxed) * 0.001f);
+        const double c = target < d.envelope ? d.attack.get(attack * fs * osFactor)
+                                             : d.release.get(release * fs * osFactor);
         d.envelope = std::clamp(c * d.envelope + (1.0 - c) * target, 0.0001, 1.0);
-        const float wet = std::clamp(delayed * static_cast<float>(d.envelope) * decibelsToGain(p.digitalOutput.load(std::memory_order_relaxed)), -2.0f, 2.0f);
+        const float outputDb = p.digitalOutput.load(std::memory_order_relaxed);
+        const float outputGain = outputDb == 0.0f ? 1.0f : decibelsToGain(outputDb);
+        const float wet = std::clamp(delayed * static_cast<float>(d.envelope) * outputGain, -2.0f, 2.0f);
         // The dry half of the local mix takes the same delayed sample as the wet
         // half; blending against the undelayed input combs by the lookahead time.
         return wet * mix + delayed * (1.0f - mix);
