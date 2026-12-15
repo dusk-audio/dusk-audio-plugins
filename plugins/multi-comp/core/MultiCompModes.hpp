@@ -2483,8 +2483,11 @@ private:
     // -gainToDecibels(envelope + 0.001f) coordinate) and the three coefficient tables on it.
     static constexpr std::array<float, 18> kFetFeedbackColourGridDb{{
         0.0f, 0.5f, 1.0f, 2.0f, 3.0f, 4.5f, 6.0f, 8.0f, 10.0f, 12.5f, 15.0f, 18.0f, 21.0f, 24.0f, 27.0f, 30.0f, 34.0f, 40.0f}};
+    // Taper the extra cubic drive in and out across moderate reduction.
+    // Increasing the shallow rows too pushes the first-cycle peak below
+    // its reference range. Leave the deep sign change and All alone.
     static constexpr std::array<float, 18> kFetFeedbackK3Coefficients{{
-        -0.0037833666f, -0.0042293137f, -0.0047683814f, -0.0045133834f, -0.0042467434f, -0.0041645253f, -0.004137338f, -0.00410022f, -0.0040682144f, -0.0035717501f, -0.0029148753f, -0.0017307282f, -0.00040785203f, 1.9968795e-05f, -0.00047855233f, -0.0002712117f, 0.00094335334f, 0.0021579184f}};
+        -0.0037833666f, -0.0042293137f, -0.0047683814f, -0.0045133834f, -0.0042467434f, -0.0041645253f, -0.004137338f, -0.0041412222f, -0.00419026083f, -0.00373247885f, -0.00304604469f, -0.00178265005f, -0.00040785203f, 1.9968795e-05f, -0.00047855233f, -0.0002712117f, 0.00094335334f, 0.0021579184f}};
     static constexpr std::array<float, 18> kFetFeedbackK2Coefficients{{
         -0.0037055267f, -0.003938718f, -0.0040902914f, -0.0029706408f, -0.0024666698f, -0.0020234112f, -0.0013229456f, -0.00048062025f, 0.00044876084f, 0.0016075863f, 0.0029288072f, 0.0044594146f, 0.006332474f, 0.009714308f, 0.014136585f, 0.016536158f, 0.01659756f, 0.016658964f}};
     static constexpr std::array<float, 18> kFetFeedbackLowFrequencyK2Coefficients{{
