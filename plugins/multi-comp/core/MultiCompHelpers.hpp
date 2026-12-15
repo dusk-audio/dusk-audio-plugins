@@ -21,6 +21,43 @@
 namespace duskaudio
 {
 
+// Both channels of a band share one curve per block. Detector levels and
+// envelope histories stay independent.
+struct MultibandGainCurve
+{
+    void set(float thresholdDb, float ratio) noexcept
+    {
+        threshold = thresholdDb;
+        kneeStart = threshold - kneeDb * 0.5f;
+        slope = 1.0f - 1.0f / std::max(1.0f, ratio);
+        // Keep the dB comparison authoritative around the knee. A 0.01 dB
+        // guard is much wider than the round trip through float gain and dB.
+        belowKnee = decibelsToGain(kneeStart - 0.01f);
+    }
+
+    float target(float magnitude) const noexcept
+    {
+        const float detector = std::max(magnitude, 1.0e-5f);
+        // An unordered detector also keeps the original unity target.
+        if (!(detector > belowKnee) || slope == 0.0f)
+            return 1.0f;
+
+        const float db = gainToDecibels(detector);
+        if (db <= kneeStart)
+            return 1.0f;
+
+        const float x = db - kneeStart;
+        const float reduction = db < threshold + kneeDb * 0.5f
+            ? slope * (x * x) / (2.0f * kneeDb)
+            : (db - threshold) * slope;
+        return decibelsToGain(-reduction);
+    }
+
+private:
+    static constexpr float kneeDb = 6.0f;
+    float threshold = 0.0f, kneeStart = 0.0f, slope = 0.0f, belowKnee = 0.0f;
+};
+
 // One non-finite input sample latches for good. It lands in the sidechain
 // shelf biquads (every mode filters its detector through them), the
 // oversampler FIR histories, the multiband crossovers and the mode envelopes,

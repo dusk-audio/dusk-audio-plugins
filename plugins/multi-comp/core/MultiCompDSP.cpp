@@ -2765,8 +2765,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     minimumGain.fill(1.0f);
     std::array<bool, kMultiCompBands> solos{};
     std::array<bool, kMultiCompBands> bypassed{};
-    std::array<float, kMultiCompBands> thresholds{};
-    std::array<float, kMultiCompBands> ratios{};
+    std::array<MultibandGainCurve, kMultiCompBands> curves{};
     std::array<float, kMultiCompBands> attackCoeffs{};
     std::array<float, kMultiCompBands> releaseCoeffs{};
     std::array<float, kMultiCompBands> makeupGains{};
@@ -2776,8 +2775,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         const size_t bandIndex = static_cast<size_t>(band);
         solos[bandIndex] = params.mbSolo[bandIndex].load(std::memory_order_relaxed);
         bypassed[bandIndex] = params.mbBypass[bandIndex].load(std::memory_order_relaxed);
-        thresholds[bandIndex] = params.mbThreshold[bandIndex].load(std::memory_order_relaxed);
-        ratios[bandIndex] = std::max(1.0f, params.mbRatio[bandIndex].load(std::memory_order_relaxed));
+        curves[bandIndex].set(params.mbThreshold[bandIndex].load(std::memory_order_relaxed),
+                              params.mbRatio[bandIndex].load(std::memory_order_relaxed));
         const float attack = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
         const float release = std::max(0.001f, params.mbRelease[bandIndex].load(std::memory_order_relaxed) * 0.001f);
         attackCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (attack * sampleRate)));
@@ -2916,39 +2915,19 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 envelope = 1.0f;
                 continue;
             }
-            const float threshold = thresholds[bandIndex];
-            const float ratio = ratios[bandIndex];
             const float attack = attackCoeffs[bandIndex];
             const float release = releaseCoeffs[bandIndex];
             const float makeupGain = makeupGains[bandIndex];
+            // JUCE detects each split channel independently. A unity target
+            // still advances the release envelope and contributes to the meter.
+            auto& audio = bands[bandIndex][static_cast<size_t>(ch)];
+            const auto& detector = sidechain ? sidechainBands[bandIndex][static_cast<size_t>(ch)] : audio;
             for (int i = 0; i < nSamples; ++i)
             {
-                const float own = sidechain != nullptr ? std::abs(sidechainBands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)]) : std::abs(bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)]);
-                // JUCE's multiband compressor processes each split channel's
-                // detector independently; global stereo-link blending is not
-                // applied to this path.
-                const float detector = own;
-                const float db = gainToDecibels(std::max(detector, 1.0e-5f));
-                constexpr float kneeDb = 6.0f;
-                const float kneeStart = threshold - kneeDb * 0.5f;
-                float reduction = 0.0f;
-                if (db > kneeStart)
-                {
-                    if (db < threshold + kneeDb * 0.5f)
-                    {
-                        const float x = db - kneeStart;
-                        reduction = (1.0f - 1.0f / ratio) * (x * x) / (2.0f * kneeDb);
-                    }
-                    else
-                    {
-                        const float over = db - threshold;
-                        reduction = over * (1.0f - 1.0f / ratio);
-                    }
-                }
-                const float target = reduction == 0.0f ? 1.0f : decibelsToGain(-reduction);
+                const float target = curves[bandIndex].target(std::abs(detector[static_cast<size_t>(i)]));
                 const float c = target < envelope ? attack : release;
                 envelope = c * envelope + (1.0f - c) * target;
-                bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)] *= envelope * makeupGain;
+                audio[static_cast<size_t>(i)] *= envelope * makeupGain;
                 minimumGain[bandIndex] = std::min(minimumGain[bandIndex], envelope);
             }
         }

@@ -8764,6 +8764,42 @@ void testSidechainListenCrossfadeIsLatencyAligned()
             "Listen crossfade does not collapse when lookahead and oversampling latency are engaged");
 }
 
+void testMultibandGainCurve()
+{
+    // Compare the linear shortcut to the original dB-domain detector near
+    // both knee boundaries, in the guard interval and well outside the knee.
+    duskaudio::MultibandGainCurve curve;
+    int checked = 0, mismatches = 0;
+    for (float threshold : {-60.0f, -37.25f, -12.0f, 0.0f})
+        for (float ratio : {1.0f, 1.1f, 4.0f, 20.0f})
+        {
+            curve.set(threshold, ratio);
+            for (float offset : {-120.0f, -12.0f, -3.02f, -3.01f, -3.005f, -3.0f, -2.995f,
+                                 -2.98f, -1.5f, 0.0f, 2.995f, 3.0f, 3.005f, 12.0f})
+            {
+                const float centre = duskaudio::decibelsToGain(threshold + offset);
+                for (float level : {std::nextafter(centre, 0.0f), centre, std::nextafter(centre, 10.0f)})
+                {
+                    const float db = duskaudio::gainToDecibels(std::max(level, 1.0e-5f));
+                    const float x = db - (threshold - 3.0f);
+                    float reduction = 0.0f;
+                    if (x > 0.0f)
+                        reduction = db < threshold + 3.0f
+                            ? (1.0f - 1.0f / ratio) * (x * x) / 12.0f
+                            : (db - threshold) * (1.0f - 1.0f / ratio);
+                    const float expected = duskaudio::decibelsToGain(-reduction);
+                    if (curve.target(level) != expected) ++mismatches;
+                    ++checked;
+                }
+            }
+        }
+    curve.set(-30.0f, 4.0f);
+    require(curve.target(std::numeric_limits<float>::quiet_NaN()) == 1.0f,
+            "unordered multiband detector keeps a finite unity target");
+    std::printf("multiband target mismatches %d / %d\n", mismatches, checked);
+    require(checked == 672 && mismatches == 0, "multiband gain targets match the full dB curve");
+}
+
 void testMultibandBlockPeakMeters()
 {
     // A burst on just one side, followed by enough silence to recover. Read
@@ -14924,7 +14960,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--golden-multiband") == 0)
     { testGoldenVectors(static_cast<int>(duskaudio::MultiCompMode::Multiband)); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--multiband-topology") == 0)
-    { testMultibandEnabledTopology(); testMultibandBlockPeakMeters(); return 0; }
+    { testMultibandEnabledTopology(); testMultibandGainCurve(); testMultibandBlockPeakMeters(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--same-rate-reprepare") == 0)
     { testSameRateReprepare(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--settled-glides") == 0)
@@ -15488,6 +15524,7 @@ int main(int argc, char** argv)
     testOversamplingBlockSizeInvariance();
     testBypassCompletesDuringSidechainListen();
     testMultibandSoloMasksDryReference();
+    testMultibandGainCurve();
     testMultibandBlockPeakMeters();
     testInputMeterWithAliasedBuffers();
     testSingleBandModeClearsMultibandGainReductionMeters();
