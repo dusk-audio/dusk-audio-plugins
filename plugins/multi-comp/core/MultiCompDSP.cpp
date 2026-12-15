@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace duskaudio
 {
@@ -265,7 +266,6 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     busMixCurve.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaLevels) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaGainCurves) v.assign(static_cast<size_t>(maxBlock), 1.0f);
-    studioVcaMakeupDb.assign(static_cast<size_t>(maxBlock), 0.0f);
     studioVcaMakeupGain.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : optoOwnFeed) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     optoLinkedPhaseBlock.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
@@ -853,6 +853,11 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         sidechainFilters[ch].setFrequency(sidechainHP, mode == MultiCompMode::Bus ? 0.5f : 0.707f);
         sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
         sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
+        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].isIdentity())
+        {
+            std::copy_n(source, nSamples, processedSidechain[ch].data());
+            continue;
+        }
         for (int i = 0; i < nSamples; ++i)
         {
             float sample = source[i];
@@ -2168,14 +2173,18 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
 void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
                                      bool midSideDetector, bool idleBusFeed) noexcept
 {
-    float* aligned0 = vcaFeedScratch[0].data();
-    float* aligned1 = vcaFeedScratch[1].data();
+    // processRange sets every feed to the same factor. At 1x idleBlock
+    // records nothing, but a subsequent mode still needs both delay rings.
+    const bool historyOnly = oversamplers[0].getFactor() == 1;
+    float* aligned0 = historyOnly ? nullptr : vcaFeedScratch[0].data();
+    float* aligned1 = historyOnly ? nullptr : vcaFeedScratch[1].data();
     float* feed = vcaFeedScratch[2].data();
     int write = hostSidechainWrite;
     delayLineBlock(hostSidechainHistory[0].data(), kHostSidechainRing, write, hostSidechainDelay, sc0, aligned0, nSamples);
     write = hostSidechainWrite;
     delayLineBlock(hostSidechainHistory[1].data(), kHostSidechainRing, write, hostSidechainDelay, sc1, aligned1, nSamples);
     hostSidechainWrite = write;
+    if (historyOnly) return;
     if (idleBusFeed)
     {
         busExternalOversamplers[0].idleBlock(sc0, nSamples);
@@ -2212,13 +2221,19 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
     // processBlock has already applied the HP and shelf EQ to the sidechain.
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
-    float* makeupDb = studioVcaMakeupDb.data();
     float* makeup = studioVcaMakeupGain.data();
-    for (int i = 0; i < nSamples; ++i)
-        makeupDb[i] = manualOutputDb * manualMakeupScaleRamp.next();
-    for (int i = 0; i < nSamples; ++i)
-        makeup[i] = i > 0 && makeupDb[i] == makeupDb[i - 1] ? makeup[i - 1] : decibelsToGain(makeupDb[i]);
-    modeParams.studioVcaOutput.store(makeupDb[nSamples - 1], std::memory_order_relaxed);
+    float makeupDb = manualOutputDb * manualMakeupScaleRamp.next();
+    makeup[0] = decibelsToGain(makeupDb);
+    int rampEnd = 1;
+    while (rampEnd < nSamples && !manualMakeupScaleRamp.arrived())
+    {
+        const float nextDb = manualOutputDb * manualMakeupScaleRamp.next();
+        makeup[rampEnd] = nextDb == makeupDb ? makeup[rampEnd - 1] : decibelsToGain(nextDb);
+        makeupDb = nextDb;
+        ++rampEnd;
+    }
+    std::fill(makeup + rampEnd, makeup + nSamples, makeup[rampEnd - 1]);
+    modeParams.studioVcaOutput.store(makeupDb, std::memory_order_relaxed);
     idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector);
     // Each channel's detector level and gain. A fully linked pair whose gain computers agree (from a reset on, they
     // do) computes one gain for both. In the Mid-Side layout processBlock has encoded the audio, not the external
@@ -2275,10 +2290,12 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
     for (int ch = 0; ch < nCh; ++ch)
     {
         const float* gains = studioVcaGainCurves[static_cast<size_t>(std::min(ch, computed - 1))].data();
-        oversamplers[static_cast<size_t>(ch)].processBlock(in[ch], out[ch], nSamples, audioPhaseBlock[0].data(),
-            [&](int i, int /*phase*/, float sample) noexcept {
-                return applyCoreDistortion(sample * inputGain * gains[i] * makeup[i], distortionType, distortionAmount);
-            });
+        // Studio VCA is always 1x. Write the wet block directly, then keep
+        // the usual delay compensation even when the host processes in place.
+        float* wet = audioPhaseBlock[0].data();
+        for (int i = 0; i < nSamples; ++i)
+            wet[i] = applyCoreDistortion(in[ch][i] * inputGain * gains[i] * makeup[i], distortionType, distortionAmount);
+        oversamplers[static_cast<size_t>(ch)].downsampleBlock(wet, nSamples, out[ch]);
     }
 }
 
@@ -2759,6 +2776,27 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     if (desiredMask != activeBandMask)
         rebuildMultibandTopology(desiredMask);
 
+    // Both LR4 banks start together. Compare the actual feeds after EQ
+    // and lookahead, since matching knob positions do not imply matching
+    // samples. A stereo M/S key still needs encoding below.
+    if (!separateBandDetector && sidechain != nullptr)
+    {
+        bool different = nCh > 1 && linkMode == 1;
+        for (int ch = 0; ch < nCh && !different; ++ch)
+            different = std::memcmp(input[ch], sidechain[ch], static_cast<size_t>(nSamples) * sizeof(float)) != 0;
+        if (different)
+        {
+            // Fork before this block's first coefficient update. Even if
+            // the feeds match again, their histories differ until reset.
+            scCrossover1 = crossover1;
+            scCrossover2 = crossover2;
+            scCrossover3 = crossover3;
+            sidechainMultibandPhase = multibandPhase;
+            separateBandDetector = true;
+        }
+    }
+    if (!separateBandDetector) sidechain = nullptr;
+
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     std::array<float, kMultiCompBands> minimumGain;
@@ -2828,7 +2866,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 {
                     const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
                     crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
-                    crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                    if (sidechain != nullptr) crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
                 }
             }
             float running = input[ch][i];
@@ -2964,6 +3002,7 @@ std::array<float, 3> MultiCompDSP::crossoverTargets() const noexcept
 
 void MultiCompDSP::prepareCrossovers() noexcept
 {
+    separateBandDetector = false;
     const auto frequencies = crossoverTargets();
     for (int boundary = 0; boundary < 3; ++boundary)
     {
@@ -2987,6 +3026,7 @@ void MultiCompDSP::prepareCrossovers() noexcept
 
 void MultiCompDSP::resetCrossovers() noexcept
 {
+    separateBandDetector = false;
     const auto frequencies = crossoverTargets();
     for (int boundary = 0; boundary < 3; ++boundary)
         crossoverRamps[static_cast<size_t>(boundary)].snap(frequencies[static_cast<size_t>(boundary)]);

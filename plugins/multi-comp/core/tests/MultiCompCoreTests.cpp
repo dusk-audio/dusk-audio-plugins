@@ -28,6 +28,9 @@ namespace duskaudio
 {
 struct MultiCompDSPTestAccess
 {
+    static void forceSeparateDetector(MultiCompDSP& dsp) noexcept { dsp.separateBandDetector = true; }
+    static bool separateDetector(const MultiCompDSP& dsp) noexcept { return dsp.separateBandDetector; }
+
     // The switches the duck has made at its silence (MultiCompDSP::switchDuckSwitches). The output alone cannot tell
     // a ducked switch from one into a path that restarts near-silent on its own (VCA's anti-alias filters, the way
     // out of Multiband), so the switch tests count them too.
@@ -8852,6 +8855,64 @@ void testMultibandBlockPeakMeters()
     }
 }
 
+void testMultibandDetectorHistory()
+{
+    using Access = duskaudio::MultiCompDSPTestAccess;
+    using Band = MultiCompDSP::MultibandParameter;
+    MultiCompDSP shared, reference;
+    constexpr int frames = 127;
+    // Pick a flat shelf whose normalised numerator is exactly unity on
+    // this platform. Even at 0 dB the reciprocal can round one ulp low.
+    float shelf = 8000.0f;
+    while (shelf < 16000.0f && duskaudio::Biquad::shelfSlope1(44100.0, shelf, 0.0f, true).b0 != 1.0f)
+        shelf += 100.0f;
+    for (auto* dsp : {&shared, &reference})
+    {
+        dsp->setMode(static_cast<int>(duskaudio::MultiCompMode::Multiband));
+        for (int b = 0; b < duskaudio::kMultiCompBands; ++b)
+        {
+            dsp->setMultibandParameter(b, Band::Threshold, -38.0f);
+            dsp->setMultibandParameter(b, Band::Attack, 0.1f);
+        }
+        dsp->setParameter(MultiCompDSP::Parameter::ScHighFreq, shelf);
+        dsp->prepare(44100.0, frames);
+    }
+    float left[frames], right[frames], key[frames], a[2][frames], b[2][frames];
+    const float* input[]{left, right};
+    const float* external[]{left, key};
+    float* outA[]{a[0], a[1]};
+    float* outB[]{b[0], b[1]};
+    for (int block = 0; block < 24; ++block)
+    {
+        if (block == 0 || block == 20)
+        {
+            shared.reset();
+            reference.reset();
+            Access::forceSeparateDetector(reference);
+        }
+        for (int i = 0; i < frames; ++i)
+        {
+            const int n = block * frames + i;
+            left[i] = 0.4f * std::sin(0.14f * n);
+            right[i] = 0.6f * std::sin(0.012f * n) + 0.1f * std::cos(0.65f * n);
+            key[i] = 0.03f * std::cos(0.37f * n);
+        }
+        for (auto* dsp : {&shared, &reference})
+        {
+            dsp->setExternalSidechain(block >= 6 && block < 10);
+            dsp->setParameter(MultiCompDSP::Parameter::Crossover1, block < 3 ? 90.0f : 220.0f);
+        }
+        shared.processBlockExternal(input, external, outA, 2, frames);
+        reference.processBlockExternal(input, external, outB, 2, frames);
+        const bool split = Access::separateDetector(shared);
+        const float gr = shared.getGainReduction();
+        const bool equal = std::memcmp(a, b, sizeof a) == 0 && gr == reference.getGainReduction();
+        std::printf("multiband detector block %d separate %d GR %.6f equal %d\n", block, split, gr, equal);
+        require(split == (block >= 6 && block < 20), "only a reset rejoins divergent detector histories");
+        require(equal && (block != 5 || gr < -1.0f), "driven detector matches continuous independent filtering");
+    }
+}
+
 void testSettledBypassClearsGainReductionMeters()
 {
     MultiCompDSP dsp;
@@ -15526,6 +15587,7 @@ int main(int argc, char** argv)
     testMultibandSoloMasksDryReference();
     testMultibandGainCurve();
     testMultibandBlockPeakMeters();
+    testMultibandDetectorHistory();
     testInputMeterWithAliasedBuffers();
     testSingleBandModeClearsMultibandGainReductionMeters();
     testMultibandMidSideMixAndAutoMakeupDomains();

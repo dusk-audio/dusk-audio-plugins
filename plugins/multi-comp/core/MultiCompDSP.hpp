@@ -267,6 +267,7 @@ private:
     using MultibandPhaseFilters = std::array<std::array<std::array<DuskCrossover,
         kMaxChannels>, kMultiCompBands - 1>, kMultiCompBands - 1>;
     MultibandPhaseFilters multibandPhase, sidechainMultibandPhase;
+    bool separateBandDetector = false;
     std::array<LinearRamp, 3> crossoverRamps;
     std::array<std::vector<float>, 3> crossoverCurves;
     std::array<std::array<std::vector<float>, kMaxChannels>, kMultiCompBands> bands, sidechainBands;
@@ -299,9 +300,9 @@ private:
     std::array<std::vector<float>, kMaxChannels> busScPhases;
     std::vector<float> busOutputDbCurve, busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
-    // makeup per host sample (dB, then linear).
+    // linear makeup gain shared by both channels.
     std::array<std::vector<float>, kMaxChannels> studioVcaLevels, studioVcaGainCurves;
-    std::vector<float> studioVcaMakeupDb, studioVcaMakeupGain;
+    std::vector<float> studioVcaMakeupGain;
     // Scratch for the input guard. Written only when a block actually carries
     // a non-finite or above-ceiling sample; see sanitizeChannels.
     std::array<std::vector<float>, kMaxChannels> sanitizedInput, sanitizedSidechain;

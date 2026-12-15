@@ -240,11 +240,24 @@ public:
     float process(float input) noexcept { return high.process(low.process(input)); }
     void reset() noexcept { low.reset(); high.reset(); }
 
+    // Zero gain alone is insufficient. Normalisation can round b0 away
+    // from unity, and retuning a shelf can leave a tail in either section.
+    bool isIdentity() const noexcept
+    {
+        const auto atRest = [](const auto& section) noexcept {
+            const auto& c = section.coeffs();
+            const auto state = section.state();
+            return c.b0 == 1 && c.b1 == c.a1 && c.b2 == c.a2 && state.first == 0 && state.second == 0;
+        };
+        return atRest(low) && atRest(high);
+    }
+
     // process() on a left and a right EQ over a block, in place: each lane runs process()'s arithmetic, the low
     // shelf's in double (MultiCompDoubleSection::process) and the high shelf's in float (Biquad::process).
     static void processPair(MultiCompSidechainEQ& left, MultiCompSidechainEQ& right,
                             float* x0, float* x1, int n) noexcept
     {
+        if (left.isIdentity() && right.isIdentity()) return;
 #if defined(__aarch64__)
         struct LowLanes { float64x2_t b0, b1, b2, a1, a2, z1, z2; };
         const auto& kl = left.low.coeffs();
