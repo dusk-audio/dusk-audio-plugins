@@ -24,11 +24,11 @@ Draft reviewed 2026-12-15. Before publishing the text below the line, check the 
   in both load orders. Each editor stayed open when the other closed, including after project reload.
 - Confirm the mono AU sidechain in Logic (#487). The automated tests exercise the plug-in binaries directly.
   The local DAF build at 29417236 includes the AU view disposal fix (DAF #110).
-- Check VST3 instance cleanup in a long-running host (#490). Both #486 and the candidate passed pluginval
-  level 8 with four teardown warnings. In a direct host, releasing the processor and controller first
-  kept live memory flat. Releasing the component first retained 33,776 extra bytes over 64 additional
-  cycles while the factory remained alive. A separate macOS `leaks` run reported zero leaked bytes at
-  exit for both release orders. Editor and timer lifetimes still need a host check.
+- Recheck VST3 teardown on the release build (#490). With DAF d39dd775, REAPER 7.61 on macOS arm64
+  completed 256 insertions and removals with another instance open, including 32 editor cycles, with
+  zero reference count warnings. A separate instrumented run recorded 16 timer registrations, 309
+  callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
+  DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
 - Review the reference differences (#474). On macOS arm64 Release, #486 recorded 27 failed assertions
   in the report-only `MultiCompParity` suite (14 Opto, 13 FET Black). With the local changes over #486,
   25 remained (14 Opto, 11 FET Black). FET Black's dense broadband third harmonic improved from 1.066832
