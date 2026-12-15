@@ -240,11 +240,32 @@ public:
     float process(float input) noexcept { return high.process(low.process(input)); }
     void reset() noexcept { low.reset(); high.reset(); }
 
+    // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
+    // below unity. Keep that response for the calibrated single-band
+    // paths. Multiband needs an uncoloured key to share its crossovers.
+    // Neither path may discard a tail from a previous boost or cut.
+    bool canBypass(bool multiband) const noexcept
+    {
+        const auto atRest = [](const auto& section) noexcept {
+            const auto& c = section.coeffs();
+            const auto state = section.state();
+            return c.b0 == 1 && c.b1 == c.a1 && c.b2 == c.a2 && state.first == 0 && state.second == 0;
+        };
+        if (multiband && lowGain == 0.0f && highGain == 0.0f)
+        {
+            const auto lo = low.state();
+            const auto hi = high.state();
+            return lo.first == 0 && lo.second == 0 && hi.first == 0 && hi.second == 0;
+        }
+        return atRest(low) && atRest(high);
+    }
+
     // process() on a left and a right EQ over a block, in place: each lane runs process()'s arithmetic, the low
     // shelf's in double (MultiCompDoubleSection::process) and the high shelf's in float (Biquad::process).
     static void processPair(MultiCompSidechainEQ& left, MultiCompSidechainEQ& right,
-                            float* x0, float* x1, int n) noexcept
+                            float* x0, float* x1, int n, bool multiband = false) noexcept
     {
+        if (left.canBypass(multiband) && right.canBypass(multiband)) return;
 #if defined(__aarch64__)
         struct LowLanes { float64x2_t b0, b1, b2, a1, a2, z1, z2; };
         const auto& kl = left.low.coeffs();
