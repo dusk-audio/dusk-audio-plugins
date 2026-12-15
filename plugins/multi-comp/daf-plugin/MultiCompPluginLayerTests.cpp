@@ -655,6 +655,7 @@ void testCrossoverMirrorRefreshesEveryPluginChangedValue()
 std::string readSiblingSource(const char* filename)
 {
     std::string sourcePath = __FILE__;
+    std::replace(sourcePath.begin(), sourcePath.end(), '\\', '/');
     const size_t slash = sourcePath.rfind('/');
     require(slash != std::string::npos, "plugin-layer test source path is recognisable");
     sourcePath.replace(slash + 1, std::string::npos, filename);
