@@ -10,8 +10,11 @@ Draft reviewed 2026-12-15. Before publishing the text below the line, check the 
   paths and four download links. After a clean Jekyll build, run
   `sh plugins/multi-comp/tests/check_release_site.sh "$DUSK_WEBSITE_REPO/_site"` from the plugins repo.
   Verify the actual archives against the release assets before going live.
-- Confirm a CLAP bounce in REAPER and the mono AU sidechain in Logic (#487). The automated tests exercise the
-  plug-in binaries directly. The local DAF build at 60395366 includes the AU view disposal fix (DAF #110).
+- In REAPER, compare the first and repeated active CLAP and VST3 bounces against the expected render,
+  including startup timing and audio with both Digital lookaheads at 10 ms. Resolve the startup differences
+  in #492 or record an explicit waiver before publication.
+- Confirm the mono AU sidechain in Logic (#487). The automated tests exercise the plug-in binaries directly.
+  The local DAF build at 60395366 includes the AU view disposal fix (DAF #110).
 - Check VST3 instance cleanup in a long-running host (#490). Both #486 and the candidate passed pluginval
   level 8 with four teardown warnings. In a direct host, releasing the processor and controller first
   kept live memory flat. Releasing the component first retained 33,776 extra bytes over 64 additional

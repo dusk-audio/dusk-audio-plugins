@@ -2170,7 +2170,7 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
 
 // The host-rate bookkeeping of the per-sample loop for a mode that reads none of
 // the detector feeds (VCA, FET, Studio VCA): the host sidechain history advances by its
-// alignment delay (the aligned samples land in vcaFeedScratch[0] and [1]) and
+// alignment delay (above 1x the aligned samples land in vcaFeedScratch[0] and [1]) and
 // every detector feed keeps its history (LazyUpsampler; at 1x there is none to
 // keep, and a stage restarts from rest when a factor steps it again). BUS reads its own
 // feed and passes idleBusFeed = false.
@@ -2389,8 +2389,6 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     for (int i = 0; i < nSamples; ++i)
         outputDb[i] = manualOutputDb * manualMakeupScaleRamp.next();
     idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector);
-    const float* aligned0 = vcaFeedScratch[0].data();
-    const float* aligned1 = vcaFeedScratch[1].data();
     const float lastOwnSc[kMaxChannels] = {sc0[nSamples - 1], sc1[nSamples - 1]};
     const auto distort = [distortionType, distortionAmount](float sample) noexcept {
         return applyCoreDistortion(sample, distortionType, distortionAmount);
@@ -2511,6 +2509,9 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     // classic FIR, so it reads the aligned host samples; external sidechains
     // keep their interpolated path. (Candidate C6 links inside its own loop
     // instead: the block path above.)
+    // At 1x the alignment delay is zero and idleHostRateFeeds skips the scratch writes.
+    const float* aligned0 = factor == 1 ? sc0 : vcaFeedScratch[0].data();
+    const float* aligned1 = factor == 1 ? sc1 : vcaFeedScratch[1].data();
     float* inputLeft = audioPhaseBlock[0].data();
     float* inputRight = audioPhaseBlock[1].data();
     float* outputLeft = outputPhaseBlock[0].data();
