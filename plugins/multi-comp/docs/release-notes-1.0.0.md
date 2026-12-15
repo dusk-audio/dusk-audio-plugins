@@ -7,18 +7,23 @@ Draft reviewed 2026-12-15. Before publishing the text below the line, check the 
   entry released and featured, add the dated changelog and build the manual PDF. In the isolated rehearsal,
   catalog changes alone passed manual preflight but left the page hidden (#473). Check both Multi-Comp pages
   in the generated site, including `_site/plugins/multi-comp-2/index.html`, its screenshot, manual, install
-  paths and four download links. Verify the actual archives against the release assets before going live.
+  paths and four download links. After a clean Jekyll build, run
+  `sh plugins/multi-comp/tests/check_release_site.sh "$DUSK_WEBSITE_REPO/_site"` from the plugins repo.
+  Verify the actual archives against the release assets before going live.
 - Confirm a CLAP bounce in REAPER and the mono AU sidechain in Logic (#487). The automated tests exercise the
   plug-in binaries directly. The local DAF build at 60395366 includes the AU view disposal fix (DAF #110).
 - Check VST3 instance cleanup in a long-running host (#490). Both #486 and the candidate passed pluginval
   level 8 with four teardown warnings. In a direct host, releasing the processor and controller first
   kept live memory flat. Releasing the component first retained 33,776 extra bytes over 64 additional
-  cycles while the factory remained alive.
+  cycles while the factory remained alive. A separate macOS `leaks` run reported zero leaked bytes at
+  exit for both release orders. Editor and timer lifetimes still need a host check.
 - Review the reference differences (#474). On macOS arm64 Release, #486 recorded 27 failed assertions
   in the report-only `MultiCompParity` suite (14 Opto, 13 FET Black). With the local changes over #486,
   25 remained (14 Opto, 11 FET Black). FET Black's dense broadband third harmonic improved from 1.066832
-  to 0.921583 dB worst level error, with 9.445237 degrees worst phase error. The stricter 0.25 dB and
-  3 degree limits still apply. Errors over 1 dB include Opto short-event charge (1.758343 dB fitted)
+  to 0.921586 dB worst level error, with 9.445154 degrees worst phase error. The low-frequency second
+  harmonic improved from 1.016727 to 0.947071 dB. Both level errors are below 1 dB but still exceed
+  their respective 0.25 and 0.35 dB test limits. Third-harmonic phase also exceeds the 3 degree limit.
+  Errors over 1 dB include Opto short-event charge (1.758343 dB fitted)
   and FET Black low-frequency fifth harmonic (3.145051 dB). The November 3 audit below counted individual readings
   over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
   the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
