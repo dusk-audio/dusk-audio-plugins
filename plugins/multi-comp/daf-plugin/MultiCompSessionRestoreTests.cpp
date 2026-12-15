@@ -668,9 +668,11 @@ private:
 
 const void* CLAP_ABI clapHostExtension(const clap_host_t*, const char*) { return nullptr; }
 void CLAP_ABI clapHostRequest(const clap_host_t*) {}
+int restartRequests = 0;
+void CLAP_ABI clapHostRestart(const clap_host_t*) { ++restartRequests; }
 const clap_host_t kClapHost = {
     CLAP_VERSION_INIT, nullptr, "MultiCompSessionRestoreTest", "Dusk Audio", "https://dusk-audio.github.io/", "1.0.0",
-    clapHostExtension, clapHostRequest, clapHostRequest, clapHostRequest};
+    clapHostExtension, clapHostRestart, clapHostRequest, clapHostRequest};
 
 struct ClapEvents
 {
@@ -818,7 +820,8 @@ public:
     // other input port silent, then deactivates it. Gives back the main output and the latency the plugin reported
     // at activation.
     bool render(Instance& instance, const std::vector<float>& left, const std::vector<float>& right,
-                std::vector<float>& outLeft, std::vector<float>& outRight, uint32_t& latency)
+                std::vector<float>& outLeft, std::vector<float>& outRight, uint32_t& latency,
+                bool resetHalfway = false, bool keyed = false)
     {
         constexpr double kRate = 48000.0;
         constexpr uint32_t kBlock = 256;
@@ -863,9 +866,20 @@ public:
         bool processed = true;
         for (size_t start = 0; start < total && processed; start += kBlock)
         {
+            if (resetHalfway && start == total / 2)
+            {
+                instance.plugin->reset(instance.plugin);
+                if (keyed) instance.plugin->reset(instance.plugin);
+            }
             const uint32_t frames = static_cast<uint32_t>(std::min<size_t>(kBlock, total - start));
             std::copy_n(left.begin() + static_cast<std::ptrdiff_t>(start), frames, inPorts[0].channels[0].begin());
             std::copy_n(right.begin() + static_cast<std::ptrdiff_t>(start), frames, inPorts[0].channels[1].begin());
+            if (keyed)
+            {
+                if (inPorts.size() < 2) { processed = false; break; }
+                for (auto& channel : inPorts[1].channels)
+                    std::fill_n(channel.begin(), frames, (start / kBlock) % 2 ? 0.8f : 0.05f);
+            }
             clap_process_t process = {};
             process.steady_time = static_cast<int64_t>(start);
             process.frames_count = frames;
@@ -880,6 +894,8 @@ public:
             std::copy_n(outPorts[0].channels[1].begin(), frames, outRight.begin() + static_cast<std::ptrdiff_t>(start));
         }
         instance.plugin->stop_processing(instance.plugin);
+        if (resetHalfway)
+            check(latencyExtension->get(instance.plugin) == latency, "CLAP reset keeps activation latency");
         instance.plugin->deactivate(instance.plugin);
         return processed;
     }
@@ -1400,6 +1416,63 @@ void runBypassedActivation(ClapFormat& format)
           "(%.3e, latency %u)", static_cast<double>(difference[1]), latencies[1]);
 }
 
+// A host can reset between process calls without ever servicing a restart request (#463).
+// Play the same phrase twice. The second pass must start as cleanly as activation.
+void runClapReset(ClapFormat& format)
+{
+    constexpr size_t phrase = 4096;
+    std::vector<float> left(2 * phrase), right(2 * phrase), outLeft, outRight, internal;
+    for (size_t i = 0; i < phrase; ++i)
+    {
+        left[i] = left[i + phrase] = static_cast<float>(0.6 * std::sin(i * 0.073));
+        right[i] = right[i + phrase] = static_cast<float>(0.4 * std::cos(i * 0.137));
+    }
+    for (int mode = 0; mode < 8; ++mode)
+    for (int bypass = 0; bypass <= 1; ++bypass)
+    for (bool keyed : {false, true})
+    {
+        ClapFormat::Instance instance;
+        if (!format.create(instance)) { check(false, "CLAP reset: create instance"); return; }
+        format.set(instance, indexOf(ParamId::Mode), static_cast<float>(mode));
+        format.set(instance, indexOf(ParamId::OptoPeakReduction), 80.0f);
+        format.set(instance, indexOf(ParamId::ExternalSidechain), keyed ? 1.0f : 0.0f);
+        format.set(instance, indexOf(ParamId::GlobalLookahead), keyed ? 10.0f : 7.0f);
+        format.set(instance, indexOf(ParamId::DigitalLookahead), 10.0f);
+        format.set(instance, indexOf(ParamId::Bypass), static_cast<float>(bypass));
+        uint32_t latency = 0;
+        restartRequests = 0;
+        const bool rendered = format.render(instance, left, right, outLeft, outRight, latency, true, keyed);
+        format.destroy(instance);
+        if (!rendered) { check(false, "CLAP reset: render"); return; }
+        // Opto ignores the lookaheads. At the same latency a live key must
+        // change the sound, or replay could pass with a disconnected bus.
+        if (mode == 0 && !bypass)
+        {
+            if (!keyed) internal = outLeft;
+            else
+            {
+                float movement = 0.0f;
+                for (size_t i = 0; i < phrase; ++i)
+                    movement = std::max(movement, std::abs(internal[i] - outLeft[i]));
+                check(movement > 0.001f, "CLAP reset: Opto hears the key (change %g)", movement);
+            }
+        }
+        float peak = 0.0f, error = 0.0f;
+        for (const auto* channel : {&outLeft, &outRight})
+            for (size_t i = 0; i < phrase; ++i)
+            {
+                peak = std::max(peak, std::abs((*channel)[i]));
+                error = std::max(error, std::abs((*channel)[i] - (*channel)[i + phrase]));
+            }
+        check(restartRequests == 0, "CLAP reset %s bypass %d keyed %d: %d restart requests",
+              multicompp::kModes[mode], bypass, keyed, restartRequests);
+        check(peak > 0.001f && std::memcmp(outLeft.data(), outLeft.data() + phrase, phrase * sizeof(float)) == 0
+              && std::memcmp(outRight.data(), outRight.data() + phrase, phrase * sizeof(float)) == 0,
+              "CLAP reset %s bypass %d keyed %d: replay matches activation (peak %g, max difference %g, latency %u)",
+              multicompp::kModes[mode], bypass, keyed, peak, error, latency);
+    }
+}
+
 template <class Format>
 void run(Format& format)
 {
@@ -1436,6 +1509,7 @@ int main(int argc, char** argv)
         if (!format.ok()) { std::fprintf(stderr, "FAIL: %s is not a loadable CLAP\n", argv[2]); return 1; }
         run(format);
         runBypassedActivation(format);
+        runClapReset(format);
     }
 #ifdef __APPLE__
     else if (flag == "--au")

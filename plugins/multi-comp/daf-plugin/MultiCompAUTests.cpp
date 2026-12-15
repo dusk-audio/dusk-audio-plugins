@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "MultiCompParams.hpp"
+#include "../core/MultiCompInput.hpp"
 
 namespace
 {
@@ -334,6 +336,63 @@ int main()
     std::printf("AU mono instance, stereo key: centred %.6f, one-sided with the same mid %.6f\n",
                 static_cast<double>(monoConnectedLevel), static_cast<double>(oneSidedKeyLevel));
     require(oneSidedKeyLevel == monoConnectedLevel, "a mono instance hears a stereo key's mid");
+
+    // Compare a complete attack from activation with the same attack after
+    // an in-place AU reset. The healthy port alone must still drive the detector.
+    requireStatus(initialize(interface), "initialize mono detector replay");
+    float attack[8][frames]{};
+    for (auto& block : attack)
+    {
+        requireStatus(render(interface, &flags, &timestamp, 0, frames,
+                             reinterpret_cast<AudioBufferList*>(&storage)), "render reference attack");
+        std::memcpy(block, left, sizeof(left));
+    }
+    bool detectorMatches = true;
+    for (int side = 0; side < 2; ++side)
+    {
+        callbackStates[1].key[side] = std::numeric_limits<float>::quiet_NaN();
+        callbackStates[1].key[1 - side] = 1.6f;
+        requireStatus(reset(interface, kAudioUnitScope_Global, 0), "reset before detector replay");
+        for (const auto& block : attack)
+        {
+            requireStatus(render(interface, &flags, &timestamp, 0, frames,
+                                 reinterpret_cast<AudioBufferList*>(&storage)), "replay keyed attack");
+            detectorMatches &= std::memcmp(block, left, sizeof(left)) == 0;
+        }
+    }
+    requireStatus(uninitialize(interface), "uninitialize after detector replay");
+
+    // Listen exposes the key itself. An invalid sample on one port must contribute silence
+    // before downmix, without erasing the valid half of the stereo pair.
+    const auto listen = static_cast<AudioUnitParameterID>(multicompp::ParamId::GlobalSidechainListen);
+    requireStatus(setParameter(interface, listen, kAudioUnitScope_Global, 0, 1.0f, 0), "enable SC Listen");
+    requireStatus(initialize(interface), "initialize for stereo key validation");
+    bool validMid = true;
+    const float ceiling = duskaudio::kInputCeiling;
+    const float below = std::nextafter(ceiling, 0.0f);
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float sample : {ceiling, -ceiling, inf, -inf, std::numeric_limits<float>::quiet_NaN(),
+                         below, -below})
+    {
+        for (int side = 0; side < 2; ++side)
+        {
+            callbackStates[1].key[side] = sample;
+            callbackStates[1].key[1 - side] = 0.5f;
+            for (int block = 0; block < 32; ++block)
+                requireStatus(render(interface, &flags, &timestamp, 0, frames,
+                                     reinterpret_cast<AudioBufferList*>(&storage)), "render SC Listen");
+            const float expected = std::abs(sample) == below ? (sample + 0.5f) * 0.5f : 0.25f;
+            std::printf("AU mono SC Listen: key[%d]=%.9g, other=0.5, mid=%.9g (expected %.9g)\n",
+                        side, sample, left[frames - 1], expected);
+            validMid &= left[frames - 1] == expected;
+        }
+    }
+    require(validMid, "mono downmix retains each valid key channel and silences each invalid one");
+    require(detectorMatches && std::abs(attack[7][frames - 1]) > 0.0001f,
+            "a reset mono detector hears the healthy half of the stereo key from the first sample");
+    requireStatus(uninitialize(interface), "uninitialize after SC Listen");
+    requireStatus(setParameter(interface, listen, kAudioUnitScope_Global, 0, 0.0f, 0), "disable SC Listen");
+    callbackStates[1].key[0] = callbackStates[1].key[1] = 0.8f;
     requireStatus(setProperty(interface, kAudioUnitProperty_SetRenderCallback,
                               kAudioUnitScope_Input, 1, &sidechainOff, sizeof(sidechainOff)),
                   "sidechain disconnects for the mono reference");
