@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 
 namespace duskaudio
 {
@@ -52,19 +51,24 @@ bool isFetBlackAllButtons(int ratio) noexcept
     return std::clamp(ratio, 0, kFetBlackVoice.ratioCount - 1) == kFetBlackVoice.allButtons;
 }
 
-// The curve of n next() calls. A smoother whose step leaves its value's bits unchanged has a fixed state and
-// returns that value for good; a linear ramp that has arrived returns its target without moving. Either way the
-// rest of the block is that value.
+// At long time constants a float step can round away before the target
+// (#462). Finish that glide here, leaving other users of DuskSmoothed alone.
+float advanceGlide(SmoothedValue& smoother) noexcept
+{
+    const float before = smoother.value();
+    const float next = smoother.next();
+    const float target = smoother.targetValue();
+    if (next == before || (target == 0.0f && std::abs(next) < 1.0e-8f))
+        smoother.snap(target);
+    return smoother.value();
+}
+
 void fillRampCurve(SmoothedValue& smoother, float* curve, int n) noexcept
 {
     for (int i = 0; i < n; ++i)
     {
-        const float before = smoother.value();
-        curve[i] = smoother.next();
-        std::uint32_t a, b;
-        std::memcpy(&a, &before, sizeof a);
-        std::memcpy(&b, &curve[i], sizeof b);
-        if (a == b)
+        curve[i] = advanceGlide(smoother);
+        if (curve[i] == smoother.targetValue())
         {
             std::fill(curve + i + 1, curve + n, curve[i]);
             return;
@@ -212,12 +216,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
         settingOversampling, sampleRate);
     modes.setOptoSettingFactor(settingOversampling);
     modes.prepare(sampleRate, maxBlock, initialOversampling);
-    // MultiCompModes::prepare deliberately preserves state when its rate and
-    // factor are unchanged. A host prepare is nevertheless a lifecycle reset
-    // for the finite FET post-burst helper, including repeated prepare calls.
-    modes.clearFetPostBurstRecovery();
+    // Clear the BUS path after hardware calibration on a rate change.
     modes.clearBusState();
-    if (vcaLaw::kLifecycleResetEnabled) modes.clearVcaState();
     vcaLifecycleChannels = 0;
     truePeakDetector.prepare();
     truePeakActive = false;
@@ -1300,7 +1300,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 }
             }
         }
-        autoGainCurve[static_cast<size_t>(i)] = autoGainSmoother.next();
+        autoGainCurve[static_cast<size_t>(i)] = advanceGlide(autoGainSmoother);
         if (autoGainHoldSamples > 0) --autoGainHoldSamples;
     }
     const bool addNoise = params.noiseEnable.load(std::memory_order_relaxed)

@@ -32,6 +32,7 @@ struct MultiCompDSPTestAccess
     // a ducked switch from one into a path that restarts near-silent on its own (VCA's anti-alias filters, the way
     // out of Multiband), so the switch tests count them too.
     static unsigned duckedSwitches(const MultiCompDSP& dsp) noexcept { return dsp.switchDuckSwitches; }
+    static float mix(const MultiCompDSP& dsp) noexcept { return dsp.globalMixSmoother.value(); }
 
     // The auto makeup gain the output is taking now (dB): the smoother's value, which the matcher's targets move.
     static float autoGainDb(const MultiCompDSP& dsp) noexcept
@@ -5362,6 +5363,34 @@ void testReprepareMultiband()
     std::printf("multiband re-prepare: max band-tone energy delta %.9g\n", maxDelta);
 }
 
+void testSettledGlides()
+{
+    using Access = duskaudio::MultiCompDSPTestAccess;
+    using P = MultiCompDSP::Parameter;
+    MultiCompDSP dsp;
+    dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::VCA));
+    dsp.setParameter(P::VcaThreshold, -40.0f);
+    dsp.setParameter(P::AutoMakeup, 1.0f);
+    dsp.setMix(50.0f);
+    dsp.prepare(48000.0, 256);
+    std::array<float, 256> input{}, output{};
+    const float* in[] = {input.data()};
+    float* out[] = {output.data()};
+    for (int i = 0; i < 256; ++i)
+        input[i] = 0.5f * std::sin(i * 0.19634954f);
+    for (int block = 0; block < 400; ++block) dsp.processBlock(in, out, 1, 256);
+    const float lift = Access::autoGainDb(dsp);
+    dsp.setMix(100.0f);
+    dsp.setParameter(P::AutoMakeup, 0.0f);
+    dsp.processBlock(in, out, 1, 256);
+    const float moving = Access::mix(dsp);
+    for (int block = 0; block < 256; ++block) dsp.processBlock(in, out, 1, 256);
+    const float mix = Access::mix(dsp), gain = Access::autoGainDb(dsp);
+    std::printf("glides: first mix %.9g, settled %.9g, auto %.9g -> %.9g dB\n", moving, mix, lift, gain);
+    require(moving > 0.5f && moving < 1.0f && lift > 0.5f && mix == 1.0f && gain == 0.0f,
+            "Mix and Auto Makeup move and settle exactly on their targets");
+}
+
 void testSameRateReprepare()
 {
     auto configure = [](MultiCompDSP& dsp) {
@@ -5380,7 +5409,6 @@ void testSameRateReprepare()
     MultiCompDSP repeated, fresh;
     configure(repeated);
     repeated.prepare(48000.0, 256);
-    repeated.prepare(48000.0, 256);
     configure(fresh);
     fresh.prepare(48000.0, 256);
 
@@ -5388,6 +5416,13 @@ void testSameRateReprepare()
     const float* input[] = {inputLeft.data(), inputRight.data()};
     float* repeatedOutput[] = {repeatedLeft.data(), repeatedRight.data()};
     float* freshOutput[] = {freshLeft.data(), freshRight.data()};
+    // Fill both lookaheads and drive the detector. Two adjacent prepare calls
+    // without audio between them cannot detect retained samples or gain.
+    inputLeft.fill(0.8f);
+    inputRight.fill(-0.4f);
+    for (int block = 0; block < 8; ++block)
+        repeated.processBlock(input, repeatedOutput, 2, 256);
+    repeated.prepare(48000.0, 256);
     float maxDelta = 0.0f, outputPeak = 0.0f;
     for (int block = 0; block < 8; ++block)
     {
@@ -5412,9 +5447,9 @@ void testSameRateReprepare()
     require(repeated.getGainReduction() < -0.5f, "same-rate re-prepare comparison produces compression");
     require(repeated.getLatencySamples() == fresh.getLatencySamples(),
             "same-rate re-prepare preserves latency configuration");
-    require(maxDelta < 1.0e-7f, "same-rate re-prepare matches a freshly prepared core");
     std::printf("same-rate re-prepare: latency=%d max output delta %.9g\n",
                 repeated.getLatencySamples(), maxDelta);
+    require(maxDelta < 1.0e-7f, "same-rate re-prepare matches a freshly prepared core");
 }
 
 // Level of `seconds` of a 1 kHz sine, stereo, measured over the last second.
@@ -14738,6 +14773,10 @@ int main(int argc, char** argv)
     { testGoldenVectors(static_cast<int>(duskaudio::MultiCompMode::Multiband)); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--multiband-topology") == 0)
     { testMultibandEnabledTopology(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--same-rate-reprepare") == 0)
+    { testSameRateReprepare(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--settled-glides") == 0)
+    { testSettledGlides(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-classic") == 0)
     { testClassicOversamplerByteIdentity(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-response") == 0)
@@ -15353,6 +15392,7 @@ int main(int argc, char** argv)
     testBypassAndListenLinesHoldBothLookaheads();
     testReprepareMultiband();
     testSameRateReprepare();
+    testSettledGlides();
     testHighRateLowCornerFiltersStayStable();
     testLongReleaseSettlesAtHighRates();
     testModeReentryStartsFromRest();

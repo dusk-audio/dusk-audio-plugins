@@ -862,7 +862,9 @@ public:
         // stages unprepared, and Digital mode then indexes an empty ring buffer.
         if (prepared && newFs == fs && newFactor == osFactor)
         {
-            for (auto& d : fet) d.clearKneeTrim();
+            // Reuse rate-dependent setup, but discard audio and detector
+            // history even when the host did not deactivate first.
+            reset();
             return;
         }
         fs = newFs;
