@@ -4559,7 +4559,7 @@ void testAnalogStereoLinkSharesEnvelope()
 }
 
 std::array<float, 2> renderInternalStereoLink(int mode, float linkAmount,
-                                               int oversampling)
+                                               int oversampling, bool swapInputs = false)
 {
     constexpr int blockSize = 256;
     MultiCompDSP dsp;
@@ -4574,11 +4574,14 @@ std::array<float, 2> renderInternalStereoLink(int mode, float linkAmount,
     dsp.setParameter(MultiCompDSP::Parameter::ScLowGain, 0.0f);
     dsp.setParameter(MultiCompDSP::Parameter::ScHighGain, 0.0f);
     configureStrongCompression(dsp, mode);
+    if (mode == static_cast<int>(duskaudio::MultiCompMode::FET))
+        dsp.setParameter(MultiCompDSP::Parameter::FetRatio, 4.0f); // All Buttons
     dsp.prepare(48000.0, blockSize);
 
     std::array<float, blockSize> inputLeft{}, inputRight{};
     std::array<float, blockSize> outputLeft{}, outputRight{};
     const float* input[] = {inputLeft.data(), inputRight.data()};
+    if (swapInputs) std::swap(input[0], input[1]);
     float* output[] = {outputLeft.data(), outputRight.data()};
     std::array<double, 2> power{{0.0, 0.0}};
     constexpr int totalBlocks = 120;
@@ -4605,6 +4608,21 @@ std::array<float, 2> renderInternalStereoLink(int mode, float linkAmount,
     constexpr double sampleCount = measuredBlocks * blockSize;
     return {{static_cast<float>(std::sqrt(power[0] / sampleCount)),
              static_cast<float>(std::sqrt(power[1] / sampleCount))}};
+}
+
+void testFetAllButtonsNativeLink()
+{
+    // All Buttons uses the host-rate link detector. At 1x the idle feeds skip their scratch writes.
+    constexpr int mode = static_cast<int>(duskaudio::MultiCompMode::FET);
+    for (bool swap : {false, true})
+    {
+        const int quiet = swap ? 0 : 1;
+        const float independent = renderInternalStereoLink(mode, 0.0f, 0, swap)[quiet];
+        const float linked = renderInternalStereoLink(mode, 100.0f, 0, swap)[quiet];
+        std::printf("FET All 1x quiet %d RMS independent %.7f linked %.7f\n", quiet, independent, linked);
+        require(linked > 1.0e-5f && linked < 0.8f * independent,
+                "FET All at 1x links the louder input to the quieter channel");
+    }
 }
 
 void testSplitOversamplingMatchesFunctorPath()
@@ -15289,6 +15307,7 @@ int main(int argc, char** argv)
     }
     if (argc == 2 && std::strcmp(argv[1], "--fet-stereo") == 0)
     {
+        testFetAllButtonsNativeLink();
         testFetInternalStereoLinkReference();
         std::puts("Multi-Comp FET stereo-link test: PASS");
         return 0;
@@ -15597,6 +15616,7 @@ static void runFetGates()
     testFetBlockSizeInvariance();
     testFetBlockOutputRamp();
     testFetResetClearsProgrammeAndColourState();
+    testFetAllButtonsNativeLink();
     testFetStereoLinkPhaseLaw();
     testFetLoopStateLifecycle();
     testFetAttackAcceleratesWithDrive();
