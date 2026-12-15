@@ -256,7 +256,7 @@ and returns nonzero for any failure. Linux CI continues to exclude only the
 report-only label from its required tests.
 
 For an existing build, configure with `-DDUSK_DAF_PARALLEL_TESTS=ON`,
-rebuild, then run `ctest --test-dir <build> -C Release -j4 --output-on-failure`.
+rebuild, then run `ctest -C Release -j4 --output-on-failure` from that build directory.
 The slow suites use numbered groups. Use a prefix such as `-R '^MultiCompCore'`
 to select every group. For the original single-process tests and exact test
 names, configure with the option off (the default).

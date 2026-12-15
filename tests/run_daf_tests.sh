@@ -42,11 +42,12 @@ run_suite() {
     cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DDUSK_DAF_INSTALL_LOCAL=OFF \
         -DDUSK_DAF_PARALLEL_TESTS=ON ${DAF_PATH:+"-DDAF_PATH=$DAF_PATH"} || return 1
     cmake --build "$build" --config Release --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-8}" || return 1
-    set -- ctest --test-dir "$build" -C Release --parallel "$workers" --no-tests=error --output-on-failure
+    set -- ctest -C Release --parallel "$workers" --no-tests=error --output-on-failure
     if [[ $(uname -s) == Linux ]] && command -v xvfb-run >/dev/null; then
         set -- xvfb-run -a "$@"
     fi
-    "$@"
+    # Keep the caller in the repository root between suites.
+    (cd "$build" && "$@")
 }
 
 # Never overlap host sessions across suites. Finish the remaining plugins even
