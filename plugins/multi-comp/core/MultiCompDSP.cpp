@@ -2387,59 +2387,47 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         float* results[kMaxChannels] = {outputPhaseBlock[0].data(), outputPhaseBlock[1].data()};
         for (int ch = 0; ch < nCh; ++ch)
             oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audio[ch]);
-        if (link)
+        // The internal detector uses the driven audio at its own oversampled
+        // phase. Only external keys need a separate interpolated phase buffer.
+        // Always carry the native endpoint for the next block or key change.
+        for (int ch = 0; ch < nCh; ++ch)
         {
-            // Each channel gets its partner's driven sample at the audio's own phase; an external sidechain
-            // keeps its interpolated path (see the linked path below).
-            for (int ch = 0; ch < 2; ++ch)
+            const size_t c = static_cast<size_t>(ch);
+            const auto nativeKey = [&](int i) noexcept {
+                if (linkMode == 1)
+                    return (ch == 0 ? sc0[i] + sc1[i] : sc0[i] - sc1[i]) * 0.5f;
+                return ch == 0 ? sc0[i] : sc1[i];
+            };
+            if (external)
             {
-                const size_t c = static_cast<size_t>(ch);
-                const float* raw = ch == 0 ? sc0 : sc1;
-                if (!previousOversampledSidechainValid[c])
-                {
-                    previousOversampledSidechain[c] = raw[0];
-                    previousOversampledSidechainValid[c] = true;
-                }
+                float previous = previousOversampledSidechainValid[c] ? previousOversampledSidechain[c] : nativeKey(0);
                 for (int i = 0; i < nSamples; ++i)
+                {
+                    const float current = nativeKey(i);
                     for (int phase = 0; phase < factor; ++phase)
-                    {
-                        const int k = i * factor + phase;
-                        detector[ch][k] = external
-                            ? factor == 1 ? raw[i]
-                                : interpolateOversampledSidechain(
-                                    i == 0 ? previousOversampledSidechain[c] : raw[i - 1], raw[i], phase, factor)
-                            : audio[ch][k];
-                    }
+                        detector[ch][i * factor + phase] = factor == 1 ? current
+                            : interpolateOversampledSidechain(previous, current, phase, factor);
+                    previous = current;
+                }
             }
+            else
+                detector[ch] = audio[ch];
+            previousOversampledSidechain[c] = nativeKey(nSamples - 1);
+            previousOversampledSidechainValid[c] = true;
+            previousOptoOwnSidechain[c] = lastOwnSc[c];
+            previousOptoOwnSidechainValid[c] = true;
+        }
+        if (link && linkAmount == 1.0f)
+        {
+            partners[0] = detector[1];
+            partners[1] = detector[0];
+        }
+        else if (link)
+        {
             for (int k = 0; k < phases; ++k)
             {
                 partners[0][k] = linkAmount * detector[1][k];
                 partners[1][k] = linkAmount * detector[0][k];
-            }
-            previousOversampledSidechain = {{sc0[nSamples - 1], sc1[nSamples - 1]}};
-            previousOptoOwnSidechain = {{sc0[nSamples - 1], sc1[nSamples - 1]}};
-            previousOptoOwnSidechainValid = {{true, true}};
-        }
-        else
-        {
-            // Each channel's detector feed (Mid-Side detects on the encoded sidechain), interpolated causally
-            // from the previous native detector sample to this one.
-            for (int ch = 0; ch < nCh; ++ch)
-            {
-                const size_t c = static_cast<size_t>(ch);
-                float* sc = fetSidechain[c].data();
-                for (int i = 0; i < nSamples; ++i)
-                    sc[i] = linkMode == 1 ? (ch == 0 ? (sc0[i] + sc1[i]) * 0.5f : (sc0[i] - sc1[i]) * 0.5f)
-                                          : (ch == 0 ? sc0[i] : sc1[i]);
-                const float carriedSc = previousOversampledSidechainValid[c] ? previousOversampledSidechain[c] : sc[0];
-                for (int i = 0; i < nSamples; ++i)
-                    for (int phase = 0; phase < factor; ++phase)
-                        detector[ch][i * factor + phase] = factor == 1 ? sc[i]
-                            : interpolateOversampledSidechain(i == 0 ? carriedSc : sc[i - 1], sc[i], phase, factor);
-                previousOversampledSidechain[c] = sc[nSamples - 1];
-                previousOversampledSidechainValid[c] = true;
-                previousOptoOwnSidechain[c] = lastOwnSc[c];
-                previousOptoOwnSidechainValid[c] = true;
             }
         }
         modes.processFetC6Block(nCh, modeParams, external, nSamples, factor, outputDb, audio, detector,
@@ -2579,8 +2567,11 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     // processBlock has already applied the HP and shelf EQ to the sidechain.
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
-    for (int i = 0; i < nSamples; ++i)
-        optoGainKnob[static_cast<size_t>(i)] = optoGainDbToKnob(manualOutputDb * manualMakeupScaleRamp.next());
+    if (manualMakeupScaleRamp.arrived())
+        std::fill_n(optoGainKnob.begin(), nSamples, optoGainDbToKnob(manualOutputDb * manualMakeupScaleRamp.next()));
+    else
+        for (int i = 0; i < nSamples; ++i)
+            optoGainKnob[static_cast<size_t>(i)] = optoGainDbToKnob(manualOutputDb * manualMakeupScaleRamp.next());
     // The detector feeds: the BUS one idles, the linked and own ones are read
     // when this block uses them (LazyUpsampler).
     float* aligned0 = vcaFeedScratch[0].data();
@@ -2601,7 +2592,8 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     else
     {
         optoLinkedDetectorUpsampler.idleBlock(scSigned, nSamples);
-        std::fill_n(linkedPhases, nSamples * factor, 0.0f);
+        if (!optoCellLink)
+            std::fill_n(linkedPhases, nSamples * factor, 0.0f);
     }
     float* ownFeed0 = optoOwnFeed[0].data();
     float* ownFeed1 = optoOwnFeed[1].data();
