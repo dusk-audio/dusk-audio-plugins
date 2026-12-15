@@ -1085,6 +1085,18 @@ public:
         return input;
     }
 
+    // Even at full link the detectors can still have different histories
+    // from a previous layout, independent key, or link setting.
+    bool vcaDetectorsMatch() const noexcept
+    {
+        const auto& a = vca[0];
+        const auto& b = vca[1];
+        return a.phase == b.phase && a.rmsWrite == b.rmsWrite && a.rms == b.rms
+            && a.envelope == b.envelope && a.rmsHistory == b.rmsHistory;
+    }
+
+    void mirrorVcaDetector() noexcept { vca[1] = vca[0]; }
+
     // The VCA on one channel for a block: the cell gain of every oversampled
     // phase (envelopes[i * osFactor + phase]), the values processVCA reaches
     // phase by phase, in three passes: the detector, each phase's aligned

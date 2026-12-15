@@ -2137,12 +2137,18 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
         previousOptoOwnSidechainValid[static_cast<size_t>(ch)] = true;
     }
     const int factor = modes.oversamplingFactor();
+    // Full link feeds both detectors the same absolute maximum. Reuse
+    // the gain curve only when they also start the block in the same state.
+    const bool sharedDetector = link && linkAmount == 1.0f && modes.vcaDetectorsMatch();
+    for (int i = 0; i < nSamples; ++i)
+        vcaOutputGains[static_cast<size_t>(i)] = modes.vcaOutputGainFor(vcaOutputDbCurve[static_cast<size_t>(i)]);
     for (int ch = 0; ch < nCh; ++ch)
     {
-        modes.vcaBlockEnvelopes(ch, vcaSidechain[static_cast<size_t>(ch)].data(), nSamples, modeParams,
-                                vcaEnvelopes.data(), vcaLawScratch.data());
-        for (int i = 0; i < nSamples; ++i)
-            vcaOutputGains[static_cast<size_t>(i)] = modes.vcaOutputGainFor(vcaOutputDbCurve[static_cast<size_t>(i)]);
+        if (ch == 1 && sharedDetector)
+            modes.mirrorVcaDetector();
+        else
+            modes.vcaBlockEnvelopes(ch, vcaSidechain[static_cast<size_t>(ch)].data(), nSamples, modeParams,
+                                    vcaEnvelopes.data(), vcaLawScratch.data());
         const float* envelopes = vcaEnvelopes.data();
         const float* outputGains = vcaOutputGains.data();
         oversamplers[static_cast<size_t>(ch)].processBlock(in[ch], out[ch], nSamples, vcaPhases.data(),

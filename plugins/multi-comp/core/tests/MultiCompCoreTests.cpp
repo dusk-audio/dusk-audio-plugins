@@ -33,6 +33,10 @@ struct MultiCompDSPTestAccess
     // out of Multiband), so the switch tests count them too.
     static unsigned duckedSwitches(const MultiCompDSP& dsp) noexcept { return dsp.switchDuckSwitches; }
     static float mix(const MultiCompDSP& dsp) noexcept { return dsp.globalMixSmoother.value(); }
+    static float vcaReduction(const MultiCompDSP& dsp, int channel) noexcept
+    {
+        return dsp.modes.gainReduction(MultiCompMode::VCA, channel);
+    }
 
     // The auto makeup gain the output is taking now (dB): the smoother's value, which the matcher's targets move.
     static float autoGainDb(const MultiCompDSP& dsp) noexcept
@@ -13783,6 +13787,36 @@ void testVcaDetectorOverflowRecovery()
     }
 }
 
+void testVcaLinkHistory()
+{
+    using Access = duskaudio::MultiCompDSPTestAccess;
+    MultiCompDSP dsp;
+    dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::VCA));
+    dsp.setParameter(MultiCompDSP::Parameter::VcaThreshold, -36.0f);
+    dsp.setOversampling(2);
+    dsp.setStereoLink(100.0f);
+    dsp.prepare(48000.0, 256);
+    float loud[256]{}, quiet[256]{}, left[256]{}, right[256]{};
+    const float* input[] = {loud, quiet};
+    float* output[] = {left, right};
+    for (int i = 0; i < 256; ++i) loud[i] = 0.8f * std::sin(i * 0.19634954f);
+    for (int i = 0; i < 100; ++i) dsp.processBlock(input, output, 2, 256);
+    const float linked = Access::vcaReduction(dsp, 0);
+    const float partner = Access::vcaReduction(dsp, 1);
+    dsp.setStereoLink(0.0f);
+    for (int i = 0; i < 200; ++i) dsp.processBlock(input, output, 2, 256);
+    const float independent = Access::vcaReduction(dsp, 1);
+    dsp.setStereoLink(100.0f);
+    // One frame cannot reach the read tap 33 samples back in the history.
+    dsp.processBlock(input, output, 2, 1);
+    const float relinked = Access::vcaReduction(dsp, 1);
+    std::printf("VCA link history: linked %.6g / %.6g, independent %.6g, relinked %.6g dB\n",
+                linked, partner, independent, relinked);
+    require(linked < -1.0f && linked == partner && independent > -0.1f && relinked > -0.1f
+            && Access::vcaReduction(dsp, 0) < -1.0f,
+            "VCA shares fully linked gain but preserves independent histories when relinked");
+}
+
 void testVcaDetectorAlignment()
 {
     // Same equal-RMS 50 Hz / 10% duty carrier as the live VCA compressor campaign.
@@ -14926,6 +14960,7 @@ int main(int argc, char** argv)
     {
         testVcaSidechainTilt();
         testVcaSidechainTiltEngagementLifecycle();
+        testVcaLinkHistory();
         testVcaLawParityGates();
         testVcaLawOnsetGates();
         testVcaLawOutputVoicing();
@@ -15297,6 +15332,7 @@ int main(int argc, char** argv)
     testVcaDetectorOverflowRecovery();
     testVcaOutputHeadroom();
     testVcaDetectorAlignment();
+    testVcaLinkHistory();
     testGoldenVectors();
     reportOptoPedestalEventGrid();
     testOptoPedestalEventHarnessInvariants();
