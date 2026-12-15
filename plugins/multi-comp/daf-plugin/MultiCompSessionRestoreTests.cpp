@@ -470,7 +470,9 @@ public:
     }
     ~Vst3Format()
     {
+        // GetPluginFactory and query_interface each return an owned reference.
         if (factory3 != nullptr) v3_cpp_obj_unref(factory3);
+        if (factory != nullptr) v3_cpp_obj_unref(factory);
         if (moduleExit != nullptr) moduleExit();
     }
     Vst3Format(const Vst3Format&) = delete;
