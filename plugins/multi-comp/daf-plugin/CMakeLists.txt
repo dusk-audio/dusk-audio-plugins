@@ -229,6 +229,10 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME MultiCompHostAccess COMMAND MultiCompHostAccessTest)
 
   if(APPLE)
+    add_test(NAME MultiCompMacClassNames
+             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../tests/check_macos_classes.sh"
+                     "$<TARGET_FILE:multi-comp-2-au>" "$<TARGET_FILE:multi-comp-2-clap>"
+                     "$<TARGET_FILE:multi-comp-2-vst3>" "$<TARGET_FILE:multi-comp-2-lv2>")
     add_executable(MultiCompAUTest MultiCompAUTests.cpp)
     target_compile_features(MultiCompAUTest PRIVATE cxx_std_17)
     target_compile_definitions(MultiCompAUTest PRIVATE
