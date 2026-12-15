@@ -154,10 +154,13 @@ Settings randomSettings(uint32_t seed, int mode)
     return s;
 }
 
-// Factory preset i as the plugin's own program defines it, on top of the defaults.
-Settings presetSettings(uint32_t index, Settings base = defaults())
+// An empty base gives the exact port set. A populated one models recall over other settings.
+Settings presetSettings(uint32_t index, Settings base)
 {
-    multicompp::applyFactoryPresetToHostParameters(index,
+    // Use the uncached record, whose complete mask and plain values are
+    // checked independently in MultiCompPluginLayer. The exporter uses the
+    // expanded cache, so a missing write there must not change this oracle.
+    multicompp::applyPresetToHostParameters(multicompp::kFactoryPresets[index],
         [&](int parameterIndex, float hostValue) { base[parameterIndex] = hostValue; });
     return base;
 }
@@ -211,7 +214,7 @@ double maxDiff(const Render& a, const Render& b)
 // through snapHostValue/hostToPlain, and run with the external sidechain only
 // while that parameter is on.
 //
-// A host that restores a preset or a session into an instance it has not yet
+// A host that restores a session into an instance it has not yet
 // activated reaches setState, and so the core, before prepare(). prepare()
 // snaps the mix and makeup ramps to the values it finds, where values arriving
 // after it ramp in from the defaults, so the first blocks differ (by up to a
@@ -700,7 +703,10 @@ void testExportedPresets(LilvWorld* world, const LilvPlugin* plugin, const Signa
     {
         const char* name = multicompp::kFactoryPresets[i].name;
         LilvState* state = exportedPreset(world, i);
-        const Settings expected = presetSettings(i);
+        // A factory preset is a partial edit. A session snapshot here also
+        // restores unrelated settings, even if the port list is correct.
+        const Settings expected = presetSettings(i, {});
+        CHECK(lilv_state_get_num_properties(state) == 0, "preset \"%s\" carries session state", name);
 
         // Every port value it carries is the program's. A host shows these,
         // and a later mode switch plays the ones the renders below, in the
@@ -731,15 +737,19 @@ void testExportedPresets(LilvWorld* world, const LilvPlugin* plugin, const Signa
             // writes each of its port values.
             Lv2Instance lv2(world, plugin);
             lilv_state_restore(state, lv2.handle(), setPortValue, &lv2, 0, lv2.featureList());
-            CoreRunner core(expected);
+            // Port-only presets reach the processor on its first run.
+            CoreRunner core;
+            core.apply(expected);
             const Render a = lv2.render(in), b = core.render(in);
             char what[96];
             std::snprintf(what, sizeof(what), "preset \"%s\", fresh", name);
             checkRender(what, a, b);
             fresh = maxDiff(a, b);
         }
+        for (int bypass = 0; bypass <= 1; ++bypass)
         {
-            const Settings before = randomSettings(400u + i, static_cast<int>(i % 8));
+            Settings before = randomSettings(400u + i, static_cast<int>(i % 8));
+            before[kBypassIndex] = static_cast<float>(bypass);
             Lv2Instance lv2(world, plugin);
             CoreRunner core;
             lv2.apply(before);
@@ -749,10 +759,10 @@ void testExportedPresets(LilvWorld* world, const LilvPlugin* plugin, const Signa
             core.apply(expected);
             const Render a = lv2.render(in, half, half), b = core.render(in, half, half);
             char what[96];
-            std::snprintf(what, sizeof(what), "preset \"%s\" after other settings", name);
+            std::snprintf(what, sizeof(what), "preset \"%s\" after other settings, bypass %d", name, bypass);
             CHECK(priorDiff == 0.0, "%s: the settings before it already played %.3g away", what, priorDiff);
             checkRender(what, a, b);
-            after = maxDiff(a, b);
+            after = std::max(after, maxDiff(a, b));
         }
         std::printf("  %-26s fresh %.2g, after other settings %.2g\n", name, fresh, after);
         lilv_state_free(state);
@@ -763,10 +773,12 @@ void testSelectedPrograms(LilvWorld* world, const LilvPlugin* plugin, const Sign
 {
     const int half = kBlocks / 2;
     for (uint32_t i = 0; i < multicompp::kFactoryPresets.size(); ++i)
+    for (int bypass = 0; bypass <= 1; ++bypass)
     {
         const char* name = multicompp::kFactoryPresets[i].name;
         // A program sets only what it owns; everything else stays as it was.
-        const Settings before = randomSettings(500u + i, static_cast<int>((i + 3) % 8));
+        Settings before = randomSettings(500u + i, static_cast<int>((i + 3) % 8));
+        before[kBypassIndex] = static_cast<float>(bypass);
         const Settings program = presetSettings(i, before);
         Lv2Instance lv2(world, plugin);
         CoreRunner core;
@@ -778,7 +790,7 @@ void testSelectedPrograms(LilvWorld* world, const LilvPlugin* plugin, const Sign
         core.apply(program);
         const Render a = lv2.render(in, half, half), b = core.render(in, half, half);
         char what[96];
-        std::snprintf(what, sizeof(what), "program \"%s\" selected", name);
+        std::snprintf(what, sizeof(what), "program \"%s\" selected, bypass %d", name, bypass);
         checkRender(what, a, b);
 
         // Saved as a host saves ports, reloaded into a new instance.
@@ -788,7 +800,7 @@ void testSelectedPrograms(LilvWorld* world, const LilvPlugin* plugin, const Sign
         CoreRunner fresh;
         fresh.apply(program);
         const Render c = reloaded.render(in), d = fresh.render(in);
-        std::snprintf(what, sizeof(what), "program \"%s\" saved and reloaded", name);
+        std::snprintf(what, sizeof(what), "program \"%s\" saved and reloaded, bypass %d", name, bypass);
         checkRender(what, c, d);
         std::printf("  %-26s selected %.2g, reloaded %.2g\n", name, maxDiff(a, b), maxDiff(c, d));
     }
