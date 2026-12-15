@@ -10022,6 +10022,68 @@ std::vector<float> renderReferenceFetProgramme(int blockSize)
     return result;
 }
 
+void testFetBlockOutputRamp()
+{
+    // Compare the block loop with the independent per-phase entry point,
+    // including changes to both the feedback controls and the Output ramp.
+    using duskaudio::MultiCompMode;
+    constexpr int frames = 127, factor = 4, phases = frames * factor;
+    for (int voice : {0, 1})
+    {
+        const auto mode = voice == 0 ? MultiCompMode::FET : MultiCompMode::FetBlue;
+        auto block = std::make_unique<duskaudio::MultiCompModes>();
+        auto single = std::make_unique<duskaudio::MultiCompModes>();
+        for (auto* engine : {block.get(), single.get()})
+        {
+            engine->prepare(48000.0, frames, factor);
+            engine->selectFetVoice(voice);
+        }
+        duskaudio::MultiCompParameterState p;
+        p.fetInput.store(15.0f);
+        p.fetBlueHeadroom.store(4);
+        p.fetBlueScFilter.store(true);
+        float outputDb[frames], audio[2][phases], key[2][phases], rendered[2][phases]{};
+        const float* inputs[]{audio[0], audio[1]};
+        const float* keys[]{key[0], key[1]};
+        const float* partners[]{key[1], key[0]};
+        float* outputs[]{rendered[0], rendered[1]};
+        float maxDelta = 0.0f, peak = 0.0f, reduction = 0.0f;
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            p.fetAttack.store(pass == 1 ? 0.8f : 0.1f);
+            p.fetRelease.store(pass == 1 ? 100.0f : 600.0f);
+            p.fetRatio.store(pass);
+            p.fetBlueRatio.store(pass + 1);
+            for (int i = 0; i < frames; ++i)
+                outputDb[i] = pass == 1 ? 0.0f : -8.0f + 0.1f * i;
+            for (int k = 0; k < phases; ++k)
+            {
+                audio[0][k] = 0.15f * std::sin(0.07f * k);
+                audio[1][k] = 0.11f * std::cos(0.03f * k);
+                key[0][k] = 0.75f * std::sin(0.04f * k);
+                key[1][k] = 0.45f * std::cos(0.06f * k);
+            }
+            block->processFetC6Block(2, p, true, frames, factor, outputDb, inputs, keys, partners, outputs);
+            for (int k = 0; k < phases; ++k)
+            {
+                p.fetOutput.store(outputDb[k / factor]);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    single->setFetLinkPartner(ch, partners[ch][k]);
+                    const float expected = single->process(mode, inputs[ch][k], ch, keys[ch][k], p, 1.0f, true);
+                    const float delta = std::abs(rendered[ch][k] - expected);
+                    maxDelta = std::isfinite(delta) ? std::max(maxDelta, delta) : 1.0f;
+                    peak = std::max(peak, std::abs(rendered[ch][k]));
+                }
+            }
+            reduction = std::min(reduction, block->gainReduction(mode, 0));
+        }
+        std::printf("FET voice %d Output ramp peak %.9g GR %.6f delta %.9g\n", voice, peak, reduction, maxDelta);
+        require(peak > 0.01f && reduction < -1.0f && maxDelta < 1.0e-6f,
+                "FET block follows per-phase Output and feedback changes under compression");
+    }
+}
+
 void testFetBlockSizeInvariance()
 {
     const auto small = renderReferenceFetProgramme(64);
@@ -15101,6 +15163,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--fet-block") == 0)
     {
         testFetBlockSizeInvariance();
+        testFetBlockOutputRamp();
         std::puts("Multi-Comp FET block-size test: PASS");
         return 0;
     }
@@ -15410,6 +15473,7 @@ int main(int argc, char** argv)
     testAtomicControlSnapshotsAreSingleLoad();
     testFetMeasuredCurveAllButtons();
     testFetBlockSizeInvariance();
+    testFetBlockOutputRamp();
     testFetResetClearsProgrammeAndColourState();
     testFetStereoLinkPhaseLaw();
     testFetLoopStateLifecycle();

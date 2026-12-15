@@ -1583,6 +1583,7 @@ public:
                            int factor, const float* outputDb, const float* const* audio,
                            const float* const* sidechain, const float* const* partner, float* const* out) noexcept
     {
+        if (samples <= 0) return;
         // MC2_FET_SINGLE_LANE (verification builds only) steps a pair one channel at a time, so the two-lane
         // path can be byte-compared against it.
 #if defined(__aarch64__) && !defined(MC2_FET_SINGLE_LANE)
@@ -5610,7 +5611,8 @@ private:
     // and the output stage of processFET's vintage arm. `partnerSample` is the linked partner's driven sample
     // (MultiCompDSP's link feed, zero when unlinked or mono), `transientFactor` the transient shaper's factor.
     template <class L>
-    typename L::F fetC6Step(FetC6Lanes<L>& s, const FetC6Knobs& k, const int* channels, typename L::F input,
+    typename L::F fetC6Step(FetC6Lanes<L>& s, const FetC6Knobs& k, const FetFeedbackTerms& terms,
+                            const int* channels, typename L::F input,
                             typename L::F sidechain, typename L::F partnerSample,
                             typename L::F transientFactor) noexcept
     {
@@ -5692,8 +5694,6 @@ private:
         const F feedbackMagnitude = L::toF(vmax(ownMagnitude, partnerMagnitude));
         // The tilt keeps running for the All-buttons arm, which reads it.
         s.tilt = s.tilt + Kf(fetTilt) * (feedbackMagnitude - s.tilt);
-        const auto& terms = fetFeedbackKnobTerms(k.ratioIndex, k.thresholdControlDb,
-                                                 k.attackPosition, k.releasePosition, sr);
         const bool supportsKnee = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
         if (fetVoice->measuredChain || fetDynamics.fbTailInputLimit > 0.5f)
             s.tailInputPeak = vmax(feedbackMagnitude, s.tailInputPeak * Kf(terms.tailInputDecay));
@@ -6388,10 +6388,16 @@ private:
         loadC6(lanesState, state);
         // FET BLACK's Transient extension; FET BLUE has none.
         const float transientAmount = fetVoiceIndex == 0 ? p.fetTransient.load(std::memory_order_relaxed) : 0.0f;
+        // MultiCompDSP snapshots the controls for this run. Only the Output
+        // ramp can change within it, and it is downstream of the feedback loop.
+        FetC6Knobs knobs = fetC6Knobs(p, external, outputDb[0]);
+        holdCarryUnder<L>(lanesState, knobs);
+        const auto& terms = fetFeedbackKnobTerms(knobs.ratioIndex, knobs.thresholdControlDb,
+                                                 knobs.attackPosition, knobs.releasePosition, knobs.sr);
         for (int i = 0; i < samples; ++i)
         {
-            const FetC6Knobs knobs = fetC6Knobs(p, external, outputDb[i]);
-            holdCarryUnder<L>(lanesState, knobs);
+            if (i > 0 && !sameBits(outputDb[i], outputDb[i - 1]))
+                knobs = fetC6Knobs(p, external, outputDb[i]);
             for (int phase = 0; phase < factor; ++phase)
             {
                 const int k = i * factor + phase;
@@ -6413,7 +6419,7 @@ private:
                                                                                  transientAmount));
                     transientFactor = lanesF<L>(transient);
                 }
-                const auto y = fetC6Step<L>(lanesState, knobs, channels, lanesF<L>(input), lanesF<L>(sc),
+                const auto y = fetC6Step<L>(lanesState, knobs, terms, channels, lanesF<L>(input), lanesF<L>(sc),
                                             lanesF<L>(partnerSample), transientFactor);
                 for (int lane = 0; lane < n; ++lane) out[lane][k] = laneF<L>(y, lane);
             }
@@ -6456,7 +6462,9 @@ private:
                 ? std::max(1.0f, transientShaper.process(input, ch, transientAmount)) : 1.0f;
             const FetC6Knobs knobs = fetC6Knobs(p, external, p.fetOutput.load(std::memory_order_relaxed));
             holdCarryUnder<lanes::Lane1>(lanesState, knobs);
-            const float out = fetC6Step<lanes::Lane1>(lanesState, knobs, &ch, input, sidechain, partner, transientFactor);
+            const auto& terms = fetFeedbackKnobTerms(knobs.ratioIndex, knobs.thresholdControlDb,
+                                                     knobs.attackPosition, knobs.releasePosition, knobs.sr);
+            const float out = fetC6Step<lanes::Lane1>(lanesState, knobs, terms, &ch, input, sidechain, partner, transientFactor);
             storeC6(lanesState, state);
             return out;
         }
