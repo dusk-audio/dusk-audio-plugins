@@ -7052,7 +7052,12 @@ LatencyReportCount renderLatencyReports(double rate, int block, const std::vecto
             dsp.processBlock(inputs, outputs, 2, count);
             position += count;
             if (requestsAfterTheBlock)
-                for (; due(position); ++next) setStep(dsp, steps[next]);
+                for (; due(position); ++next)
+                {
+                    setStep(dsp, steps[next]);
+                    require(dsp.getRequestedHostLatencySamples() == latency[next],
+                            "the requested latency matches a fresh activation before the next block");
+                }
             if (reports != nullptr) reports->push_back({position - 1, dsp.getHostLatencySamples()});
         }
         return left;

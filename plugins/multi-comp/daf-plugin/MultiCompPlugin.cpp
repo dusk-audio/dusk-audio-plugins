@@ -363,6 +363,12 @@ protected:
             setParameterValue(static_cast<uint32_t>(i), state[static_cast<size_t>(i)]);
     }
 
+    bool needsLatencyRestartAfterStateLoad(uint32_t activeLatency) const noexcept override
+    {
+        // The wrapper keeps the activation's report fixed until the host restarts us.
+        return static_cast<uint32_t>(dsp.getRequestedHostLatencySamples()) != activeLatency;
+    }
+
     void activate() override { prepare(getSampleRate(), getBufferSize()); }
     void deactivate() override { resetHost(); }
     // CLAP and AU host resets keep the active instance and its prepared storage.
