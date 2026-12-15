@@ -823,7 +823,7 @@ public:
     // at activation.
     bool render(Instance& instance, const std::vector<float>& left, const std::vector<float>& right,
                 std::vector<float>& outLeft, std::vector<float>& outRight, uint32_t& latency,
-                bool resetHalfway = false, bool keyed = false)
+                bool resetHalfway = false, bool keyed = false, const Form* activeRestore = nullptr)
     {
         constexpr double kRate = 48000.0;
         constexpr uint32_t kBlock = 256;
@@ -853,6 +853,25 @@ public:
         if (!makePorts(true, inPorts, inBuffers) || !makePorts(false, outPorts, outBuffers)) return false;
         if (!instance.plugin->activate(instance.plugin, kRate, 1, kBlock)) return false;
         latency = latencyExtension->get(instance.plugin);
+        if (activeRestore != nullptr)
+        {
+            // REAPER can restore a session after activation, before processing any audio.
+            // Only restart if the plugin asks, and never accept a live latency change.
+            const auto load = [&](const Form& form, bool expected, int requests) {
+                restartRequests = 0;
+                return restore(instance, form) == expected && restartRequests == requests
+                    && latencyExtension->get(instance.plugin) == latency;
+            };
+            const bool requested = load(*activeRestore, true, 1);
+            instance.plugin->deactivate(instance.plugin);
+            if (!requested || !instance.plugin->activate(instance.plugin, kRate, 1, kBlock)) return false;
+            latency = latencyExtension->get(instance.plugin);
+            if (!load(*activeRestore, true, 0) || !load(activeRestore->withState("invalid"), false, 0))
+            {
+                instance.plugin->deactivate(instance.plugin);
+                return false;
+            }
+        }
         if (!instance.plugin->start_processing(instance.plugin))
         {
             instance.plugin->deactivate(instance.plugin);
@@ -1372,6 +1391,45 @@ void runFetTimingText(Format& format)
 
 // ---- the cases -----------------------------------------------------------------------------------------------------
 
+// Compare the first render after each restore order, including a three-frame final block.
+void runClapActiveRestore(ClapFormat& format)
+{
+    using Mode = duskaudio::MultiCompMode;
+    std::vector<float> left(4099), right(left.size());
+    for (size_t i = 0; i < left.size(); ++i)
+    {
+        left[i] = static_cast<float>(0.6 * std::cos(i * 0.073));
+        right[i] = static_cast<float>(0.4 * std::sin(i * 0.137));
+    }
+    for (const auto mode : {Mode::Digital, Mode::Multiband})
+    for (const bool add : {true, false})
+    {
+        ClapFormat::Instance writer, reader;
+        ClapFormat::Form initial, target;
+        const auto save = [&](ClapFormat::Form& form, float ms) {
+            format.set(writer, indexOf(ParamId::Mode), static_cast<float>(mode));
+            format.set(writer, indexOf(ParamId::GlobalLookahead), ms);
+            format.set(writer, indexOf(ParamId::DigitalLookahead), ms);
+            return format.save(writer, form);
+        };
+        uint32_t expected = 0, actual = 0;
+        std::vector<float> refL, refR, outL, outR;
+        const bool ready = format.create(writer) && save(initial, add ? 0.0f : 10.0f)
+            && save(target, add ? 10.0f : 0.0f) && format.restore(writer, target)
+            && format.render(writer, left, right, refL, refR, expected);
+        format.destroy(writer);
+        const bool rendered = ready && format.create(reader) && format.restore(reader, initial)
+            && format.render(reader, left, right, outL, outR, actual, false, false, &target);
+        format.destroy(reader);
+        const uint32_t delay = 73 + (add ? (mode == Mode::Digital ? 960 : 480) : 0);
+        check(rendered && expected == delay && actual == delay && restartRequests == 0
+                  && *std::max_element(refL.begin(), refL.end()) > 0.01f && refL == outL && refR == outR,
+              "CLAP active restore %s to %d ms: one restart, stable reload and rejection, first render matches "
+              "(expected %u, received %u samples, pending requests %d)",
+              multicompp::kModes[static_cast<int>(mode)], add ? 10 : 0, delay, actual, restartRequests);
+    }
+}
+
 // [6] See the file comment. FET BLACK at +30 dB Input, so the processed output is far from the dry: the control render
 // (not bypassed) must differ from the aligned input, the bypassed one must not differ at all.
 void runBypassedActivation(ClapFormat& format)
@@ -1510,6 +1568,7 @@ int main(int argc, char** argv)
         ClapFormat format(argv[2]);
         if (!format.ok()) { std::fprintf(stderr, "FAIL: %s is not a loadable CLAP\n", argv[2]); return 1; }
         run(format);
+        runClapActiveRestore(format);
         runBypassedActivation(format);
         runClapReset(format);
     }

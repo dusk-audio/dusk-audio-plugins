@@ -3176,7 +3176,11 @@ int MultiCompDSP::getMaximumLatencyPaddingSamples() const noexcept
 int MultiCompDSP::getHostLatencySamples() const noexcept
 {
     const int carried = carriedHostLatency.load(std::memory_order_relaxed);
-    if (carried >= 0) return carried;   // what the last block ran
+    return carried >= 0 ? carried : getRequestedHostLatencySamples();
+}
+
+int MultiCompDSP::getRequestedHostLatencySamples() const noexcept
+{
     const auto mode = static_cast<MultiCompMode>(std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7));
     return latencySamplesForMode(mode, params.globalLookahead.load(std::memory_order_relaxed),
                                  params.digitalLookahead.load(std::memory_order_relaxed))

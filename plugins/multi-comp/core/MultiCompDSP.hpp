@@ -109,6 +109,9 @@ public:
     // the first block after prepare() or reset(), the parameters'.
     void setHostLatencyPadding(bool enabled) noexcept { hostLatencyPadding = enabled; }
     int getHostLatencySamples() const noexcept;
+    // Latency a fresh activation would use at the prepared rate, even if
+    // the last audio block still carries a different configuration.
+    int getRequestedHostLatencySamples() const noexcept;
     int getLatencyPaddingSamples() const noexcept;
     int getMaximumLatencyPaddingSamples() const noexcept;
 
