@@ -85,3 +85,9 @@ if(NOT CMAKE_CROSSCOMPILING)
         chord_add_native_midi_test("${CMAKE_CURRENT_SOURCE_DIR}/.." "${CHORD_ANALYZER_LV2_TEST_HEADERS}")
     endif()
 endif()
+
+# The DAF build adds this as a separate CTest directory. Its thread and
+# timeout tests stay exclusive just like the hosted checks in the parent.
+if(DUSK_DAF_PARALLEL_TESTS AND COMMAND _dusk_isolate_tests)
+    _dusk_isolate_tests()
+endif()

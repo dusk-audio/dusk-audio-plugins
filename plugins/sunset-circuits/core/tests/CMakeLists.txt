@@ -12,9 +12,15 @@ set(CORE_DIR   ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(SHARED_DSP ${CMAKE_CURRENT_SOURCE_DIR}/../../../shared-daf/dsp)
 set(DAF_PLUGIN ${CMAKE_CURRENT_SOURCE_DIR}/../../daf-plugin)
 
+# These renderers have the same flags. The separately timed cpu_bench
+# keeps its own production-optimised compile below.
+add_library(render_dsp OBJECT ${CORE_DIR}/MultiSynthDSP.cpp)
+target_include_directories(render_dsp PRIVATE ${CORE_DIR} ${SHARED_DSP} ${DAF_PLUGIN})
+target_compile_options(render_dsp PRIVATE -O2 -Wall -Wextra)
+
 add_executable(render_test
     render_test.cpp
-    ${CORE_DIR}/MultiSynthDSP.cpp)
+    $<TARGET_OBJECTS:render_dsp>)
 
 # DAF_PLUGIN is on the include path for MultiSynthParams.hpp only (the static
 # factory-preset table behind progat=); render_test still links the core alone.
@@ -24,7 +30,7 @@ target_compile_options(render_test PRIVATE -O2 -Wall -Wextra)
 # param_defaults_test: the core's default table equals the plugin's generated one.
 add_executable(param_defaults_test
     param_defaults_test.cpp
-    ${CORE_DIR}/MultiSynthDSP.cpp)
+    $<TARGET_OBJECTS:render_dsp>)
 target_include_directories(param_defaults_test PRIVATE ${CORE_DIR} ${SHARED_DSP} ${DAF_PLUGIN})
 target_compile_options(param_defaults_test PRIVATE -O2 -Wall -Wextra)
 
@@ -37,7 +43,7 @@ target_compile_options(cosmos_state_test PRIVATE -O2 -Wall -Wextra)
 # shell tables, so it links the core for paramIndexForName and the defaults).
 add_executable(wheelmod_test
     wheelmod_test.cpp
-    ${CORE_DIR}/MultiSynthDSP.cpp)
+    $<TARGET_OBJECTS:render_dsp>)
 target_include_directories(wheelmod_test PRIVATE ${CORE_DIR} ${SHARED_DSP} ${DAF_PLUGIN})
 target_compile_options(wheelmod_test PRIVATE -O2 -Wall -Wextra)
 
@@ -46,7 +52,7 @@ target_compile_options(wheelmod_test PRIVATE -O2 -Wall -Wextra)
 # the Phase 5 preset re-voice + audit (no plugin hosting / MIDI injection).
 add_executable(preset_render
     presets/preset_render.cpp
-    ${CORE_DIR}/MultiSynthDSP.cpp)
+    $<TARGET_OBJECTS:render_dsp>)
 
 target_include_directories(preset_render PRIVATE ${CORE_DIR} ${SHARED_DSP} ${DAF_PLUGIN})
 target_compile_options(preset_render PRIVATE -O2 -Wall -Wextra)

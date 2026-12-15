@@ -58,44 +58,41 @@ if(NOT CMAKE_CROSSCOMPILING)
 
     # Tube character against the reference units' measured responses and harmonics.
     add_executable(MultiQTubeReferenceTest ../tests/test_multiq_tube_reference.cpp)
-    add_test(NAME MultiQTubeReference COMMAND MultiQTubeReferenceTest)
+    dusk_daf_test_groups(MultiQTubeReference MultiQTubeReferenceTest 4)
+    dusk_daf_parallel_tests(MultiQCoreFilters MultiQSmoothing MultiQDigitalOversampling
+        MultiQAutoGain MultiQReentry MultiQEnableCrossfade MultiQCharacterEntry)
 
-    add_executable(MultiQDigitalOversamplingTest
-        ../tests/test_multiq_digital_oversampling.cpp
+    # Only the plugin tests inherit DAF's includes and CLAP definitions.
+    add_library(MultiQCoreTestDSP OBJECT
         ../core/MultiQDSP.cpp
         ../core/MultiQMatch.cpp
         ../../shared-daf/dsp/FourKEQDSP.cpp)
+    add_executable(MultiQDigitalOversamplingTest
+        ../tests/test_multiq_digital_oversampling.cpp
+        $<TARGET_OBJECTS:MultiQCoreTestDSP>)
     add_test(NAME MultiQDigitalOversampling COMMAND MultiQDigitalOversamplingTest)
 
     add_executable(MultiQAutoGainTest
         ../tests/test_multiq_auto_gain.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp)
+        $<TARGET_OBJECTS:MultiQCoreTestDSP>)
     add_test(NAME MultiQAutoGain COMMAND MultiQAutoGainTest)
 
     # Every character starts from silence when it is selected again and after an
     # interruption (the shell's hard bypass); the limiter's lookahead too.
     add_executable(MultiQReentryTest
         ../tests/test_multiq_reentry.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp)
+        $<TARGET_OBJECTS:MultiQCoreTestDSP>)
     add_test(NAME MultiQReentry COMMAND MultiQReentryTest)
 
     add_executable(MultiQEnableCrossfadeTest
         ../tests/test_multiq_enable_crossfade.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp)
+        $<TARGET_OBJECTS:MultiQCoreTestDSP>)
     add_test(NAME MultiQEnableCrossfade COMMAND MultiQEnableCrossfadeTest)
 
     # The British and Tube cores start clean when their character is entered again.
     add_executable(MultiQCharacterEntryTest
         ../tests/test_multiq_character_entry.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp)
+        $<TARGET_OBJECTS:MultiQCoreTestDSP>)
     add_test(NAME MultiQCharacterEntry COMMAND MultiQCharacterEntryTest)
 
     add_executable(MultiQMatchStateTest
@@ -129,12 +126,19 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_definitions(MultiQDynamicsTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQDynamics COMMAND MultiQDynamicsTest)
 
-    add_executable(MultiQHostStateTest
-        tests/MultiQHostStateTest.cpp
+    # Threads::Threads can add compiler options. Keep the Dynamics test
+    # above on its original non-threaded build.
+    add_library(MultiQPluginTestDSP OBJECT
         ../core/MultiQDSP.cpp
         ../core/MultiQMatch.cpp
         ../../shared-daf/dsp/FourKEQDSP.cpp
         "${DAF_PATH}/daf/src/DafPlugin.cpp")
+    target_link_libraries(MultiQPluginTestDSP PRIVATE multi-q-2 Threads::Threads)
+    target_compile_definitions(MultiQPluginTestDSP PRIVATE DAF_PLUGIN_TARGET_CLAP)
+
+    add_executable(MultiQHostStateTest
+        tests/MultiQHostStateTest.cpp
+        $<TARGET_OBJECTS:MultiQPluginTestDSP>)
     target_link_libraries(MultiQHostStateTest PRIVATE multi-q-2 Threads::Threads)
     target_compile_definitions(MultiQHostStateTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQHostState COMMAND MultiQHostStateTest)
@@ -144,10 +148,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # (oversampled saturation, British, Tube, limiter) and holds while running.
     add_executable(MultiQLatencyTest
         tests/MultiQLatencyTest.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp
-        "${DAF_PATH}/daf/src/DafPlugin.cpp")
+        $<TARGET_OBJECTS:MultiQPluginTestDSP>)
     target_link_libraries(MultiQLatencyTest PRIVATE multi-q-2 Threads::Threads)
     target_compile_definitions(MultiQLatencyTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQLatency COMMAND MultiQLatencyTest)
@@ -156,10 +157,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # bypass, and leaves nothing behind (shared-daf/dsp/DuskInputGuard.hpp).
     add_executable(MultiQInputGuardTest
         tests/MultiQInputGuardTest.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp
-        "${DAF_PATH}/daf/src/DafPlugin.cpp")
+        $<TARGET_OBJECTS:MultiQPluginTestDSP>)
     target_link_libraries(MultiQInputGuardTest PRIVATE multi-q-2 Threads::Threads)
     target_compile_definitions(MultiQInputGuardTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQInputGuard COMMAND MultiQInputGuardTest)
@@ -168,10 +166,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # what plays, survives restarts, and falls to 0 only after a clear fades.
     add_executable(MultiQMatchLatencyTest
         tests/MultiQMatchLatencyTest.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp
-        "${DAF_PATH}/daf/src/DafPlugin.cpp")
+        $<TARGET_OBJECTS:MultiQPluginTestDSP>)
     target_link_libraries(MultiQMatchLatencyTest PRIVATE multi-q-2 Threads::Threads)
     target_compile_definitions(MultiQMatchLatencyTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQMatchLatency COMMAND MultiQMatchLatencyTest)
@@ -180,10 +175,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # output to the sample, and the solo switch stays a click-free crossfade.
     add_executable(MultiQSoloLatencyTest
         tests/MultiQSoloLatencyTest.cpp
-        ../core/MultiQDSP.cpp
-        ../core/MultiQMatch.cpp
-        ../../shared-daf/dsp/FourKEQDSP.cpp
-        "${DAF_PATH}/daf/src/DafPlugin.cpp")
+        $<TARGET_OBJECTS:MultiQPluginTestDSP>)
     target_link_libraries(MultiQSoloLatencyTest PRIVATE multi-q-2 Threads::Threads)
     target_compile_definitions(MultiQSoloLatencyTest PRIVATE DAF_PLUGIN_TARGET_CLAP)
     add_test(NAME MultiQSoloLatency COMMAND MultiQSoloLatencyTest)

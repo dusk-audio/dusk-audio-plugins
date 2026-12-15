@@ -43,7 +43,7 @@
 #
 # These are known omissions, not oversights -- they were scoped out of the work
 # that wired this suite into CI. If you are adding one of these gates, add it to
-# the loop below and delete its bullet.
+# run_render_gates.py and delete its bullet.
 # ---------------------------------------------------------------------------
 set -e
 cd "$(dirname "$0")"
@@ -78,14 +78,9 @@ fi
 if ! python3 ../../daf-plugin/tools/gen_minblep.py --check; then
     fail=1
 fi
-for g in sched pitch env reverb arp arp_seq filter_stability accuracy fx_reenable param_robust \
-         lfo_sync modulation lfo_depth cosmos acid stuck sustain handover polyat steal oracle_chord legato \
-         zipper user_preset latency wheelmod drift sync_alias polymod_law noise oracle_alias sync_toggle mono_modular_alias os_rate \
-         prism_response; do
-    echo
-    echo "########## ${g}_gate ##########"
-    python3 "${g}_gate.py" || fail=1
-done
+# Each Python process uses its own _harness.scratch_dir. Join every
+# render before the next section and the timed cpu_bench below.
+python3 run_render_gates.py || fail=1
 
 echo
 echo "########## parameter defaults ##########"

@@ -15,6 +15,7 @@ if(NOT DEFINED DUSK_SHARED_DAF_DIR)
     set(DUSK_SHARED_DAF_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
 endif()
 set(DUSK_SHARED_DAF_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+include("${CMAKE_CURRENT_LIST_DIR}/DuskDafTests.cmake")
 
 # repo root is three levels up from plugins/<name>/daf-plugin
 set(_dusk_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../../..")

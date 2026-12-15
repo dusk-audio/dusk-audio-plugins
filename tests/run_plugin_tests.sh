@@ -213,23 +213,42 @@ test_binary_symbols() {
 # Audio Processing Tests (using Python script)
 #------------------------------------------------------------------------------
 
+# The analyzer names each WAV and report by plugin. Keep the host validators
+# and Sunset's CPU gates exclusive, then run the offline processes in batches.
 run_audio_tests() {
-    local plugin_name="$1"
-
-    print_section "Audio processing tests: $plugin_name"
-
-    if [ ! -f "$SCRIPT_DIR/audio_analyzer.py" ]; then
-        print_required_skip "audio_analyzer.py not found"
+    if (( $# == 0 )); then return 0; fi
+    local jobs=${DUSK_AUDIO_JOBS:-4}
+    local -a names pids logs
+    local i log
+    if [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+        print_fail "DUSK_AUDIO_JOBS must be a positive integer"
         return
     fi
-
-    if ! command -v python3 &> /dev/null; then
-        print_required_skip "Python3 not available"
-        return
-    fi
-
-    # Run the Python audio analyzer
-    python3 "$SCRIPT_DIR/audio_analyzer.py" --plugin "$plugin_name" --output-dir "$TEST_OUTPUT_DIR"
+    while (( $# )); do
+        names=()
+        pids=()
+        logs=()
+        while (( $# && ${#pids[@]} < jobs )); do
+            if [[ ! -f "$SCRIPT_DIR/audio_analyzer.py" ]] || ! command -v python3 >/dev/null; then
+                print_required_skip "Audio analysis for $1 requires audio_analyzer.py and Python 3"
+            else
+                names+=("$1")
+                log="$TEST_OUTPUT_DIR/audio_${1//[^a-zA-Z0-9_-]/_}.log"
+                logs+=("$log")
+                python3 "$SCRIPT_DIR/audio_analyzer.py" --plugin "$1" --output-dir "$TEST_OUTPUT_DIR" \
+                    > "$log" 2>&1 &
+                pids+=("$!")
+            fi
+            shift
+        done
+        for i in "${!pids[@]}"; do
+            print_section "Audio processing tests: ${names[i]}"
+            if ! wait "${pids[i]}"; then
+                print_fail "Audio analyzer failed for ${names[i]}"
+            fi
+            cat "${logs[i]}" || print_fail "Cannot read analyzer output for ${names[i]}"
+        done
+    done
 }
 
 #------------------------------------------------------------------------------
@@ -402,7 +421,7 @@ main() {
         plugins_to_test=("${PLUGINS[@]}")
     fi
 
-    # Run tests for each plugin
+    local audio_plugins=()
     for plugin in "${plugins_to_test[@]}"; do
         print_header "Testing: $plugin"
 
@@ -420,9 +439,11 @@ main() {
         fi
 
         if [ "$skip_audio" != true ]; then
-            run_audio_tests "$plugin"
+            audio_plugins+=("$plugin")
         fi
     done
+
+    run_audio_tests "${audio_plugins[@]}"
 
     # Print summary
     print_header "Test Summary"

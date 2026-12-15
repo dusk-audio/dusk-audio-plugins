@@ -61,17 +61,25 @@ dusk_daf_install_local(multi-comp-2 LV2_PROGRAMS)
 
 if(NOT CMAKE_CROSSCOMPILING)
   enable_testing()
+  # These core tests use identical flags. The plugin, host-access and LV2
+  # builds have their own definitions or include paths and stay separate.
+  add_library(MultiCompTestDSP OBJECT ../core/MultiCompDSP.cpp)
+  target_include_directories(MultiCompTestDSP PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
+  target_compile_features(MultiCompTestDSP PRIVATE cxx_std_17)
+
   add_executable(MultiCompCoreTest
     ../core/tests/MultiCompCoreTests.cpp
-    ../core/MultiCompDSP.cpp)
+    $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompCoreTest PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../core"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompCoreTest PRIVATE cxx_std_17)
-  add_test(NAME MultiCompCore COMMAND MultiCompCoreTest)
+  dusk_daf_test_groups(MultiCompCore MultiCompCoreTest 4)
   foreach(regression IN ITEMS DigitalRegression ModernRegression)
     add_executable(MultiComp${regression}Test
-      ../core/tests/MultiComp${regression}Tests.cpp ../core/MultiCompDSP.cpp)
+      ../core/tests/MultiComp${regression}Tests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
     target_include_directories(MultiComp${regression}Test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../core"
       "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
@@ -81,35 +89,38 @@ if(NOT CMAKE_CROSSCOMPILING)
   # Accuracy against the measured reference units: runs every such assertion
   # and reports each failure, but is not a release gate (CI excludes the
   # report-only label). See runParityTests() in MultiCompCoreTests.cpp.
-  add_test(NAME MultiCompParity COMMAND MultiCompCoreTest --parity)
-  set_tests_properties(MultiCompParity PROPERTIES LABELS report-only)
+  dusk_daf_test_groups(MultiCompParity MultiCompCoreTest 4 ARGS --parity LABEL report-only)
+  dusk_daf_parallel_tests(MultiCompDigitalRegression MultiCompModernRegression
+    MultiCompBusControl MultiCompBusDynamics MultiCompBusFrequency MultiCompBusProgramme
+    MultiCompBusMeter MultiCompBusCompletion MultiCompBusWitness MultiCompBusMix
+    MultiCompBusCeiling MultiCompNonFinite)
 
-  add_executable(MultiCompBusControlTest ../core/tests/MultiCompBusControlTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusControlTest ../core/tests/MultiCompBusControlTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusControlTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusControlTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusControl COMMAND MultiCompBusControlTest)
 
-  add_executable(MultiCompBusDynamicsTest ../core/tests/MultiCompBusDynamicsTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusDynamicsTest ../core/tests/MultiCompBusDynamicsTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusDynamicsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusDynamicsTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusDynamics COMMAND MultiCompBusDynamicsTest)
 
-  add_executable(MultiCompBusFrequencyTest ../core/tests/MultiCompBusFrequencyTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusFrequencyTest ../core/tests/MultiCompBusFrequencyTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusFrequencyTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusFrequencyTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusFrequency COMMAND MultiCompBusFrequencyTest)
 
-  add_executable(MultiCompBusProgrammeTest ../core/tests/MultiCompBusProgrammeTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusProgrammeTest ../core/tests/MultiCompBusProgrammeTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusProgrammeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusProgrammeTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusProgramme COMMAND MultiCompBusProgrammeTest)
 
-  add_executable(MultiCompBusMeterTest ../core/tests/MultiCompBusMeterTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusMeterTest ../core/tests/MultiCompBusMeterTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusMeterTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusMeterTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusMeter COMMAND MultiCompBusMeterTest)
 
-  add_executable(MultiCompBusCompletionTest ../core/tests/MultiCompBusCompletionTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusCompletionTest ../core/tests/MultiCompBusCompletionTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusCompletionTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusCompletionTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusCompletion COMMAND MultiCompBusCompletionTest)
@@ -118,12 +129,12 @@ if(NOT CMAKE_CROSSCOMPILING)
   # compressed output ceiling share the native programme and scoring helpers.
   # Pins the known, unfixed BUS drive-law divergence so it cannot grow silently.
   # This is a witness, not a parity gate: see the header of the test source.
-  add_executable(MultiCompBusWitnessTest ../core/tests/MultiCompBusWitnessTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusWitnessTest ../core/tests/MultiCompBusWitnessTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusWitnessTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusWitnessTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusWitness COMMAND MultiCompBusWitnessTest)
 
-  add_executable(MultiCompBusOutputTest ../core/tests/MultiCompBusOutputTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompBusOutputTest ../core/tests/MultiCompBusOutputTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompBusOutputTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompBusOutputTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompBusMix COMMAND MultiCompBusOutputTest --mix)
@@ -131,7 +142,7 @@ if(NOT CMAKE_CROSSCOMPILING)
 
   # One inf/NaN sample, or a finite burst that overflows a stage, must not latch:
   # every mode stays finite and recovers, from the main input and the sidechain.
-  add_executable(MultiCompNonFiniteTest ../core/tests/MultiCompNonFiniteTests.cpp ../core/MultiCompDSP.cpp)
+  add_executable(MultiCompNonFiniteTest ../core/tests/MultiCompNonFiniteTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompNonFiniteTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompNonFiniteTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompNonFinite COMMAND MultiCompNonFiniteTest)

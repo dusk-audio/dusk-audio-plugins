@@ -70,6 +70,8 @@ on:
       - 'plugins/DuskVerb/src/**'
       - 'plugins/shared-daf/**'
       - '.github/workflows/daf-build.yml'
+      - 'tests/check_daf_parallel.py'
+      - 'tests/run_daf_tests.sh'
       # The gate scripts this workflow runs. Without this a PR that only edits
       # daf_clap_validate.py never runs the gate it just changed.
       - '.github/scripts/**'
@@ -136,6 +138,9 @@ jobs:
       - name: Test the framework provenance guards
         shell: bash
         run: ./tests/check_provenance_guards.sh
+
+      - name: Test DSP scheduling and failure propagation
+        run: python3 tests/check_daf_parallel.py
 
       - name: Test complete release asset sets
         shell: bash
@@ -243,7 +248,7 @@ jobs:
                 # plugins/shared/AnalogEmulation and CrashLog.h are under no plugin's
                 # root, so the ownership match below cannot place them; they build
                 # everything too.
-                plugins/shared-daf/*|plugins/shared/AnalogEmulation/*|plugins/shared/CrashLog.h|.github/workflows/daf-build.yml|.github/scripts/*|.github/daf-ref)
+                plugins/shared-daf/*|plugins/shared/AnalogEmulation/*|plugins/shared/CrashLog.h|.github/workflows/daf-build.yml|tests/check_daf_parallel.py|tests/run_daf_tests.sh|.github/scripts/*|.github/daf-ref)
                   BUILD_ALL=true
                   break
                   ;;
@@ -394,7 +399,7 @@ jobs:
           # liblilv-dev: 4K EQ 2's LV2 state and preset test hosts the built LV2
           # through lilv, and its configure fails on Linux without it.
           .github/scripts/apt_install.sh \
-            build-essential pkg-config cmake ninja-build zip unzip curl \
+            build-essential pkg-config cmake ninja-build ccache zip unzip curl \
             libgl1-mesa-dev libx11-dev libxext-dev libxtst-dev libdbus-1-dev \
             libasound2 libfreetype6 \
             xvfb python3 serdi lilv-utils liblilv-dev lv2-dev
@@ -404,12 +409,35 @@ jobs:
             command -v "$tool" >/dev/null || { echo "::error::missing dependency: $tool"; exit 1; }
           done
 
+      # Cache only compilation on PRs. Tags and dispatch builds stay clean.
+      - name: Restore compiler cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: daf-linux-${{ runner.arch }}-${{ matrix.plugin.key }}-${{ needs.plan.outputs.daf_sha }}-${{ github.sha }}
+          restore-keys: |
+            daf-linux-${{ runner.arch }}-${{ matrix.plugin.key }}-${{ needs.plan.outputs.daf_sha }}-
+
+      - name: Enable compiler cache
+        if: github.event_name == 'pull_request'
+        run: |
+          {
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+            echo "CCACHE_MAXSIZE=150M"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_NODIRECT=true"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+
       - name: Configure
         working-directory: ${{ env.PLUGIN_DIR }}
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DDUSK_DAF_INSTALL_LOCAL=OFF \
+            -DDUSK_DAF_PARALLEL_TESTS=ON \
             -DDAF_PATH="${GITHUB_WORKSPACE}/DAF"
 
       - name: Build (VST3 + CLAP + LV2)
@@ -444,10 +472,14 @@ jobs:
             # than skipping when DISPLAY is unset, so this must stay.
             # Tests labelled report-only (Multi-Comp 2's parity run against the
             # measured reference units) report accuracy and are not a gate.
-            xvfb-run -a ctest --test-dir build --output-on-failure --label-exclude report-only
+            xvfb-run -a ctest --test-dir build --parallel 4 --no-tests=error --output-on-failure --label-exclude report-only
           else
             echo "::notice::no ctest targets registered for ${PLUGIN_BASE}; skipping"
           fi
+
+      - name: Compiler cache statistics
+        if: github.event_name == 'pull_request'
+        run: ccache --show-stats
 
       - name: Upload chord editor diagnostics
         if: always() && startsWith(matrix.plugin.key, 'chord-analyzer-')
@@ -706,7 +738,7 @@ jobs:
           # test is likewise never registered. liblilv-dev: as build-linux, for
           # 4K EQ 2's LV2 state and preset test.
           .github/scripts/apt_install.sh \
-            build-essential pkg-config cmake ninja-build zip curl \
+            build-essential pkg-config cmake ninja-build ccache zip curl \
             libgl1-mesa-dev libx11-dev libxext-dev libxtst-dev libdbus-1-dev \
             xvfb python3 serdi lilv-utils liblilv-dev lv2-dev
           # Binaries, not packages: these come from several of the packages above
@@ -715,12 +747,35 @@ jobs:
             command -v "$tool" >/dev/null || { echo "::error::missing dependency: $tool"; exit 1; }
           done
 
+      # Cache only compilation on PRs. Tags and dispatch builds stay clean.
+      - name: Restore compiler cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: daf-linux-${{ runner.arch }}-${{ matrix.plugin.key }}-${{ needs.plan.outputs.daf_sha }}-${{ github.sha }}
+          restore-keys: |
+            daf-linux-${{ runner.arch }}-${{ matrix.plugin.key }}-${{ needs.plan.outputs.daf_sha }}-
+
+      - name: Enable compiler cache
+        if: github.event_name == 'pull_request'
+        run: |
+          {
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+            echo "CCACHE_MAXSIZE=150M"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_NODIRECT=true"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+
       - name: Configure
         working-directory: ${{ env.PLUGIN_DIR }}
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DDUSK_DAF_INSTALL_LOCAL=OFF \
+            -DDUSK_DAF_PARALLEL_TESTS=ON \
             -DDAF_PATH="${GITHUB_WORKSPACE}/DAF"
 
       - name: Build (VST3 + CLAP + LV2)
@@ -756,7 +811,7 @@ jobs:
             # than skipping when DISPLAY is unset, so this must stay.
             # Tests labelled report-only (Multi-Comp 2's parity run against the
             # measured reference units) report accuracy and are not a gate.
-            xvfb-run -a ctest --test-dir build --output-on-failure --label-exclude report-only
+            xvfb-run -a ctest --test-dir build --parallel 4 --no-tests=error --output-on-failure --label-exclude report-only
           else
             echo "::notice::no ctest targets registered for ${PLUGIN_BASE}; skipping"
           fi
@@ -779,6 +834,10 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2
           zip -r "${STAGE}.zip" "${STAGE}"
+
+      - name: Compiler cache statistics
+        if: github.event_name == 'pull_request'
+        run: ccache --show-stats
 
       - name: Upload chord editor diagnostics (ARM64)
         if: always() && startsWith(matrix.plugin.key, 'chord-analyzer-')
@@ -865,6 +924,7 @@ jobs:
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DDUSK_DAF_INSTALL_LOCAL=OFF \
+            -DDUSK_DAF_PARALLEL_TESTS=ON \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="10.15" \
             -DDAF_PATH="${GITHUB_WORKSPACE}/DAF"
@@ -881,7 +941,7 @@ jobs:
         working-directory: ${{ env.PLUGIN_DIR }}
         run: |
           cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build -C Release --no-tests=error --output-on-failure
+          ctest --test-dir build -C Release --parallel 4 --no-tests=error --output-on-failure
 
       # The AU half of TapeMachine 2's session recall test (tests/TapeMachineSessionRecallTest.cpp):
       # the Linux jobs' ctest gate runs its CLAP and VST3 halves, and only macOS builds the AU, so
@@ -1144,6 +1204,7 @@ jobs:
           cmake -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_BUILD_TYPE=Release `
             -DDUSK_DAF_INSTALL_LOCAL=OFF `
+            -DDUSK_DAF_PARALLEL_TESTS=ON `
             -DDAF_PATH="$env:GITHUB_WORKSPACE/DAF"
 
       - name: Build (VST3 + CLAP)
@@ -1160,7 +1221,7 @@ jobs:
         run: |
           cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release --no-tests=error --output-on-failure
+          ctest --test-dir build -C Release --parallel 4 --no-tests=error --output-on-failure
 
       - name: Verify DuskVerb has no external VC++ runtime dependency
         if: matrix.plugin.key == 'duskverb-2'
@@ -1205,7 +1266,7 @@ jobs:
           cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS `
             --target MultiCompCoreTest MultiCompPluginLayerTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release -R '^MultiComp(Core|PluginLayer)$' `
+          ctest --test-dir build -C Release --parallel 4 -R '^MultiComp(Core([.][0-9]+)?|PluginLayer)$' `
             --no-tests=error --output-on-failure
 
       - name: Package

@@ -22,6 +22,7 @@
 // a unit's IN switch off its knobs do nothing, and turning IN leaves no step; a sample
 // that is not audio leaves nothing behind.
 
+#include "../../shared-daf/tests/DuskTestGroups.hpp"
 #include "../core/MultiQTube.hpp"
 #include "../core/MultiQTubeTransfer.hpp"
 #include "MultiQTubeReferenceFixtures.hpp"
@@ -1041,9 +1042,7 @@ void transferSweeps()
     }
 }
 
-} // namespace
-
-int main()
+void checkResponses()
 {
     responseRows(48000.0, 21000.0);
     responseRows(96000.0, 21000.0);
@@ -1051,7 +1050,10 @@ int main()
     // Use the reference measured at each host rate, capped to its measured band in responseRows.
     responseRows(44100.0, 20000.0, &tubefixture::kTubeResponse44100);
     responseRows(32000.0, 20000.0, &tubefixture::kTubeResponse32000);
-    displayIsThePathsResponse();
+}
+
+void checkDynamics()
+{
     harmonicRows(48000.0, 0);
     harmonicRows(192000.0, 2);
     driveZeroIsLinear();
@@ -1069,7 +1071,13 @@ int main()
     badInputLeavesNothingBehind();
     reportedDelayIsThePathsOwn();
     transferReadsTheNetworks();
-    transferSweeps();
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (!DuskTests::runGroups(argc, argv, {checkResponses, displayIsThePathsResponse, checkDynamics, transferSweeps}))
+        return 2;
     std::printf(failures == 0 ? "PASS\n" : "FAILED: %d check(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

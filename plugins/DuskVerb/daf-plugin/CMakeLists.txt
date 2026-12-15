@@ -207,10 +207,23 @@ enable_testing()
     add_test(NAME DuskVerbDenseHallAllpass COMMAND DuskVerbDenseHallAllpassTest)
     add_test(NAME DuskVerbVelvetTail COMMAND DuskVerbVelvetTailTest)
 
-    add_executable(DuskVerbCoreTest
-        ../core/tests/DuskVerbCoreTests.cpp
+    # Compile the common engine once for tests with matching options.
+    # The plugin layer has a different include path.
+    add_library(DuskVerbTestDSP OBJECT
         ${DUSKVERB2_DSP_SOURCES}
         ${DUSKVERB_ENGINE_SOURCES})
+    target_include_directories(DuskVerbTestDSP PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
+    target_compile_features(DuskVerbTestDSP PRIVATE cxx_std_17)
+    if(NOT MSVC)
+        target_compile_options(DuskVerbTestDSP PRIVATE -O2)
+    endif()
+
+    add_executable(DuskVerbCoreTest
+        ../core/tests/DuskVerbCoreTests.cpp
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     target_include_directories(DuskVerbCoreTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
@@ -224,8 +237,7 @@ enable_testing()
     # The scaler that keeps the damping card live on the table-voiced engines.
     add_executable(DuskVerbDampingKnobTest
         ../core/tests/DuskVerbDampingKnobTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     target_include_directories(DuskVerbDampingKnobTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
@@ -240,8 +252,7 @@ enable_testing()
     # is declared dead (and drawn dimmed) by DuskVerbKnobLiveness.hpp.
     add_executable(DuskVerbControlLivenessTest
         ../core/tests/DuskVerbControlLivenessTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     target_include_directories(DuskVerbControlLivenessTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
@@ -251,6 +262,10 @@ enable_testing()
         target_compile_options(DuskVerbControlLivenessTest PRIVATE -O2)
     endif()
     add_test(NAME DuskVerbControlLiveness COMMAND DuskVerbControlLivenessTest)
+    dusk_daf_parallel_tests(DuskVerbCore DuskVerbDampingKnobs DuskVerbControlLiveness
+        NonLinBurstEngine SectionReverbEngine DuskVerbCompactPlate DuskVerbTonalCorrection
+        DuskVerbEarlyFieldDsp DuskVerbOctaveTrimDsp DuskVerbBandLimit DuskVerbPresetRecall
+        DuskVerbPmbSide DuskVerbFeedbackRotation)
 
     add_executable(NonLinBurstEngineTest
         ../core/tests/NonLinBurstEngineTests.cpp
@@ -279,8 +294,7 @@ enable_testing()
 
     add_executable(DuskVerbTonalCorrectionTest
         DuskVerbTonalCorrectionTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     target_include_directories(DuskVerbTonalCorrectionTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../core"
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
@@ -323,8 +337,7 @@ enable_testing()
     # in either build; the field reaches the output where its layout says.
     add_executable(DuskVerbEarlyFieldDspTest
         ../core/tests/DuskVerbEarlyFieldDspTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     # The octave trim on the wet (DuskVerbOctaveTrim.hpp) with its voicing table and tuning-hook
     # parser. `DuskVerbOctaveTrimTest --dump-response GAINS` prints its measured magnitude beside
     # the formula's, for the check against the tools repo's model (cascade_db).
@@ -333,22 +346,19 @@ enable_testing()
     # build; with one, the render is the stage run over the summed wet, swapped with the engines.
     add_executable(DuskVerbOctaveTrimDspTest
         ../core/tests/DuskVerbOctaveTrimDspTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     # The band limit on the wet after the trim (DuskVerbBandLimit.hpp): the stage against its closed
     # form at three rates, the voicing table and hook parser, and inside DuskVerbDSP a render with
     # one is the stage over the same render without one.
     add_executable(DuskVerbBandLimitTest
         ../core/tests/DuskVerbBandLimitTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     # DuskVerb 2's preset recall (DuskVerbPresets.hpp): the rows with Decay's reading and the
     # overrides over them; the host sees the measured RT60 while the engines still get the row's
     # decay there, bit for bit, and in proportion around it.
     add_executable(DuskVerbPresetRecallTest
         ../core/tests/DuskVerbPresetRecallTests.cpp
-        ${DUSKVERB2_DSP_SOURCES}
-        ${DUSKVERB_ENGINE_SOURCES})
+        $<TARGET_OBJECTS:DuskVerbTestDSP>)
     # ParallelMultibandTank's decorrelated side on the tank alone: L + R unchanged, the tail
     # decorrelated on mono and stereo input, equal L/R power, nothing undelayed.
     add_executable(DuskVerbPmbSideTest ../core/tests/DuskVerbPmbSideTests.cpp)
@@ -377,7 +387,7 @@ enable_testing()
     add_test(NAME DuskVerbPmbSide COMMAND DuskVerbPmbSideTest)
     add_test(NAME DuskVerbFeedbackRotation COMMAND DuskVerbFeedbackRotationTest)
 
-    foreach(testTarget DuskVerbCoreTest DuskVerbTonalCorrectionTest DuskVerbDampingKnobTest DuskVerbControlLivenessTest DuskVerbPluginLayerTest
+    foreach(testTarget DuskVerbTestDSP DuskVerbCoreTest DuskVerbTonalCorrectionTest DuskVerbDampingKnobTest DuskVerbControlLivenessTest DuskVerbPluginLayerTest
                        DuskVerbEarlyFieldDspTest DuskVerbOctaveTrimDspTest DuskVerbBandLimitTest DuskVerbPresetRecallTest)
         target_compile_definitions(${testTarget} PRIVATE ${DUSKVERB2_DSP_DEFINITIONS})
     endforeach()
