@@ -534,8 +534,14 @@ public:
     }
 
     // Coefficients at the processing rate; history is kept.
-    void setRate(float sr) noexcept
+    void setRate(float sr, bool halfRate = false) noexcept
     {
+        halfDetectorRate = halfRate;
+        detectorPhase = {};
+        // Only light and charge advance at the detector rate. The element meter
+        // continues to integrate at the audio rate.
+        elementMeterStep = 1.0 - std::exp(-(1.0 / static_cast<double>(sr)) / 0.05);
+        if (halfRate) sr *= 0.5f;
         sampleRate = static_cast<double>(sr);
         dt = 1.0 / sampleRate;
         invDt = sampleRate;   // 1 / dt for the stores' moved charge per second
@@ -622,7 +628,6 @@ public:
         // drive has the other polarity and the share of what it has spent that is still spent after it.
         chargeRefillRate = cellParams.elPolRefill > 0.0f ? dt / static_cast<double>(cellParams.elPolRefill) : 0.0;
         chargeRefillKeep = std::exp(-chargeRefillRate);
-        elementMeterStep = 1.0 - std::exp(-dt / 0.05);   // meterGain(): 50 ms running means
         darkStep = 1.0 - std::exp(-dt / std::max(static_cast<double>(cellParams.darkTau), 1.0e-6));
         darkFloorStep = cellParams.darkFloorTau > 0.0f ? 1.0 - std::exp(-dt / static_cast<double>(cellParams.darkFloorTau)) : 0.0;
         emitLeak = std::exp(-dt / 0.005);   // prepareLight: the shape's half-cycle reference leaks in digital silence (5 ms)
@@ -673,6 +678,7 @@ public:
     void reset() noexcept
     {
         state = CellState{};
+        detectorPhase = {};
         for (auto& channel : loopWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : levelWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : depthWeighting) for (auto& f : channel) f.reset();
@@ -1713,6 +1719,12 @@ public:
                   bool external, float optoDetector, bool useOptoDetector,
                   bool limit, float peakReduction) noexcept
     {
+        if (halfDetectorRate)
+        {
+            auto& phase = detectorPhase[static_cast<size_t>(ch)];
+            phase = !phase;
+            if (phase) return gain(ch);
+        }
         auto frame = emitLight(ch, prepareLight(ch, input, compressed,
             sidechain, external, optoDetector, useOptoDetector, limit, peakReduction));
         if (limit)
@@ -1772,6 +1784,12 @@ public:
                                           float peakReduction) noexcept
     {
         const std::array<float, 2> applied{{state.gain[0], state.gain[1]}};
+        if (halfDetectorRate)
+        {
+            detectorPhase[0] = !detectorPhase[0];
+            detectorPhase[1] = detectorPhase[0];
+            if (detectorPhase[0]) return applied;
+        }
 #if defined(__aarch64__)
         // The whole step with the two channels in the lanes of one register: each lane performs exactly the
         // single-channel arithmetic, and the diode-OR reads the partner from the other lane.
@@ -2099,7 +2117,8 @@ public:
         cachedElementPr = -1.0;
         buildEmitPrior();
         buildTableQuiet();
-        if (sampleRate > 0.0) setRate(static_cast<float>(sampleRate));
+        if (sampleRate > 0.0)
+            setRate(static_cast<float>(sampleRate) * (halfDetectorRate ? 2.0f : 1.0f), halfDetectorRate);
     }
     const OptoCellParams& params() const noexcept { return cellParams; }
     void primeEquilibrium(int ch, double el, const double* population) noexcept
@@ -2540,6 +2559,10 @@ private:
     std::array<OptoBiquadState, 4> depthWeightingState{};
     OptoBiquadState lfTermState{}, limitFloorState{}, lfCutState{};
     std::array<OptoSubsonicHighPass, kChannels> couplingInput;
+    // A callback can end between detector samples. Keep the phase per channel
+    // because the unlinked block path advances one entire channel at a time.
+    bool halfDetectorRate = false;
+    std::array<bool, 2> detectorPhase{};
     double sampleRate = 0.0, dt = 1.0 / 96000.0, elStep = 0.0;
     double cachedPrNorm = -1.0, cachedSideChainGain = 0.0;
     // The input element (P): its strength at the knob's position (zero at and below prGate).

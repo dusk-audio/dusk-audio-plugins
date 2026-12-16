@@ -77,7 +77,8 @@ inline float halfbandSum(float start, const float* near, const float* far, const
 // centre start[k], near half at line + NSide + 1 + k (upward) and far half at
 // line + NSide + k (downward), i.e. sample k is line[2 NSide + k]. Four outputs
 // share each instruction, each in its own lane, in halfbandSum()'s order.
-template <int NSide>
+// Gap = 1 leaves the centre sample for an odd-length symmetric FIR with its own centre tap.
+template <int NSide, int Gap = 0>
 inline void halfbandSums(const float* start, const float* line, int n, const float* taps, float* out) noexcept
 {
     int k = 0;
@@ -90,9 +91,9 @@ inline void halfbandSums(const float* start, const float* line, int n, const flo
         {
             const float32x4_t tap = vdupq_n_f32(taps[i]);
             acc0 = vaddq_f32(acc0, vmulq_f32(tap, vaddq_f32(vld1q_f32(line + NSide + 1 + k + i),
-                                                            vld1q_f32(line + NSide + k - i))));
+                                                            vld1q_f32(line + NSide - Gap + k - i))));
             acc1 = vaddq_f32(acc1, vmulq_f32(tap, vaddq_f32(vld1q_f32(line + NSide + 5 + k + i),
-                                                            vld1q_f32(line + NSide + 4 + k - i))));
+                                                            vld1q_f32(line + NSide - Gap + 4 + k - i))));
         }
         vst1q_f32(out + k, acc0);
         vst1q_f32(out + k + 4, acc1);
@@ -103,14 +104,14 @@ inline void halfbandSums(const float* start, const float* line, int n, const flo
         for (int i = 0; i < NSide; ++i)
             acc = vaddq_f32(acc, vmulq_f32(vdupq_n_f32(taps[i]),
                                            vaddq_f32(vld1q_f32(line + NSide + 1 + k + i),
-                                                     vld1q_f32(line + NSide + k - i))));
+                                                     vld1q_f32(line + NSide - Gap + k - i))));
         vst1q_f32(out + k, acc);
     }
 #endif
     for (; k < n; ++k)
     {
         float acc = start[k];
-        for (int i = 0; i < NSide; ++i) acc += taps[i] * (line[NSide + 1 + k + i] + line[NSide + k - i]);
+        for (int i = 0; i < NSide; ++i) acc += taps[i] * (line[NSide + 1 + k + i] + line[NSide - Gap + k - i]);
         out[k] = acc;
     }
 }

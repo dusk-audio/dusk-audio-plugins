@@ -262,6 +262,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     vcaOutputGains.assign(static_cast<size_t>(maxBlock), 1.0f);
     vcaPhases.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : vcaFeedScratch) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    if (OptoBandwidth::active(sampleRate))
+        for (auto& filter : optoBandwidth) filter.prepare(maxBlock);
     for (auto& v : audioPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : optoOwnPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : outputPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
@@ -370,6 +372,7 @@ void MultiCompDSP::reset()
     busFadeControl = 0.0f;
     busFadeMeter.store(0.0f, std::memory_order_relaxed);
     modes.reset();
+    for (auto& filter : optoBandwidth) filter.reset();
     vcaLifecycleChannels = 0;
     truePeakDetector.prepare();
     truePeakActive = false;
@@ -970,6 +973,8 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             autoGainHoldSamples = std::max(1, static_cast<int>(sampleRate * kAutoGainTransitionMs * 0.001));
             // The entered mode starts from rest (MultiCompModes::clearModeState).
             modes.clearModeState(mode);
+            if (mode == MultiCompMode::Opto)
+                for (auto& filter : optoBandwidth) filter.reset();
             if (mode == MultiCompMode::Multiband)
             {
                 multibandEnvelopes.fill(1.0f);
@@ -1828,7 +1833,9 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     const float linkAmount = std::clamp(params.stereoLink.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    for (auto& os : oversamplers) os.setFactor(actualOs);
+    const int inputDelay = mode == MultiCompMode::Opto && OptoBandwidth::active(sampleRate)
+        ? OptoBandwidth::delay : 0;
+    for (auto& os : oversamplers) os.setFactor(actualOs, inputDelay);
     optoLinkedDetectorUpsampler.setFactor(actualOs);
     for (auto& os : optoOwnDetectorUpsamplers) os.setFactor(actualOs);
     for (auto& os : busExternalOversamplers) os.setFactor(actualOs);
@@ -2584,6 +2591,17 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
 {
     if (nSamples <= 0) return;
     const int factor = modes.oversamplingFactor();
+    const float* filteredAudio[kMaxChannels]{};
+    const float* filteredKey[kMaxChannels]{};
+    if (OptoBandwidth::active(sampleRate))
+    {
+        for (int ch = 0; ch < nCh; ++ch)
+            optoBandwidth[ch].process(in[ch], sidechain ? sidechain[ch] : in[ch], nSamples,
+                                      filteredAudio[ch], filteredKey[ch]);
+        if (nCh == 1) optoBandwidth[1].reset();
+        in = filteredAudio;
+        sidechain = filteredKey;
+    }
     const bool link = linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
     const bool midSideDetector = linkMode == 1 && nCh > 1;
     // Only a linked stereo pair blends toward the linked detector; Dual

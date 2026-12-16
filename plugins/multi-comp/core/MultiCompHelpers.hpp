@@ -497,7 +497,7 @@ public:
         writePosition = 0;
         setFactor(factor);
     }
-    void setFactor(int factorValue) noexcept
+    void setFactor(int factorValue, int inputDelay = 0) noexcept
     {
         factor = factorValue;
         oversamplingOff = factorValue <= 1;
@@ -514,7 +514,8 @@ public:
             phaseDelay.fill(0.0f);
             phaseWritePosition = 0;
         }
-        compensationDelay = std::clamp(maxLatency - (oversamplingOff ? 0
+        // At 1x the high-rate Opto input filter consumes part of that same budget.
+        compensationDelay = std::clamp(maxLatency - (oversamplingOff ? inputDelay
             : static_cast<int>(std::lround(oversampler.latency()))), 0, maxLatency);
     }
     void reset() noexcept
