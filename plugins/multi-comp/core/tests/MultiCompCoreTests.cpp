@@ -2034,8 +2034,10 @@ bool reportOptoAdjacentLobePolarity()
         std::printf("Opto adjacent-lobe polarity (report only): +%zu ms UADx %+.3f dB "
                     "MC-2 %+.3f dB residual %+.3f dB\n", i, reference[i], contrast[i], error);
     }
-    const bool withinTarget = std::abs(reference[0] - contrast[0]) <= 0.5;
-    std::printf("Opto adjacent-lobe polarity (report only): %s at event end (0.5 dB target)\n",
+    const bool withinTarget = std::abs(reference[0] - contrast[0]) <= 0.5
+        && std::abs(reference[1] - contrast[1]) < 1.0
+        && std::abs(reference[2] - contrast[2]) < 1.0;
+    std::printf("Opto adjacent-lobe polarity (report only): %s (0.5 dB at event end, 1 dB in recovery)\n",
                 withinTarget ? "PASS" : "FAIL");
     return withinTarget;
 }
@@ -14811,7 +14813,8 @@ static void runOptoParity()
     testVcaLawOutputVoicing();
     testOptoShortEventRelease();
     testOptoShortEventCharge();
-    reportOptoAdjacentLobePolarity();
+    require(reportOptoAdjacentLobePolarity(),
+            "Opto adjacent-lobe polarity follows the reference at event end and through recovery");
     testOptoCrestSweep();
     testOptoBroadbandStaticLaw();
     testOptoBurstRateSweep();

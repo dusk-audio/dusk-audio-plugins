@@ -1604,7 +1604,32 @@ public:
             const D trapVacancySquared = trapVacancy * trapVacancy;
             const D acceleration = Kd(1.0) + Kd(cellParams.photoRateBoost)
                 * brightness * vacancy * frame.photoRateWeight * trapVacancySquared * trapVacancySquared;
-            chargeStep = chargeStep * acceleration;
+
+            // Isolated 1 kHz bursts build extra charge after the first bright
+            // half-cycle. Fit this transient to the fast population (0.18 to
+            // 0.305), fading it out as the slower traps acquire exposure.
+            // Only charge changes here. At steady light the traps fill and
+            // the original balance of charge and loss resumes.
+            D chargeRate = acceleration;
+            if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f)
+            {
+                const D fill = trap * Kd(invTrapCapacity);
+                if (L::any(fill < Kd(1.0 / 160.0)))
+                {
+                    const D x = vclamp((population[0] - Kd(0.18)) * Kd(8.0), Kd(0.0), Kd(1.0));
+                    const D remaining = Kd(1.0) - x;
+                    const D bright = vclamp((light - Kd(500.0)) * Kd(0.0005), Kd(0.0), Kd(1.0));
+                    const D freshExposure = vmax(Kd(0.0), Kd(1.0) - Kd(160.0) * fill);
+                    // The faster edges of opposite-polarity pulses already
+                    // accelerate the cell via photoRateWeight. Fade out the
+                    // extra charge across the measured slew range so it
+                    // does not persist into the next two milliseconds.
+                    const D weight = vclamp((Kd(0.12) - frame.photoRateWeight) * Kd(1.0 / 0.03),
+                                            Kd(0.0), Kd(1.0));
+                    chargeRate = chargeRate + Kd(16.0) * x * remaining * remaining * bright * freshExposure * weight;
+                }
+            }
+            chargeStep = chargeStep * chargeRate;
             releaseStep = releaseStep * acceleration;
         }
         const D trapStep = Kd(dt) * darkScale;
