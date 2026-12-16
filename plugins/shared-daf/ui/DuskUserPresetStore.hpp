@@ -326,10 +326,18 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
 
         // Only an explicitly authorized matching display name may be replaced.
         // Competing new names cannot claim this occupied path through this API.
+       #if defined(_WIN32)
+        // A competing rename can expose the destination before it is readable.
+        // Keep a read handle through classification so a sharing violation cannot
+        // be mistaken for a different name. Release it before replacing the file.
+        std::ifstream readable(candidate);
+        if (!readable) return {};
+       #endif
         if (nameReader(candidate) == name)
         {
             if (!allowReplace) return {};
            #if defined(_WIN32)
+            readable.close();
             if (!MoveFileExW(staged.file.c_str(), candidate.c_str(), MOVEFILE_REPLACE_EXISTING))
                 return {};
            #else

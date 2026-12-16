@@ -115,6 +115,24 @@ static int runContract(Publication publication)
         [](std::ostream& output) { output << "value=unapproved\n"; }, false);
     check(!unapproved && fileContents(first.path) == "name=Alpha/Beta\nvalue=2.5\n",
           "unapproved same-name save preserves the authorized replacement");
+#if defined(_WIN32)
+    // Hold the winner open for deletion as Windows does while completing a rename.
+    // The name is visible, but a reader without FILE_SHARE_DELETE cannot open it yet.
+    const auto occupied = temporary.path / "busy";
+    std::filesystem::create_directory(occupied);
+    const auto path = occupied / "Same_Name.preset";
+    std::ofstream(path) << "name=Same Name\nvalue=winner\n";
+    const HANDLE pending = ::CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (pending == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("could not hold preset open for the rename test");
+    const auto competing = duskdaf::writeUserPreset(occupied, ".preset", "Same Name",
+        [](std::ostream& output) { output << "value=loser\n"; }, false);
+    ::CloseHandle(pending);
+    check(!competing && !std::filesystem::exists(occupied / "Same_Name_2.preset")
+              && fileContents(path) == "name=Same Name\nvalue=winner\n",
+          "an unreadable rename winner must not produce a duplicate preset");
+#endif
     const auto raceDirectory = temporary.path / "unapproved-race";
     std::atomic<int> threadsReady{0};
     duskdaf::SavedUserPreset winners[2];
