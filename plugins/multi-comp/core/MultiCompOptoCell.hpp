@@ -1620,7 +1620,13 @@ public:
                     const D remaining = Kd(1.0) - x;
                     const D bright = vclamp((light - Kd(500.0)) * Kd(0.0005), Kd(0.0), Kd(1.0));
                     const D freshExposure = vmax(Kd(0.0), Kd(1.0) - Kd(160.0) * fill);
-                    chargeRate = chargeRate + Kd(16.0) * x * remaining * remaining * bright * freshExposure;
+                    // The faster edges of opposite-polarity pulses already
+                    // accelerate the cell via photoRateWeight. Fade out the
+                    // extra charge across the measured slew range so it
+                    // does not persist into the next two milliseconds.
+                    const D weight = vclamp((Kd(0.12) - frame.photoRateWeight) * Kd(1.0 / 0.03),
+                                            Kd(0.0), Kd(1.0));
+                    chargeRate = chargeRate + Kd(16.0) * x * remaining * remaining * bright * freshExposure * weight;
                 }
             }
             chargeStep = chargeStep * chargeRate;
