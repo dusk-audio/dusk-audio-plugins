@@ -9125,6 +9125,41 @@ void testOptoStereoDetectorIsolation()
     std::printf("opto stereo isolation: active-left GR %.4f; silent-right GR %.9g dB\n", leftGr, rightGr);
     require(leftGr < -0.5f, "Opto isolation stimulus establishes left-channel gain reduction");
     require(std::abs(rightGr) < 1.0e-7f, "left-only Opto signal does not alter right detector gain reduction");
+
+    // Compare the paired pre-stage against two independent detector steps.
+    // At 192 kHz a single mono step puts the half-rate clocks out of phase.
+    duskaudio::MultiCompModes pair, separate;
+    int differences = 0;
+    float peak = 0.0f;
+    for (double rate : {48000.0, 192000.0})
+        for (bool limit : {false, true})
+            for (bool monoFirst : {false, true})
+            {
+                parameters.optoLimit.store(limit, std::memory_order_relaxed);
+                for (auto* engine : {&pair, &separate})
+                {
+                    engine->prepare(rate, 256, 1);
+                    engine->reset();
+                    engine->setOptoLinkWeight(0.0f);
+                    duskaudio::MultiCompModes::OptoStageFeed discard;
+                    if (monoFirst)
+                        engine->optoPreStage(0.5f, 0, 0.5f, parameters, false, 0.5f, true, discard);
+                }
+                for (int i = 0; i < 4096; ++i)
+                {
+                    const std::array<float, 2> x{{0.8f * std::sin(0.13f * i), 0.04f * std::sin(0.053f * i)}};
+                    duskaudio::MultiCompModes::OptoStageFeed actual[2], expected;
+                    pair.optoPreStagePair(x, x, parameters, false, x, actual[0], actual[1]);
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        separate.optoPreStage(x[ch], ch, x[ch], parameters, false, x[ch], true, expected);
+                        peak = std::max(peak, std::abs(expected.input));
+                        if (actual[ch].input != expected.input) ++differences;
+                    }
+                }
+            }
+    std::printf("Opto independent channels: reference peak %.6f, %d unequal samples\n", peak, differences);
+    require(peak > 0.01f && differences == 0, "paired Opto follows separate channels after stereo and mono starts");
 }
 
 void testHardwareRateRefreshAfterOversamplingChange()
