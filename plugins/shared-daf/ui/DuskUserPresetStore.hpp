@@ -309,6 +309,7 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
     if (!output)
         return {};
 
+    bool replaceOnly = false;
     for (int suffix = 1; suffix <= 99; ++suffix)
     {
         const std::string filename = stem
@@ -320,9 +321,12 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
         // Publication never replaces an existing directory entry, even across
         // processes (see publishWithoutReplacing). The stage is on the same
         // filesystem; whatever of it remains is removed by RAII.
-        error = detail::publishWithoutReplacing(staged.file, candidate);
-        if (!error) return result;
-        if (error != std::errc::file_exists) return {};
+        if (!replaceOnly)
+        {
+            error = detail::publishWithoutReplacing(staged.file, candidate);
+            if (!error) return result;
+            if (error != std::errc::file_exists) return {};
+        }
 
         // Only an explicitly authorized matching display name may be replaced.
         // Competing new names cannot claim this occupied path through this API.
@@ -331,7 +335,14 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
         // Keep a read handle through classification so a sharing violation cannot
         // be mistaken for a different name. Release it before replacing the file.
         std::ifstream readable(candidate);
-        if (!readable) return {};
+        if (!readable)
+        {
+            // The unknown name could be ours. Never create a suffix after it,
+            // but still allow an authorized update of a readable match.
+            if (!allowReplace) return {};
+            replaceOnly = true;
+            continue;
+        }
        #endif
         if (nameReader(candidate) == name)
         {

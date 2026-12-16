@@ -128,7 +128,18 @@ static int runContract(Publication publication)
         throw std::runtime_error("could not hold preset open for the rename test");
     const auto competing = duskdaf::writeUserPreset(occupied, ".preset", "Same Name",
         [](std::ostream& output) { output << "value=loser\n"; }, false);
+    const auto unknown = duskdaf::writeUserPreset(occupied, ".preset", "Same Name",
+        [](std::ostream& output) { output << "value=duplicate\n"; }, true);
+    const auto suffix = occupied / "Same_Name_3.preset";
+    std::ofstream(suffix) << "name=Same/Name\nvalue=old\n";
+    const auto updated = duskdaf::writeUserPreset(occupied, ".preset", "Same/Name",
+        [](std::ostream& output) { output << "value=updated\n"; }, true);
     ::CloseHandle(pending);
+    check(!unknown && !std::filesystem::exists(occupied / "Same_Name_2.preset"),
+          "replacement permission cannot create a duplicate behind an unreadable winner");
+    check(updated && updated.path == suffix.string()
+              && fileContents(suffix) == "name=Same/Name\nvalue=updated\n",
+          "an authorized save can update a readable matching suffix past an unreadable collision");
     check(!competing && !std::filesystem::exists(occupied / "Same_Name_2.preset")
               && fileContents(path) == "name=Same Name\nvalue=winner\n",
           "an unreadable rename winner must not produce a duplicate preset");
