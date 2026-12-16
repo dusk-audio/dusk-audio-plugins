@@ -222,9 +222,10 @@ public:
     void reset() noexcept { outer.reset(); inner.reset(); }
 
     static constexpr float kStageALatency = static_cast<float>(Stage::L - 1) / 2.0f;
+    static constexpr float kMaxLatency = kStageALatency + 3.5f;
     float latency() const noexcept
     {
-        if (factor == 4) return kStageALatency + 3.5f;
+        if (factor == 4) return kMaxLatency;
         if (factor == 2) return kStageALatency;
         return 0.0f;
     }

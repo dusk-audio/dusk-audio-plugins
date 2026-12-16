@@ -363,10 +363,10 @@ protected:
             setParameterValue(static_cast<uint32_t>(i), state[static_cast<size_t>(i)]);
     }
 
-    bool needsLatencyRestartAfterStateLoad(uint32_t activeLatency) const noexcept override
+    uint32_t getLatencyForActivation(uint32_t) const noexcept override
     {
-        // The wrapper keeps the activation's report fixed until the host restarts us.
-        return static_cast<uint32_t>(dsp.getRequestedHostLatencySamples()) != activeLatency;
+        // Hosts can query the next activation while the previous audio latency is still published.
+        return static_cast<uint32_t>(dsp.getRequestedHostLatencySamples(getSampleRate()));
     }
 
     void activate() override { prepare(getSampleRate(), getBufferSize()); }

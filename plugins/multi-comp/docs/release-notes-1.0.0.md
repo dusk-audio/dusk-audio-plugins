@@ -13,11 +13,12 @@ Draft reviewed 2026-12-15. Before publishing the text below the line, check the 
 - In REAPER, compare the first and repeated active CLAP and VST3 bounces against the expected render,
   including startup timing and audio with both Digital lookaheads at 10 ms. Resolve the startup differences
   in #492 or record an explicit waiver before publication. Bring source media online before each bounce
-  and check for nonzero audio. In REAPER 7.61 on macOS arm64 at 48 kHz with DAF 29417236,
-  seven active bounces per format matched the reference sample for sample. All 14 host-bypassed
-  bounces matched the input within 0.00000006 peak. CLAP reported 1,033 samples before rendering.
-  REAPER showed 73 samples for VST3 until the first bounce, then 1,033. In live playback at 48 kHz
-  with 512-frame blocks, both formats aligned with the dry track on the first and repeated starts.
+  and check for nonzero audio. With DAF 4e982914, REAPER 7.61 on macOS arm64 at 48 kHz and a
+  256-frame device block reported 1,033 samples before and after all twelve renders. Previously
+  VST3 showed 73 before the first bounce. Three active bounces per format matched the reference
+  sample for sample. All six host-bypassed bounces matched the input within 0.00000006 peak.
+  Recheck live playback on the release candidate. On the earlier build with DAF 29417236,
+  both formats aligned with the dry track on first and repeated starts at 48 kHz and 512 frames.
 - Run `MultiCompMacClassNames` on the release binaries and reopen a project with both CLAP and VST3
   editors (#495). With DAF 6eb119dd, AU, CLAP, VST3 and LV2 had no shared Objective-C class names
   on either arm64 or x86_64. In REAPER 7.61 on arm64, the seven duplicate class warnings disappeared
@@ -40,9 +41,12 @@ Draft reviewed 2026-12-15. Before publishing the text below the line, check the 
   over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
   the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
 - Recheck CPU against the corresponding references (#489). The 48 kHz stereo AU burst test with 256-frame
-  blocks and 2× selected was within budget for all six modeled modes. Opto exceeded its reference at
-  192 kHz, and Opto and both FET modes exceeded theirs at 48 kHz with 4× selected. See the playbook for
-  the separate comparisons available for the two original designs.
+  blocks and 2× selected was within budget for all six modeled modes on macOS arm64. With DAF
+  4e982914, Opto took 1.43× the reference CPU at 192 kHz. At 48 kHz and 4×, Opto, FET Black and
+  FET Blue took 1.76×, 1.62× and 1.46× respectively. For Studio VCA, match Auto Release on both
+  devices and use the attack value Focusrite Red 3 reads back. See the playbook for the original modes.
+  Opto's 192 kHz burst level difference was 1.49 dB at full bandwidth and 0.69 dB with the same
+  band-limited source used at 48, 96 and 192 kHz. The full-band difference remains measurable.
 
 ---
 

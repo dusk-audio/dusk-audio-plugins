@@ -1391,6 +1391,52 @@ void runFetTimingText(Format& format)
 
 // ---- the cases -----------------------------------------------------------------------------------------------------
 
+// A host can build its compensation graph after setState but before setActive.
+void runVst3LatencyRestore(Vst3Format& format)
+{
+    using Mode = duskaudio::MultiCompMode;
+    for (const auto mode : {Mode::Digital, Mode::Multiband})
+    {
+        Vst3Format::Instance writer;
+        Vst3Format::Form initial, target;
+        const bool saved = format.create(writer)
+            && format.set(writer, indexOf(ParamId::Mode), static_cast<float>(mode))
+            && format.set(writer, indexOf(ParamId::GlobalLookahead), 0.0f)
+            && format.set(writer, indexOf(ParamId::DigitalLookahead), 0.0f)
+            && format.save(writer, initial)
+            && format.set(writer, indexOf(ParamId::GlobalLookahead), 10.0f)
+            && format.set(writer, indexOf(ParamId::DigitalLookahead), 10.0f)
+            && format.save(writer, target);
+        format.destroy(writer);
+
+        // The writer used 48 kHz / 256. Repeat a non-default setup too. Matching the
+        // previous instance can skip both configuration callbacks before activation.
+        for (int rate : {48000, 44100, 96000, 96000})
+        {
+            Vst3Format::Instance reader;
+            v3_audio_processor** processor = nullptr;
+            v3_process_setup setup = {V3_REALTIME, V3_SAMPLE_32, rate == 48000 ? 256 : 32, static_cast<double>(rate)};
+            const bool ready = saved && format.create(reader)
+                && v3_cpp_obj_query_interface(reader.component, v3_audio_processor_iid, &processor) == V3_OK
+                && processor != nullptr && v3_cpp_obj(processor)->setup_processing(processor, &setup) == V3_OK
+                && format.restore(reader, target);
+            const auto latency = [&] { return v3_cpp_obj(processor)->get_latency_samples(processor); };
+            const uint32_t before = ready ? latency() : 0;
+            const bool active = ready && v3_cpp_obj(reader.component)->set_active(reader.component, true) == V3_OK;
+            const uint32_t running = active ? latency() : 0;
+            const bool stopped = active && v3_cpp_obj(reader.component)->set_active(reader.component, false) == V3_OK;
+            const uint32_t cleared = stopped && format.restore(reader, initial) ? latency() : 0;
+            const uint32_t base = rate == 96000 ? 79 : 73;
+            const uint32_t expected = base + (rate / 100) * (mode == Mode::Digital ? 2 : 1);
+            check(before == expected && running == expected && cleared == base,
+                  "VST3 %s at %d Hz before activation, active and cleared: %u / %u / %u (expected %u / %u / %u)",
+                  multicompp::kModes[static_cast<int>(mode)], rate, before, running, cleared, expected, expected, base);
+            if (processor != nullptr) v3_cpp_obj_unref(processor);
+            format.destroy(reader);
+        }
+    }
+}
+
 // Compare the first render after each restore order, including a three-frame final block.
 void runClapActiveRestore(ClapFormat& format)
 {
@@ -1562,6 +1608,7 @@ int main(int argc, char** argv)
         Vst3Format format(argv[2]);
         if (!format.ok()) { std::fprintf(stderr, "FAIL: %s is not a loadable VST3\n", argv[2]); return 1; }
         run(format);
+        runVst3LatencyRestore(format);
     }
     else if (flag == "--clap")
     {
