@@ -404,7 +404,7 @@ bool stateFetBlue()
 // version-8 session in mode 4 stays in FET BLUE; an older session in any other mode keeps its mode.
 bool stateOldFetSessions()
 {
-    const auto modeIndex = static_cast<size_t>(ParamId::Mode);
+    static constexpr auto modeIndex = static_cast<size_t>(ParamId::Mode);
     // `values` as version `version` saved them: the current text up to the first key that version lacks. Version 3
     // stored the VCA's ratio as vca_ratio in its old normalized domain (0.331491 is 4:1; MultiCompPluginLayerTests).
     const auto savedBy = [](StateValues values, int version) {
