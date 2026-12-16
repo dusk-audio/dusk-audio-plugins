@@ -69,7 +69,7 @@ public:
         position = rest();
         velocity = 0.0;
         stepSamples = 0;
-        published.store(0.0f, std::memory_order_relaxed);
+        published.store(position, std::memory_order_relaxed);
     }
     void process(float gainReductionDb, int samples) noexcept
     {
@@ -102,7 +102,12 @@ public:
     // briefly above 0 while the movement overshoots on its way back, which the
     // vintage dials draw at 0). With a meter law this is the dial reading, not the
     // gain reduction.
-    float levelDb() const noexcept { return published.load(std::memory_order_relaxed); }
+    float levelDb() const noexcept
+    {
+        const double reading = published.load(std::memory_order_relaxed);
+        const double db = ballistics.linearInVoltage ? 20 * std::log10(std::max(1.0e-3, reading)) : reading;
+        return static_cast<float>(std::max(-60.0, db));
+    }
 
 private:
     double rest() const noexcept { return ballistics.linearInVoltage ? 1.0 : 0.0; }
@@ -113,8 +118,7 @@ private:
     }
     void publish() noexcept
     {
-        const double db = ballistics.linearInVoltage ? 20 * std::log10(std::max(1.0e-3, position)) : position;
-        published.store(static_cast<float>(std::max(-60.0, db)), std::memory_order_relaxed);
+        published.store(position, std::memory_order_relaxed);
     }
     void prepareStep(int samples) noexcept
     {
@@ -135,6 +139,6 @@ private:
     double position = 1.0, velocity = 0.0;
     double a11 = 1.0, a12 = 0.0, a21 = 0.0, a22 = 1.0;
     int stepSamples = 0;
-    std::atomic<float> published{0.0f};
+    std::atomic<double> published{0.0};
 };
 }
