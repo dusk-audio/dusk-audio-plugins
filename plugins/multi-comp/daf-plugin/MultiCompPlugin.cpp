@@ -61,6 +61,10 @@ inline std::array<float, 3> orderedCrossovers(float f1, float f2, float f3) noex
 
 START_NAMESPACE_DAF
 
+// Keep the meters' native precision across the audio/UI handoff. Only the
+// reader converts the published positions and levels to display decibels.
+static_assert(std::atomic<double>::is_always_lock_free, "MC-2 meter publication must be lock-free");
+
 class MultiCompPlugin final : public Plugin
 {
     DuskCrashLog::ScopedRegistration crashLog_ { "multi-comp-2", MULTICOMP2_VERSION_STRING };
