@@ -242,16 +242,16 @@ public:
 
     // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
     // below unity. Keep that response for the calibrated single-band
-    // paths. Multiband needs an uncoloured key to share its crossovers.
+    // detectors. Multiband can share a flat key and Studio VCA can idle it.
     // Neither path may discard a tail from a previous boost or cut.
-    bool canBypass(bool multiband) const noexcept
+    bool canBypass(bool allowFlatKey) const noexcept
     {
         const auto atRest = [](const auto& section) noexcept {
             const auto& c = section.coeffs();
             const auto state = section.state();
             return c.b0 == 1 && c.b1 == c.a1 && c.b2 == c.a2 && state.first == 0 && state.second == 0;
         };
-        if (multiband && lowGain == 0.0f && highGain == 0.0f)
+        if (allowFlatKey && lowGain == 0.0f && highGain == 0.0f)
         {
             const auto lo = low.state();
             const auto hi = high.state();
@@ -263,9 +263,9 @@ public:
     // process() on a left and a right EQ over a block, in place: each lane runs process()'s arithmetic, the low
     // shelf's in double (MultiCompDoubleSection::process) and the high shelf's in float (Biquad::process).
     static void processPair(MultiCompSidechainEQ& left, MultiCompSidechainEQ& right,
-                            float* x0, float* x1, int n, bool multiband = false) noexcept
+                            float* x0, float* x1, int n, bool allowFlatKey = false) noexcept
     {
-        if (left.canBypass(multiband) && right.canBypass(multiband)) return;
+        if (left.canBypass(allowFlatKey) && right.canBypass(allowFlatKey)) return;
 #if defined(__aarch64__)
         struct LowLanes { float64x2_t b0, b1, b2, a1, a2, z1, z2; };
         const auto& kl = left.low.coeffs();

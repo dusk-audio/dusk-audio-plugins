@@ -821,9 +821,17 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         if (nCh == 1)
             vcaScResponse[1].reset();
     }
+    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
+    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
+    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
+    const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
+        && (mode != MultiCompMode::Multiband || useExternalSidechain);
     // Keep the original EQ path for Listen (including its fade), so
     // switching modes never changes the sound of a shared monitor feed.
-    const bool flatMultibandKey = mode == MultiCompMode::Multiband && !useExternalSidechain
+    // Studio VCA detects on the audio itself with an internal key. The
+    // monitor history still advances, as it does for a flat Multiband key.
+    const bool allowFlatKey = (mode == MultiCompMode::Multiband || mode == MultiCompMode::StudioVCA)
+        && !useExternalSidechain && !useTruePeak
         && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
     {
@@ -859,7 +867,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
             sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
         }
-        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples, flatMultibandKey);
+        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples, allowFlatKey);
     }
     else
     for (int ch = 0; ch < nCh; ++ch)
@@ -868,7 +876,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         sidechainFilters[ch].setFrequency(sidechainHP, mode == MultiCompMode::Bus ? 0.5f : 0.707f);
         sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
         sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
-        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(flatMultibandKey))
+        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(allowFlatKey))
         {
             std::copy_n(source, nSamples, processedSidechain[ch].data());
             continue;
@@ -886,11 +894,6 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             processedSidechain[ch][static_cast<size_t>(i)] = sidechainEQ[ch].process(sample);
         }
     }
-    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
-    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
-    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
-    const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
-        && (mode != MultiCompMode::Multiband || useExternalSidechain);
     truePeakDetector.setQuality(params.truePeakQuality.load(std::memory_order_relaxed) == 1
                                     ? MultiCompTruePeakDetector::Quality::High8x
                                     : MultiCompTruePeakDetector::Quality::Standard4x);
