@@ -12,6 +12,7 @@
 #include "MultiCompParams.hpp"
 #include "MultiCompOptoShelf.hpp"
 #include "MultiCompOptoCell.hpp"
+#include "MultiCompOptoBandwidth.hpp"
 #include "MultiCompOptoOutputCurve.hpp"
 #include "MultiCompOptoOutputStage.hpp"
 #include "MultiCompOptoStageOversampler.hpp"
@@ -2147,7 +2148,7 @@ private:
         vcaDetectorFloorPower = std::pow(10.0f, vcaLaw::kDetectorFloorDb * 0.1f);
         vcaDetectorRise = std::pow(10.0f, vcaLaw::kDetectorRiseDbPerMs * 100.0f / static_cast<float>(fs));
         vcaRmsCoeff = std::exp(-1.0f / (kVcaRmsSeconds * static_cast<float>(fs)));
-        optoCell.setRate(sr);
+        optoCell.setRate(sr, OptoBandwidth::active(fs));
         optoColourPeakRelease = std::exp(-optoInvSampleRate / 0.040f);
         optoShortEventRelease = std::exp(-optoInvSampleRate / 0.030f);
         optoEventDropSlowRelease = std::exp(-optoInvSampleRate / 0.120f);

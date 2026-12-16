@@ -293,6 +293,7 @@ private:
     // phase, what the pre-stage hands the stage, and the Gain knob per host
     // sample.
     std::array<std::vector<float>, kMaxChannels> optoOwnPhaseBlock, optoOwnFeed;
+    std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
     std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
     // FET block path (processFetRange): each channel's detector feed, the

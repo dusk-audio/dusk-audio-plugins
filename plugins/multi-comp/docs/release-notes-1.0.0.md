@@ -1,6 +1,6 @@
 # Multi-Comp 2 1.0.0: release notes (draft)
 
-Draft reviewed 2026-12-15. Before publishing the text below the line, check the following.
+Draft reviewed 2026-12-16. Before publishing the text below the line, check the following.
 
 - Keep the live page hidden through early access. For the first public release, set `published: true` in
   `_plugins/multi-comp-2.md` on the website release branch. Set the page and catalog versions, mark the catalog
@@ -13,40 +13,46 @@ Draft reviewed 2026-12-15. Before publishing the text below the line, check the 
 - In REAPER, compare the first and repeated active CLAP and VST3 bounces against the expected render,
   including startup timing and audio with both Digital lookaheads at 10 ms. Resolve the startup differences
   in #492 or record an explicit waiver before publication. Bring source media online before each bounce
-  and check for nonzero audio. With DAF 4e982914, REAPER 7.61 on macOS arm64 at 48 kHz and a
-  256-frame device block reported 1,033 samples before and after all twelve renders. Previously
-  VST3 showed 73 before the first bounce. Three active bounces per format matched the reference
-  sample for sample. All six host-bypassed bounces matched the input within 0.00000006 peak.
-  Recheck live playback on the release candidate. On the earlier build with DAF 29417236,
-  both formats aligned with the dry track on first and repeated starts at 48 kHz and 512 frames.
+  and check for nonzero audio. On #497 with DAF #150, REAPER 7.61 on macOS arm64 at 48 kHz and
+  a 256-frame device block reported 1,033 samples for Digital and 553 for Multiband before and
+  after all 24 renders. Previously VST3 showed 73 before the first Digital bounce. Three active
+  Digital bounces per format matched the reference sample for sample. All six active Multiband
+  bounces matched each other, with the first sample above 0.00001 at index 1. All twelve
+  host-bypassed bounces matched the input within 0.00000006 peak. Recheck live playback on the
+  release candidate. At 512 frames both formats aligned with dry on first and repeated Digital starts.
 - Run `MultiCompMacClassNames` on the release binaries and reopen a project with both CLAP and VST3
   editors (#495). With DAF 6eb119dd, AU, CLAP, VST3 and LV2 had no shared Objective-C class names
   on either arm64 or x86_64. In REAPER 7.61 on arm64, the seven duplicate class warnings disappeared
   in both load orders. Each editor stayed open when the other closed, including after project reload.
-- Confirm the mono AU sidechain in Logic (#487). The automated tests exercise the plug-in binaries directly.
-  The local DAF build at 29417236 includes the AU view disposal fix (DAF #110).
+- Recheck the mono AU sidechain in Logic (#487). In Logic Pro 13.0.1 at 48 kHz, MC-2 and Apple's
+  Platinum Digital both responded to the left side alone when keyed directly from a stereo track.
+  On a prepared mono mix of that key, the left-only and right-only sections matched within 0.001 dB
+  in SC Listen and under Digital compression.
 - Recheck VST3 teardown on the release build (#490). With DAF d39dd775, REAPER 7.61 on macOS arm64
   completed 256 insertions and removals with another instance open, including 32 editor cycles, with
   zero reference count warnings. A separate instrumented run recorded 16 timer registrations, 309
   callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
   DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
 - Review the reference differences (#474). On macOS arm64 Release, #486 recorded 27 failed assertions
-  in the report-only `MultiCompParity` suite (14 Opto, 13 FET Black). With the local changes over #486,
+  in the report-only `MultiCompParity` suite (14 Opto, 13 FET Black). On #497 with DAF #150,
   25 remained (14 Opto, 11 FET Black). FET Black's dense broadband third harmonic improved from 1.066832
   to 0.921586 dB worst level error, with 9.445154 degrees worst phase error. The low-frequency second
   harmonic improved from 1.016727 to 0.947071 dB. Both level errors are below 1 dB but still exceed
   their respective 0.25 and 0.35 dB test limits. Third-harmonic phase also exceeds the 3 degree limit.
-  Errors over 1 dB include Opto short-event charge (1.758343 dB fitted)
-  and FET Black low-frequency fifth harmonic (3.145051 dB). The November 3 audit below counted individual readings
+  Errors over 1 dB include Opto harmonic level (1.843468 dB), short-event charge (1.758343 dB fitted),
+  crest response (1.384816 dB fitted, 1.081919 dB held out) and FET Black low-frequency fifth
+  harmonic (3.145051 dB). The November 3 audit below counted individual readings
   over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
   the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
-- Recheck CPU against the corresponding references (#489). The 48 kHz stereo AU burst test with 256-frame
-  blocks and 2× selected was within budget for all six modeled modes on macOS arm64. With DAF
-  4e982914, Opto took 1.43× the reference CPU at 192 kHz. At 48 kHz and 4×, Opto, FET Black and
-  FET Blue took 1.76×, 1.62× and 1.46× respectively. For Studio VCA, match Auto Release on both
+- Require CPU parity with the corresponding reference at every supported rate and setting (#489).
+  At f748b638 on macOS arm64, the 48 kHz stereo AU burst test with 256-frame blocks and 2× selected
+  measured 0.650–0.907× reference CPU for the six modeled modes. At 4×, Opto, FET Black and FET Blue
+  still took 1.719×, 1.607× and 1.460× respectively. For Studio VCA, match Auto Release on both
   devices and use the attack value Focusrite Red 3 reads back. See the playbook for the original modes.
-  Opto's 192 kHz burst level difference was 1.49 dB at full bandwidth and 0.69 dB with the same
-  band-limited source used at 48, 96 and 192 kHz. The full-band difference remains measurable.
+  With the high-rate Opto bandwidth and detector changes, the 192 kHz 2× ratio fell from 1.36× to
+  0.918× and the full-band burst level difference from +1.50 to +0.834 dB. Recheck small blocks.
+  At 88.2 and 96 kHz 4×, Opto still exceeded both the CPU budget and the 1 dB target.
+  Track the separate harmonic and short-event errors in #502.
 
 ---
 
@@ -164,6 +170,10 @@ in FET Blue (1.15 dB, one reading of 1,800). The following counts are from that 
   - 2 readings just over the line (1.007 and 1.0002 dB).
 
 #### Other known issues
+
+- **Logic Pro mono sidechain.** On a mono track, a stereo key selected directly in Logic can drive
+  the compressor from the left channel alone. To use both sides, sum the key to mono before routing
+  it and check the result with SC Listen.
 
 - **Lookahead changes the latency.** A Lookahead adds latency in Digital and Multiband, so changing one there, or
   switching between those modes and another mode while one is set, changes the plugin's latency. VST3 and CLAP hosts

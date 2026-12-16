@@ -534,8 +534,14 @@ public:
     }
 
     // Coefficients at the processing rate; history is kept.
-    void setRate(float sr) noexcept
+    void setRate(float sr, bool halfRate = false) noexcept
     {
+        halfDetectorRate = halfRate;
+        detectorPhase = {};
+        // Only light and charge advance at the detector rate. The element meter
+        // continues to integrate at the audio rate.
+        elementMeterStep = 1.0 - std::exp(-(1.0 / static_cast<double>(sr)) / 0.05);
+        if (halfRate) sr *= 0.5f;
         sampleRate = static_cast<double>(sr);
         dt = 1.0 / sampleRate;
         invDt = sampleRate;   // 1 / dt for the stores' moved charge per second
@@ -622,7 +628,6 @@ public:
         // drive has the other polarity and the share of what it has spent that is still spent after it.
         chargeRefillRate = cellParams.elPolRefill > 0.0f ? dt / static_cast<double>(cellParams.elPolRefill) : 0.0;
         chargeRefillKeep = std::exp(-chargeRefillRate);
-        elementMeterStep = 1.0 - std::exp(-dt / 0.05);   // meterGain(): 50 ms running means
         darkStep = 1.0 - std::exp(-dt / std::max(static_cast<double>(cellParams.darkTau), 1.0e-6));
         darkFloorStep = cellParams.darkFloorTau > 0.0f ? 1.0 - std::exp(-dt / static_cast<double>(cellParams.darkFloorTau)) : 0.0;
         emitLeak = std::exp(-dt / 0.005);   // prepareLight: the shape's half-cycle reference leaks in digital silence (5 ms)
@@ -673,6 +678,7 @@ public:
     void reset() noexcept
     {
         state = CellState{};
+        detectorPhase = {};
         for (auto& channel : loopWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : levelWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : depthWeighting) for (auto& f : channel) f.reset();
@@ -915,8 +921,12 @@ public:
         const F depthPeakWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(0.125f), Kf(0.0f), Kf(1.0f));
         F compressDetector = loop + compressShelfWeight * (biquad<L>(depthWeighting[0][0], depthWeightingState[0], ch, loop) - loop);
         F limitDetector = loop + limitShelfWeight * (biquad<L>(depthWeighting[0][2], depthWeightingState[2], ch, loop) - loop);
+        // The 20 kHz peak builds later on the Compress dial than the shelf. Full
+        // weighting at moderate Peak Reduction over-compresses loud treble by
+        // up to 1.58 dB in the core. Keep the measured full-depth response from 85 up.
+        const float compressPeak = std::clamp(1.0f + (peakReduction - 85.0f) * 0.05f, 0.35f, 1.0f);
         compressDetector = compressDetector
-            + depthPeakWeight * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
+            + depthPeakWeight * Kf(compressPeak) * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
         limitDetector = limitDetector + depthPeakWeight * (biquad<L>(depthWeighting[0][3], depthWeightingState[3], ch, limitDetector) - limitDetector);
         if (cellParams.depthWeighting != 0.0f)
             loop = limit ? limitDetector : compressDetector;
@@ -1037,15 +1047,25 @@ public:
             emitPeakPrev = L::sel(visfinite(emitPeakPrev), emitPeakPrev, Kd(0.0));
             put<L>(ch, &CellState::emitPeakPrev, emitPeakPrev);
             put<L>(ch, &CellState::emitPeakCur, emitPeakCur);
-            // A lane whose light is exactly zero and whose last emission is zero takes nothing from the weight, the
-            // fade or the prior below: they multiply the zero light, and the charge term's trapezoid reads the fade
-            // against the zero last emission. With every lane so they are skipped, the state above still advancing;
-            // the shape's sin / cos and reference-log expansions then refresh from wherever the turn and the
-            // reference have moved (results change at the rounding level).
-            const auto shapeIdle = light == Kd(0.0) && get<L>(ch, &CellState::emitLastEmitted) == Kd(0.0);
+            // Outside the shaping band the fade is zero, so the weight is unity and the trapezoid has no effect.
+            // Keep tracking power and peaks above. The turn and log expansions refresh on re-entry as after silence.
+            const D ratio = vclamp(emitSlewPower / vmax(emitDrivePower, Kd(1.0e-30)), Kd(1.0e-4), Kd(1.0e4));
+            D fade = Kd(1.0);
+            if (cellParams.emitFadeHiKHz > cellParams.emitFadeLoKHz)
+            {
+                const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
+                fade = vclamp((ratio - Kd(lo)) * Kd(invFadeLowSpan), Kd(0.0), Kd(1.0));
+            }
+            if (cellParams.emitFadeTopHiKHz > cellParams.emitFadeTopLoKHz)
+            {
+                const double hi = static_cast<double>(cellParams.emitFadeTopHiKHz) * cellParams.emitFadeTopHiKHz;
+                fade = fade * vclamp((Kd(hi) - ratio) * Kd(invFadeTopSpan), Kd(0.0), Kd(1.0));
+            }
+            // At zero light the previous emission can still contribute through the trapezoid.
+            const auto shapeIdle = fade == Kd(0.0) ||
+                (light == Kd(0.0) && get<L>(ch, &CellState::emitLastEmitted) == Kd(0.0));
             if (!L::all(shapeIdle))
             {
-                const D ratio = vclamp(emitSlewPower / vmax(emitDrivePower, Kd(1.0e-30)), Kd(1.0e-4), Kd(1.0e4));
                 const D halfTurn = vmin(Kd(3.141592653589793 * 1000.0) * vsqrt(ratio) * Kd(dt), Kd(1.2));
                 // sin and cos of the half turn on their second-order expansion about the last exact evaluation, which
                 // is redone (per lane) once the turn has moved kShapeTurnTolerance from it: error <= d^3 / 6.
@@ -1089,17 +1109,7 @@ public:
                     }
                     w = L::sel(beyond, w, shaped);
                 }
-                D fade = L::sel(beyond, Kd(0.0), Kd(1.0));
-                if (cellParams.emitFadeHiKHz > cellParams.emitFadeLoKHz)
-                {
-                    const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
-                    fade = fade * vclamp((ratio - Kd(lo)) * Kd(invFadeLowSpan), Kd(0.0), Kd(1.0));
-                }
-                if (cellParams.emitFadeTopHiKHz > cellParams.emitFadeTopLoKHz)
-                {
-                    const double hi = static_cast<double>(cellParams.emitFadeTopHiKHz) * cellParams.emitFadeTopHiKHz;
-                    fade = fade * vclamp((Kd(hi) - ratio) * Kd(invFadeTopSpan), Kd(0.0), Kd(1.0));
-                }
+                fade = L::sel(beyond, Kd(0.0), fade);
                 // An idle lane's expansion is not refreshed and may read NaN: its level is taken as the floor's.
                 const D referenceDb = L::sel(reference > Kd(1.0e-30) && !shapeIdle,
                     Kd(8.685889638065035) * expandedLog<L>(ch, reference, 0.0, &CellState::referenceAt,
@@ -1709,6 +1719,12 @@ public:
                   bool external, float optoDetector, bool useOptoDetector,
                   bool limit, float peakReduction) noexcept
     {
+        if (halfDetectorRate)
+        {
+            auto& phase = detectorPhase[static_cast<size_t>(ch)];
+            phase = !phase;
+            if (phase) return gain(ch);
+        }
         auto frame = emitLight(ch, prepareLight(ch, input, compressed,
             sidechain, external, optoDetector, useOptoDetector, limit, peakReduction));
         if (limit)
@@ -1768,6 +1784,12 @@ public:
                                           float peakReduction) noexcept
     {
         const std::array<float, 2> applied{{state.gain[0], state.gain[1]}};
+        if (halfDetectorRate)
+        {
+            detectorPhase[0] = !detectorPhase[0];
+            detectorPhase[1] = detectorPhase[0];
+            if (detectorPhase[0]) return applied;
+        }
 #if defined(__aarch64__)
         // The whole step with the two channels in the lanes of one register: each lane performs exactly the
         // single-channel arithmetic, and the diode-OR reads the partner from the other lane.
@@ -2095,7 +2117,8 @@ public:
         cachedElementPr = -1.0;
         buildEmitPrior();
         buildTableQuiet();
-        if (sampleRate > 0.0) setRate(static_cast<float>(sampleRate));
+        if (sampleRate > 0.0)
+            setRate(static_cast<float>(sampleRate) * (halfDetectorRate ? 2.0f : 1.0f), halfDetectorRate);
     }
     const OptoCellParams& params() const noexcept { return cellParams; }
     void primeEquilibrium(int ch, double el, const double* population) noexcept
@@ -2536,6 +2559,10 @@ private:
     std::array<OptoBiquadState, 4> depthWeightingState{};
     OptoBiquadState lfTermState{}, limitFloorState{}, lfCutState{};
     std::array<OptoSubsonicHighPass, kChannels> couplingInput;
+    // A callback can end between detector samples. Keep the phase per channel
+    // because the unlinked block path advances one entire channel at a time.
+    bool halfDetectorRate = false;
+    std::array<bool, 2> detectorPhase{};
     double sampleRate = 0.0, dt = 1.0 / 96000.0, elStep = 0.0;
     double cachedPrNorm = -1.0, cachedSideChainGain = 0.0;
     // The input element (P): its strength at the knob's position (zero at and below prGate).

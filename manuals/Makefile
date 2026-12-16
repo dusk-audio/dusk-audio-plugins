@@ -41,9 +41,9 @@ combined:
 preflight:
 	$(PYTHON) preflight.py
 
-# Generate per-plugin PDF. Usage: make multi-comp, make 4k-eq, etc.
-$(SLUGS): preflight
-	$(PYTHON) build_manuals.py --slug $@ --skip-preflight
+# The single-plugin builder runs preflight on the requested chapter.
+$(SLUGS):
+	$(PYTHON) build_manuals.py --slug $@
 
 clean:
 	@echo "Removing PDFs from $(OUTPUT_DIR)"

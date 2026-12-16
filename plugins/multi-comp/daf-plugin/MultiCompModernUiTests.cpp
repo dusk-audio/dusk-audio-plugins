@@ -398,14 +398,14 @@ void hiddenControls()
         // The same with the pointer dragged off the knob first. ImGui drops a disabled active item only while the
         // pointer is over it, so off the knob it stayed active and kept writing after its gesture had closed, with
         // no gesture around the writes.
-        Host far(mode);
-        far.hold(x, y); far.frame(x, y - 90, true);
-        const int held = far.writes(p);
-        far.ui.parameter(pid(ParamId::AutoMakeup), 1);
-        far.frame(x, y - 120, true); far.frame(x, y - 150, true); far.frame(x, y - 150); far.frame();
+        Host offKnob(mode);
+        offKnob.hold(x, y); offKnob.frame(x, y - 90, true);
+        const int held = offKnob.writes(p);
+        offKnob.ui.parameter(pid(ParamId::AutoMakeup), 1);
+        offKnob.frame(x, y - 120, true); offKnob.frame(x, y - 150, true); offKnob.frame(x, y - 150); offKnob.frame();
         std::printf("disabled output off the knob mode=%d begins=%d ends=%d before=%d after=%d\n", mode,
-                    far.count(far.ui.gestures, p, 1), far.count(far.ui.gestures, p, 0), held, far.writes(p));
-        check(far.balanced(p) && held > 0 && held == far.writes(p),
+                    offKnob.count(offKnob.ui.gestures, p, 1), offKnob.count(offKnob.ui.gestures, p, 0), held, offKnob.writes(p));
+        check(offKnob.balanced(p) && held > 0 && held == offKnob.writes(p),
               "Auto Makeup closes output gesture and prevents further writes with the pointer off the knob");
     }
 }

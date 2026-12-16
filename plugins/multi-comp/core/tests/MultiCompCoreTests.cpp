@@ -5524,6 +5524,92 @@ float renderHighRateToneDb(duskaudio::MultiCompMode mode, double rate, float& pe
     return static_cast<float>(10.0 * std::log10(power / std::max(1L, count) + 1.0e-30));
 }
 
+
+// With a 192 kHz host the reference passes 20 kHz but rejects 30 kHz by over 70 dB.
+// Check both the audio path and what actually drives the cell. Odd blocks exercise
+// the detector phase carried from one callback to the next.
+void testOptoHighRateBandwidth()
+{
+    // Only the first tap has seen the impulse when the route changes. The
+    // delayed main lobe must agree with the destination route from startup.
+    const auto impulse = [](int from, int to) {
+        constexpr int block = 128;
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, 0.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(from));
+        dsp.prepare(192000, block);
+        std::array<float, block> left{}, right{};
+        std::array<std::array<float, block>, 2> result{};
+        const float* in[]{left.data(), right.data()};
+        float* out[]{result[0].data(), result[1].data()};
+        left.back() = 0.25f;
+        dsp.processBlock(in, out, 2, block);
+        left.back() = 0.0f;
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
+        dsp.processBlock(in, out, 2, block);
+        return result;
+    };
+    bool routesMatch = true;
+    for (int to : {0, 1})
+    {
+        const auto reference = impulse(to, to);
+        const auto switched = impulse(1 - to, to);
+        float peak = 0.0f, error = 0.0f;
+        for (size_t ch = 0; ch < reference.size(); ++ch)
+            for (size_t i = 0; i < reference[ch].size(); ++i)
+            {
+                peak = std::max(peak, std::abs(reference[ch][i]));
+                const float delta = std::abs(switched[ch][i] - reference[ch][i]);
+                routesMatch &= std::isfinite(delta);
+                error = std::max(error, delta);
+            }
+        std::printf("Opto route %d -> %d peak %.9g error %.9g\n", 1 - to, to, peak, error);
+        routesMatch &= peak > 0.01f && error < 1.0e-5f;
+    }
+    require(routesMatch, "Opto retains physical channel history across M/S switches");
+
+    const auto level = [](int audioHz, int keyHz) {
+        constexpr int rate = 192000, block = 127;
+        MultiCompDSP dsp;
+        const bool keyed = keyHz != 0;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, keyed ? 60.0f : 0.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setExternalSidechain(keyed);
+        dsp.prepare(rate, block);
+        std::array<float, block> signal{}, key{}, result{};
+        const float* inputs[]{signal.data()};
+        const float* keys[]{key.data()};
+        float* outputs[]{result.data()};
+        double power = 0.0;
+        for (int offset = 0; offset < rate / 2; offset += block)
+        {
+            const int count = std::min(block, rate / 2 - offset);
+            for (int i = 0; i < count; ++i)
+            {
+                const double t = (offset + i) * (6.283185307179586 / rate);
+                signal[i] = static_cast<float>(0.04 * std::sin(audioHz * t));
+                key[i] = static_cast<float>(0.2 * std::sin(keyHz * t));
+            }
+            dsp.processBlockExternal(inputs, keyed ? keys : nullptr, outputs, 1, count);
+            for (int i = std::max(0, rate / 4 - offset); i < count; ++i)
+                power += static_cast<double>(result[i]) * result[i];
+        }
+        return 10.0 * std::log10(power / (rate / 4) + 1.0e-30);
+    };
+    const double carrier = level(1000, 0);
+    const double pass = level(20000, 0), stop = level(30000, 0);
+    const double keyed = level(1000, 1000), ultrasonic = level(1000, 30000);
+    std::printf("Opto 192 kHz RMS: carrier %.3f pass %.3f stop %.3f keyed %.3f ultrasonic %.3f dBFS\n",
+                carrier, pass, stop, keyed, ultrasonic);
+    require(carrier > -35.0 && std::abs(pass - carrier - 0.8) < 1.0 && stop < carrier - 50.0,
+            "Opto keeps audible treble and rejects ultrasonic audio");
+    require(keyed < carrier - 5.0 && std::abs(ultrasonic - carrier) < 1.0,
+            "Opto responds to an audible external key and rejects an ultrasonic one");
+}
+
 // At 352.8 kHz and above, rounding a 20 Hz corner's coefficients to float puts
 // its poles on or past the unit circle. Before GuardedBiquad the sidechain
 // high-pass ran away (compression stopped; in FET the output rose from 0.069 to
@@ -15130,7 +15216,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--opto-link-quadrature") == 0)
     { testOptoLinkedQuadratureLowTone(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--high-rate-filters") == 0)
-    { testHighRateLowCornerFiltersStayStable(); return 0; }
+    { testOptoHighRateBandwidth(); testHighRateLowCornerFiltersStayStable(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--long-release") == 0)
     { testLongReleaseSettlesAtHighRates(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--mode-reentry") == 0)
@@ -15703,6 +15789,7 @@ static void runSignalGates()
     testReprepareMultiband();
     testSameRateReprepare();
     testSettledGlides();
+    testOptoHighRateBandwidth();
     testHighRateLowCornerFiltersStayStable();
     testLongReleaseSettlesAtHighRates();
 }

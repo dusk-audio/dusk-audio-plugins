@@ -262,6 +262,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     vcaOutputGains.assign(static_cast<size_t>(maxBlock), 1.0f);
     vcaPhases.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : vcaFeedScratch) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    if (OptoBandwidth::active(sampleRate))
+        for (auto& filter : optoBandwidth) filter.prepare(maxBlock);
     for (auto& v : audioPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : optoOwnPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : outputPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
@@ -370,6 +372,7 @@ void MultiCompDSP::reset()
     busFadeControl = 0.0f;
     busFadeMeter.store(0.0f, std::memory_order_relaxed);
     modes.reset();
+    for (auto& filter : optoBandwidth) filter.reset();
     vcaLifecycleChannels = 0;
     truePeakDetector.prepare();
     truePeakActive = false;
@@ -818,9 +821,17 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         if (nCh == 1)
             vcaScResponse[1].reset();
     }
+    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
+    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
+    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
+    const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
+        && (mode != MultiCompMode::Multiband || useExternalSidechain);
     // Keep the original EQ path for Listen (including its fade), so
     // switching modes never changes the sound of a shared monitor feed.
-    const bool flatMultibandKey = mode == MultiCompMode::Multiband && !useExternalSidechain
+    // Studio VCA detects on the audio itself with an internal key. The
+    // monitor history still advances, as it does for a flat Multiband key.
+    const bool allowFlatKey = (mode == MultiCompMode::Multiband || mode == MultiCompMode::StudioVCA)
+        && !useExternalSidechain && !useTruePeak
         && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
     {
@@ -856,7 +867,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
             sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
         }
-        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples, flatMultibandKey);
+        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples, allowFlatKey);
     }
     else
     for (int ch = 0; ch < nCh; ++ch)
@@ -865,7 +876,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         sidechainFilters[ch].setFrequency(sidechainHP, mode == MultiCompMode::Bus ? 0.5f : 0.707f);
         sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
         sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
-        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(flatMultibandKey))
+        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(allowFlatKey))
         {
             std::copy_n(source, nSamples, processedSidechain[ch].data());
             continue;
@@ -883,11 +894,6 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             processedSidechain[ch][static_cast<size_t>(i)] = sidechainEQ[ch].process(sample);
         }
     }
-    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
-    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
-    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
-    const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
-        && (mode != MultiCompMode::Multiband || useExternalSidechain);
     truePeakDetector.setQuality(params.truePeakQuality.load(std::memory_order_relaxed) == 1
                                     ? MultiCompTruePeakDetector::Quality::High8x
                                     : MultiCompTruePeakDetector::Quality::Standard4x);
@@ -931,6 +937,18 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const bool isMulti = mode == MultiCompMode::Multiband;
     if (hostLatencyPadding && !isMulti)
         multibandDryPad.feed(processingIn, nCh, nSamples);
+    // Keep both Opto FIR histories in physical channels across routing changes.
+    // Only the wet path uses the filtered key. Listen keeps its original timing.
+    const float* modeKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
+    if (mode == MultiCompMode::Opto && OptoBandwidth::active(sampleRate))
+    {
+        if (lastMode >= 0 && lastMode != static_cast<int>(mode))
+            for (auto& filter : optoBandwidth) filter.reset();
+        for (int ch = 0; ch < nCh; ++ch)
+            optoBandwidth[ch].process(processingIn[ch], filteredSidechain[ch], nSamples,
+                                      processingIn[ch], modeKey[ch]);
+        if (nCh == 1) optoBandwidth[1].reset();
+    }
     // VCA coupling histories belong to physical L/R channels. Keep them
     // ahead of the optional M/S transform so changing the routing cannot
     // reinterpret stored low-frequency state. The dry copy above is unfiltered.
@@ -1020,7 +1038,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         resetAutoGainMeasurement();
         autoGainSmoother.setTarget(1.0f);
     }
-    processRange(processingIn, filteredSidechain, out, nCh, nSamples,
+    processRange(processingIn, modeKey, out, nCh, nSamples,
                  useExternalSidechain, autoMakeup, mode, linkMode,
                  actualOversampling, digitalLookaheadMs);
     if (nCh > 1 && linkMode == 1)
@@ -1828,7 +1846,9 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     const float linkAmount = std::clamp(params.stereoLink.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    for (auto& os : oversamplers) os.setFactor(actualOs);
+    const int inputDelay = mode == MultiCompMode::Opto && OptoBandwidth::active(sampleRate)
+        ? OptoBandwidth::delay : 0;
+    for (auto& os : oversamplers) os.setFactor(actualOs, inputDelay);
     optoLinkedDetectorUpsampler.setFactor(actualOs);
     for (auto& os : optoOwnDetectorUpsamplers) os.setFactor(actualOs);
     for (auto& os : busExternalOversamplers) os.setFactor(actualOs);
