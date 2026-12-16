@@ -2260,6 +2260,25 @@ void testOptoShortEventCharge()
             "Opto nonlinear charge law matches isolated duration/amplitude grid");
 }
 
+void testOptoHalfCycleRecovery()
+{
+    // UADx LA-2A AU, 48 kHz mono Compress, PR 70. Follow one bright
+    // half-cycle with a -48 dBFS probe, relative to a PR 0 control.
+    // The peak reduction arrives after the first probe cycle. Checking
+    // only the event end misses the delayed charge.
+    constexpr std::array<double, kOptoShortEventTraceOffsets.size()> reference{{
+        9.17857, 10.92863, 10.81747, 9.98768, 8.03054, 5.24591, 2.78338
+    }};
+    const auto measured = measureOptoShortEventTrace(24, -0.25f);
+    for (size_t i = 0; i < measured.size(); ++i)
+    {
+        const double error = measured[i] - reference[i];
+        std::printf("Opto half-cycle recovery: +%d samples reference %.5f measured %.5f error %+.5f dB\n",
+                    kOptoShortEventTraceOffsets[i], reference[i], measured[i], error);
+        require(std::abs(error) < 1.0, "Opto half-cycle recovery stays within 1 dB of the reference");
+    }
+}
+
 void testOptoShortEventRelease()
 {
     struct Row
@@ -14812,6 +14831,7 @@ static void runOptoParity()
     testVcaLawOnsetGates();
     testVcaLawOutputVoicing();
     testOptoShortEventRelease();
+    testOptoHalfCycleRecovery();
     testOptoShortEventCharge();
     require(reportOptoAdjacentLobePolarity(),
             "Opto adjacent-lobe polarity follows the reference at event end and through recovery");
