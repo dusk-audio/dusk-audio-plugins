@@ -10740,7 +10740,7 @@ std::array<float, 5> renderFetRecoveryH1Db(
     return result;
 }
 
-// A partial-recovery regression guard. The full music survey remains necessary.
+// Recovery on the measured bursts and trains. The full music survey remains necessary.
 void testFetProgrammeRecovery()
 {
     constexpr int rate = 48000, block = 512, bin = 240;
@@ -10808,8 +10808,8 @@ void testFetProgrammeRecovery()
                 require(error < 1.0, "FET All-buttons fast release matches reference at 50 ms");
         }
     }
-    std::printf("FET programme recovery maximum error %.9f dB (partial-regression bound 4.0)\n", worst);
-    require(worst < 4.0, "FET fast programme recovery retains the measured partial improvement");
+    std::printf("FET programme recovery maximum error %.9f dB (bound 1.0)\n", worst);
+    require(worst < 1.0, "FET programme recovery stays within 1 dB across bursts and trains");
 }
 
 void testFetDenseStartupRecoveryParity(bool lateRecoveryOnly = false)
