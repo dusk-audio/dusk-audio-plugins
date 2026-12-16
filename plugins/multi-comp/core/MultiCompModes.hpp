@@ -4784,6 +4784,7 @@ private:
         float releaseDecades = 0.0f;    // the Release knob's factor, in decades relative to its value at 0.5
         float tipShare = 0.0f;          // fbTipReferenceShare, times the voice's fast-Release share past nominal
         float fullCharge = 0.0f, lagStep = 1.0f;
+        float shallowRelease = 0.0f;   // extra knee slowing at the slow end of the Release pot
         float kneeKnob = 0.0f;          // fbReleaseKneeShare x the knee release's knob factor (4:1)
         double kneeDeepDb = 0.0;        // past this reduction kneeKnob exp(-G / g0) < 2^-25 (+ 0.01 dB margin)
         float tipDenominator = 1.0f;    // fullCharge, or fullCharge (1 - riseOnly / 2)
@@ -4911,6 +4912,7 @@ private:
                 1.0e-3f, potEnd - fetDynamics.fbReleasePotStart);
             const float travel = std::min(1.0f, std::max(
                 0.0f, (potEnd - releasePosition) / potSpan));
+            t.shallowRelease = 0.94f * travel * travel * (3.0f - 2.0f * travel);
             const float travelAtHalf = std::min(1.0f, std::max(
                 0.0f, (potEnd - 0.5f) / potSpan));
             releaseKnobDecades = std::log10(
@@ -5526,7 +5528,7 @@ private:
     typename L::F fetC6MeasuredColour(FetC6Lanes<L>& s, const FetC6Knobs& k, typename L::F compressed) noexcept
     {
         using F = typename L::F;
-        using lanes::vmax; using lanes::vabs;
+        using lanes::vabs;
         const auto Kf = [](float x) noexcept { return L::f(x); };
         const auto clampF = [](F v, F lo, F hi) noexcept { return L::sel(v < lo, lo, L::sel(hi < v, hi, v)); };
         const auto all = L::m(true);
@@ -5567,19 +5569,12 @@ private:
         const F colourLowerAbs = vabs(s.colourLower);
         s.colourLowPeak = L::sel(colourLowerAbs >= s.colourLowPeak, colourLowerAbs,
                                  colourLowerAbs + (s.colourLowPeak - colourLowerAbs) * colourLowPeakRelease);
-        const F lowNormalised = clampF(s.colourLower / vmax(s.colourLowPeak, Kf(1.0e-9f)), Kf(-1.0f), Kf(1.0f));
-        const F low2 = lowNormalised * lowNormalised;
-        const F low4 = low2 * low2;
-        const F lowHarmonicDrive = clampF(grDb / Kf(14.0f), Kf(0.0f), Kf(1.0f));
-        // The C6 loop's own ripple supplies the odd harmonics the fitted K3 / K5 terms stood in for on the
-        // earlier cell (2026-10-15/16): only the even term runs on this arm.
-        F lowHarmonics = s.colourLowPeak * lowHarmonicDrive * (Kf(0.0037f) * (Kf(8.0f) * low4 - Kf(8.0f) * low2));
-        // (The shallow-knee cell runs only with the loop off: processFET.)
-        s.colourLowHarmonicDc = s.colourLowHarmonicDc + (Kf(1.0f) - alpha) * (lowHarmonics - s.colourLowHarmonicDc);
-        lowHarmonics = lowHarmonics - s.colourLowHarmonicDc;
+        // Keep tracking the peak for All-buttons. The feedback arm already
+        // supplies H4 through gain ripple, so let the legacy DC blocker relax
+        // towards zero without adding another fourth harmonic.
+        s.colourLowHarmonicDc = s.colourLowHarmonicDc + (Kf(1.0f) - alpha) * (-s.colourLowHarmonicDc);
         saturated = saturated + (k2 * h2 + lowFrequencyK2 * colourLowH2
-            + k3 * k3Source * k3Source * k3Source
-            + lowHarmonics);
+            + k3 * k3Source * k3Source * k3Source - s.colourLowHarmonicDc);
         if (k.staticKnobK3 != 0.0f)
         {
             const F settledSource = clampF(saturatedBeforeColour, Kf(-1.0f), Kf(1.0f));
@@ -5961,6 +5956,13 @@ private:
                     * expandedExpDT<L>(s.kneeExp,
                         -reductionSum * Kd(1.0 / static_cast<double>(std::max(fetDynamics.fbReleaseKneeDb, 1.0e-3f))),
                         !deep)));
+        }
+        // Black at 4:1 releases too quickly below one dB of reduction.
+        // Blend back to the original leak through the shoulder and at fast Release.
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio && L::any(reductionSum < Kd(1.18)))
+        {
+            const F x = vmin(Kf(1.0f), vmax(Kf(0.0f), (Kf(1.18f) - L::toF(reductionSum)) * Kf(1.0f / 0.30f)));
+            kneeReleaseFactor = kneeReleaseFactor * (Kf(1.0f) + Kf(terms.shallowRelease) * x * x * (Kf(3.0f) - Kf(2.0f) * x));
         }
         const F leak = smallExpT<L>(
             Kf(-1.0f) / (vmax(releaseSeconds * kneeReleaseFactor, Kf(1.0e-4f)) * Kf(sr)));
