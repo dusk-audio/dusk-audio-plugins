@@ -115,6 +115,27 @@ static int runContract(Publication publication)
         [](std::ostream& output) { output << "value=unapproved\n"; }, false);
     check(!unapproved && fileContents(first.path) == "name=Alpha/Beta\nvalue=2.5\n",
           "unapproved same-name save preserves the authorized replacement");
+    // Removing the first of two colliding presets leaves a gap before the survivor.
+    const auto gap = temporary.path / "gap";
+    std::filesystem::create_directory(gap);
+    const auto survivor = gap / "Alpha_Beta_2.preset";
+    std::ofstream(survivor) << "name=Alpha/Beta\nvalue=old\n";
+    const auto saveIntoGap = [&](const char* name, bool replace) {
+        return duskdaf::writeUserPreset(gap, ".preset", name,
+            [](std::ostream& output) { output << "value=new\n"; }, replace);
+    };
+    const auto denied = saveIntoGap("Alpha/Beta", false);
+    check(!denied && !std::filesystem::exists(gap / "Alpha_Beta.preset")
+              && fileContents(survivor) == "name=Alpha/Beta\nvalue=old\n",
+          "a gap cannot bypass same-name overwrite protection");
+    const auto resaved = saveIntoGap("Alpha/Beta", true);
+    check(resaved && resaved.path == survivor.string()
+              && fileContents(survivor) == "name=Alpha/Beta\nvalue=new\n",
+          "an authorized save updates a matching preset beyond a gap");
+    const auto distinct = saveIntoGap("Alpha-Beta", false);
+    check(distinct && distinct.path == (gap / "Alpha_Beta.preset").string()
+              && fileContents(survivor) == "name=Alpha/Beta\nvalue=new\n",
+          "a different display name can still claim the gap");
 #if defined(_WIN32)
     // Hold the winner open for deletion as Windows does while completing a rename.
     // The name is visible, but a reader without FILE_SHARE_DELETE cannot open it yet.
@@ -143,6 +164,17 @@ static int runContract(Publication publication)
     check(!competing && !std::filesystem::exists(occupied / "Same_Name_2.preset")
               && fileContents(path) == "name=Same Name\nvalue=winner\n",
           "an unreadable rename winner must not produce a duplicate preset");
+    std::filesystem::remove(path);
+    const HANDLE busySuffix = ::CreateFileW(suffix.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (busySuffix == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("could not hold the surviving preset open");
+    const auto retry = duskdaf::writeUserPreset(occupied, ".preset", "Same/Name",
+        [](std::ostream& output) { output << "value=duplicate\n"; }, true);
+    ::CloseHandle(busySuffix);
+    check(!retry && !std::filesystem::exists(path) && !std::filesystem::exists(occupied / "Same_Name_2.preset")
+              && fileContents(suffix) == "name=Same/Name\nvalue=updated\n",
+          "an unreadable suffix also prevents a duplicate in an earlier gap");
 #endif
     const auto raceDirectory = temporary.path / "unapproved-race";
     std::atomic<int> threadsReady{0};

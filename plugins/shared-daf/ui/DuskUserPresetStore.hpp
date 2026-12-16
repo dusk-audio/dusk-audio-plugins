@@ -309,53 +309,71 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
     if (!output)
         return {};
 
+    int firstFree = 0;
     bool replaceOnly = false;
-    for (int suffix = 1; suffix <= 99; ++suffix)
+    for (bool publish : {false, true})
     {
-        const std::string filename = stem
-            + (suffix == 1 ? std::string() : "_" + std::to_string(suffix))
-            + std::string(extension);
-        const std::filesystem::path candidate = directory / filename;
-        SavedUserPreset result{name, candidate.string()};
+        if (publish && (firstFree == 0 || replaceOnly)) return {};
+        for (int suffix = publish ? firstFree : 1; suffix <= 99; ++suffix)
+        {
+            const std::string filename = stem
+                + (suffix == 1 ? std::string() : "_" + std::to_string(suffix))
+                + std::string(extension);
+            const std::filesystem::path candidate = directory / filename;
 
-        // Publication never replaces an existing directory entry, even across
-        // processes (see publishWithoutReplacing). The stage is on the same
-        // filesystem; whatever of it remains is removed by RAII.
-        if (!replaceOnly)
-        {
-            error = detail::publishWithoutReplacing(staged.file, candidate);
-            if (!error) return result;
-            if (error != std::errc::file_exists) return {};
-        }
+            // An earlier collision may have been deleted. Check every occupied
+            // slot for our display name before claiming the first gap.
+            if (!publish)
+            {
+                const auto status = std::filesystem::status(candidate, error);
+                if (status.type() == std::filesystem::file_type::not_found)
+                {
+                    if (firstFree == 0) firstFree = suffix;
+                    continue;
+                }
+                if (!error && !std::filesystem::is_regular_file(status)) continue;
+            }
+            SavedUserPreset result{name, candidate.string()};
 
-        // Only an explicitly authorized matching display name may be replaced.
-        // Competing new names cannot claim this occupied path through this API.
-       #if defined(_WIN32)
-        // A competing rename can expose the destination before it is readable.
-        // Keep a read handle through classification so a sharing violation cannot
-        // be mistaken for a different name. Release it before replacing the file.
-        std::ifstream readable(candidate);
-        if (!readable)
-        {
-            // The unknown name could be ours. Never create a suffix after it,
-            // but still allow an authorized update of a readable match.
-            if (!allowReplace) return {};
-            replaceOnly = true;
-            continue;
-        }
-       #endif
-        if (nameReader(candidate) == name)
-        {
-            if (!allowReplace) return {};
+            // Publication never replaces an existing directory entry, even across
+            // processes (see publishWithoutReplacing). The stage is on the same
+            // filesystem; whatever of it remains is removed by RAII.
+            if (publish && !replaceOnly)
+            {
+                error = detail::publishWithoutReplacing(staged.file, candidate);
+                if (!error) return result;
+                if (error != std::errc::file_exists) return {};
+            }
+
+            // Only an explicitly authorized matching display name may be replaced.
+            // Competing new names cannot claim this occupied path through this API.
            #if defined(_WIN32)
-            readable.close();
-            if (!MoveFileExW(staged.file.c_str(), candidate.c_str(), MOVEFILE_REPLACE_EXISTING))
-                return {};
-           #else
-            std::filesystem::rename(staged.file, candidate, error);
-            if (error) return {};
+            // A competing rename can expose the destination before it is readable.
+            // Keep a read handle through classification so a sharing violation cannot
+            // be mistaken for a different name. Release it before replacing the file.
+            std::ifstream readable(candidate);
+            if (!readable)
+            {
+                // The unknown name could be ours. Never publish into a gap,
+                // but still allow an authorized update of a readable match.
+                if (!allowReplace) return {};
+                replaceOnly = true;
+                continue;
+            }
            #endif
-            return result;
+            if (nameReader(candidate) == name)
+            {
+                if (!allowReplace) return {};
+               #if defined(_WIN32)
+                readable.close();
+                if (!MoveFileExW(staged.file.c_str(), candidate.c_str(), MOVEFILE_REPLACE_EXISTING))
+                    return {};
+               #else
+                std::filesystem::rename(staged.file, candidate, error);
+                if (error) return {};
+               #endif
+                return result;
+            }
         }
     }
     return {};
