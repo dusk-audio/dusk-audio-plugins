@@ -1737,6 +1737,17 @@ public:
         return advanceLight<withApplied>(ch, frame, limit);
     }
 
+    // An odd mono block can leave independent channels on opposite halves
+    // of a detector step. Only lockstep lanes can share the vector clock.
+    bool canPairIndependentChannels() const noexcept
+    {
+#if defined(__aarch64__)
+        return detectorPhase[0] == detectorPhase[1];
+#else
+        return false;
+#endif
+    }
+
     bool linked() const noexcept { return linkWeight > 0.0f; }
 
     template <class L>
@@ -1802,12 +1813,17 @@ public:
         FrameT<P> frame = prepareLightT<P>(0, P::f(input[0], input[1]), P::f(sidechain[0], sidechain[1]),
                                            external, P::f(detector[0], detector[1]), true, limit, peakReduction);
         emitLightRef<P>(0, frame);
-        linkFrameT<P>(frame);
-        // The floor's input-power history is shared in the same proportion before its next update.
-        put<P>(0, &CellState::inputPower, frame.inputPower);
-        if (limit)
-            frame.inputPower = linkedLimitInputPower<P>(frame.ownInputPower, frame.ownInputLowPower,
-                P::swap(frame.ownInputPower), P::swap(frame.ownInputLowPower));
+        if (linked())
+        {
+            linkFrameT<P>(frame);
+            // The floor's input-power history is shared in the same proportion before its next update.
+            put<P>(0, &CellState::inputPower, frame.inputPower);
+            if (limit)
+                frame.inputPower = linkedLimitInputPower<P>(frame.ownInputPower, frame.ownInputLowPower,
+                    P::swap(frame.ownInputPower), P::swap(frame.ownInputLowPower));
+        }
+        else if (limit)
+            frame.inputPower = frame.ownInputPower;
         advanceLightT<P>(0, frame, limit);
 #else
         const auto ownLeft = emitLight(0, prepareLight(0, input[0], 0.0f, sidechain[0], external, detector[0], true,

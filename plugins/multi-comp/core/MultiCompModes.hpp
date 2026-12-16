@@ -1426,6 +1426,7 @@ public:
 
     // OPTO stereo link (see kOptoLinkAtDriveDefault). MultiCompDSP asks which
     // form is active and hands over the link amount once per sample.
+    bool optoCanPairIndependentChannels() const noexcept { return optoCell.canPairIndependentChannels(); }
     bool optoLinksAtDrive() const noexcept { return optoLinkAtDrive; }
 
     // One stereo sample of OPTO. With a link amount set the two cells advance together from their linked
@@ -1446,7 +1447,7 @@ public:
                           const MultiCompParameterState& p, bool external,
                           const std::array<float, 2>& detector, OptoStageFeed& left, OptoStageFeed& right) noexcept
     {
-        if (!optoCell.linked())
+        if (!optoCell.linked() && !optoCanPairIndependentChannels())
         {
             processOptoPreStage(input[0], 0, sidechain[0], p, external, detector[0], true, false, 1.0f, left);
             processOptoPreStage(input[1], 1, sidechain[1], p, external, detector[1], true, false, 1.0f, right);

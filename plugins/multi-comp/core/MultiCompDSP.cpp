@@ -2667,11 +2667,11 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     for (int ch = 0; ch < nCh; ++ch)
         oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audioPhaseBlock[static_cast<size_t>(ch)].data());
 
-    if (optoCellLink)
+    // With internal keys the two independent detectors also have their
+    // own upsampled feeds. The external path needs separate interpolation.
+    const bool independentPair = nCh == 2 && !link && !external && modes.optoCanPairIndependentChannels();
+    if (optoCellLink || independentPair)
     {
-        // The cell ORs the two panel drives sample by sample, so the pair
-        // advances together: channel 0 then channel 1 at every
-        // oversampling phase, each on its own detector.
         const float* audioLeft = audioPhaseBlock[0].data();
         const float* audioRight = audioPhaseBlock[1].data();
         auto* feedLeft = optoStageFeeds[0].data();
@@ -2697,10 +2697,17 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
                                        modeParams, external, {{leftDetector, rightDetector}},
                                        feedLeft[k], feedRight[k]);
             }
-            const float scLevel = std::max(std::abs(sc0[i]), std::abs(sc1[i]));
-            previousOversampledSidechain = {{
-                std::abs(sc0[i]) * (1.0f - linkAmount) + scLevel * linkAmount,
-                std::abs(sc1[i]) * (1.0f - linkAmount) + scLevel * linkAmount}};
+            if (independentPair)
+                previousOversampledSidechain = midSideDetector
+                    ? std::array<float, 2>{{(sc0[i] + sc1[i]) * 0.5f, (sc0[i] - sc1[i]) * 0.5f}}
+                    : std::array<float, 2>{{sc0[i], sc1[i]}};
+            else
+            {
+                const float scLevel = std::max(std::abs(sc0[i]), std::abs(sc1[i]));
+                previousOversampledSidechain = {{
+                    std::abs(sc0[i]) * (1.0f - linkAmount) + scLevel * linkAmount,
+                    std::abs(sc1[i]) * (1.0f - linkAmount) + scLevel * linkAmount}};
+            }
             previousOversampledSidechainValid = {{true, true}};
             previousOptoOwnSidechain = {{sc0[i], sc1[i]}};
         }
