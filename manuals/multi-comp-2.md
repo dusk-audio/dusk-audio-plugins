@@ -259,6 +259,8 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 - **SC LISTEN:** off by default. Replaces the output with the detector's signal, after its filters, the sidechain EQ and TRUE PEAK, so you hear what drives the compression. The gain reduction meters rest while you listen. Turn it off before you bounce.
 - **LOW FREQ / LOW GAIN:** a low shelf on the detector, 60 to 500 Hz (default 100 Hz), -12 to +12 dB (default 0 dB). **HIGH FREQ / HIGH GAIN:** a high shelf, 2 to 16 kHz (default 8 kHz), -12 to +12 dB (default 0 dB). Both act on the detector only, in every mode. Cut LOW GAIN to stop bass from driving the compressor; boost HIGH GAIN to make it react to sibilance or cymbals.
 
+**Logic Pro on a mono track.** When you select a stereo track directly as the sidechain, Logic can feed only its left channel to a mono insert. A sound panned hard right then won't trigger compression. To key from both sides, make a mono mix of the key first and select that mix as the sidechain. Check each side with SC LISTEN before setting the threshold.
+
 **PROCESSING**
 
 - **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the compressor and DRIVE at two or four times the host rate to keep their distortion from aliasing; 4X costs the most CPU. OPTO, FET BLACK and FET BLUE were tuned at 2X. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample.
