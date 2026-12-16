@@ -720,6 +720,7 @@ public:
         D emitWeight = L::d(1.0), emitPrior = L::d(1.0), emitFade = L::d(0.0), clockLight = L::d(0.0);
         // Rate weight of the panel whose light reaches the populations.
         D photoRateWeight = L::d(0.0);
+        D residualChargeRate = L::d(0.0);
         // timeScale() of the two lights emitLight's charge sums already evaluated, with the lights they were
         // evaluated at (NaN: none): advanceLight reuses a value whose light has not changed since (linkedFrame
         // can replace the light with the partner's).
@@ -1366,6 +1367,12 @@ public:
             spent1 = L::sel(vabs(spent1) < Kd(1.0e-30), Kd(0.0), spent1);
             putAt<L>(ch, &CellState::chargeSpent, 0, spent0);
             putAt<L>(ch, &CellState::chargeSpent, 1, spent1);
+            // A single bright lobe leaves more residual drive than a reversal
+            // that puts both stores into refill credit. Link this contribution
+            // like light, keeping the two polarity stores local to each panel.
+            const D spent = vmax(spent0, spent1);
+            frame.residualChargeRate = vmax(Kd(1200.0) * vmin(spent, Kd(1.0)),
+                                            Kd(400.0) * vmin(-spent, Kd(1.0)));
         }
         frame.clockLight = light;   // the panel's emission without the shape below
         if (cellParams.emitPeakExp > 0.0f || cellParams.emitRiseGain != 0.0f)
@@ -1620,13 +1627,7 @@ public:
                     const D remaining = Kd(1.0) - x;
                     const D bright = vclamp((light - Kd(500.0)) * Kd(0.0005), Kd(0.0), Kd(1.0));
                     const D freshExposure = vmax(Kd(0.0), Kd(1.0) - Kd(160.0) * fill);
-                    // The faster edges of opposite-polarity pulses already
-                    // accelerate the cell via photoRateWeight. Fade out the
-                    // extra charge across the measured slew range so it
-                    // does not persist into the next two milliseconds.
-                    const D weight = vclamp((Kd(0.12) - frame.photoRateWeight) * Kd(1.0 / 0.03),
-                                            Kd(0.0), Kd(1.0));
-                    chargeRate = chargeRate + Kd(16.0) * x * remaining * remaining * bright * freshExposure * weight;
+                    chargeRate = chargeRate + Kd(16.0) * x * remaining * remaining * bright * freshExposure;
                 }
             }
             chargeStep = chargeStep * chargeRate;
@@ -1643,6 +1644,20 @@ public:
         if (cellParams.flashCharge > 0.0f)
             population[3] = (population[3] + chargeStep * Kd(cellParams.flashCharge) * light)
                 / (Kd(1.0) + releaseStep * (Kd(cellParams.flashRelease) + Kd(cellParams.flashBimolecular) * population[3]));
+        // A short, bright exposure can keep charging the flash population
+        // after the drive falls. Use trap occupancy relative to the fast
+        // population as the delay, and taper out as the traps fill.
+        if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f && cellParams.flashCharge > 0.0f)
+        {
+            const D filled = trap * Kd(invTrapCapacity);
+            if (L::any(filled < Kd(0.02) && population[0] > Kd(0.16)))
+            {
+                const D rise = vclamp((filled - Kd(0.0175) * population[0]) * Kd(1000.0), Kd(0.0), Kd(1.0));
+                const D fade = vmax(Kd(0.0), Kd(1.0) - Kd(50.0) * filled);
+                const D depth = vclamp((population[0] - Kd(0.16)) * Kd(12.5), Kd(0.0), Kd(1.0));
+                population[3] = population[3] + Kd(dt) * frame.residualChargeRate * depth * rise * fade;
+            }
+        }
         if (cellParams.trapCapture > 0.0f)
         {
             const D fill = cellParams.trapCapacity > 0.0f
@@ -1817,6 +1832,7 @@ public:
         LightFrame frame = own;
         const double partnerLight = w * partner.light;
         frame.light = std::max(own.light, partnerLight);
+        frame.residualChargeRate = std::max(own.residualChargeRate, w * partner.residualChargeRate);
         const double rateAtTie = std::max(own.photoRateWeight, partner.photoRateWeight);
         frame.photoRateWeight = own.light == partnerLight ? rateAtTie
             : own.light < partnerLight ? partner.photoRateWeight : own.photoRateWeight;
@@ -1901,6 +1917,7 @@ public:
         frame.photoRateWeight = L::sel(equalLight, vmax(frame.photoRateWeight, partnerRate),
                                       L::sel(linkWins, partnerRate, frame.photoRateWeight));
         frame.light = vmax(frame.light, partnerLight);
+        frame.residualChargeRate = vmax(frame.residualChargeRate, w * L::swap(frame.residualChargeRate));
         frame.lawLight = vmax(frame.lawLight, w * L::swap(frame.lawLight));
         frame.clockLight = vmax(frame.clockLight, w * L::swap(frame.clockLight));
         frame.floorDrive = vmax(frame.floorDrive, w * L::swap(frame.floorDrive));
