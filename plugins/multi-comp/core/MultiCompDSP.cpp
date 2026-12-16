@@ -27,6 +27,14 @@ float globalLookaheadForMode(MultiCompMode mode, float milliseconds) noexcept
         ? std::clamp(milliseconds, 0.0f, 10.0f) : 0.0f;
 }
 
+int lookaheadLatency(MultiCompMode mode, float globalMs, float digitalMs, double rate) noexcept
+{
+    const int global = lookaheadHostSamples(globalLookaheadForMode(mode, globalMs), rate);
+    const int digital = mode == MultiCompMode::Digital
+        ? lookaheadHostSamples(std::clamp(digitalMs, 0.0f, 10.0f), rate) : 0;
+    return global + digital;
+}
+
 // The Oversampling parameter's factor: 0 off, 1 2x, 2 4x.
 int oversamplingFactorForSetting(int setting) noexcept
 {
@@ -3146,10 +3154,7 @@ int MultiCompDSP::getLatencySamples() const noexcept
 int MultiCompDSP::latencySamplesForMode(MultiCompMode mode, float globalLookaheadMs,
                                         float digitalLookaheadMs) const noexcept
 {
-    const int lookahead = lookaheadSamples(globalLookaheadForMode(mode, globalLookaheadMs));
-    const int digital = mode == MultiCompMode::Digital
-        ? lookaheadSamples(std::clamp(digitalLookaheadMs, 0.0f, 10.0f)) : 0;
-    return baseLatencyForMode(mode) + lookahead + digital;
+    return baseLatencyForMode(mode) + lookaheadLatency(mode, globalLookaheadMs, digitalLookaheadMs, sampleRate);
 }
 
 int MultiCompDSP::lookaheadSamples(float milliseconds) const noexcept
@@ -3179,12 +3184,14 @@ int MultiCompDSP::getHostLatencySamples() const noexcept
     return carried >= 0 ? carried : getRequestedHostLatencySamples();
 }
 
-int MultiCompDSP::getRequestedHostLatencySamples() const noexcept
+int MultiCompDSP::getRequestedHostLatencySamples(double hostRate) const noexcept
 {
     const auto mode = static_cast<MultiCompMode>(std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7));
-    return latencySamplesForMode(mode, params.globalLookahead.load(std::memory_order_relaxed),
-                                 params.digitalLookahead.load(std::memory_order_relaxed))
-        + getMaximumLatencyPaddingSamples() - baseLatencyForMode(mode);
+    // All modes are padded to Opto's delay. The oversampler has no prepared storage yet
+    // when the host reuses the previous instance's rate and block size.
+    return static_cast<int>(std::lround(MultiCompOversamplerWide::kMaxLatency)) + optoStageLatencyHost(hostRate)
+        + lookaheadLatency(mode, params.globalLookahead.load(std::memory_order_relaxed),
+                           params.digitalLookahead.load(std::memory_order_relaxed), hostRate);
 }
 
 int MultiCompDSP::getLatencyPaddingSamples() const noexcept

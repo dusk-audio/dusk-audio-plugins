@@ -111,7 +111,9 @@ public:
     int getHostLatencySamples() const noexcept;
     // Latency a fresh activation would use at the prepared rate, even if
     // the last audio block still carries a different configuration.
-    int getRequestedHostLatencySamples() const noexcept;
+    int getRequestedHostLatencySamples() const noexcept { return getRequestedHostLatencySamples(sampleRate); }
+    // Hosts may query the configured rate before prepare() has run.
+    int getRequestedHostLatencySamples(double hostRate) const noexcept;
     int getLatencyPaddingSamples() const noexcept;
     int getMaximumLatencyPaddingSamples() const noexcept;
 
