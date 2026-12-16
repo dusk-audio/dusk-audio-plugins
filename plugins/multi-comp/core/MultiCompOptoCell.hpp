@@ -1037,15 +1037,25 @@ public:
             emitPeakPrev = L::sel(visfinite(emitPeakPrev), emitPeakPrev, Kd(0.0));
             put<L>(ch, &CellState::emitPeakPrev, emitPeakPrev);
             put<L>(ch, &CellState::emitPeakCur, emitPeakCur);
-            // A lane whose light is exactly zero and whose last emission is zero takes nothing from the weight, the
-            // fade or the prior below: they multiply the zero light, and the charge term's trapezoid reads the fade
-            // against the zero last emission. With every lane so they are skipped, the state above still advancing;
-            // the shape's sin / cos and reference-log expansions then refresh from wherever the turn and the
-            // reference have moved (results change at the rounding level).
-            const auto shapeIdle = light == Kd(0.0) && get<L>(ch, &CellState::emitLastEmitted) == Kd(0.0);
+            // Outside the shaping band the fade is zero, so the weight is unity and the trapezoid has no effect.
+            // Keep tracking power and peaks above. The turn and log expansions refresh on re-entry as after silence.
+            const D ratio = vclamp(emitSlewPower / vmax(emitDrivePower, Kd(1.0e-30)), Kd(1.0e-4), Kd(1.0e4));
+            D fade = Kd(1.0);
+            if (cellParams.emitFadeHiKHz > cellParams.emitFadeLoKHz)
+            {
+                const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
+                fade = vclamp((ratio - Kd(lo)) * Kd(invFadeLowSpan), Kd(0.0), Kd(1.0));
+            }
+            if (cellParams.emitFadeTopHiKHz > cellParams.emitFadeTopLoKHz)
+            {
+                const double hi = static_cast<double>(cellParams.emitFadeTopHiKHz) * cellParams.emitFadeTopHiKHz;
+                fade = fade * vclamp((Kd(hi) - ratio) * Kd(invFadeTopSpan), Kd(0.0), Kd(1.0));
+            }
+            // At zero light the previous emission can still contribute through the trapezoid.
+            const auto shapeIdle = fade == Kd(0.0) ||
+                (light == Kd(0.0) && get<L>(ch, &CellState::emitLastEmitted) == Kd(0.0));
             if (!L::all(shapeIdle))
             {
-                const D ratio = vclamp(emitSlewPower / vmax(emitDrivePower, Kd(1.0e-30)), Kd(1.0e-4), Kd(1.0e4));
                 const D halfTurn = vmin(Kd(3.141592653589793 * 1000.0) * vsqrt(ratio) * Kd(dt), Kd(1.2));
                 // sin and cos of the half turn on their second-order expansion about the last exact evaluation, which
                 // is redone (per lane) once the turn has moved kShapeTurnTolerance from it: error <= d^3 / 6.
@@ -1089,17 +1099,7 @@ public:
                     }
                     w = L::sel(beyond, w, shaped);
                 }
-                D fade = L::sel(beyond, Kd(0.0), Kd(1.0));
-                if (cellParams.emitFadeHiKHz > cellParams.emitFadeLoKHz)
-                {
-                    const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
-                    fade = fade * vclamp((ratio - Kd(lo)) * Kd(invFadeLowSpan), Kd(0.0), Kd(1.0));
-                }
-                if (cellParams.emitFadeTopHiKHz > cellParams.emitFadeTopLoKHz)
-                {
-                    const double hi = static_cast<double>(cellParams.emitFadeTopHiKHz) * cellParams.emitFadeTopHiKHz;
-                    fade = fade * vclamp((Kd(hi) - ratio) * Kd(invFadeTopSpan), Kd(0.0), Kd(1.0));
-                }
+                fade = L::sel(beyond, Kd(0.0), fade);
                 // An idle lane's expansion is not refreshed and may read NaN: its level is taken as the floor's.
                 const D referenceDb = L::sel(reference > Kd(1.0e-30) && !shapeIdle,
                     Kd(8.685889638065035) * expandedLog<L>(ch, reference, 0.0, &CellState::referenceAt,
