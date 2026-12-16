@@ -44,15 +44,15 @@ Draft reviewed 2026-12-16. Before publishing the text below the line, check the 
   harmonic (3.145051 dB). The November 3 audit below counted individual readings
   over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
   the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
-- Recheck CPU against the corresponding references (#489). The 48 kHz stereo AU burst test with 256-frame
-  blocks and 2× selected was within budget for all six modeled modes on macOS arm64. With DAF
-  4e982914, Opto took 1.43× the reference CPU at 192 kHz. At 48 kHz and 4×, Opto, FET Black and
-  FET Blue took 1.76×, 1.62× and 1.46× respectively. Skipping Opto shaping at zero fade brought
-  the 192 kHz ratio to 1.34–1.35× and the 48 kHz 4× ratio to 1.72–1.73× in two runs.
-  For Studio VCA, match Auto Release on both
+- Require CPU parity with the corresponding reference at every supported rate and setting (#489).
+  At f748b638 on macOS arm64, the 48 kHz stereo AU burst test with 256-frame blocks and 2× selected
+  measured 0.650–0.907× reference CPU for the six modeled modes. At 4×, Opto, FET Black and FET Blue
+  still took 1.719×, 1.607× and 1.460× respectively. For Studio VCA, match Auto Release on both
   devices and use the attack value Focusrite Red 3 reads back. See the playbook for the original modes.
-  Opto's 192 kHz burst level difference was 1.49 dB at full bandwidth and 0.69 dB with the same
-  band-limited source used at 48, 96 and 192 kHz. The full-band difference remains measurable.
+  With the high-rate Opto bandwidth and detector changes, the 192 kHz 2× ratio fell from 1.36× to
+  0.918× and the full-band burst level difference from +1.50 to +0.834 dB. Recheck small blocks.
+  At 88.2 and 96 kHz 4×, Opto still exceeded both the CPU budget and the 1 dB target.
+  Track the separate harmonic and short-event errors in #502.
 
 ---
 
