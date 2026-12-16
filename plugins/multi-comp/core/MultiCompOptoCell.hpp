@@ -915,8 +915,12 @@ public:
         const F depthPeakWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(0.125f), Kf(0.0f), Kf(1.0f));
         F compressDetector = loop + compressShelfWeight * (biquad<L>(depthWeighting[0][0], depthWeightingState[0], ch, loop) - loop);
         F limitDetector = loop + limitShelfWeight * (biquad<L>(depthWeighting[0][2], depthWeightingState[2], ch, loop) - loop);
+        // The 20 kHz peak builds later on the Compress dial than the shelf. Full
+        // weighting at moderate Peak Reduction over-compresses loud treble by
+        // up to 1.58 dB in the core. Keep the measured full-depth response from 85 up.
+        const float compressPeak = std::clamp(1.0f + (peakReduction - 85.0f) * 0.05f, 0.35f, 1.0f);
         compressDetector = compressDetector
-            + depthPeakWeight * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
+            + depthPeakWeight * Kf(compressPeak) * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
         limitDetector = limitDetector + depthPeakWeight * (biquad<L>(depthWeighting[0][3], depthWeightingState[3], ch, limitDetector) - limitDetector);
         if (cellParams.depthWeighting != 0.0f)
             loop = limit ? limitDetector : compressDetector;
