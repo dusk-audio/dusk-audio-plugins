@@ -39,10 +39,11 @@ Draft reviewed 2026-12-16. Before publishing the text below the line, check the 
   to 0.921586 dB worst level error, with 9.445154 degrees worst phase error. The low-frequency second
   harmonic improved from 1.016727 to 0.947071 dB. Both level errors are below 1 dB but still exceed
   their respective 0.25 and 0.35 dB test limits. Third-harmonic phase also exceeds the 3 degree limit.
-  Errors over 1 dB include Opto harmonic level (1.843468 dB), short-event charge (1.758343 dB fitted),
-  crest response (1.384816 dB fitted, 1.081919 dB held out) and FET Black low-frequency fifth
-  harmonic (3.145051 dB). The November 3 audit below counted individual readings
-  over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
+  With #503 and DAF #151, 23 assertions remain (12 Opto, 11 FET Black). Opto's worst harmonic
+  level and even/odd errors fell to 0.963425 and 0.942422 dB. Errors over 1 dB include Opto
+  short-event charge (1.696908 dB fitted), release (1.118011 dB), crest response (1.326066 dB
+  fitted, 1.041661 dB held out) and FET Black low-frequency fifth harmonic (3.145051 dB).
+  The November 3 audit below counted individual readings over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
   the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
 - Require CPU parity with the corresponding reference at every supported rate and setting (#489).
   At f748b638 on macOS arm64, the 48 kHz stereo AU burst test with 256-frame blocks and 2× selected
@@ -51,7 +52,9 @@ Draft reviewed 2026-12-16. Before publishing the text below the line, check the 
   devices and use the attack value Focusrite Red 3 reads back. See the playbook for the original modes.
   With the high-rate Opto bandwidth and detector changes, the 192 kHz 2× ratio fell from 1.36× to
   0.918× and the full-band burst level difference from +1.50 to +0.834 dB. Recheck small blocks.
-  At 88.2 and 96 kHz 4×, Opto still exceeded both the CPU budget and the 1 dB target.
+  At 88.2 and 96 kHz 4×, filtering the Opto audio and key brought burst level errors from
+  +1.090 and +1.111 dB to +0.792 and +0.797 dB. CPU still exceeded budget at 1.625× and
+  1.623× respectively. Recheck both rates and all three settings on the release binaries.
   Track the separate harmonic and short-event errors in #502.
 
 ---

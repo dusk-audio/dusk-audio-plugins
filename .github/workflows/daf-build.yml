@@ -313,7 +313,7 @@ jobs:
       # "version `GLIBC_2.38' not found". The host is pinned to ubuntu-22.04
       # too, but the container is what guarantees the floor.
       # Same approach as build.yml.
-      image: ubuntu:22.04
+      image: public.ecr.aws/docker/library/ubuntu:22.04
     permissions:
       contents: read
     strategy:
@@ -655,7 +655,7 @@ jobs:
       # glibc 2.35 for loadability on Ubuntu 22.04 / Debian 12 arm64 hosts —
       # the bare 24.04 runner links against glibc 2.38+ symbols. Same as
       # build.yml's arm64 job.
-      image: ubuntu:22.04
+      image: public.ecr.aws/docker/library/ubuntu:22.04
     permissions:
       contents: read
     strategy:
