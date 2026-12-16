@@ -697,6 +697,38 @@ inline constexpr std::array<float, 59> kFetBlueAmplifierBreaks{{
     0.161391258f, 0.210838541f, 0.275435567f, 0.359823883f, 0.470067263f, 0.614087164f,
     0.802232027f, 1.04802108f, 1.36911523f, 1.78858674f, 2.33657646f, 3.05246019f,
     3.98767734f, 5.20942736f, 6.80549955f, 8.89057827f, 11.6144857f}};
+
+// Only Blue uses the piecewise amplifier. Its symmetric knots are more than
+// 25% apart on either side of zero. Four equal bins per octave therefore
+// contain at most one knot each. The two extremes are held by the caller.
+inline int fetBlueAmplifierSegment(float x) noexcept
+{
+    static constexpr int centre = static_cast<int>(kFetBlueAmplifierBreaks.size() / 2);
+    static constexpr auto segments = [] {
+        std::array<int, 48> table{};
+        float base = 1.0f / 256.0f;
+        int index = 0;
+        for (int i = 0; i < 48; ++i)
+        {
+            const float lower = base * (1.0f + 0.25f * (i % 4));
+            while (index + 1 < centre && kFetBlueAmplifierBreaks[centre + index + 1] < lower) ++index;
+            table[static_cast<size_t>(i)] = index;
+            if (i % 4 == 3) base *= 2.0f;
+        }
+        return table;
+    }();
+
+    // Exponent and two high mantissa bits, spanning 2^-8 to 2^4. Compare
+    // against the original signed knot to preserve the tie rule on both sides.
+    static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559);
+    std::uint32_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    const int bin = static_cast<int>((bits & 0x7fffffffu) >> 21) - 4 * (127 - 8);
+    const int offset = segments[static_cast<size_t>(std::clamp(bin, 0, 47))];
+    const int knot = x < 0.0f ? centre - offset - 1 : centre + offset + 1;
+    return knot - 1 + (x >= kFetBlueAmplifierBreaks[static_cast<size_t>(knot)]);
+}
+
 inline constexpr std::array<std::array<float, 4>, 58> kFetBlueAmplifierCubics{{
     {{-1.20368552f, 0.0141279018f, -0.0104253301f, 0.00192192779f}},
     {{-1.20371187f, 0.000112858092f, 0.00528013334f, -0.00192120764f}},
@@ -5482,12 +5514,7 @@ private:
             const float d = breaks[last] - breaks[last - 1];
             return (((c[3] * d + c[2]) * d + c[1]) * d + c[0]) * fetAmplifierReference;
         }
-        int low = 0, high = last;            // breaks[low] <= x < breaks[high]
-        while (high - low > 1)
-        {
-            const int middle = (low + high) / 2;
-            if (breaks[middle] <= x) low = middle; else high = middle;
-        }
+        const int low = fetBlueAmplifierSegment(x);
         const auto& c = v.amplifierCubics[static_cast<size_t>(low)];
         const float d = x - breaks[low];
         return (((c[3] * d + c[2]) * d + c[1]) * d + c[0]) * fetAmplifierReference;

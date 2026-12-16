@@ -15074,6 +15074,27 @@ void testFetBlueRatioGainsMatchReference()
 // The amplifier with the gain element out: gain change, H2 and H3 at 1 kHz.
 void testFetBlueAmplifierMatchesReference()
 {
+    // The reference binary search is constant between consecutive knots.
+    // Check both sides of every possible transition in either lookup.
+    const auto& knots = duskaudio::kFetBlueAmplifierBreaks;
+    int checked = 0, mismatches = 0;
+    const auto check = [&](float edge) {
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        for (float x : {std::nextafter(edge, -inf), edge, std::nextafter(edge, inf)})
+        {
+            if (x <= knots.front() || x >= knots.back()) continue;
+            const int expected = static_cast<int>(std::upper_bound(knots.begin(), knots.end(), x) - knots.begin()) - 1;
+            ++checked;
+            if (duskaudio::fetBlueAmplifierSegment(x) != expected) ++mismatches;
+        }
+    };
+    for (float knot : knots) check(knot);
+    for (int octave = -8; octave < 4; ++octave)
+        for (int i : {-7, -6, -5, -4, 4, 5, 6, 7})
+            check(std::ldexp(static_cast<float>(i), octave - 2));
+    std::printf("FET BLUE amplifier segments: %d checks, %d mismatches\n", checked, mismatches);
+    require(checked > 400 && mismatches == 0, "Blue amplifier segments agree with binary search at every boundary");
+
     namespace fx = fetBlueFixtures;
     std::vector<float> levels;
     for (int level = -40; level <= 0; level += 4) levels.push_back(static_cast<float>(level));

@@ -2,10 +2,11 @@
 
 Draft reviewed 2026-12-16. Before publishing the text below the line, check the following.
 
-- Keep the live page hidden through early access. For the first public release, set `published: true` in
-  `_plugins/multi-comp-2.md` on the website release branch. Set the page and catalog versions, mark the catalog
-  entry released and featured, add the dated changelog and build the manual PDF. In the isolated rehearsal,
-  catalog changes alone passed manual preflight but left the page hidden (#473). Check both Multi-Comp pages
+- Keep the live page hidden through early access. Before the first public release, confirm that
+  [website PR #52](https://github.com/dusk-audio/dusk-audio.github.io/pull/52) has merged (#473).
+  Leave `published: false` in `_plugins/multi-comp-2.md`. The website enables the page when the catalog
+  marks the plugin released. Set the page and catalog versions, mark the entry released and featured,
+  add the dated changelog and build the manual PDF. Check both Multi-Comp pages
   in the generated site, including `_site/plugins/multi-comp-2/index.html`, its screenshot, manual, install
   paths and four download links. After a clean Jekyll build, run
   `sh plugins/multi-comp/tests/check_release_site.sh "$DUSK_WEBSITE_REPO/_site"` from the plugins repo.
