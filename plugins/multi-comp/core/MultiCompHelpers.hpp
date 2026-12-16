@@ -499,10 +499,17 @@ public:
     }
     void setFactor(int factorValue, int inputDelay = 0) noexcept
     {
+        // With the Opto input FIR at 88.2/96 kHz, the 47-tap stage covers
+        // the remaining passband and matches the detector's interpolation.
+        // Park the idle stage at 1x so it restarts without stale audio.
+        const bool classic = inputDelay > 0 && factorValue == 2;
+        if (classic != useClassic) reset();
+        useClassic = classic;
         factor = factorValue;
         oversamplingOff = factorValue <= 1;
         use4x = factorValue >= 4;
-        oversampler.setFactor(oversamplingOff ? 1 : (use4x ? 4 : 2));
+        oversampler.setFactor(oversamplingOff || useClassic ? 1 : (use4x ? 4 : 2));
+        classicStage.setFactor(useClassic ? 2 : 1);
         // The streaming decimators emit their odd polyphase sample, making the
         // rendered delays 62.5 (2x) and 65.75 (4x) with the 127-tap wide stage
         // (22.5 / 25.75 with the classic 47-tap set). Exact phase-rate padding
@@ -514,13 +521,13 @@ public:
             phaseDelay.fill(0.0f);
             phaseWritePosition = 0;
         }
-        // At 1x the high-rate Opto input filter consumes part of that same budget.
-        compensationDelay = std::clamp(maxLatency - (oversamplingOff ? inputDelay
-            : static_cast<int>(std::lround(oversampler.latency()))), 0, maxLatency);
+        const float stageDelay = useClassic ? classicStage.latency() : oversampler.latency();
+        compensationDelay = std::clamp(maxLatency - inputDelay - static_cast<int>(std::lround(stageDelay)), 0, maxLatency);
     }
     void reset() noexcept
     {
         oversampler.reset();
+        classicStage.reset();
         std::fill(compensation.begin(), compensation.end(), 0.0f);
         phaseDelay.fill(0.0f);
         writePosition = 0;
@@ -533,14 +540,15 @@ public:
             const float wet = oversampler.processSample(input, static_cast<Fn&&>(fn));
             return compensateBaseRate(wet);
         }
-        const float wet = oversampler.processSample(input, [this, &fn](float sample) noexcept {
+        const auto delayedPhase = [this, &fn](float sample) noexcept {
             const float processed = fn(sample);
             const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
             phaseDelay[static_cast<size_t>(phaseWritePosition)] = processed;
             phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
             return delayed;
-        });
-        return compensateBaseRate(wet);
+        };
+        return compensateBaseRate(useClassic ? classicStage.processSample(input, delayedPhase)
+                                             : oversampler.processSample(input, delayedPhase));
     }
     template <class Fn> float processSample(float input, Fn&& fn) noexcept { return process(input, static_cast<Fn&&>(fn)); }
     // process() over a block, for a phase function that does not feed back
@@ -550,7 +558,7 @@ public:
     template <class Fn> void processBlock(const float* input, float* output, int n,
                                           float* phases, Fn&& fn) noexcept
     {
-        const int phaseCount = oversampler.getFactor();
+        const int phaseCount = getFactor();
         upsampleBlock(input, n, phases);
         for (int i = 0; i < n; ++i)
             for (int phase = 0; phase < phaseCount; ++phase)
@@ -561,13 +569,14 @@ public:
     // getFactor() per sample. downsampleBlock() consumes `phases`.
     void upsampleBlock(const float* input, int n, float* phases) noexcept
     {
-        oversampler.upsampleBlock(input, n, phases, blockScratch.data());
+        if (useClassic) classicStage.upsampleBlock(input, n, phases, blockScratch.data());
+        else oversampler.upsampleBlock(input, n, phases, blockScratch.data());
     }
     void downsampleBlock(float* phases, int n, float* output) noexcept
     {
         // downsampleSample()'s phase delay, phase by phase in order.
         if (phaseDelaySamples > 0)
-            for (int k = 0; k < n * oversampler.getFactor(); ++k)
+            for (int k = 0; k < n * getFactor(); ++k)
             {
                 const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
                 phaseDelay[static_cast<size_t>(phaseWritePosition)] = phases[k];
@@ -576,22 +585,24 @@ public:
             }
         // compensateBaseRate() for every sample: delayLineBlock() is the same ring a block at a time. At 1x the
         // phases are the host-rate samples already.
-        if (oversampler.getFactor() == 1)
+        if (getFactor() == 1)
         {
             compensateBaseRateBlock(phases, output, n);
             return;
         }
-        oversampler.downsampleBlock(phases, n, decimated.data(), blockScratch.data());
+        if (useClassic) classicStage.downsampleBlock(phases, n, decimated.data(), blockScratch.data());
+        else oversampler.downsampleBlock(phases, n, decimated.data(), blockScratch.data());
         compensateBaseRateBlock(decimated.data(), output, n);
     }
-    int getFactor() const noexcept { return oversampler.getFactor(); }
+    int getFactor() const noexcept { return useClassic ? 2 : oversampler.getFactor(); }
     void upsampleSample(float input, float* phases) noexcept
     {
-        oversampler.upsampleSample(input, phases);
+        if (useClassic) classicStage.upsampleSample(input, phases);
+        else oversampler.upsampleSample(input, phases);
     }
     float downsampleSample(float* phases) noexcept
     {
-        const int phaseCount = oversampler.getFactor();
+        const int phaseCount = getFactor();
         if (phaseDelaySamples > 0)
             for (int phase = 0; phase < phaseCount; ++phase)
             {
@@ -600,7 +611,7 @@ public:
                 phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
                 phases[phase] = delayed;
             }
-        return compensateBaseRate(oversampler.downsampleSample(phases));
+        return compensateBaseRate(useClassic ? classicStage.downsampleSample(phases) : oversampler.downsampleSample(phases));
     }
     float latency() const noexcept { return static_cast<float>(maxLatency); }
     bool isOversamplingOff() const noexcept { return oversamplingOff; }
@@ -618,7 +629,7 @@ public:
                   "wide and classic stage lengths must differ by a multiple of four");
     int hostSidechainAlignmentSamples() const noexcept
     {
-        return oversamplingOff ? 0 : kHostSidechainAlignmentSamples;
+        return oversamplingOff || useClassic ? 0 : kHostSidechainAlignmentSamples;
     }
 private:
     float compensateBaseRate(float wet) noexcept
@@ -641,6 +652,8 @@ private:
         delayLineBlock(compensation.data(), static_cast<int>(compensation.size()), writePosition,
                        compensationDelay, wet, output, n);
     }
+    MultiCompOversampler classicStage;
+    bool useClassic = false;
     MultiCompOversamplerWide oversampler;   // 127-tap stage A: flat to 20 kHz at 44.1 kHz
     bool oversamplingOff = false, use4x = false;
     std::vector<float> compensation;

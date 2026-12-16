@@ -262,8 +262,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     vcaOutputGains.assign(static_cast<size_t>(maxBlock), 1.0f);
     vcaPhases.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : vcaFeedScratch) v.assign(static_cast<size_t>(maxBlock), 0.0f);
-    if (OptoBandwidth::active(sampleRate))
-        for (auto& filter : optoBandwidth) filter.prepare(maxBlock);
+    if (OptoBandwidth::delay(sampleRate) > 0)
+        for (auto& filter : optoBandwidth) filter.prepare(maxBlock, sampleRate);
     for (auto& v : audioPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : optoOwnPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : outputPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
@@ -940,7 +940,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // Keep both Opto FIR histories in physical channels across routing changes.
     // Only the wet path uses the filtered key. Listen keeps its original timing.
     const float* modeKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
-    if (mode == MultiCompMode::Opto && OptoBandwidth::active(sampleRate))
+    if (mode == MultiCompMode::Opto && OptoBandwidth::delay(sampleRate) > 0)
     {
         if (lastMode >= 0 && lastMode != static_cast<int>(mode))
             for (auto& filter : optoBandwidth) filter.reset();
@@ -1846,8 +1846,7 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     const float linkAmount = std::clamp(params.stereoLink.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    const int inputDelay = mode == MultiCompMode::Opto && OptoBandwidth::active(sampleRate)
-        ? OptoBandwidth::delay : 0;
+    const int inputDelay = mode == MultiCompMode::Opto ? OptoBandwidth::delay(sampleRate) : 0;
     for (auto& os : oversamplers) os.setFactor(actualOs, inputDelay);
     optoLinkedDetectorUpsampler.setFactor(actualOs);
     for (auto& os : optoOwnDetectorUpsamplers) os.setFactor(actualOs);

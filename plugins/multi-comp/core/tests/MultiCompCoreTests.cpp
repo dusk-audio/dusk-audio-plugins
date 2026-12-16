@@ -5570,14 +5570,15 @@ void testOptoHighRateBandwidth()
     }
     require(routesMatch, "Opto retains physical channel history across M/S switches");
 
-    const auto level = [](int audioHz, int keyHz) {
-        constexpr int rate = 192000, block = 127;
+    const auto level = [](int rate, int setting, int audioHz, int keyHz) {
+        constexpr int block = 127;
         MultiCompDSP dsp;
         const bool keyed = keyHz != 0;
         dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
         dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, keyed ? 60.0f : 0.0f);
         dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
         dsp.setExternalSidechain(keyed);
+        dsp.setParameter(MultiCompDSP::Parameter::Oversampling, static_cast<float>(setting));
         dsp.prepare(rate, block);
         std::array<float, block> signal{}, key{}, result{};
         const float* inputs[]{signal.data()};
@@ -5599,15 +5600,45 @@ void testOptoHighRateBandwidth()
         }
         return 10.0 * std::log10(power / (rate / 4) + 1.0e-30);
     };
-    const double carrier = level(1000, 0);
-    const double pass = level(20000, 0), stop = level(30000, 0);
-    const double keyed = level(1000, 1000), ultrasonic = level(1000, 30000);
-    std::printf("Opto 192 kHz RMS: carrier %.3f pass %.3f stop %.3f keyed %.3f ultrasonic %.3f dBFS\n",
-                carrier, pass, stop, keyed, ultrasonic);
-    require(carrier > -35.0 && std::abs(pass - carrier - 0.8) < 1.0 && stop < carrier - 50.0,
-            "Opto keeps audible treble and rejects ultrasonic audio");
-    require(keyed < carrier - 5.0 && std::abs(ultrasonic - carrier) < 1.0,
-            "Opto responds to an audible external key and rejects an ultrasonic one");
+    bool audioOk = true, keyOk = true, aligned = true;
+    for (const int rate : {88200, 96000, 192000})
+        for (const int setting : {0, 1, 2})
+        {
+            const double carrier = level(rate, setting, 1000, 0);
+            const double pass = level(rate, setting, 20000, 0);
+            const double stop = level(rate, setting, 30000, 0);
+            const double keyed = level(rate, setting, 1000, 1000);
+            const double ultrasonic = level(rate, setting, 1000, 30000);
+            std::printf("Opto %d Hz %dx RMS: carrier %.3f pass %.3f stop %.3f keyed %.3f ultrasonic %.3f dBFS\n",
+                        rate, 1 << setting, carrier, pass, stop, keyed, ultrasonic);
+            audioOk &= carrier > -35.0 && std::abs(pass - carrier - 0.8) < 1.0 && stop < carrier - 50.0;
+            keyOk &= keyed < carrier - 5.0 && std::abs(ultrasonic - carrier) < 1.0;
+
+            // The input FIR and the phase-rate filters share the host latency budget.
+            MultiCompDSP dsp;
+            dsp.setHostLatencyPadding(true);
+            dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+            dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, 0.0f);
+            dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+            dsp.setParameter(MultiCompDSP::Parameter::Oversampling, static_cast<float>(setting));
+            constexpr int block = 192;
+            dsp.prepare(rate, block);
+            std::array<float, block> pulse{}, output{};
+            pulse.front() = 0.25f;
+            const float* in[]{pulse.data()};
+            float* out[]{output.data()};
+            dsp.processBlock(in, out, 1, block);
+            const auto peak = std::max_element(output.begin(), output.end(),
+                [](float a, float b) { return std::abs(a) < std::abs(b); });
+            const int index = static_cast<int>(peak - output.begin());
+            std::printf("Opto %d Hz %dx latency: reported %d peak %d amplitude %.6f\n",
+                        rate, 1 << setting, dsp.getHostLatencySamples(), index, *peak);
+            aligned &= std::abs(*peak) > 0.01f && index == dsp.getHostLatencySamples();
+        }
+    std::printf("Opto audio bandwidth %s, external key bandwidth %s\n", audioOk ? "pass" : "FAIL", keyOk ? "pass" : "FAIL");
+    require(audioOk, "Opto keeps audible treble and rejects ultrasonic audio");
+    require(keyOk, "Opto responds to an audible external key and rejects an ultrasonic one");
+    require(aligned, "Opto input bandwidth filter fits the reported latency");
 }
 
 // At 352.8 kHz and above, rounding a 20 Hz corner's coefficients to float puts
