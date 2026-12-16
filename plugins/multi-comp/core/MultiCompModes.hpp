@@ -4778,10 +4778,11 @@ private:
         bool valid = false;
         int ratioIndex = 0;
         float thresholdControlDb = 0.0f, attackPosition = 0.0f, releasePosition = 0.0f, sr = 0.0f;
-        float releaseDepthDb = 0.0f;
+        double invReleaseDepthDb = 0.0, fastDepthScale = 0.0, heldDepthScale = 0.0;
         float releaseScale = 0.0f;      // fbReleaseSeconds x the Release knob's factor x the ratio's scale
-        // fbTipReferenceShare: releaseScale and releaseDepthDb at the nominal Release position (0 while it is off)
-        float releaseScaleNominal = 0.0f, releaseDepthDbNominal = 0.0f;
+        // fbTipReferenceShare: the same terms at the nominal Release position (0 while it is off)
+        float releaseScaleNominal = 0.0f;
+        double invReleaseDepthDbNominal = 0.0;
         float releaseDecades = 0.0f;    // the Release knob's factor, in decades relative to its value at 0.5
         float tipShare = 0.0f;          // fbTipReferenceShare, times the voice's fast-Release share past nominal
         float fullCharge = 0.0f, lagStep = 1.0f;
@@ -4836,7 +4837,7 @@ private:
             const FetFeedbackTerms nominal
                 = fetFeedbackKnobTermsAt(ratioIndex, thresholdControlDb, attackPosition, fetNominalRelease, sr);
             t.releaseScaleNominal = nominal.releaseScale;
-            t.releaseDepthDbNominal = nominal.releaseDepthDb;
+            t.invReleaseDepthDbNominal = nominal.invReleaseDepthDb;
             // The Release knob's load toward its fast end (FetVoice::fastReleaseLoadDb, fastReleaseTipShares).
             const float faster = nominal.releaseDecades - t.releaseDecades;
             if (faster > 0.0f)
@@ -4926,12 +4927,22 @@ private:
             releaseFastEnd = std::max(
                 0.0f, 1.0f - travel / std::max(travelAtHalf, 1.0e-3f));
         }
-        t.releaseDepthDb = (fetDynamics.fbReleaseDepthDb
+        const float releaseDepthDb = (fetDynamics.fbReleaseDepthDb
                 + fetDynamics.fbReleaseDepthFastDb
                     * releaseFastEnd * releaseFastEnd)
             * std::pow(ratioSlope / (1.0f - ratioSlope)
                            * (1.0f - unitSlope) / unitSlope,
                        fetDynamics.fbReleaseDepthRatioExponent);
+        t.invReleaseDepthDb = 1.0 / static_cast<double>(std::max(releaseDepthDb, 1.0f));
+        // Black's 8:1 and 12:1 recover faster after an isolated burst than
+        // after repeated bursts at the same depth. Fade out by mid travel.
+        if (voice.measuredChain && (ratioIndex == 1 || ratioIndex == 2) && releasePosition < 0.5f)
+        {
+            const float slow = 1.0f - 2.0f * releasePosition;
+            const float share = (ratioIndex == 2 ? 0.335f : 0.16f) * slow * (2.0f - slow);
+            t.fastDepthScale = (1.0 - share) * t.invReleaseDepthDb;
+            t.heldDepthScale = (1.0 + 0.6 * share) * t.invReleaseDepthDb;
+        }
         t.releaseScale = fetDynamics.fbReleaseSeconds
             * std::exp(decade * releaseKnobDecades)
             * fetRatioReleaseScale(voice, ratioIndex);
@@ -5891,9 +5902,8 @@ private:
         // The leak slows with depth: 1 + G / D, and at 4:1 with
         // fbReleaseDepthExtraExponent p > 0 the term (P / De)^p is added to that
         // factor, 1 + G / D + (P / De)^p (De fbReleaseDepthExtraDb), P = slow +
-        // tail, the reduction the populations hold. The code applies it as the
-        // multiplier 1 + (P / De)^p / (1 + G / D), exactly 1 at the other ratios, so
-        // they and 4:1's verified rounding stay as they were.
+        // tail, the reduction the populations hold. Black's 8:1 and 12:1
+        // instead reduce the fast contribution to G at slow Release.
         // Measured on the reference unit at 4:1 (2026-10-15/16): its settled
         // Release-proportional ripple, the gain's droop within a cycle, sits 0.3-0.8
         // dB under the linear form's at 24-34 dB GR (fresh 1 kHz and 100 Hz grids);
@@ -5904,11 +5914,8 @@ private:
         // Programme reads 0.001-0.009 dB worse pooled with it and the constants
         // recalibrated alongside (no cell over 1 dB); that trade was accepted on
         // 2026-10-18.
-        const float releaseDepthDb = terms.releaseDepthDb;
         const D reductionSum = L::toD(s.fastGrDb) + s.slowGrDb + L::toD(tailAppliedDb);
-        // Divisions by block-constant values on the path to the leak are multiplications by their reciprocals
-        // (double; the products land on the same floats but for rare last-place ties).
-        const D depthRatio = reductionSum * Kd(1.0 / static_cast<double>(std::max(releaseDepthDb, 1.0f)));
+        D depthRatio = reductionSum * Kd(terms.invReleaseDepthDb);
         // (1 + G / D) (1 + (P / De)^p / (1 + G / D)) is 1 + G / D + (P / De)^p: summed instead (double; the float
         // result moves only at last-place ties), which saves the division.
         D extraDepth = Kd(0.0);
@@ -5917,6 +5924,14 @@ private:
                     vmax(Kd(0.0), (s.slowGrDb + L::toD(tailAppliedDb))
                         * Kd(1.0 / static_cast<double>(std::max(fetDynamics.fbReleaseDepthExtraDb, 1.0f)))),
                     static_cast<double>(fetDynamics.fbReleaseDepthExtraExponent), all);
+        else if (terms.fastDepthScale > 0.0)
+        {
+            // Discount only fast charge above 60% of the held reduction.
+            // Once slow and tail charge dominate, preserve their release.
+            const D weighted = L::toD(s.fastGrDb) * Kd(terms.fastDepthScale)
+                + (s.slowGrDb + L::toD(tailAppliedDb)) * Kd(terms.heldDepthScale);
+            depthRatio = vmin(depthRatio, weighted);
+        }
         const F releaseSeconds = L::toF(Kd(static_cast<double>(terms.releaseScale))
             * ((Kd(1.0) + depthRatio) + extraDepth));
         // dB charged per sample per unit of relative overshoot.
@@ -5979,7 +5994,7 @@ private:
         if (terms.tipShare > 0.0f)
         {
             const F nominalSeconds = L::toF(Kd(static_cast<double>(terms.releaseScaleNominal))
-                * ((Kd(1.0) + reductionSum * Kd(1.0 / static_cast<double>(std::max(terms.releaseDepthDbNominal, 1.0f))))
+                * ((Kd(1.0) + reductionSum * Kd(terms.invReleaseDepthDbNominal))
                    + extraDepth));
             const F nominalLeak = smallExpT<L>(
                 Kf(-1.0f) / (vmax(nominalSeconds * kneeReleaseFactor, Kf(1.0e-4f)) * Kf(sr)));
