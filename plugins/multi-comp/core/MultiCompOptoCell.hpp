@@ -97,7 +97,7 @@ struct alignas(16) OptoBiquadState
 // without the element (fifth: -76 / -78 / -97 dBc against the reference's -63 / -66 / -71; third at
 // -24 dBFS -59 against -54), and that test stays red on them. The whole kink (pAsym = 1) with its loss
 // returned through the gain reads -64 / -68 / -83 and -55 there.
-// Z(PR), below, is solved per knob position so that the second harmonic of a settled 1 kHz sine at -14 dBFS rms
+// Z(PR) was originally solved per knob position so that the second harmonic of a settled 1 kHz sine at -14 dBFS rms
 // equals the reference's (tools opto/p_sweep.py; the sines carry a -70 dBFS pilot). The two modes were solved
 // separately: within 0.05 dB of each other up to .75, 0.15-0.4 dB apart from .8 to .925 and 0.7 dB at .95 and
 // above, where Compress asks for more. One table serves both, their mean. (With the whole kink and its loss
@@ -105,11 +105,14 @@ struct alignas(16) OptoBiquadState
 // tables carry instead.) The same sine at -20 and -8 dBFS rms, not used, then reads within 5 % of the
 // reference's second harmonic through .925 and within 9 % at the top. Linear in dB between the positions,
 // the first slope continued below .2; the knob does nothing more above .95, as the reference's.
+// With the whole kink, the 1 kHz sweep needs more even harmonics in the middle of the range.
+// Taper the correction back to zero by .95. Raising the strength globally over-compresses
+// settled tones at maximum Peak Reduction.
 inline constexpr std::array<float, 15> kOptoElementPr{{
     0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.65f, 0.7f, 0.75f, 0.8f, 0.85f, 0.9f, 0.925f, 0.95f, 0.975f, 1.0f}};
 inline constexpr std::array<float, 15> kOptoElementStrengthDb{{
-    -49.881f, -42.566f, -37.486f, -34.251f, -31.558f, -26.907f, -19.006f, -13.420f,
-    -8.637f, -3.642f, 2.925f, 7.670f, 14.136f, 14.175f, 14.175f}};
+    -49.881f, -42.566f, -37.486f, -34.251f, -30.958f, -25.707f, -17.422f, -12.420f,
+    -7.787f, -2.842f, 3.425f, 7.920f, 14.136f, 14.175f, 14.175f}};
 
 inline float optoElementStrength(float prNormalised) noexcept
 {
@@ -283,6 +286,8 @@ inline float optoElementStrength(float prNormalised) noexcept
 // first 40 ms (not traced: the next OPTO item). Accepted by the owner under the patch-53 precedent.
 // The 2026-12-10 settled-response check adjusted lfTermGainDb by +0.01 dB.
 // Both modes retained their limits on 54 held-out bass and 42 subsonic tones.
+// 2026-12-16 (#502): refit the element threshold (49) and emission rise gain (100) with Z(PR).
+// In the six core cases the worst harmonic and even/odd errors fell to 0.96 and 0.94 dB.
 // kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn, photoRateBoost
 inline constexpr std::array<float, 107> kOptoCellDefaults{{
     2.11744767e-06f, 0.0f, 8.05137539f, 2.89539862f, 4.60660553f, 23.5234127f,
@@ -293,7 +298,7 @@ inline constexpr std::array<float, 107> kOptoCellDefaults{{
     1.0f, 0.0f, 0.0f, 2.0f, 0.01f, 0.357124388f,
     0.000936036813f, 1.55828697f, 0.301784265f, 0.00367525373f, -1.19515582f, 0.0f,
     0.02f, 875.517212f, 62.0298299f, 3.32803035f, 14.1897856f, 0.896706104f,
-    0.0f, 0.0497f, 0.0f, 1.0f, -58.541214f, 0.990164995f,
+    0.0f, 0.0512f, 0.0f, 1.0f, -58.541214f, 0.990164995f,
     0.082666399f, 0.0f, 0.1f, 0.0f, 0.3125f, 0.015625f,
     59.1923887f, 0.15f, 0.0f, 67.6368847f, -36.5089119f, 1.00680706f,
     0.000151601f, 0.00335447044f, 0.882035191f, 0.02f, 40.0f, 0.635185614f,
@@ -301,7 +306,7 @@ inline constexpr std::array<float, 107> kOptoCellDefaults{{
     27.87475932f, 0.0003f, 0.01f, 0.25f, 0.0005f, 1.0f,
     1.0f, 0.1630389988f, 16.31156673f, 0.1077029333f, 17.38801884f, 0.2356715649f,
     5.404491238e-18f, 5.0f, 1.734882487f, 1.2f, 0.05f, 2.5f,
-    -33.3f, 6.0f, 7.5f, 3.0f, 2.0f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f, 0.15f
+    -33.3f, 6.0f, 7.5f, 3.0f, 1.64f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f, 0.15f
 }};
 
 inline constexpr std::array<float, 37> kOptoCellLightTable{{
