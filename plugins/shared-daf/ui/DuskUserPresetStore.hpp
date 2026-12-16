@@ -12,9 +12,11 @@
 #include <filesystem>
 #include <fstream>
 #include <locale>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 #if defined(_WIN32)
@@ -25,6 +27,7 @@
 #else
 # include <fcntl.h>
 # include <stdio.h> // renamex_np (macOS), renameat2 (glibc)
+# include <sys/file.h>
 # include <unistd.h>
 #endif
 
@@ -84,14 +87,19 @@ inline std::string userPresetFilenameStem(const std::string& name)
 
 // Return only the display name. Format-specific readers remain responsible for
 // deciding whether a complete preset is valid and safe to load.
-inline std::string storedUserPresetName(const std::filesystem::path& path)
+inline std::string storedUserPresetName(std::istream& input)
 {
-    std::ifstream input(path);
     std::string line;
     while (std::getline(input, line))
         if (line.compare(0, 5, "name=") == 0)
             return line.substr(5);
     return {};
+}
+
+inline std::string storedUserPresetName(const std::filesystem::path& path)
+{
+    std::ifstream input(path);
+    return storedUserPresetName(input);
 }
 
 struct SavedUserPreset
@@ -111,7 +119,45 @@ namespace detail
 // plugin defines it.
 inline bool testHardLinkUnsupported = false;
 inline bool testExclusiveRenameUnsupported = false;
+inline void (*testBeforeReplace)(const std::filesystem::path&) = nullptr;
 #endif
+
+// Serialize editor mutations across processes, including the interval between
+// closing a read handle and replacing its path. Lock the library, since a preset
+// inode can change and different display names can share a filename. Both
+// mechanisms release on process exit. Only the UI thread enters this code.
+class PresetDirectoryLock
+{
+public:
+    explicit PresetDirectoryLock(const std::filesystem::path& directory)
+    {
+       #if defined(_WIN32)
+        const auto marker = directory / ".dusk-preset.lock";
+        handle = ::CreateFileW(marker.c_str(), DELETE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+       #else
+        fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0)
+        {
+            ::close(fd);
+            fd = -1;
+        }
+       #endif
+    }
+    PresetDirectoryLock(const PresetDirectoryLock&) = delete;
+    PresetDirectoryLock& operator=(const PresetDirectoryLock&) = delete;
+   #if defined(_WIN32)
+    ~PresetDirectoryLock() { if (locked()) ::CloseHandle(handle); }
+    bool locked() const { return handle != INVALID_HANDLE_VALUE; }
+private:
+    HANDLE handle = INVALID_HANDLE_VALUE;
+   #else
+    ~PresetDirectoryLock() { if (locked()) ::close(fd); }
+    bool locked() const { return fd >= 0; }
+private:
+    int fd = -1;
+   #endif
+};
 
 inline std::error_code lastPlatformError()
 {
@@ -234,8 +280,7 @@ inline std::error_code publishByExclusiveCreate(const std::filesystem::path& sta
 //     Works on FAT32 under macOS; exFAT there answers ENOTSUP.
 //  3. Exclusive create, then copy: still never replaces an existing entry, but
 //     not atomic. The name exists before its bytes, so a reader can see a
-//     partial file, a crash can leave one, and a concurrent save of the same
-//     name may read it before its name line and take the next suffix.
+//     partial file and a crash can leave one. Other editors wait to publish.
 inline std::error_code publishWithoutReplacing(const std::filesystem::path& staged,
                                                const std::filesystem::path& destination)
 {
@@ -247,6 +292,21 @@ inline std::error_code publishWithoutReplacing(const std::filesystem::path& stag
     return error;
 }
 } // namespace detail
+
+inline bool deleteUserPreset(const std::filesystem::path& path, const std::string& expectedName)
+{
+    detail::PresetDirectoryLock lock(path.parent_path());
+    if (!lock.locked()) return false;
+    std::ifstream input(path);
+    if (!input) return false;
+    auto name = storedUserPresetName(input);
+    if (input.bad()) return false;
+    if (name.empty()) name = path.stem().string(); // Same fallback as scanUserPresets.
+    if (name != expectedName) return false;
+    input.close();
+    std::error_code error;
+    return std::filesystem::remove(path, error);
+}
 
 // The writer appends the plugin-specific payload after the shared name= line.
 // nameReader exists because a format may require a complete decode before it
@@ -309,6 +369,15 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
     if (!output)
         return {};
 
+    // Finish the writer before taking the lock. Concurrent editors can stage
+    // independently, then each sees the preceding editor's completed save.
+    std::optional<detail::PresetDirectoryLock> lock;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (!lock.emplace(directory).locked())
+    {
+        if (std::chrono::steady_clock::now() >= deadline) return {};
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     int firstFree = 0;
     bool replaceOnly = false;
     for (bool publish : {false, true})
@@ -352,6 +421,13 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
             // Keep a read handle through classification so a sharing violation cannot
             // be mistaken for a different name. Release it before replacing the file.
             std::ifstream readable(candidate);
+            // A short-lived sharing violation can hide a distinct name behind
+            // a free slot. Share the lock wait budget across the entire save.
+            while (!readable && std::chrono::steady_clock::now() < deadline)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                readable.open(candidate);
+            }
             if (!readable)
             {
                 // The unknown name could be ours. Never publish into a gap,
@@ -366,6 +442,11 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
                 if (!allowReplace) return {};
                #if defined(_WIN32)
                 readable.close();
+               #endif
+               #if defined(DUSK_USER_PRESET_STORE_TEST_SEAM)
+                if (detail::testBeforeReplace) detail::testBeforeReplace(candidate);
+               #endif
+               #if defined(_WIN32)
                 if (!MoveFileExW(staged.file.c_str(), candidate.c_str(), MOVEFILE_REPLACE_EXISTING))
                     return {};
                #else

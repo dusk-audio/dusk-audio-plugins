@@ -1519,15 +1519,13 @@ private:
             ImGui::Text("Delete \"%s\"?", deleteName_.c_str());
             if (ImGui::Button("Delete"))
             {
-                std::error_code error;
-                std::filesystem::remove(deletePath_, error);
-                deleteFailed_ = bool(error);
-                if (!error && identity_.userPath == deletePath_)
+                deleteFailed_ = !duskdaf::deleteUserPreset(deletePath_, deleteName_);
+                if (!deleteFailed_ && identity_.userPath == deletePath_)
                 {
                     // Deleting a library file does not erase the active sound's identity.
                     identity_.forgetUserFile();
                 }
-                if (!error) { scanUserPresets(); ImGui::CloseCurrentPopup(); }
+                if (!deleteFailed_) { scanUserPresets(); ImGui::CloseCurrentPopup(); }
             }
             ImGui::SameLine();
             if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
