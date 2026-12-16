@@ -5530,6 +5530,46 @@ float renderHighRateToneDb(duskaudio::MultiCompMode mode, double rate, float& pe
 // the detector phase carried from one callback to the next.
 void testOptoHighRateBandwidth()
 {
+    // Only the first tap has seen the impulse when the route changes. The
+    // delayed main lobe must agree with the destination route from startup.
+    const auto impulse = [](int from, int to) {
+        constexpr int block = 128;
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, 0.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(from));
+        dsp.prepare(192000, block);
+        std::array<float, block> left{}, right{};
+        std::array<std::array<float, block>, 2> result{};
+        const float* in[]{left.data(), right.data()};
+        float* out[]{result[0].data(), result[1].data()};
+        left.back() = 0.25f;
+        dsp.processBlock(in, out, 2, block);
+        left.back() = 0.0f;
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
+        dsp.processBlock(in, out, 2, block);
+        return result;
+    };
+    bool routesMatch = true;
+    for (int to : {0, 1})
+    {
+        const auto reference = impulse(to, to);
+        const auto switched = impulse(1 - to, to);
+        float peak = 0.0f, error = 0.0f;
+        for (size_t ch = 0; ch < reference.size(); ++ch)
+            for (size_t i = 0; i < reference[ch].size(); ++i)
+            {
+                peak = std::max(peak, std::abs(reference[ch][i]));
+                const float delta = std::abs(switched[ch][i] - reference[ch][i]);
+                routesMatch &= std::isfinite(delta);
+                error = std::max(error, delta);
+            }
+        std::printf("Opto route %d -> %d peak %.9g error %.9g\n", 1 - to, to, peak, error);
+        routesMatch &= peak > 0.01f && error < 1.0e-5f;
+    }
+    require(routesMatch, "Opto retains physical channel history across M/S switches");
+
     const auto level = [](int audioHz, int keyHz) {
         constexpr int rate = 192000, block = 127;
         MultiCompDSP dsp;

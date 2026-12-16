@@ -937,6 +937,18 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const bool isMulti = mode == MultiCompMode::Multiband;
     if (hostLatencyPadding && !isMulti)
         multibandDryPad.feed(processingIn, nCh, nSamples);
+    // Keep both Opto FIR histories in physical channels across routing changes.
+    // Only the wet path uses the filtered key. Listen keeps its original timing.
+    const float* modeKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
+    if (mode == MultiCompMode::Opto && OptoBandwidth::active(sampleRate))
+    {
+        if (lastMode >= 0 && lastMode != static_cast<int>(mode))
+            for (auto& filter : optoBandwidth) filter.reset();
+        for (int ch = 0; ch < nCh; ++ch)
+            optoBandwidth[ch].process(processingIn[ch], filteredSidechain[ch], nSamples,
+                                      processingIn[ch], modeKey[ch]);
+        if (nCh == 1) optoBandwidth[1].reset();
+    }
     // VCA coupling histories belong to physical L/R channels. Keep them
     // ahead of the optional M/S transform so changing the routing cannot
     // reinterpret stored low-frequency state. The dry copy above is unfiltered.
@@ -976,8 +988,6 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             autoGainHoldSamples = std::max(1, static_cast<int>(sampleRate * kAutoGainTransitionMs * 0.001));
             // The entered mode starts from rest (MultiCompModes::clearModeState).
             modes.clearModeState(mode);
-            if (mode == MultiCompMode::Opto)
-                for (auto& filter : optoBandwidth) filter.reset();
             if (mode == MultiCompMode::Multiband)
             {
                 multibandEnvelopes.fill(1.0f);
@@ -1028,7 +1038,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         resetAutoGainMeasurement();
         autoGainSmoother.setTarget(1.0f);
     }
-    processRange(processingIn, filteredSidechain, out, nCh, nSamples,
+    processRange(processingIn, modeKey, out, nCh, nSamples,
                  useExternalSidechain, autoMakeup, mode, linkMode,
                  actualOversampling, digitalLookaheadMs);
     if (nCh > 1 && linkMode == 1)
@@ -2594,17 +2604,6 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
 {
     if (nSamples <= 0) return;
     const int factor = modes.oversamplingFactor();
-    const float* filteredAudio[kMaxChannels]{};
-    const float* filteredKey[kMaxChannels]{};
-    if (OptoBandwidth::active(sampleRate))
-    {
-        for (int ch = 0; ch < nCh; ++ch)
-            optoBandwidth[ch].process(in[ch], sidechain ? sidechain[ch] : in[ch], nSamples,
-                                      filteredAudio[ch], filteredKey[ch]);
-        if (nCh == 1) optoBandwidth[1].reset();
-        in = filteredAudio;
-        sidechain = filteredKey;
-    }
     const bool link = linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
     const bool midSideDetector = linkMode == 1 && nCh > 1;
     // Only a linked stereo pair blends toward the linked detector; Dual
