@@ -1330,6 +1330,19 @@ public:
                 spent1 = L::sel(spent1 > Kd(0.0), vmax(spent1 - Kd(drained), Kd(0.0)), vmin(spent1 + Kd(drained), Kd(0.0)));
             }
             D sideSpent = L::sel(negative, spent1, spent0);
+            // The fixed cap undercharges repeated bursts. Fit the extra capacity
+            // to the previous step's trap occupancy f. The 1 kHz crest sweep
+            // gives 1024 f^3 (1-f)^8, peaking at 1.626 times the base cap at
+            // f = 3/11 and vanishing at empty and full. Apply it only to the
+            // active polarity, keeping the opposite side's refill credit intact.
+            if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f)
+            {
+                const D filled = vmin(Kd(1.0), vmax(Kd(0.0), get<L>(ch, &CellState::trap) * Kd(invTrapCapacity)));
+                const D vacant = Kd(1.0) - filled;
+                const D square = vacant * vacant;
+                const D fourth = square * square;
+                cap = cap + cap * Kd(1024.0) * filled * filled * filled * fourth * fourth;
+            }
             const D ahead = cap - sideSpent;
             const auto available = ahead > Kd(0.0);
             // The taper is integrated exactly over the sample for a constant light.
