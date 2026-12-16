@@ -1257,16 +1257,15 @@ jobs:
             }
           }
 
-      # #271 was invisible here because only plugin targets were compiled.
-      - name: Build and run Multi-Comp core and plugin-layer tests (MSVC)
+      # A target allowlist missed the editor and preset-store regressions (#499, #501).
+      - name: Build and run required Multi-Comp tests (MSVC)
         if: matrix.plugin.key == 'multi-comp-2'
         working-directory: ${{ env.PLUGIN_DIR }}
         shell: pwsh
         run: |
-          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS `
-            --target MultiCompCoreTest MultiCompPluginLayerTest
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release --parallel 4 -R '^MultiComp(Core([.][0-9]+)?|PluginLayer)$' `
+          ctest --test-dir build -C Release --parallel 4 -LE report-only `
             --no-tests=error --output-on-failure
 
       - name: Package
