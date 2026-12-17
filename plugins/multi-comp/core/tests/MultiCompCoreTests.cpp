@@ -9127,6 +9127,57 @@ void testPrepareAtDefaultRateAndFactor()
     std::puts("prepare at default rate/factor: initialised, Digital lookahead safe");
 }
 
+void testOptoExternalKeyRouting()
+{
+    using P = MultiCompDSP::Parameter;
+    // The same centred signal sees a left-only key in Dual Mono, a
+    // side-only key in M/S, then a mid-only key in a fresh M/S instance.
+    const auto render = [](int route, float rightKey) {
+        constexpr int frames = 127;
+        MultiCompDSP dsp;
+        dsp.setOversampling(2);
+        dsp.prepare(48000.0, frames);
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setExternalSidechain(true);
+        dsp.setParameter(P::StereoLinkMode, static_cast<float>(route));
+        dsp.setParameter(P::OptoPeakReduction, 70.0f);
+        dsp.setParameter(P::OptoGain, 25.0f);
+        dsp.setParameter(P::NoiseEnable, 0.0f);
+        float audio[frames], left[frames], right[frames], a[frames], b[frames];
+        const float* inputs[]{audio, audio};
+        const float* keys[]{left, right};
+        float* outputs[]{a, b};
+        std::array<double, 2> energy{};
+        for (int block = 0; block < 32; ++block)
+        {
+            for (int i = 0; i < frames; ++i)
+            {
+                const float t = static_cast<float>(block * frames + i) / 48000.0f;
+                audio[i] = 0.1f * std::sin(2.0f * kPi * 440.0f * t);
+                left[i] = 0.7f * std::sin(2.0f * kPi * 997.0f * t);
+                right[i] = rightKey * left[i];
+            }
+            dsp.processBlockExternal(inputs, keys, outputs, 2, frames);
+            if (block >= 24)
+                for (int i = 0; i < frames; ++i)
+                {
+                    energy[0] += a[i] * a[i];
+                    energy[1] += b[i] * b[i];
+                }
+        }
+        return energy;
+    };
+    const auto dual = render(2, 0.0f);
+    const auto side = render(1, -1.0f);
+    const auto mid = render(1, 1.0f);
+    std::printf("Opto external energy dual %.6f/%.6f side %.6f/%.6f mid %.6f/%.6f\n",
+                dual[0], dual[1], side[0], side[1], mid[0], mid[1]);
+    require(dual[1] > 0.01 && dual[0] < dual[1] * 0.25,
+            "left-only external key ducks only the left channel in Dual Mono");
+    require(side[0] > 0.01 && side[1] > 0.01 && mid[0] < side[0] * 0.25 && mid[1] < side[1] * 0.25,
+            "only a mid key ducks centred Opto audio in Mid-Side");
+}
+
 void testOptoStereoDetectorIsolation()
 {
     duskaudio::MultiCompModes modes;
@@ -15861,6 +15912,7 @@ static void runSignalGates()
     testOptoExposureTimebaseSurvivesRateChange();
     testOptoFastChargeIsOversamplingInvariant();
     testOptoStereoDetectorIsolation();
+    testOptoExternalKeyRouting();
     testPrepareAtDefaultRateAndFactor();
     testCrossoverFlatness();
     testStaticCurves();

@@ -2667,40 +2667,48 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     for (int ch = 0; ch < nCh; ++ch)
         oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audioPhaseBlock[static_cast<size_t>(ch)].data());
 
-    // With internal keys the two independent detectors also have their
-    // own upsampled feeds. The external path needs separate interpolation.
-    const bool independentPair = nCh == 2 && !link && !external && modes.optoCanPairIndependentChannels();
+    const bool independentPair = nCh == 2 && !link && modes.optoCanPairIndependentChannels();
     if (optoCellLink || independentPair)
     {
         const float* audioLeft = audioPhaseBlock[0].data();
         const float* audioRight = audioPhaseBlock[1].data();
         auto* feedLeft = optoStageFeeds[0].data();
         auto* feedRight = optoStageFeeds[1].data();
+        // Independent external keys interpolate the routed signal, as in
+        // the scalar path. The linked cell interpolates physical L/R.
+        const auto& previousKey = independentPair ? previousOversampledSidechain : previousOptoOwnSidechain;
+        if (!previousOptoOwnSidechainValid[0] || !previousOptoOwnSidechainValid[1])
+        {
+            previousOptoOwnSidechain = {{sc0[0], sc1[0]}};
+            previousOptoOwnSidechainValid = {{true, true}};
+        }
         for (int i = 0; i < nSamples; ++i)
         {
             modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(i)], std::memory_order_relaxed);
-            if (!previousOptoOwnSidechainValid[0] || !previousOptoOwnSidechainValid[1])
+            const auto key = midSideDetector
+                ? std::array<float, 2>{{(sc0[i] + sc1[i]) * 0.5f, (sc0[i] - sc1[i]) * 0.5f}}
+                : std::array<float, 2>{{sc0[i], sc1[i]}};
+            if (i == 0 && independentPair && external)
             {
-                previousOptoOwnSidechain = {{sc0[i], sc1[i]}};
-                previousOptoOwnSidechainValid = {{true, true}};
+                for (size_t c = 0; c < 2; ++c)
+                    if (!previousOversampledSidechainValid[c])
+                        previousOversampledSidechain[c] = key[c];
             }
             for (int phase = 0; phase < factor; ++phase)
             {
                 const int k = i * factor + phase;
                 const float leftDetector = !external ? ownPhases[0][k]
-                    : factor == 1 ? sc0[i] : interpolateOversampledSidechain(
-                        previousOptoOwnSidechain[0], sc0[i], phase, factor);
+                    : factor == 1 ? key[0] : interpolateOversampledSidechain(
+                        previousKey[0], key[0], phase, factor);
                 const float rightDetector = !external ? ownPhases[1][k]
-                    : factor == 1 ? sc1[i] : interpolateOversampledSidechain(
-                        previousOptoOwnSidechain[1], sc1[i], phase, factor);
+                    : factor == 1 ? key[1] : interpolateOversampledSidechain(
+                        previousKey[1], key[1], phase, factor);
                 modes.optoPreStagePair({{audioLeft[k], audioRight[k]}}, {{sc0[i], sc1[i]}},
                                        modeParams, external, {{leftDetector, rightDetector}},
                                        feedLeft[k], feedRight[k]);
             }
             if (independentPair)
-                previousOversampledSidechain = midSideDetector
-                    ? std::array<float, 2>{{(sc0[i] + sc1[i]) * 0.5f, (sc0[i] - sc1[i]) * 0.5f}}
-                    : std::array<float, 2>{{sc0[i], sc1[i]}};
+                previousOversampledSidechain = key;
             else
             {
                 const float scLevel = std::max(std::abs(sc0[i]), std::abs(sc1[i]));
