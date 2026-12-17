@@ -14970,6 +14970,7 @@ static void runOptoParity()
     testVcaLawOutputVoicing();
     testOptoShortEventRelease();
     testOptoHalfCycleRecovery();
+    testOptoHighDrivePolarity();
     testOptoShortEventCharge();
     require(reportOptoAdjacentLobePolarity(),
             "Opto adjacent-lobe polarity follows the reference at event end and through recovery");
@@ -15932,7 +15933,6 @@ static void runOptoGates()
     reportOptoPedestalEventGrid();
     testOptoPedestalEventHarnessInvariants();
     testOptoHarmonicContent();
-    testOptoHighDrivePolarity();
     reportOptoCrestResponse();
     testOptoNoiseFloorDoesNotPrechargeEvent();
     testOptoEventChargeHasNoAbsoluteFloorCliff();
