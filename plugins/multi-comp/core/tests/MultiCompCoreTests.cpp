@@ -10768,12 +10768,16 @@ void testFetProgrammeRecovery()
     for (size_t row = 0; row < fetprogramme::points.size(); ++row)
     {
         const auto& p = fetprogramme::points[row];
-        const bool train = p.stimulus == 3;
-        const int burst = p.stimulus == 2 ? 1200 : train ? 6000 : 12000;
-        const int lastEnd = train ? 48000 + 7 * 12000 + 6000 : 48000 + burst;
-        const int total = lastEnd + 24000;
-        const double quiet = std::pow(10.0, (p.stimulus == 0 ? -72.0 : -42.0) / 20.0);
-        const double loud = std::pow(10.0, -12.0 / 20.0);
+        const bool deep = p.stimulus == 4 || p.stimulus == 5;
+        const int burst = deep ? 7200 : p.stimulus == 2 ? 1200 : p.stimulus == 3 ? 6000 : 12000;
+        const int period = deep ? 24000 : 12000;
+        const int repeats = p.stimulus == 5 ? 5 : p.stimulus == 3 ? 7 : 0;
+        const int lastEnd = rate + repeats * period + burst;
+        const std::array<int, 4> times{{2400, 4800, 9600, p.stimulus == 5 ? 38400 : 19200}};
+        const int total = lastEnd + times.back() + 4800;
+        const double stepDb = deep ? 40.0 : p.stimulus == 0 ? 60.0 : 30.0;
+        const double loud = deep ? std::sqrt(2.0) * std::pow(10.0, -4.4 / 20.0) : std::pow(10.0, -12.0 / 20.0);
+        const double quiet = loud * std::pow(10.0, -stepDb / 20.0);
         MultiCompDSP dsp;
         prepareReferenceFet(dsp, rate, block, p.input, p.output, p.ratio);
         dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(p.attack));
@@ -10791,7 +10795,7 @@ void testFetProgrammeRecovery()
             {
                 const int n = offset + i;
                 const bool high = n >= rate && n < lastEnd
-                    && (!train || (n - rate) % 12000 < burst);
+                    && (n - rate) % period < burst;
                 const float value = static_cast<float>((high ? loud : quiet)
                     * std::sin(2.0 * pi * 1000.0 * n / rate));
                 left[static_cast<size_t>(i)] = value;
@@ -10812,10 +10816,8 @@ void testFetProgrammeRecovery()
         };
         double baseline = 0.0;
         for (int b = 50; b < 150; ++b) baseline += h1(b * bin) / 100.0;
-        const double charged = baseline - h1(lastEnd - 2 * bin)
-            + (p.stimulus == 0 ? 60.0 : 30.0);
+        const double charged = baseline - h1(lastEnd - 2 * bin) + stepDb;
         require(charged > 6.0, "FET programme fixture actually charges the compressor");
-        constexpr std::array<int, 4> times{{2400, 4800, 9600, 19200}};
         for (size_t t = 0; t < times.size(); ++t)
         {
             const double gr = baseline - h1(lastEnd + times[t]);
