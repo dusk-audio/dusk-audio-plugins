@@ -2279,6 +2279,91 @@ void testOptoHalfCycleRecovery()
     }
 }
 
+void testOptoHighDrivePolarity()
+{
+    // Mono, 48 kHz, Compress, Gain 10. One cycle per measurement, relative
+    // to the same input at PR 0 to cancel the output stage and probe level.
+    constexpr int start = 4800;
+    constexpr int period = 48;
+    static constexpr int block = 128;
+    const double amplitude = std::pow(10.0, -0.25 / 20.0);
+    const double probe = std::pow(10.0, -48.0 / 20.0);
+    const auto render = [&](float pr, int polarity, int burst, int probeSign)
+    {
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, pr);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 10.0f);
+        const int first = start + burst + dsp.getLatencySamples();
+        std::vector<float> output(static_cast<size_t>(first + 33 * period));
+        for (int pos = 0; pos < static_cast<int>(output.size()); pos += block)
+        {
+            float input[block]{};
+            const int count = std::min(block, static_cast<int>(output.size()) - pos);
+            for (int i = 0; i < count; ++i)
+            {
+                const int t = pos + i - start;
+                if (t < 0) continue;
+                const double level = burst && t >= burst ? probeSign * probe : polarity * amplitude;
+                input[i] = static_cast<float>(level * std::sin(2.0 * kPi * t / period));
+            }
+            const float* in[]{input};
+            float* out[]{output.data() + pos};
+            dsp.processBlock(in, out, 1, count);
+        }
+        output.erase(output.begin(), output.begin() + first);
+        return output;
+    };
+    double worst = 0.0;
+    const auto check = [&](int polarity, int burst, const auto& offsets, const auto& reference)
+    {
+        const auto measure = [&](float pr)
+        {
+            auto y = render(pr, polarity, burst, 1);
+            if (burst)
+            {
+                // Invert only the quiet tail to cancel ringing from the burst.
+                const auto opposite = render(pr, polarity, burst, -1);
+                for (size_t i = 0; i < y.size(); ++i)
+                    y[i] = (y[i] - opposite[i]) * 0.5f;
+            }
+            return y;
+        };
+        const auto control = measure(0.0f);
+        const auto active = measure(100.0f);
+        for (size_t j = 0; j < std::size(offsets); ++j)
+        {
+            const auto fundamental = [&](const auto& y)
+            {
+                double sine = 0.0, cosine = 0.0;
+                for (int i = 0; i < period; ++i)
+                {
+                    const double sample = y[static_cast<size_t>(offsets[j] * period + i)];
+                    const double phase = 2.0 * kPi * i / period;
+                    sine += sample * std::sin(phase);
+                    cosine += sample * std::cos(phase);
+                }
+                return std::hypot(sine, cosine);
+            };
+            const double gr = 20.0 * std::log10(fundamental(control) / fundamental(active));
+            const double error = gr - reference[j];
+            std::printf("Opto high drive sign %d burst %d at %d ms GR %.4f error %+.4f dB\n",
+                        polarity, burst, offsets[j], gr, error);
+            worst = std::isfinite(error) ? std::max(worst, std::abs(error)) : std::numeric_limits<double>::infinity();
+        }
+    };
+    constexpr int attack[]{0, 1, 2, 3, 4, 7, 10, 15};
+    constexpr double negative[]{9.91, 13.30, 14.03, 14.36, 15.10, 18.31, 22.55, 27.36};
+    constexpr double positive[]{13.39, 18.74, 21.44, 23.16, 24.45, 27.07, 28.75, 30.54};
+    check(-1, 0, attack, negative);
+    check(1, 0, attack, positive);
+    constexpr int recovery[]{0, 1, 2, 4, 8, 16, 32};
+    constexpr double after32[]{13.36, 13.93, 13.46, 12.29, 10.14, 6.97, 4.01};
+    constexpr double after36[]{12.98, 12.27, 11.65, 10.51, 8.53, 5.69, 3.17};
+    check(1, 32, recovery, after32);
+    check(1, 36, recovery, after36);
+    require(worst < 1.0, "Opto high-drive attack and recovery follow the reference within 1 dB");
+}
+
 void testOptoShortEventRelease()
 {
     struct Row
@@ -15847,6 +15932,7 @@ static void runOptoGates()
     reportOptoPedestalEventGrid();
     testOptoPedestalEventHarnessInvariants();
     testOptoHarmonicContent();
+    testOptoHighDrivePolarity();
     reportOptoCrestResponse();
     testOptoNoiseFloorDoesNotPrechargeEvent();
     testOptoEventChargeHasNoAbsoluteFloorCliff();

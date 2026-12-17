@@ -721,6 +721,7 @@ public:
         // Rate weight of the panel whose light reaches the populations.
         D photoRateWeight = L::d(0.0);
         D residualChargeRate = L::d(0.0);
+        D panelLoss = L::d(0.0);
         // timeScale() of the two lights emitLight's charge sums already evaluated, with the lights they were
         // evaluated at (NaN: none): advanceLight reuses a value whose light has not changed since (linkedFrame
         // can replace the light with the partner's).
@@ -1266,6 +1267,45 @@ public:
         frame.emitWeight = emitWeight;
         frame.emitPrior = emitPriorValue;
         frame.emitFade = emitFadeValue;
+        // At high Peak Reduction a strong negative first swing delays the
+        // next few cycles of charging. Fit the delay to the signed LF part
+        // of the key while the slow traps are still nearly empty. The
+        // 1 kHz onset sweep saturates at PR 95 and recovers sooner in Limit.
+        D remaining = get<L>(ch, &CellState::panelRecovery);
+        if (prNorm > 0.80 || L::any(remaining > Kd(0.0)))
+        {
+            const D trap = get<L>(ch, &CellState::trap);
+            const double depth = std::clamp((prNorm - 0.80) / 0.15, 0.0, 1.0);
+            const D strength = Kd(depth * depth * depth);
+            const D low = L::toD(floorHighPassLow);
+            D hold = Kd(0.0);
+            if (prNorm > 0.80 && L::any(trap < Kd(0.025)))
+            {
+                const D onset = vclamp((Kd(0.025) - trap) * Kd(70.0), Kd(0.0), Kd(1.0));
+                const D bias = vmax(-low - Kd(0.005), Kd(0.0));
+                hold = Kd(limit ? 0.0125 : 0.0175) * strength
+                    * onset * bias / (bias + Kd(0.015));
+            }
+            // Seconds of recovery, up to twice as fast below 800 Hz.
+            const D speed = vclamp(Kd(3.0) - estimatedFrequencyHz * Kd(0.0025), Kd(1.0), Kd(2.0));
+            remaining = vmax(remaining - Kd(dt) * speed, hold);
+            put<L>(ch, &CellState::panelRecovery, remaining);
+            const D fade = vclamp((trap - Kd(0.027)) * Kd(160.0), Kd(0.0), Kd(1.0));
+            frame.panelLoss = Kd(0.98) * fade * vmin(remaining * Kd(120.0), Kd(1.0));
+            // After a positive first swing the LF shelf can keep charging
+            // the panel as the key falls quiet. Suppress only the positive
+            // residual, fading out for bass-heavy keys and settled traps.
+            if (prNorm > 0.80 && L::any((trap < Kd(0.25)) && (low > Kd(0.012)) && (s > Kd(0.0))))
+            {
+                const D early = vclamp((Kd(0.25) - trap) * Kd(10.0), Kd(0.0), Kd(1.0));
+                const D quiet = vclamp(Kd(1.0) - Kd(2.0) * vabs(L::toD(base)), Kd(0.0), Kd(1.0));
+                const D residual = vclamp((low - Kd(0.012)) * Kd(80.0), Kd(0.0), Kd(1.0));
+                const D rms = vsqrt(L::toD(ownInputPower));
+                const D weight = vclamp(Kd(0.89) + Kd(16.0) * (Kd(0.45) * rms - low), Kd(0.0), Kd(1.0));
+                const D loss = strength * early * quiet * residual * weight;
+                frame.panelLoss = vmax(frame.panelLoss, L::sel(s > Kd(0.0), loss, Kd(0.0)));
+            }
+        }
         return frame;
     }
 
@@ -1430,6 +1470,13 @@ public:
                 put<L>(ch, &CellState::emitSumApplied, sumApplied);
                 put<L>(ch, &CellState::emitSumFade, sumFade);
             }
+        }
+        // Preserve faint emission during recovery. Attenuate each panel
+        // before linking, leaving its charge stores and release clock alone.
+        if (L::any(frame.panelLoss > Kd(0.0)))
+        {
+            const D bright = vclamp((light - Kd(150.0)) * Kd(0.004), Kd(0.0), Kd(1.0));
+            light = light * (Kd(1.0) - frame.panelLoss * bright);
         }
         frame.light = light;
     }
@@ -2211,6 +2258,7 @@ public:
         state.driveDb[c] = state.driveSlow[c] = 20.0 * std::log10(std::max(el, kLfCutEnvelopeFloor));
         state.driveHold[c] = cutHoldSamples;
         state.drivePrev[c] = 0.0;
+        state.panelRecovery[c] = 0.0;
         state.reversalPeak[c] = el;
         state.slewLow[c] = 0.0;
         // The emission's shape (prepareLight, emitLight): its estimator settled like the frequency law's above, the
@@ -2278,6 +2326,7 @@ private:
         OptoPair<double> driveEnv{0.0}, driveDb{kLfCutFloorDb}, driveSlow{kLfCutFloorDb};
         OptoPair<int> driveHold{0};
         OptoPair<double> estimatedFrequencyHz{1000.0};
+        OptoPair<double> panelRecovery{0.0};
         OptoPair<double> drivePower{0.0}, slewPower{0.0}, drivePrev{0.0};
         OptoPair<double> reversalPeak{0.0}, reversalPhi{1.0}, slewLow{0.0}, trap{0.0};
         OptoPair<double> fluxHighPassLow{0.0}, fluxLow{0.0}, fluxPeak{0.0};
