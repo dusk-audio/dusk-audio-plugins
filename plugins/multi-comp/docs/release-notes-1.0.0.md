@@ -1,9 +1,9 @@
 # Multi-Comp 2 1.0.0: release notes (draft)
 
-Draft reviewed 2026-12-16. Before publishing the text below the line, check the following.
+Draft reviewed 2026-12-18. Before publishing the text below the line, check the following.
 
-- Keep the live page hidden through early access. Before the first public release, confirm that
-  [website PR #52](https://github.com/dusk-audio/dusk-audio.github.io/pull/52) has merged (#473).
+- Keep the live page hidden through early access. Website PR #52 merged as `3499987` (#473).
+  The merged site passed both visibility checks and the four-platform download check in a release preview.
   Leave `published: false` in `_plugins/multi-comp-2.md`. The website enables the page when the catalog
   marks the plugin released. Set the page and catalog versions, mark the entry released and featured,
   add the dated changelog and build the manual PDF. Check both Multi-Comp pages
@@ -21,6 +21,11 @@ Draft reviewed 2026-12-16. Before publishing the text below the line, check the 
   bounces matched each other, with the first sample above 0.00001 at index 1. All twelve
   host-bypassed bounces matched the input within 0.00000006 peak. Recheck live playback on the
   release candidate. At 512 frames both formats aligned with dry on first and repeated Digital starts.
+  Verify the loaded binaries against the build before accepting the results. A custom search
+  path can still select an older installed CLAP with the same ID.
+  On December 18, six live starts aligned at sample 2 with a 20 ms control at sample 962.
+  The six active and six bypassed offline bounces matched their respective earlier renders
+  sample for sample. All 24 latency readings were 1,033 samples.
 - Run `MultiCompMacClassNames` on the release binaries and reopen a project with both CLAP and VST3
   editors (#495). With DAF 6eb119dd, AU, CLAP, VST3 and LV2 had no shared Objective-C class names
   on either arm64 or x86_64. In REAPER 7.61 on arm64, the seven duplicate class warnings disappeared
@@ -28,7 +33,11 @@ Draft reviewed 2026-12-16. Before publishing the text below the line, check the 
 - Recheck the mono AU sidechain in Logic (#487). In Logic Pro 13.0.1 at 48 kHz, MC-2 and Apple's
   Platinum Digital both responded to the left side alone when keyed directly from a stereo track.
   On a prepared mono mix of that key, the left-only and right-only sections matched within 0.001 dB
-  in SC Listen and under Digital compression.
+  in SC Listen and under Digital compression. Save with SC Listen on, reopen with a silent
+  key and verify silence from the first sample. Repeat with Listen off and check the program.
+  In the 48 kHz mono project, undoing a region bounce and bouncing again could drop the
+  opening 2,048 samples even with the insert bypassed. Another external AU also lost the
+  start on rebounce. Reopen the saved project for an independent first-bounce comparison.
 - Recheck VST3 teardown on the release build (#490). With DAF d39dd775, REAPER 7.61 on macOS arm64
   completed 256 insertions and removals with another instance open, including 32 editor cycles, with
   zero reference count warnings. A separate instrumented run recorded 16 timer registrations, 309
@@ -40,22 +49,26 @@ Draft reviewed 2026-12-16. Before publishing the text below the line, check the 
   to 0.921586 dB worst level error, with 9.445154 degrees worst phase error. The low-frequency second
   harmonic improved from 1.016727 to 0.947071 dB. Both level errors are below 1 dB but still exceed
   their respective 0.25 and 0.35 dB test limits. Third-harmonic phase also exceeds the 3 degree limit.
-  With #503 and DAF #151, 23 assertions remain (12 Opto, 11 FET Black). Opto's worst harmonic
-  level and even/odd errors fell to 0.963425 and 0.942422 dB. Errors over 1 dB include Opto
-  short-event charge (1.696908 dB fitted), release (1.118011 dB), crest response (1.326066 dB
-  fitted, 1.041661 dB held out) and FET Black low-frequency fifth harmonic (3.145051 dB).
-  The November 3 audit below counted individual readings over 1 dB using a different test set. Its results describe that build only. See `parity-playbook.md` and
+  The post-#514 development build has 21 report-only misses (10 Opto, 11 FET Black).
+  Opto's short-event charge, release and crest errors and FET Black's low-frequency fifth
+  harmonic are now below 1 dB. The high-drive burst sweep stayed within 0.992 dB across
+  2,940 readings. In the independent 1 kHz sweep at Gain 25, all 288 harmonic and balance
+  comparisons above the reference floor were within 0.966 dB. Recheck both on the release build.
+  Keep timing and phase errors separate from the 1 dB level target.
+  The November 3 audit below counted individual readings over 1 dB using a different test set.
+  Its results describe that build only. See `parity-playbook.md` and
   the tools repository's `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`.
 - Require CPU parity with the corresponding reference at every supported rate and setting (#489).
-  At f748b638 on macOS arm64, the 48 kHz stereo AU burst test with 256-frame blocks and 2× selected
-  measured 0.650–0.907× reference CPU for the six modeled modes. At 4×, Opto, FET Black and FET Blue
-  still took 1.719×, 1.607× and 1.460× respectively. For Studio VCA, match Auto Release on both
-  devices and use the attack value Focusrite Red 3 reads back. See the playbook for the original modes.
-  With the high-rate Opto bandwidth and detector changes, the 192 kHz 2× ratio fell from 1.36× to
-  0.918× and the full-band burst level difference from +1.50 to +0.834 dB. Recheck small blocks.
-  At 88.2 and 96 kHz 4×, filtering the Opto audio and key brought burst level errors from
-  +1.090 and +1.111 dB to +0.792 and +0.797 dB. CPU still exceeded budget at 1.625× and
-  1.623× respectively. Recheck both rates and all three settings on the release binaries.
+  Compare paired trials after warmup, including mono and stereo, 16-frame and larger blocks,
+  and 1×, 2× and 4× at each rate. Check missed deadlines as well as median CPU.
+  For Studio VCA, match Auto Release and use the attack value the reference reads back.
+  Check burst levels and latency before accepting a comparison. See the playbook for the
+  original modes. Recheck 48 kHz 4× at small blocks and 192 kHz on the release binaries.
+  On December 18 the six modeled modes were below reference median CPU in all 216
+  16-frame burst comparisons from 44.1 to 192 kHz, mono and stereo, at 1×, 2× and 4×.
+  All 36 stereo pink-noise comparisons at 48 kHz 4× with 32–1,024 frames also passed.
+  The smallest margins were under 1% for stereo Bus at 192 kHz
+  and Opto at 48 kHz. Check these again with the final binaries.
   Track the separate harmonic and short-event errors in #502.
 
 ---
@@ -69,6 +82,8 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 - **CLAP and AU reset.** A host reset clears the compressor and delay lines in place. CLAP no longer
   asks the host to restart the plug-in at the beginning of a bounce.
+- **SC Listen on session recall.** When the host restores the switch before the first audio block,
+  monitoring starts on the selected signal. Switching during playback still crossfades.
 - **Mono AU tracks with a stereo key.** Invalid samples on one side of the key no longer produce a loud
   spike in SC Listen or silence the other side.
 - **LV2 factory presets** now leave Bypass and unrelated settings alone when selected in the host.

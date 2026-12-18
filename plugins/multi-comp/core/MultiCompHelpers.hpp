@@ -449,6 +449,22 @@ inline int lookaheadHostSamples(float milliseconds, double hostRate) noexcept
     return static_cast<int>(std::round(milliseconds * 0.001f * static_cast<float>(hostRate)));
 }
 
+// Small, non-overlapping transfers dominate the shortest host blocks.
+// Copy complete groups of four without a library call. The last group
+// can overlap a previous write, but always reads from the same source.
+inline void copyHistory(const float* in, int n, float* out) noexcept
+{
+    if (n <= 0) return;
+    if (n < 4 || n > 32)
+    {
+        std::memcpy(out, in, static_cast<size_t>(n) * sizeof(float));
+        return;
+    }
+    for (int k = 0; k < n - 4; k += 4)
+        std::memcpy(out + k, in + k, 4 * sizeof(float));
+    std::memcpy(out + n - 4, in + n - 4, 4 * sizeof(float));
+}
+
 // A ring-buffer delay line over a block, exactly as the per-sample loop
 //   line[write] = input[i]; output[i] = line[(write - delay) mod size]; advance write
 // leaves it: the first `delay` outputs come from the ring, the rest are the
@@ -458,29 +474,30 @@ inline int lookaheadHostSamples(float milliseconds, double hostRate) noexcept
 inline void delayLineBlock(float* line, int size, int& write, int delay,
                            const float* input, float* output, int n) noexcept
 {
+    if (n <= 0) return;
     if (output != nullptr)
     {
         const int fromRing = std::min(delay, n);
-        int read = wrapRingIndex(write - delay, size);
-        for (int i = 0; i < fromRing; ++i)
+        if (fromRing > 0)
         {
-            output[i] = line[read];
-            read = advanceRingIndex(read, size);
+            const int read = wrapRingIndex(write - delay, size);
+            const int first = std::min(fromRing, size - read);
+            copyHistory(line + read, first, output);
+            if (first < fromRing)
+                copyHistory(line, fromRing - first, output + first);
         }
         if (n > fromRing)
-            std::memcpy(output + fromRing, input, static_cast<size_t>(n - fromRing) * sizeof(float));
+            copyHistory(input, n - fromRing, output + fromRing);
     }
-    // Only the last `size` samples of a long block survive in the ring.
+    // Only the last ringful survives. Split each copy at most once at the wrap.
     const int skip = std::max(0, n - size);
-    int position = (write + skip) % size;
-    for (int i = skip; i < n;)
-    {
-        const int run = std::min(n - i, size - position);
-        std::memcpy(line + position, input + i, static_cast<size_t>(run) * sizeof(float));
-        i += run;
-        position = (position + run) % size;
-    }
-    write = (write + n) % size;
+    const int position = skip ? (write + skip) % size : write;
+    const int count = n - skip;
+    const int first = std::min(count, size - position);
+    copyHistory(input + skip, first, line + position);
+    if (count > first)
+        copyHistory(input + skip + first, count - first, line);
+    write = first == size - position ? count - first : position + first;
 }
 
 class MultiCompAntiAliasing
@@ -574,15 +591,30 @@ public:
     }
     void downsampleBlock(float* phases, int n, float* output) noexcept
     {
-        // downsampleSample()'s phase delay, phase by phase in order.
-        if (phaseDelaySamples > 0)
-            for (int k = 0; k < n * getFactor(); ++k)
+        // The delay spans only the block prefix. Keep the tail in chronological
+        // order so a following sample call can read it from position zero.
+        const int count = n * getFactor();
+        const int delay = phaseDelaySamples;
+        if (delay > 0 && count >= delay)
+        {
+            const auto previous = phaseDelay;
+            std::copy_n(phases + count - delay, delay, phaseDelay.data());
+            std::memmove(phases + delay, phases, static_cast<size_t>(count - delay) * sizeof(float));
+            for (int k = 0; k < delay; ++k)
             {
-                const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
-                phaseDelay[static_cast<size_t>(phaseWritePosition)] = phases[k];
-                phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
-                phases[k] = delayed;
+                phases[k] = previous[static_cast<size_t>(phaseWritePosition)];
+                phaseWritePosition = advanceRingIndex(phaseWritePosition, delay);
             }
+            phaseWritePosition = 0;
+        }
+        else if (delay > 0)
+        {
+            for (int k = 0; k < count; ++k)
+            {
+                std::swap(phases[k], phaseDelay[static_cast<size_t>(phaseWritePosition)]);
+                phaseWritePosition = advanceRingIndex(phaseWritePosition, delay);
+            }
+        }
         // compensateBaseRate() for every sample: delayLineBlock() is the same ring a block at a time. At 1x the
         // phases are the host-rate samples already.
         if (getFactor() == 1)
@@ -721,14 +753,7 @@ public:
     void idleBlock(const float* input, int n) noexcept
     {
         if (upsampler.getFactor() == 1 || n <= 0) return;
-        const int skip = std::max(0, n - kRecord);   // only the last kRecord survive
-        int position = (recordWrite + skip) & kRecordMask;
-        for (int i = skip; i < n; ++i)
-        {
-            record[static_cast<size_t>(position)] = input[i];
-            position = (position + 1) & kRecordMask;
-        }
-        recordWrite = position;
+        delayLineBlock(record.data(), kRecord, recordWrite, 0, input, nullptr, n);
         recorded = std::min(recorded + n, kRecord);
     }
 

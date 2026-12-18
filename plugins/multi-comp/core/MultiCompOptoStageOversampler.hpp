@@ -26,6 +26,9 @@
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace duskaudio
 {
@@ -143,10 +146,7 @@ public:
             int k = 0;
             for (; k + 4 <= n; k += 4)
             {
-                float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int i = 0; i < 12; ++i)
-                    for (int lane = 0; lane < 4; ++lane)
-                        sum[lane] += kEven[static_cast<size_t>(i)] * in[kHistory + k + lane - i];
+                const auto sum = filterFour(in + kHistory + k);
                 if constexpr (HasFour<Curve>::value)
                 {
                     const float twice[4] = {2.0f * sum[0], 2.0f * sum[1], 2.0f * sum[2], 2.0f * sum[3]};
@@ -171,10 +171,7 @@ public:
             k = 0;
             for (; k + 4 <= n; k += 4)
             {
-                float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int i = 0; i < 12; ++i)
-                    for (int lane = 0; lane < 4; ++lane)
-                        sum[lane] += kEven[static_cast<size_t>(i)] * even[kHistory + k + lane - i];
+                const auto sum = filterFour(even + kHistory + k);
                 for (int lane = 0; lane < 4; ++lane)
                     y[k + lane] = sum[lane] + 0.5f * odd[kHistory + k + lane - 6];
             }
@@ -207,6 +204,24 @@ public:
 
 private:
     static constexpr int kHistory = 16;
+
+    // Each lane accumulates one consecutive output, in scalar tap order.
+    // The caller provides the preceding 11 samples in the history prefix.
+    static std::array<float, 4> filterFour(const float* current) noexcept
+    {
+        std::array<float, 4> sum{};
+#if defined(__aarch64__)
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (size_t i = 0; i < kEven.size(); ++i)
+            acc = vaddq_f32(acc, vmulq_n_f32(vld1q_f32(current - i), kEven[i]));
+        vst1q_f32(sum.data(), acc);
+#else
+        for (int i = 0; i < 12; ++i)
+            for (int lane = 0; lane < 4; ++lane)
+                sum[static_cast<size_t>(lane)] += kEven[static_cast<size_t>(i)] * current[lane - i];
+#endif
+        return sum;
+    }
 
     static float at(const std::array<float, kHistory>& line, int index) noexcept
     {
@@ -259,6 +274,9 @@ public:
         write = (write + 1) % kLength;
         return line[static_cast<size_t>(read)];
     }
+    // A ring full of ones is invariant under further unity input.
+    bool allOnes() const noexcept { return onesRun == kLength; }
+
     // process() for n values, in place. Returns true when every value out is 1: the whole line held ones and
     // only ones came in (the shipped state, where the delayed corrections are unity), which leaves `values`
     // as it was and just advances the line.
