@@ -1508,6 +1508,66 @@ void testOptoSoftKneeParity()
     std::printf("opto soft knee: worst %.6f dB\n", worst);
 }
 
+#if defined(__aarch64__)
+void testOptoIndependentLanes()
+{
+    using Cell = duskaudio::OptoCell;
+    using Pair = duskaudio::lanes::Lane2;
+    Cell cell;
+    cell.setRate(96000.0f);
+    bool independent = true;
+    for (int loud : {0, 1})
+    {
+        const int quiet = 1 - loud;
+        cell.reset();
+        const auto key = loud == 0 ? Pair::f(-0.65f, -0.16f) : Pair::f(-0.16f, -0.65f);
+        Cell::FrameT<Pair> onset{};
+        for (int i = 0; i < 6; ++i)
+            onset = cell.prepareLightT<Pair>(0, key, key, false, key, false, false, 90.0f);
+        const double active = Pair::lane(onset.reversalPower, loud);
+        const double idle = Pair::lane(onset.reversalPower, quiet);
+        std::printf("Opto reversal power active %.9g quiet %.9g\n", active, idle);
+        independent &= active > 0.0 && idle == 0.0;
+
+        // Prime unequal populations, then give both channels the same dark
+        // frame. Only one has enough stored charge to trigger a flash.
+        for (bool refill : {false, true})
+        {
+            cell.reset();
+            cell.prepareLight(0, 0, 0, 0, false, 0, false, false, refill ? 94.0f : 88.0f);
+            Cell::LightFrame initial{};
+            for (int i = 0; i < 16; ++i)
+            {
+                initial.light = initial.lawLight = initial.clockLight = 20000.0;
+                cell.advanceLight(loud, initial, false);
+                initial.light = initial.lawLight = initial.clockLight = refill ? 10000.0 : 1000.0;
+                cell.advanceLight(quiet, initial, false);
+            }
+            Cell scalar = cell;
+            Cell::LightFrame frame{};
+            frame.negativeOnset = refill ? 0.0 : 1.0;
+            frame.reversalPower = refill ? 0.021 : 0.010;
+            frame.refillCredit = 1.0;
+            frame.inputPower = 0.01f;
+            Cell::FrameT<Pair> pair{};
+            pair.negativeOnset = Pair::d(frame.negativeOnset);
+            pair.reversalPower = Pair::d(frame.reversalPower);
+            pair.refillCredit = Pair::d(frame.refillCredit);
+            pair.inputPower = Pair::f(frame.inputPower);
+            cell.advanceLightT<Pair>(0, pair, false);
+            for (int ch : {loud, quiet})
+            {
+                scalar.advanceLight(ch, frame, false);
+                std::printf("Opto flash refill %d channel %d paired %.9g scalar %.9g\n",
+                            refill, ch, cell.gain(ch), scalar.gain(ch));
+                independent &= std::abs(cell.gain(ch) - scalar.gain(ch)) < 1.0e-6f;
+            }
+        }
+    }
+    require(independent, "Opto onset and flash gates apply independently to each channel");
+}
+#endif
+
 void testOptoReversalHistory()
 {
     // One side of a linked pair receives a partial 1 kHz cycle at 96 kHz.
@@ -1543,6 +1603,9 @@ void testOptoReversalHistory()
 void testOptoResetClearsSpectralAndEventState()
 {
     testOptoReversalHistory();
+#if defined(__aarch64__)
+    testOptoIndependentLanes();
+#endif
     float worst = 0.0f, activePeak = 0.0f;
     for (const bool limit : {false, true})
     for (const double rate : {44100.0, 48000.0, 96000.0})

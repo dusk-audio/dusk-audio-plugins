@@ -1350,7 +1350,8 @@ public:
             frame.negativeOnset = vclamp((negativePeak - Kd(0.25)) * Kd(2.0), Kd(0.0), Kd(1.0));
             const D scale = vmax(Kd(0.0), Kd(0.9) / vmax(Kd(0.16), negativePeak * negativePeak) - Kd(1.0));
             const D mix = vmin(Kd(1.0), frame.negativeOnset * Kd(2.5));
-            frame.reversalPower = L::toD(ownInputPower) * (Kd(1.0) + mix * scale);
+            frame.reversalPower = L::sel(negativePeak > Kd(0.25),
+                L::toD(ownInputPower) * (Kd(1.0) + mix * scale), Kd(0.0));
         }
         // After a strong asymmetric burst the key can fall quiet while
         // its LF bias still drives a bright second pulse. Reduce that
@@ -1839,7 +1840,8 @@ public:
             D drain = Kd(4.0) * full * unit((Kd(0.075) - filled) * Kd(100.0))
                 + Kd(0.5) * frame.refillCredit * unit((Kd(0.030) - filled) * Kd(100.0));
             drain = drain * Kd(std::min(1.0, (cachedPrNorm - 0.85) * 20.0));
-            if (highDrive > 0.0 && L::any(population[0] > Kd(0.26) && filled < Kd(0.030)))
+            const auto canRefill = population[0] > Kd(0.26) && filled < Kd(0.030);
+            if (highDrive > 0.0 && L::any(canRefill))
             {
                 const D power = L::toD(frame.inputPower);
                 // At low charge only top up what the depleted panel can no
@@ -1865,7 +1867,8 @@ public:
                 // A longer, quieter reversal can leave both stores in credit
                 // after the immediate flash window has closed.
                 const D repeated = unit((frame.reversalPower - Kd(0.014)) * Kd(500.0));
-                const D refill = frame.refillCredit * repeated * unit((frame.reversalPower - power) * Kd(200.0));
+                const D refill = L::sel(canRefill,
+                    frame.refillCredit * repeated * unit((frame.reversalPower - power) * Kd(200.0)), Kd(0.0));
                 flashRate = Kd(highDrive) * dark
                     * (Kd(1950.0) * (active * immediate + refill)
                        + delayedRate * reserve * weak * onset * delayed);
@@ -1929,7 +1932,8 @@ public:
         if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f && cellParams.flashCharge > 0.0f)
         {
             const D filled = trap * Kd(invTrapCapacity);
-            if (L::any(filled < Kd(0.02) && population[0] > Kd(0.16)))
+            const auto canFlash = filled < Kd(0.02) && population[0] > Kd(0.16);
+            if (L::any(canFlash))
             {
                 const D delay = Kd(0.0175) + Kd(0.006 * highDrive)
                     * vclamp((L::toD(frame.inputPower) - Kd(0.012)) * Kd(1000.0), Kd(0.0), Kd(1.0))
@@ -1943,7 +1947,7 @@ public:
                 const D remaining = Kd(1.0) - Kd(highDrive)
                     * vclamp((population[0] - Kd(0.38)) * Kd(15.0), Kd(0.0), Kd(1.0));
                 population[3] = population[3] + Kd(dt) * frame.residualChargeRate * depth * rise * fade * remaining;
-                population[3] = population[3] + Kd(dt) * flashRate * fade;
+                population[3] = population[3] + Kd(dt) * L::sel(canFlash, flashRate, Kd(0.0)) * fade;
                 // A reversal that puts both polarities in credit starts
                 // recharging before the delayed single-lobe response.
                 // Taper this contribution into the high-drive recovery.
@@ -2082,7 +2086,8 @@ public:
         // Deep, sustained reduction attenuates ripple. Leave bass tracking
         // to the low-frequency floor.
         const D hotThreshold = Kd(limit ? 0.017 : 0.025);
-        if (L::any(reductionDb > Kd(23.5) && power > hotThreshold))
+        if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f
+            && L::any(reductionDb > Kd(23.5) && power > hotThreshold))
         {
             const D hot = vclamp((power - hotThreshold) * Kd(limit ? 32.0 : 16.0), Kd(0.0), Kd(1.0));
             const D held = vclamp((trap * Kd(invTrapCapacity) - Kd(0.4)) * Kd(4.0), Kd(0.0), Kd(1.0));
@@ -2909,7 +2914,9 @@ private:
         invTimeScaleLight = 1.0 / static_cast<double>(cellParams.timeScaleLight);
         invLfLitSpanDb = 1.0 / static_cast<double>(cellParams.lfLitSpanDb);
         invLfTermGrSpan = 1.0f / cellParams.lfTermGrSpan;
-        invTrapCapacity = 1.0 / static_cast<double>(cellParams.trapCapacity);
+        // Disabled traps contribute zero fill to every charge and recovery path.
+        invTrapCapacity = cellParams.trapCapacity > 0.0f
+            ? 1.0 / static_cast<double>(cellParams.trapCapacity) : 0.0;
         {
             const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
             const double hi = static_cast<double>(cellParams.emitFadeHiKHz) * cellParams.emitFadeHiKHz;
