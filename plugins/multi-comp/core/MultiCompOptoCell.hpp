@@ -2303,9 +2303,8 @@ public:
     float gain(int ch) const noexcept { return state.gain[static_cast<size_t>(ch)]; }
     // What a reduction meter reads: the gain times the share of the input's own component the input element
     // leaves. That share is 1 - <sample x term> / <sample x sample>, both running means over about 50 ms: for
-    // a sine, the element's loss at the fundamental. Exactly gain() while the element is off or is its even
-    // part alone (pAsym 0), which takes nothing from that component. Display only: nothing in the audio path
-    // reads it.
+    // a sine, the element's loss at the fundamental. At zero asymmetry the even kink contributes
+    // no fundamental loss, but the odd curvature still does. Only the display reads this value.
     float meterGain(int ch) const noexcept
     {
         const size_t c = static_cast<size_t>(ch);
@@ -2374,15 +2373,12 @@ public:
             : (down != 0.0 ? up * over(middle) + down * over(-middle) : up * over(middle));
         state.elementInput[c] = x;
         const float z = cachedElementStrength * gain;
-        const float term = static_cast<float>(0.5 * kink) * z / (1.0f + z)
-            + elementCurvature<lanes::Lane1>(middle, gain);
-        if (cellParams.pAsym != 0.0f)
-        {   // For the meter (meterGain()): what the element takes of the input's own component, as running
-            // means of sample x term and of sample x sample. The even part alone takes none of it.
-            state.elementTaken[c] += elementMeterStep * (x * static_cast<double>(term) - state.elementTaken[c]);
-            state.elementPower[c] += elementMeterStep * (x * x - state.elementPower[c]);
-            if (state.elementPower[c] < 1.0e-30) state.elementTaken[c] = state.elementPower[c] = 0.0;   // no denormal tail
-        }
+        const float curvature = elementCurvature<lanes::Lane1>(middle, gain);
+        const float term = static_cast<float>(0.5 * kink) * z / (1.0f + z) + curvature;
+        const double meterTerm = cellParams.pAsym == 0.0f ? curvature : term;
+        state.elementTaken[c] += elementMeterStep * (x * meterTerm - state.elementTaken[c]);
+        state.elementPower[c] += elementMeterStep * (x * x - state.elementPower[c]);
+        if (state.elementPower[c] < 1.0e-30) state.elementTaken[c] = state.elementPower[c] = 0.0;   // no denormal tail
         return term;
     }
     // elementTerm() for both channels of a pair at once (each lane its channel's arithmetic). The shipped element
