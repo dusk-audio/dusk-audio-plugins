@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-12-14
+last_updated: 2026-12-19
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
@@ -14,7 +14,7 @@ tagline: Eight-mode compressor on hardware-style faces
 
 Multi-Comp 2 (MC-2) puts eight compressors in one plugin. Click a tab in the mode row and the face below it changes to that compressor's own panel, with its own controls and meter. The window stays 1120 x 380 in every mode.
 
-Six modes follow a reference unit. Each was measured against its reference control by control, so a setting on the face is meant to do what the same setting does on the reference; the differences that remain are listed under Tips and Traps. DIGITAL and MULTIBAND have no reference: they are clean compressors for when you want exact numbers for knee, attack, release and lookahead, or control over separate frequency bands.
+Six modes follow a reference unit. Each was measured against its reference control by control, so a setting on the face is meant to do what the same setting does on the reference; Tips and Traps gives examples of measured differences. DIGITAL and MULTIBAND have no reference: they are clean compressors for when you want exact numbers for knee, attack, release and lookahead, or control over separate frequency bands.
 
 | Tab | Follows | Reach for it on |
 | --- | --- | --- |
@@ -299,13 +299,34 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 
 ### Known differences from the reference units
 
-These are the measured readings that still differ from the reference by more than 1 dB:
+We compared the 1.0 candidate (`1c8141a9`, framework `603fedff`) with recorded reference
+signals on December 19, 2026. These are the largest differences in the specific tests
+below. The full set of music clips and settings has yet to be retested on this build.
 
-- **OPTO:** hot bursts about 1 ms long get up to about 1.9 dB less reduction; with LIMIT, deep PEAK REDUCTION and the stereo link on, low tones whose two channels are offset in phase get up to about 1.7 dB more. A few harmonic readings differ by up to about 1.9 dB, and distortion products on two-tone and swept-tone tests often differ by more than 2 dB.
-- **FET BLACK:** at RATIO ALL the reference lets go within about 20 ms after a burst, while MC-2 still holds about 2 dB at 50 ms. A few harmonic readings differ by up to about 3 dB.
-- **FET BLUE:** at RELEASE 7, 50 ms after a 20 ms hit, MC-2 holds up to about 2.5 dB more reduction than the reference.
-- **BUS:** at RATIO 10 with ATTACK 0.1 ms, the first millisecond of a hit from silence gets about 1.4 dB less reduction.
-- **VCA and STUDIO VCA:** no measured reading is more than 1 dB off.
+- **Opto.** On short bursts, gain reduction differed by up to 0.539 dB on the examples
+  used for tuning and 0.658 dB on separate examples. During release the difference
+  reached 0.710 dB.
+- **FET Black.** With the Modern curve, ALL engaged and Release at its fastest,
+  MC-2 held up to 0.664 dB more reduction 50 ms after a hit or a series of hits.
+  In a separate 100 Hz tone test, the fifth harmonic differed by up to 0.153 dB
+  across 11 levels of gain reduction.
+- **FET Blue.** In the slow-release test the largest gain difference was 0.72 dB.
+- **VCA.** When a 1 kHz tone jumped in level, gain differed by up to 0.394 dB in the first cycle.
+- **Bus.** Across 240 measurements with an external key, gain reduction differed
+  by up to 0.305 dB.
+- **Studio VCA.** At 12 steady input and ratio settings, gain matched the reference
+  to within 0.001 dB.
+
+### Playback and bouncing
+
+- **Rapid playback restarts.** In REAPER 7.61 at 48 kHz with a 512-sample block, Digital
+  started in sync with the dry track on all six starts. On two restarts the VST3 peak
+  was up to 0.012 dB lower than the CLAP peak. All 12 offline bounces matched their
+  respective earlier renders sample for sample.
+- **Bouncing a mono region again after undo.** In Logic Pro 13.0.1 at 48 kHz, the
+  second bounce could lose the first 2,048 samples (about 43 ms), even with the
+  insert bypassed. This also happened with another AU. Reopen the saved project
+  and check the start of the first bounce before using it.
 
 ## Presets Explained
 

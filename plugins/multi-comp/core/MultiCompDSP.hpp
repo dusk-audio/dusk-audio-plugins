@@ -163,6 +163,10 @@ private:
                                float* const* out, int nCh, int nSamples, bool external, float linkAmount,
                                int linkMode, int hostSidechainDelay, float manualOutputDb,
                                DistortionType distortionType, float distortionAmount) noexcept;
+    void processDigitalRange(const float* const* in, const float* const* sidechain,
+                             float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
+                             int factor, int hostSidechainDelay, float manualOutputDb,
+                             DistortionType distortionType, float distortionAmount) noexcept;
     void processBusRange(const float* const* in, const float* const* sidechain,
                          float* const* out, int nSamples, bool external, float linkAmount, int factor,
                          int hostSidechainDelay, float manualOutputDb,
@@ -272,6 +276,7 @@ private:
     using MultibandPhaseFilters = std::array<std::array<std::array<DuskCrossover,
         kMaxChannels>, kMultiCompBands - 1>, kMultiCompBands - 1>;
     MultibandPhaseFilters multibandPhase, sidechainMultibandPhase;
+    bool rightBandHistory = false;
     bool separateBandDetector = false;
     std::array<LinearRamp, 3> crossoverRamps;
     std::array<std::vector<float>, 3> crossoverCurves;

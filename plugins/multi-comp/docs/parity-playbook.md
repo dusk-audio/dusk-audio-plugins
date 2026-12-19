@@ -137,6 +137,118 @@ Device specs (AU paths, parameter names, MC-2 mode and control indices, measured
 `gb_common.Cell`) wraps `OptoCell::setParams`; FET, VCA and BUS have no such hook yet, so their candidates
 go through `lab.py` (full DSP from a patched core copy, byte-exact baseline check) until one is added.
 
+## CPU gate for the original modes (#519, December 19, 2026)
+
+Digital's approved native target is approximately 0.07–0.09% of one core
+at 48 kHz, stereo, 256 frames and 1× on the arm64 benchmark machine.
+Run 51 alternating pairs for this setting. The 95% confidence interval for
+the median render-thread cost must have an upper bound at or below 0.09%.
+If the interval crosses 0.09%, the result remains unresolved even when
+the median is below the ceiling. At the other 71 settings, the ceiling is 1.05×
+the paired cost of the fixed December 19 Digital build. Use the same machine,
+workload and settings for both builds. Never divide results from separate runs.
+
+The private evidence directory `plugins/MultiComp/evidence/mc2-release-checks-20261219/`
+contains the benchmark and a local baseline AU. The executable SHA-256 is
+`dcfd6b74b1f580ae079c1972172d7c02cef72cf394f7498c8baa3b211598c1d1`.
+From that directory run `python3 digital.py "$CANDIDATE_COMPONENT" results.jsonl`
+with the path to the candidate AU and a new output filename. Each trial starts
+a fresh process per build. The host checks the factory paths, readbacks, active
+gain reduction, peaks and latency before accepting the measurements.
+
+Keep the system single-band AU and Studio VCA comparisons for context only.
+The system AU differs from the host's built-in Digital compressor.
+Multiband retains the 1.00× ceiling against the system four-band AU.
+
+| Mode | AU type and subtype | Threshold | Comparator headroom, mono / stereo |
+|---|---|---|---|
+| Digital | `aufx dcmp` | −30 dB | 9 / 2 dB |
+| Multiband | `aufx mcmp` | −36 dB per band | 13 / 6 dB per band |
+
+Use internal detection, 100% wet, unity trims, zero added lookahead, 10 ms
+attack and 100 ms release. Set MC-2 to 4:1. Keep expansion off. Enable all
+four bands with no bypass or solo and crossovers at 200, 2,000 and 8,000 Hz.
+Headroom was calibrated separately for mono and stereo against output energy.
+Keep it fixed across rates and blocks. Check readbacks, latency, active
+compression and unclipped peaks. If the median output/input gains differ
+by more than 1 dB, investigate before using the comparison.
+
+Run the same seeded pink-noise bursts on each side (seed 1234, level 0.6,
+150 ms loud every 500 ms, 5 ms ramps). Cover 44.1, 48, 88.2, 96, 176.4 and
+192 kHz, mono and stereo, 16 and 256 frames and all three oversampling
+selections. Multiband always runs at host rate. Warm each side for one second,
+then alternate which renders first, with two seconds per side in each pair. Record
+the percentage of one core spent in the render call, missed deadlines and
+the median of paired CPU ratios. Report the range and a two-sided 95% sign-test
+interval for the median. For Digital's native case always run 51 pairs and
+use the absolute cost interval. For all other cases start with 11 pairs and
+repeat with 51 if the interval reaches or exceeds the ceiling or either
+side misses a deadline. Pass when the upper bound is
+at or below the ceiling. A confirmed lower bound above the ceiling fails.
+A straddling interval remains unresolved. Report deadline misses separately.
+
+## CPU measurement history
+
+On the #516 arm64 AU, all 72 Digital and 72 Multiband comparisons exceeded
+the original external ceiling. The measured ratios ranged from 2.804× to 42.619× for Digital
+and 1.316× to 1.595× for Multiband. See the private tools checkout under
+`plugins/MultiComp/evidence/mc2-candidate-20261219/` for absolute costs and
+trials. Repeat on the tag-built AU before publication (#520).
+
+The December 19 local follow-up reduced median CPU cost across settings by
+56.04% for Digital and 12.90% for Multiband. All 72 settings per mode still
+exceeded the ceiling. Paired ratios ranged from 2.088× to 11.697× for Digital
+and 1.135× to 1.442× for Multiband. The largest gain differences were 0.542 dB
+and 0.751 dB respectively.
+
+At 48 kHz stereo, 256 frames and 4×, removing Digital's gain loop in a
+diagnostic build left 0.141% of one core in use against 0.029% for the active
+comparator. The wrapper, meters, sidechain, oversampling, delay and mix still
+ran. Optimizing the gain loop alone cannot close this gap. See
+`plugins/MultiComp/evidence/mc2-digital-20261219/` in the private tools
+checkout for absolute costs, deadline misses and the 51-pair retests.
+
+The second December 19 follow-up reduced the median cost per setting by
+another 41.44% for Multiband and 15.53% for Digital. Multiband passed all
+72 comparisons at 0.589× to 0.934×. The highest upper bound was 0.962×.
+Digital still exceeded the limit in all 72 comparisons at 1.775× to 10.876×.
+Gain, peak and reported latency matched the previous run in every setting.
+
+For comparison within the plugin, at 48 kHz stereo, 256 frames and 2×,
+Digital used 0.203% of one core and Multiband 0.322%. Studio VCA used
+0.069% and VCA used 0.306%. The four remaining modes used 1.096% to
+2.745%. The modes received the same input with their own active settings.
+Gain reduction differed, so use the workloads above for #519.
+See `plugins/MultiComp/evidence/mc2-clean-20261219/` in the private checkout
+for the raw trials, deadline retests and render comparisons.
+
+With the channel meters active, idling the unused analogue meters reduced
+Digital's native cost from 0.1086% to 0.0930%. Skipping both flat, fully
+settled shelves on the internal key brought it to 0.0742% (95% interval
+0.0737–0.0747%). Studio VCA measured 0.0678% in the same run.
+
+For a closer match in output energy, move the Studio VCA threshold from
+−24 to −18 dB, leaving its 4:1 ratio and 10/300 ms timing controls unchanged.
+The output/input gains then differed by 0.076 dB. Digital used 0.0751% of
+one core against 0.0679% for Studio VCA. Reversing the order gave 0.0744%
+and 0.0672%. Neither instance missed a deadline in these 51-pair runs.
+
+In the full grid Multiband passed 72/72 with a worst median of 0.917×.
+Digital remained above the external comparator at every setting. The only
+deadline misses occurred at 88.2 kHz mono, 16 frames and 1× (two for
+Digital, three for the comparator). Neither missed a deadline in a separate
+51-pair retest at that setting. See
+`plugins/MultiComp/evidence/mc2-native-20261219/` in the private checkout.
+
+The fixed Digital baseline passed the repeatability check against a
+hash-identical copy in all 72 settings. With a fresh process per trial,
+the native median was 0.0779% (95% interval 0.0768–0.0793%). The worst
+paired median across the other settings was 1.0217× and the largest upper
+bound was 1.0494×. Final trials recorded 7 and 28 wall-clock deadline misses
+respectively, all at 16 frames. The older #516 package failed both controls
+at 48 kHz stereo and 256 frames, with 0.3324% at 1× and a 4.3828× ratio
+at 4×. Repeat the full comparison on the tag-built AU before publication.
+
 ## Per-mode starting state
 
 Use Focusrite Red 3 Compressor (`aufx:fr3c:FCUS`) for Studio VCA in both sound and CPU comparisons.
@@ -152,8 +264,8 @@ Keep the historical readings below separate from current release measurements.
 | BUS | UADx SSL G | licensed again 2026-10-25 (`bus/oct/licence_check.py`) | `bus/` (137 scripts), accepted at the internal bar 2026-09-21; `bus/oct/` October method. Baseline 2026-11-03: music 0 of 1,020 cells over 1.00 dB (worst 0.431); the first probe tables (`bus/oct/probes/`, nine tables, both channels) 2 of 6,036 over: one moment, the first millisecond of an onset from rest at 10:1, attack 0.1 ms, 1 kHz, where MC-2 reduces 1.41 dB less (read on L and R) | That onset cell, then tiered ABX (kit ready, not yet run) |
 | FET BLUE | second measured FET reference | installed | `fet_ae/` in the tools repo; fixtures `MultiCompFetBlueFixtures.hpp`. Baseline 2026-11-03: 13 readings over 1.00 dB, counted per table, all the Release-1 short-event release: FIT probes 6 of 65 (worst 1.70 dB), Release-1 event table 6 of 64 (worst 2.45 dB, 50 ms after a 20 ms hit at 20:1), music 1 of 1,800 (held out, 1.149 dB by the per-channel gate); `--fet-blue` gate rows 0 of 16 (worst 0.72) and SC screen within its bound. Parked 2026-10-30, reopened by the owner 2026-11-03 | Kill test of a hold-length memory on the release time (2026-11-03) |
 | Studio VCA | Focusrite Red 3 Compressor | installed | Historical 2026-11-03 readings (verify the AU identity before reusing): music 0 of 540 cells over 1.00 dB (worst 0.254); 67 probe traces with no 5 ms frame over 1 dB (worst 0.938, onset samples) | Tiered ABX |
-| Digital | Original design | Logic Pro only for comparison | Optional comparison with Compressor in Platinum Digital mode | Measure in Logic. The system AUDynamicsProcessor AU is a different processor. |
-| Multiband | Original design | Apple Multiband Compressor AU available | Optional CPU comparison only | Record band count, routing and active processing. |
+| Digital | Original design | Native target and fixed Digital baseline | CPU gate above | Check mono and stereo reduction separately. |
+| Multiband | Original design | System four-band AU | CPU gate above | Check each band contributes to compression. |
 
 How a cell is counted (owner rulings 2026-11-03): a music cell fails when its L+R, L or R rms error is over
 1.00 dB (1.00 passes); the worst 50 ms window is reported, not gated; harmonic rows count at 1.00 dB in every mode;

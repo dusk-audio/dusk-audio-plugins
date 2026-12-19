@@ -8,6 +8,8 @@ on:
       - '.github/scripts/early_access.sh'
       - '.github/scripts/fetch_manual_pdf.sh'
       - 'tests/check_early_access.sh'
+      - 'tests/check_mc2_publication.sh'
+      - 'plugins/multi-comp/tests/check_release_archives.py'
       - '.github/scripts/release_changelog.sh'
       - 'tests/check_release_changelog.sh'
       - 'manuals/preflight.py'
@@ -36,6 +38,9 @@ jobs:
       - name: Test early_access.sh
         shell: bash
         run: ./tests/check_early_access.sh
+
+      - name: Test first-release approval and staged site
+        run: bash tests/check_mc2_publication.sh
 
       - name: Test release_changelog.sh
         shell: bash

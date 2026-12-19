@@ -178,6 +178,12 @@ if(NOT CMAKE_CROSSCOMPILING)
   endif()
   if(TARGET multi-comp-2-lv2 AND MULTICOMP_LILV_FOUND)
     add_executable(MultiCompLv2Test MultiCompLv2Tests.cpp ../core/MultiCompDSP.cpp)
+    # The local host library may have only the native slice. Keep the plugin
+    # universal and run this host in the build machine's architecture.
+    if("arm64" IN_LIST CMAKE_OSX_ARCHITECTURES AND "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES
+       AND CMAKE_HOST_SYSTEM_PROCESSOR IN_LIST CMAKE_OSX_ARCHITECTURES)
+      set_property(TARGET MultiCompLv2Test PROPERTY OSX_ARCHITECTURES "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    endif()
     target_include_directories(MultiCompLv2Test PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../core"
@@ -251,28 +257,26 @@ if(NOT CMAKE_CROSSCOMPILING)
   # restores one: the "parameters" state, then the wrapper's parameter list.
   # An alpha session (state version 6, mode 4) must reopen in FET, a factory
   # program must come back, and a newer state must be refused. Loads the
-  # binaries with dlopen, as the output-parameter gates do: not on Windows.
-  if(NOT WIN32)
-    add_executable(MultiCompSessionRestoreTest MultiCompSessionRestoreTests.cpp)
-    target_include_directories(MultiCompSessionRestoreTest PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/../core"
-      "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp"
-      "${DAF_PATH}/daf/src")
-    target_compile_features(MultiCompSessionRestoreTest PRIVATE cxx_std_17)
-    target_link_libraries(MultiCompSessionRestoreTest PRIVATE ${CMAKE_DL_LIBS})
-    add_dependencies(MultiCompSessionRestoreTest multi-comp-2-vst3 multi-comp-2-clap)
-    add_test(NAME MultiCompVst3SessionRestore
-             COMMAND MultiCompSessionRestoreTest --vst3 "$<TARGET_FILE:multi-comp-2-vst3>")
-    add_test(NAME MultiCompClapSessionRestore
-             COMMAND MultiCompSessionRestoreTest --clap "$<TARGET_FILE:multi-comp-2-clap>")
-    if(APPLE)
-      target_link_libraries(MultiCompSessionRestoreTest PRIVATE
-        "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreFoundation")
-      add_dependencies(MultiCompSessionRestoreTest multi-comp-2-au)
-      add_test(NAME MultiCompAUSessionRestore
-               COMMAND MultiCompSessionRestoreTest --au "$<TARGET_FILE:multi-comp-2-au>")
-    endif()
+  # binaries directly, without installing them.
+  add_executable(MultiCompSessionRestoreTest MultiCompSessionRestoreTests.cpp)
+  target_include_directories(MultiCompSessionRestoreTest PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp"
+    "${DAF_PATH}/daf/src")
+  target_compile_features(MultiCompSessionRestoreTest PRIVATE cxx_std_17)
+  target_link_libraries(MultiCompSessionRestoreTest PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(MultiCompSessionRestoreTest multi-comp-2-vst3 multi-comp-2-clap)
+  add_test(NAME MultiCompVst3SessionRestore
+           COMMAND MultiCompSessionRestoreTest --vst3 "$<TARGET_FILE:multi-comp-2-vst3>")
+  add_test(NAME MultiCompClapSessionRestore
+           COMMAND MultiCompSessionRestoreTest --clap "$<TARGET_FILE:multi-comp-2-clap>")
+  if(APPLE)
+    target_link_libraries(MultiCompSessionRestoreTest PRIVATE
+      "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreFoundation")
+    add_dependencies(MultiCompSessionRestoreTest multi-comp-2-au)
+    add_test(NAME MultiCompAUSessionRestore
+             COMMAND MultiCompSessionRestoreTest --au "$<TARGET_FILE:multi-comp-2-au>")
   endif()
 
   add_executable(DuskUserPresetStoreTest

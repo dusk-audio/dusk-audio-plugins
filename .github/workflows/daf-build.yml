@@ -943,6 +943,19 @@ jobs:
           cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
           ctest --test-dir build -C Release --parallel 4 --no-tests=error --output-on-failure
 
+      - name: Run required tests and x86_64 session restore (Multi-Comp 2)
+        if: matrix.plugin.key == 'multi-comp-2'
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: |
+          cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build -C Release --parallel 4 -LE report-only --no-tests=error --output-on-failure
+          for format in au clap vst3; do
+            extension="$format"
+            if [[ "$format" == au ]]; then extension=component; fi
+            arch -x86_64 build/MultiCompSessionRestoreTest "--$format" \
+              "$PWD/build/bin/$PLUGIN_BASE.$extension/Contents/MacOS/$PLUGIN_BASE"
+          done
+
       # The AU half of TapeMachine 2's session recall test (tests/TapeMachineSessionRecallTest.cpp):
       # the Linux jobs' ctest gate runs its CLAP and VST3 halves, and only macOS builds the AU, so
       # nothing else would run this one.
@@ -1435,7 +1448,8 @@ jobs:
             dist/SHA256SUMS
           generate_release_notes: true
           body_path: release_body.md
-          draft: ${{ steps.ea.outputs.early == 'true' }}
+          # A missing early-access configuration must not bypass first-release approval.
+          draft: ${{ steps.ea.outputs.early == 'true' || github.ref == 'refs/tags/multi-comp-2-v1.0.0' }}
           prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') || contains(github.ref, '-rc') }}
 
       - name: Mirror to early access

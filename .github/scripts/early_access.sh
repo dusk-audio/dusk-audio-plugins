@@ -9,7 +9,8 @@
 # the public) and mirrored to the private EARLY_ACCESS_REPO, which the Patreon
 # build gate (dusk-audio.github.io/builds-gate) serves to members. The daily
 # early-access-publish workflow flips the draft public on its date and merges the
-# website branch /release-plugin left for it.
+# website branch /release-plugin left for it. The first stable MC-2 draft
+# requires owner publication. Automation only verifies it and updates the site.
 #
 # A prerelease tag (X.Y.Z-alpha1, -beta, -rc2, ...) is members-only instead: it
 # gets no public release at all, only the mirror, and has no public date. The
@@ -30,6 +31,7 @@ set -euo pipefail
 
 MARKER_RE='<!-- early-access public-on=([0-9]{4}-[0-9]{2}-[0-9]{2}) -->'
 MEMBERS_ONLY_MARKER='<!-- early-access members-only -->'
+MC2_TAG=multi-comp-2-v1.0.0
 STABLE_TAG_RE='^[a-z0-9-]+-v[0-9]+\.[0-9]+\.[0-9]+$'
 PRERELEASE_TAG_RE='^[a-z0-9-]+-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9]+(\.[A-Za-z0-9]+)*$'
 WEBSITE_REPO="dusk-audio/dusk-audio.github.io"
@@ -199,34 +201,111 @@ cmd_mirror() {
   fi
 }
 
+site_head() {
+  GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/git/ref/heads/$1" --jq .object.sha
+}
+
+# A dated branch can outlive its draft, or be shared by multiple releases.
+# Check the catalog at the exact commit that would be merged.
+mc2_catalog() {
+  GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/contents/_data/plugins.yml?ref=$1" \
+    -H 'Accept: application/vnd.github.raw+json' | ruby -ryaml -rdate -e '
+      rows = YAML.safe_load(STDIN.read, permitted_classes: [Date])
+      item = rows.find { |row| row["slug"] == "multi-comp-2" }
+      puts item && item["status"] == "released" ? item.fetch("version") : "hidden"'
+}
+
+site_excludes_mc2_launch() {
+  local version current unchanged
+  if version=$(mc2_catalog "$1"); then
+    [ "$version" = 1.0.0 ] || return 0
+    current=$(mc2_catalog main) || return 1
+    [ "$current" != hidden ]
+    return
+  fi
+  # A complete comparison can still prove that the catalog is untouched.
+  # The comparison API caps the file list at 300.
+  unchanged=$(GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/compare/main...$1" \
+    --jq '.files | type == "array" and length < 300 and
+          all(.[]; .filename != "_data/plugins.yml" and .previous_filename != "_data/plugins.yml")') || return 1
+  [ "$unchanged" = true ]
+}
+
+# The owner attests to the host checks for this exact tag, site and asset set.
+# Recheck the public archives against the pinned site manual before deployment.
+mc2_verified_head() (
+  local when="$1" head tag_sha dir sums
+  [ -n "${MC2_SIGNOFF:-}" ] && [ -n "${WEBSITE_TOKEN:-}" ] || return 1
+  head=$(site_head "early-access/$when") || return 1
+  tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$MC2_TAG" --jq .object.sha) || return 1
+  [[ "$head" =~ ^[0-9a-f]{40}$ && "$tag_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  [[ "$MC2_SIGNOFF" == "$MC2_TAG:$tag_sha:$when:$head:"* ]] || return 1
+  [ "$(mc2_catalog "$head")" = 1.0.0 ] || return 1
+  dir=$(mktemp -d) || return 1
+  trap 'rm -rf "$dir"' EXIT
+  gh release download "$MC2_TAG" -R "$GITHUB_REPOSITORY" --dir "$dir" >&2 || return 1
+  sums=$(shasum -a 256 "$dir/SHA256SUMS") || return 1
+  [ "$MC2_SIGNOFF" = "$MC2_TAG:$tag_sha:$when:$head:${sums%% *}" ] || return 1
+  GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/contents/assets/manuals/multi-comp-2-manual.pdf?ref=$head" \
+    -H 'Accept: application/vnd.github.raw+json' > "$dir/manual.pdf" || return 1
+  python3 "$(dirname "$0")/../../plugins/multi-comp/tests/check_release_archives.py" \
+    "$dir" "$dir/manual.pdf" >&2 || return 1
+  # Downloads can take minutes. A moved ref invalidates the check.
+  [ "$tag_sha" = "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$MC2_TAG" --jq .object.sha)" ] || return 1
+  [ "$head" = "$(site_head "early-access/$when")" ] || return 1
+  echo "$head"
+)
+
 cmd_publish_due() {
   local only="${1:-}" today repo="${GITHUB_REPOSITORY:?}"
   today=$(date -u +%F)
-  local published=0 early_dates=""
-  while IFS=$'\t' read -r tag body_b64; do
+  local published=0 early_dates="" skipped_dates="" releases draft mc2_date="" mc2_public=false held=0
+  # A failed or partial listing must never fall through to a website merge.
+  releases=$(gh api "repos/$repo/releases" --paginate \
+    --jq ".[] | select(.draft or .tag_name == \"$MC2_TAG\") | select(.body != null and .body != \"\")
+          | [.tag_name, (.body | @base64), .draft] | @tsv")
+  while IFS=$'\t' read -r tag body_b64 draft; do
     [ -n "$tag" ] || continue
     local body when
     body=$(printf '%s' "$body_b64" | base64 -d)
     [[ "$body" =~ $MARKER_RE ]] || continue
     when="${BASH_REMATCH[1]}"
-    if [ -n "$only" ]; then
-      [ "$tag" = "$only" ] || continue
-    elif [[ "$when" > "$today" ]]; then
+    if [ "$tag" = "$MC2_TAG" ]; then
+      mc2_date="$when"
+      if [ "$draft" = false ]; then
+        mc2_public=true
+        if [ "$only" = "$MC2_TAG" ]; then early_dates="$when"; fi
+        continue
+      fi
+    fi
+    if [ -n "$only" ] && [ "$tag" != "$only" ]; then
+      # A manual run leaves this draft private, even if its date is due.
+      skipped_dates="$skipped_dates $when"
+      continue
+    elif [ -z "$only" ] && [[ "$when" > "$today" ]]; then
       echo "Not yet: $tag (public on $when)"
+      continue
+    fi
+    # The draft edit cannot be conditioned on the verified asset set.
+    # Even a signed draft can change between verification and publication.
+    if [ "$tag" = "$MC2_TAG" ]; then
+      echo "::error::Holding $tag for owner publication under exclusive write access."
+      held=1
       continue
     fi
     echo "Publishing $tag (public on $when)"
     gh release edit "$tag" -R "$repo" --draft=false >/dev/null
     published=$((published + 1))
     early_dates="$early_dates $when"
-  done < <(gh api "repos/$repo/releases" --paginate \
-             --jq '.[] | select(.draft) | [.tag_name, (.body // "" | @base64)] | @tsv')
+  done <<< "$releases"
   echo "Published $published draft release(s)."
-  if [ -n "$only" ] && [ "$published" -eq 0 ]; then
+  if [ -n "$only" ] && [ -z "$early_dates" ]; then
+    if [ "$held" -ne 0 ]; then return 1; fi
     echo "::error::$only is not an early-access draft release; nothing was published."
     exit 1
   fi
   merge_website_branches "$today" "$early_dates" "$only"
+  return "$held"
 }
 
 # /release-plugin pushes its website commit to early-access/<public date> instead
@@ -235,25 +314,75 @@ cmd_publish_due() {
 # the scheduled run that publishes their drafts, so the site never links to a
 # release that is still a draft.
 merge_website_branches() {
-  local today="$1" published_dates="$2" only="${3:-}" branch when
+  local today="$1" published_dates="$2" only="${3:-}" branch when head current branches mc2_head launch
   if [ -z "${WEBSITE_TOKEN:-}" ]; then
+    if [ "$only" = "$MC2_TAG" ]; then
+      echo "::error::WEBSITE_TOKEN is required to deploy the approved site."
+      return 1
+    fi
     echo "::warning::WEBSITE_TOKEN is not set; website branches were not merged."
     return
   fi
-  for branch in $(GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/branches" --paginate \
-                    --jq '.[].name | select(startswith("early-access/"))'); do
+  branches=$(GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/branches" --paginate \
+               --jq '.[].name | select(startswith("early-access/"))')
+  if [ "$only" = "$MC2_TAG" ] && ! grep -Fxq "early-access/$mc2_date" <<< "$branches"; then
+    echo "::error::No staging branch for $MC2_TAG on $mc2_date. Check whether the site is already live."
+    return 1
+  fi
+  while IFS= read -r branch; do
+    [[ "$branch" =~ ^early-access/[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
     when="${branch#early-access/}"
     if [ -n "$only" ]; then
       [[ " $published_dates " == *" $when "* ]] || continue
+      if [[ " $skipped_dates " == *" $when "* ]]; then
+        echo "::error::Holding $branch because another release on this date is still a draft."
+        held=1
+        continue
+      fi
     elif [[ "$when" > "$today" ]]; then
       continue
     fi
-    echo "Merging website branch $branch"
-    GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/merges" \
-      -f base=main -f head="$branch" -f commit_message="Publish early-access release ($branch)" >/dev/null \
-      || { echo "::error::Could not merge $branch into the website; merge it by hand."; exit 1; }
-    GH_TOKEN="$WEBSITE_TOKEN" gh api -X DELETE "repos/$WEBSITE_REPO/git/refs/heads/$branch" >/dev/null
-  done
+    head=$(site_head "$branch")
+    [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
+    launch=false
+    if [ "$when" = "$mc2_date" ]; then
+      # The date can be reused after the approved page reaches main.
+      if [ "$mc2_public" != true ] || ! current=$(mc2_catalog main); then
+        echo "::error::Holding $branch until the release and live catalog can be verified."
+        held=1
+        continue
+      fi
+      if [ "$current" = hidden ]; then launch=true; fi
+    elif ! site_excludes_mc2_launch "$head"; then
+      echo "::error::Holding $branch because a launch of $MC2_TAG cannot be ruled out."
+      held=1
+      continue
+    fi
+    if [ "$launch" = true ]; then
+      if ! mc2_head=$(mc2_verified_head "$when") || [ "$head" != "$mc2_head" ]; then
+        echo "::error::Holding $branch for $MC2_TAG verification."
+        held=1
+        continue
+      fi
+      # Deploy the exact preview. A concurrent, diverging change on main
+      # must fail at the ref update instead of entering an unreviewed merge.
+      if ! GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/git/refs/heads/main" \
+          -X PATCH -f sha="$head" -F force=false >/dev/null; then
+        echo "::error::Could not fast-forward to $branch. Check website main and renew approval if the preview changes."
+        held=1
+        continue
+      fi
+    else
+      echo "Merging website branch $branch"
+      GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/merges" \
+        -f base=main -f head="$head" -f commit_message="Publish early-access release ($branch)" >/dev/null \
+        || { echo "::error::Could not merge $branch into the website; merge it by hand."; exit 1; }
+    fi
+    current=$(site_head "$branch")
+    if [ "$current" = "$head" ]; then
+      GH_TOKEN="$WEBSITE_TOKEN" gh api -X DELETE "repos/$WEBSITE_REPO/git/refs/heads/$branch" >/dev/null
+    fi
+  done <<< "$branches"
 }
 
 case "${1:-}" in
