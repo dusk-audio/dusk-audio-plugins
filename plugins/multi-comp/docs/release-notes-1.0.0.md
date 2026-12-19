@@ -39,7 +39,11 @@ Keep exclusive access through the website update. Run the publisher with
 archives against the staged PDF and fast-forwards the site to the approved
 commit. If website main has diverged, incorporate its changes on the staging
 branch, rebuild and verify the preview, then renew approval before retrying.
-Clear the variable after confirming both public surfaces.
+If another draft shares the date, the manual retry holds the whole site
+branch. Wait for the scheduled run to publish the other due drafts first.
+Clear the variable after confirming both public surfaces. Once the live
+catalog lists MC-2 as released, later work on that date follows the normal
+website publication process.
 
 ### Verification checklist
 

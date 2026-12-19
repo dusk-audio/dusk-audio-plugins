@@ -259,7 +259,7 @@ mc2_verified_head() (
 cmd_publish_due() {
   local only="${1:-}" today repo="${GITHUB_REPOSITORY:?}"
   today=$(date -u +%F)
-  local published=0 early_dates="" releases draft mc2_date="" mc2_public=false held=0
+  local published=0 early_dates="" skipped_dates="" releases draft mc2_date="" mc2_public=false held=0
   # A failed or partial listing must never fall through to a website merge.
   releases=$(gh api "repos/$repo/releases" --paginate \
     --jq ".[] | select(.draft or .tag_name == \"$MC2_TAG\") | select(.body != null and .body != \"\")
@@ -278,9 +278,11 @@ cmd_publish_due() {
         continue
       fi
     fi
-    if [ -n "$only" ]; then
-      [ "$tag" = "$only" ] || continue
-    elif [[ "$when" > "$today" ]]; then
+    if [ -n "$only" ] && [ "$tag" != "$only" ]; then
+      # A manual run leaves this draft private, even if its date is due.
+      skipped_dates="$skipped_dates $when"
+      continue
+    elif [ -z "$only" ] && [[ "$when" > "$today" ]]; then
       echo "Not yet: $tag (public on $when)"
       continue
     fi
@@ -312,7 +314,7 @@ cmd_publish_due() {
 # the scheduled run that publishes their drafts, so the site never links to a
 # release that is still a draft.
 merge_website_branches() {
-  local today="$1" published_dates="$2" only="${3:-}" branch when head current branches mc2_head
+  local today="$1" published_dates="$2" only="${3:-}" branch when head current branches mc2_head launch
   if [ -z "${WEBSITE_TOKEN:-}" ]; then
     if [ "$only" = "$MC2_TAG" ]; then
       echo "::error::WEBSITE_TOKEN is required to deploy the approved site."
@@ -332,13 +334,32 @@ merge_website_branches() {
     when="${branch#early-access/}"
     if [ -n "$only" ]; then
       [[ " $published_dates " == *" $when "* ]] || continue
+      if [[ " $skipped_dates " == *" $when "* ]]; then
+        echo "::error::Holding $branch because another release on this date is still a draft."
+        held=1
+        continue
+      fi
     elif [[ "$when" > "$today" ]]; then
       continue
     fi
     head=$(site_head "$branch")
     [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
+    launch=false
     if [ "$when" = "$mc2_date" ]; then
-      if [ "$mc2_public" != true ] || ! mc2_head=$(mc2_verified_head "$when") || [ "$head" != "$mc2_head" ]; then
+      # The date can be reused after the approved page reaches main.
+      if [ "$mc2_public" != true ] || ! current=$(mc2_catalog main); then
+        echo "::error::Holding $branch until the release and live catalog can be verified."
+        held=1
+        continue
+      fi
+      if [ "$current" = hidden ]; then launch=true; fi
+    elif ! site_excludes_mc2_launch "$head"; then
+      echo "::error::Holding $branch because a launch of $MC2_TAG cannot be ruled out."
+      held=1
+      continue
+    fi
+    if [ "$launch" = true ]; then
+      if ! mc2_head=$(mc2_verified_head "$when") || [ "$head" != "$mc2_head" ]; then
         echo "::error::Holding $branch for $MC2_TAG verification."
         held=1
         continue
@@ -352,12 +373,6 @@ merge_website_branches() {
         continue
       fi
     else
-      # Never launch the page from a different date or an orphaned branch.
-      if ! site_excludes_mc2_launch "$head"; then
-        echo "::error::Holding $branch because a launch of $MC2_TAG cannot be ruled out."
-        held=1
-        continue
-      fi
       echo "Merging website branch $branch"
       GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/merges" \
         -f base=main -f head="$head" -f commit_message="Publish early-access release ($branch)" >/dev/null \

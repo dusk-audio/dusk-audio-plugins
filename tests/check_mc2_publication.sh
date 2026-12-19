@@ -52,7 +52,7 @@ case "$1 $2" in
     if [[ "$2" == *ref="$FAKE_HEAD" && "${missing:-}" = true ]]; then exit 1; fi
     if [[ "$2" == *ref=main && "${missing_main:-}" = true ]]; then exit 1; fi
     echo '- slug: multi-comp-2'
-    if [[ "$2" == *ref=main || "$2" == *ref="$FAKE_REF" || "${other:-}" = true ]]; then echo '  status: in-dev'
+    if [[ "$2" == *ref=main && "${live:-}" != true || "$2" == *ref="$FAKE_REF" || "${other:-}" = true ]]; then echo '  status: in-dev'
     else printf '  status: released\n  version: 1.0.0\n'; fi ;;
   "api "*/compare/main...*)
     printf '{"files":%s}' "${changes:-[]}" | jq -r "${!#}" ;;
@@ -109,6 +109,13 @@ diverged=true run 'main changed before site update' '1:'
 run 'manual approved website retry' '0:advance approved,delete' "$FAKE_TAG"
 WEBSITE_TOKEN='' run 'manual retry without website access' '1:' "$FAKE_TAG"
 FAKE_BRANCH='early-access/2000-01-02' run 'manual retry without matching branch' '1:' "$FAKE_TAG"
+shared="$listing,$(row other-v1.0.0 true)"
+listing="$shared" run 'manual retry with private sibling' '1:' "$FAKE_TAG"
+listing="$listing,$(FAKE_DAY=2000-01-02 row other-v1.0.0 true)" run 'manual retry with another date private' '0:advance approved,delete' "$FAKE_TAG"
+listing="$shared" run 'scheduled shared launch' '0:publish other-v1.0.0,advance approved,delete'
+missing_main=true run 'unknown launch state' '1:'
+live=true MC2_SIGNOFF='' listing="$shared" run 'reuse live date' '0:publish other-v1.0.0,merge approved,delete'
+live=true FAKE_HEAD=cccccccccccccccccccccccccccccccccccccccc run 'new work after approved update' '0:merge approved,delete'
 listing="$(row other-v1.0.0 true)" other=true MC2_SIGNOFF='' run 'unrelated release' '0:publish other-v1.0.0,merge approved,delete'
 listing="$(row "$FAKE_TAG" true),$(row other-v1.0.0 true)" MC2_SIGNOFF='' run 'shared date' '1:publish other-v1.0.0'
 exit "$fail"
