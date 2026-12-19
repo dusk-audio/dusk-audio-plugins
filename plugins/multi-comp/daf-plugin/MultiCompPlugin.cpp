@@ -51,6 +51,7 @@ inline std::array<float, 3> orderedCrossovers(float f1, float f2, float f3) noex
 #error "Multi-Comp 2 needs a DAF with DAF_PLUGIN_SIDECHAIN_ON_EXTRA_IO (the AU on Logic mono tracks)"
 #endif
 #include "MultiCompAccess.hpp"
+#include "../core/MultiCompInput.hpp"
 #include "MultiCompOutputVu.hpp"
 #include "MultiCompGainReductionNeedle.hpp"
 #include "MultiCompParams.hpp"
@@ -60,6 +61,10 @@ inline std::array<float, 3> orderedCrossovers(float f1, float f2, float f3) noex
 #include "util/CrashLog.hpp"
 
 START_NAMESPACE_DAF
+
+// Keep the meters' native precision across the audio/UI handoff. Only the
+// reader converts the published positions and levels to display decibels.
+static_assert(std::atomic<double>::is_always_lock_free, "MC-2 meter publication must be lock-free");
 
 class MultiCompPlugin final : public Plugin
 {
@@ -159,6 +164,7 @@ public:
     void resetHost() noexcept
     {
         dsp.reset(); outputVu.reset(); grNeedle.reset(); vcaGrNeedle.reset();
+        needleMode = currentMode(); // A pending mode edit precedes this reset, as on activation.
         studioVcaInputMeter.reset(); studioVcaOutputMeter.reset();
         resetChannelLevels();
         externalSidechainInUse.store(false, std::memory_order_release);
@@ -375,8 +381,16 @@ protected:
             setParameterValue(static_cast<uint32_t>(i), state[static_cast<size_t>(i)]);
     }
 
+    uint32_t getLatencyForActivation(uint32_t) const noexcept override
+    {
+        // Hosts can query the next activation while the previous audio latency is still published.
+        return static_cast<uint32_t>(dsp.getRequestedHostLatencySamples(getSampleRate()));
+    }
+
     void activate() override { prepare(getSampleRate(), getBufferSize()); }
     void deactivate() override { resetHost(); }
+    // CLAP and AU host resets keep the active instance and its prepared storage.
+    void reset() override { resetHost(); }
     void sampleRateChanged(double sr) override { prepare(sr, getBufferSize()); }
     void bufferSizeChanged(uint32_t bs) override { prepare(getSampleRate(), bs); }
 
@@ -431,8 +445,11 @@ protected:
             const float* sc[2] = {inputs[2], sidechainWidth == 2 ? inputs[3] : inputs[2]};
             if (activeChannels == 1 && sidechainWidth == 2 && frames <= monoSidechain.size())
             {
+                // Guard each port before the average can hide an over-ceiling sample
+                // or let one NaN discard the other port's contribution to SC Listen.
                 for (uint32_t i = 0; i < frames; ++i)
-                    monoSidechain[i] = 0.5f * (inputs[2][i] + inputs[3][i]);
+                    monoSidechain[i] = 0.5f * (duskaudio::audioOrSilence(inputs[2][i])
+                                             + duskaudio::audioOrSilence(inputs[3][i]));
                 sc[0] = sc[1] = monoSidechain.data();
             }
             dsp.processBlockExternal(inputs, sc, outputs, activeChannels, static_cast<int>(frames));

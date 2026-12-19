@@ -30,6 +30,9 @@
 #define DAF_PLUGIN_IS_RT_SAFE   1
 #define DAF_PLUGIN_WANT_DIRECT_ACCESS 1
 #define DAF_PLUGIN_WANT_LATENCY 1
+#define DAF_PLUGIN_WANT_RESET 1
+// Start each offline bounce with fresh envelopes and delay lines, even if the host keeps the instance active.
+#define DAF_PLUGIN_VST3_RESET_ON_OFFLINE_START 1
 #define DAF_PLUGIN_WANT_PROGRAMS 1
 #define DAF_PLUGIN_WANT_STATE 1
 #define DAF_PLUGIN_WANT_FULL_STATE 1

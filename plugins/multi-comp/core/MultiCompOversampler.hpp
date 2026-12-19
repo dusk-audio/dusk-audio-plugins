@@ -22,14 +22,14 @@
 #include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#include <type_traits>
 #endif
 
 namespace duskaudio
 {
-// One halfband's dense history, kept twice so that both halves of the
-// symmetric side-tap sum read memory upward: `forward` holds the samples in
-// time order and `backward` in reverse. Each copy writes every sample at two
-// mirrored positions (w and w + kRing), so a 2 * NSide window never wraps.
+// A mirrored ring keeps the FIR window contiguous across wraparound.
+// Block and sample paths share one chronological window. The scalar
+// path reads symmetric tap pairs outwards from its centre.
 template <int NSide>
 class HalfbandHistory
 {
@@ -38,38 +38,41 @@ public:
     static constexpr int kRing = kSpan <= 8 ? 8 : kSpan <= 16 ? 16 : kSpan <= 32 ? 32 : kSpan <= 64 ? 64 : 128;
     static_assert(kSpan <= kRing, "halfband history too short");
 
-    void reset() noexcept { forward.fill(0.0f); backward.fill(0.0f); write = 0; backWrite = 0; }
+    void reset() noexcept { forward.fill(0.0f); write = 0; }
     void push(float x) noexcept
     {
         write = (write + 1) & (kRing - 1);
         forward[static_cast<size_t>(write)] = x;
         forward[static_cast<size_t>(write + kRing)] = x;
-        backWrite = (backWrite - 1) & (kRing - 1);
-        backward[static_cast<size_t>(backWrite)] = x;
-        backward[static_cast<size_t>(backWrite + kRing)] = x;
     }
-    // Samples NSide - 1 back to the newest, in time order: the near half of the window.
-    const float* nearHalf() const noexcept { return forward.data() + write + kRing - (NSide - 1); }
-    // Samples NSide back to 2 NSide - 1 back, newest first: the far half, mirrored.
-    const float* farHalf() const noexcept { return backward.data() + backWrite + NSide; }
+    // The final window in block scratch includes any older samples
+    // still needed for a short block. End it at the wrap so the next
+    // kRing pushes replace both copies before the read wraps again.
+    void setWindow(const float* oldest) noexcept
+    {
+        std::copy_n(oldest, kSpan, forward.data() + (kRing + 1 - kSpan));
+        write = 0;
+    }
+    const float* window() const noexcept { return forward.data() + (write + kRing + 1 - kSpan); }
+    const float* nearHalf() const noexcept { return window() + NSide; }
     // The sample `age` pushes back (0 = newest), age < kSpan.
     float at(int age) const noexcept { return forward[static_cast<size_t>(write + kRing - age)]; }
 
 private:
-    std::array<float, 2 * kRing> forward{}, backward{};
-    int write = 0, backWrite = 0;
+    std::array<float, 2 * kRing> forward{};
+    int write = 0;
 };
 
 // HalfbandFIR::out()'s running sum over a dense stream x (x[k] = the sample k back):
 //   start, then + taps[i] * (x[NSide - 1 - i] + x[NSide + i]) for i = 0 .. NSide - 1,
 // the pair at distances (2i + 1) / 2 either side of the centre. start is the centre
 // term: 0.5 x the centre sample, or +0 where the centre is a stuffed zero.
-// near[i] = x[NSide - 1 - i] (HalfbandHistory::nearHalf), far[i] = x[NSide + i] (farHalf).
+// centre[i] = x[NSide - 1 - i] and centre[-1 - i] = x[NSide + i].
 template <int NSide>
-inline float halfbandSum(float start, const float* near, const float* far, const float* taps) noexcept
+inline float halfbandSum(float start, const float* centre, const float* taps) noexcept
 {
     float acc = start;
-    for (int i = 0; i < NSide; ++i) acc += taps[i] * (near[i] + far[i]);
+    for (int i = 0; i < NSide; ++i) acc += taps[i] * (centre[i] + centre[-1 - i]);
     return acc;
 }
 
@@ -77,41 +80,75 @@ inline float halfbandSum(float start, const float* near, const float* far, const
 // centre start[k], near half at line + NSide + 1 + k (upward) and far half at
 // line + NSide + k (downward), i.e. sample k is line[2 NSide + k]. Four outputs
 // share each instruction, each in its own lane, in halfbandSum()'s order.
-template <int NSide>
+// The plain FIR leaves a gap for its centre tap. Interpolation starts
+// from zero and writes both phases directly. Decimation starts with
+// half of the even phase. Neither needs a block of temporary sums.
+enum class HalfbandOperation { Filter, Interpolate, Decimate };
+template <int NSide, HalfbandOperation Op = HalfbandOperation::Filter>
 inline void halfbandSums(const float* start, const float* line, int n, const float* taps, float* out) noexcept
 {
+    constexpr int Gap = Op == HalfbandOperation::Filter ? 1 : 0;
     int k = 0;
 #if defined(__aarch64__)
-    for (; k + 8 <= n; k += 8)   // two independent groups of four, so the two running sums overlap
-    {
-        float32x4_t acc0 = vld1q_f32(start + k);
-        float32x4_t acc1 = vld1q_f32(start + k + 4);
-        for (int i = 0; i < NSide; ++i)
+    // Run up to four independent sums per tap. Each output keeps the
+    // scalar accumulation order, including the short block tail.
+    const auto groups = [&](auto width) noexcept {
+        constexpr int count = decltype(width)::value;
+        for (; k + 4 * count <= n; k += 4 * count)
         {
-            const float32x4_t tap = vdupq_n_f32(taps[i]);
-            acc0 = vaddq_f32(acc0, vmulq_f32(tap, vaddq_f32(vld1q_f32(line + NSide + 1 + k + i),
-                                                            vld1q_f32(line + NSide + k - i))));
-            acc1 = vaddq_f32(acc1, vmulq_f32(tap, vaddq_f32(vld1q_f32(line + NSide + 5 + k + i),
-                                                            vld1q_f32(line + NSide + 4 + k - i))));
+            float32x4_t sum[count];
+            for (int g = 0; g < count; ++g)
+            {
+                if constexpr (Op == HalfbandOperation::Interpolate)
+                    sum[g] = vdupq_n_f32(0.0f);
+                else if constexpr (Op == HalfbandOperation::Decimate)
+                    sum[g] = vmulq_n_f32(vld1q_f32(start + k + 4 * g), 0.5f);
+                else
+                    sum[g] = vld1q_f32(start + k + 4 * g);
+            }
+            for (int i = 0; i < NSide; ++i)
+            {
+                const float32x4_t tap = vdupq_n_f32(taps[i]);
+                const float* nearSamples = line + NSide + 1 + k + i;
+                const float* farSamples = line + NSide - Gap + k - i;
+                for (int g = 0; g < count; ++g)
+                {
+                    const auto pair = vaddq_f32(vld1q_f32(nearSamples + 4 * g), vld1q_f32(farSamples + 4 * g));
+                    sum[g] = vaddq_f32(sum[g], vmulq_f32(tap, pair));
+                }
+            }
+            for (int g = 0; g < count; ++g)
+            {
+                const int i = k + 4 * g;
+                if constexpr (Op == HalfbandOperation::Interpolate)
+                {
+                    const auto centre = vmulq_n_f32(vld1q_f32(line + NSide + 1 + i), 0.5f);
+                    const float32x4x2_t phases{{vmulq_n_f32(sum[g], 2.0f),
+                        vmulq_n_f32(vaddq_f32(centre, vdupq_n_f32(0.0f)), 2.0f)}};
+                    vst2q_f32(out + 2 * i, phases);
+                }
+                else
+                    vst1q_f32(out + i, sum[g]);
+            }
         }
-        vst1q_f32(out + k, acc0);
-        vst1q_f32(out + k + 4, acc1);
-    }
-    for (; k + 4 <= n; k += 4)
-    {
-        float32x4_t acc = vld1q_f32(start + k);
-        for (int i = 0; i < NSide; ++i)
-            acc = vaddq_f32(acc, vmulq_f32(vdupq_n_f32(taps[i]),
-                                           vaddq_f32(vld1q_f32(line + NSide + 1 + k + i),
-                                                     vld1q_f32(line + NSide + k - i))));
-        vst1q_f32(out + k, acc);
-    }
+    };
+    groups(std::integral_constant<int, 4>{});
+    groups(std::integral_constant<int, 2>{});
+    groups(std::integral_constant<int, 1>{});
 #endif
     for (; k < n; ++k)
     {
-        float acc = start[k];
-        for (int i = 0; i < NSide; ++i) acc += taps[i] * (line[NSide + 1 + k + i] + line[NSide + k - i]);
-        out[k] = acc;
+        float acc = 0.0f;
+        if constexpr (Op == HalfbandOperation::Decimate) acc = 0.5f * start[k];
+        else if constexpr (Op == HalfbandOperation::Filter) acc = start[k];
+        for (int i = 0; i < NSide; ++i) acc += taps[i] * (line[NSide + 1 + k + i] + line[NSide - Gap + k - i]);
+        if constexpr (Op == HalfbandOperation::Interpolate)
+        {
+            out[2 * k] = 2.0f * acc;
+            out[2 * k + 1] = 2.0f * (0.5f * line[NSide + 1 + k] + 0.0f);
+        }
+        else
+            out[k] = acc;
     }
 }
 
@@ -126,7 +163,7 @@ public:
     {
         upHistory.push(x);
         // The real phase's centre is a stuffed zero: out() starts from 0.5 x 0 = +0.
-        phase0 = 2.0f * halfbandSum<NSide>(0.0f, upHistory.nearHalf(), upHistory.farHalf(), taps);
+        phase0 = 2.0f * halfbandSum<NSide>(0.0f, upHistory.nearHalf(), taps);
         // The stuffed phase is the centre tap alone: 0.5 x[n - (NSide - 1)].
         phase1 = 2.0f * (0.5f * upHistory.at(NSide - 1) + 0.0f);
     }
@@ -136,7 +173,7 @@ public:
     {
         downEven.push(phase0);
         downOdd.push(phase1);
-        return halfbandSum<NSide>(0.5f * downEven.at(NSide - 1), downOdd.nearHalf(), downOdd.farHalf(), taps);
+        return halfbandSum<NSide>(0.5f * downEven.at(NSide - 1), downOdd.nearHalf(), taps);
     }
 
     // up() for each of n samples into phases[2i], phases[2i + 1], and down()
@@ -144,23 +181,14 @@ public:
     // from linear copies of the history and the block (halfbandSums()), so no
     // window load waits on a sample just stored. Scratch: blockScratch(n) floats.
     static constexpr int kSpan = 2 * NSide;
-    static constexpr int blockScratch(int n) noexcept { return 3 * (n + kSpan); }
+    static constexpr int blockScratch(int n) noexcept { return 2 * (n + kSpan); }
 
     void upBlock(const float* x, int n, const float* taps, float* phases, float* scratch) noexcept
     {
-        const int m = n + kSpan;
         float* forward = scratch;            // history then block, oldest first
-        float* start = scratch + m;          // the real phases' centre terms: +0
-        float* sums = scratch + m + n;
         fillLinear(upHistory, x, n, forward);
-        std::fill(start, start + n, 0.0f);
-        halfbandSums<NSide>(start, forward, n, taps, sums);
-        for (int i = 0; i < n; ++i)
-        {
-            phases[2 * i] = 2.0f * sums[i];
-            phases[2 * i + 1] = 2.0f * (0.5f * forward[kSpan + i - (NSide - 1)] + 0.0f);
-        }
-        keepTail(upHistory, x, n);
+        halfbandSums<NSide, HalfbandOperation::Interpolate>(nullptr, forward, n, taps, phases);
+        upHistory.setWindow(forward + n);
     }
 
     void downBlock(const float* pairs, int n, const float* taps, float* out, float* scratch) noexcept
@@ -168,36 +196,37 @@ public:
         const int m = n + kSpan;
         float* even = scratch;
         float* odd = scratch + m;
-        float* start = scratch + 2 * m;      // the centre terms, 0.5 x the even phase
-        for (int i = 0; i < n; ++i)
+        int i = 0;
+#if defined(__aarch64__)
+        for (; i + 4 <= n; i += 4)
+        {
+            const auto phases = vld2q_f32(pairs + 2 * i);
+            vst1q_f32(even + kSpan + i, phases.val[0]);
+            vst1q_f32(odd + kSpan + i, phases.val[1]);
+        }
+#endif
+        for (; i < n; ++i)
         {
             even[kSpan + i] = pairs[2 * i];
             odd[kSpan + i] = pairs[2 * i + 1];
         }
         fillHistory(downEven, even);
         fillHistory(downOdd, odd);
-        for (int i = 0; i < n; ++i) start[i] = 0.5f * even[kSpan + i - (NSide - 1)];
-        halfbandSums<NSide>(start, odd, n, taps, out);
-        keepTail(downEven, even + kSpan, n);
-        keepTail(downOdd, odd + kSpan, n);
+        halfbandSums<NSide, HalfbandOperation::Decimate>(even + NSide + 1, odd, n, taps, out);
+        downEven.setWindow(even + n);
+        downOdd.setWindow(odd + n);
     }
 
 private:
     static void fillHistory(const HalfbandHistory<NSide>& history, float* linear) noexcept
     {
-        for (int age = kSpan - 1; age >= 0; --age) linear[kSpan - 1 - age] = history.at(age);
+        std::copy_n(history.window(), kSpan, linear);
     }
     static void fillLinear(const HalfbandHistory<NSide>& history, const float* x, int n, float* linear) noexcept
     {
         fillHistory(history, linear);
         std::memcpy(linear + kSpan, x, static_cast<size_t>(n) * sizeof(float));
     }
-    // Only the last kSpan samples are ever read again.
-    static void keepTail(HalfbandHistory<NSide>& history, const float* x, int n) noexcept
-    {
-        for (int i = n > kSpan ? n - kSpan : 0; i < n; ++i) history.push(x[i]);
-    }
-
     HalfbandHistory<NSide> upHistory, downEven, downOdd;
 };
 
@@ -222,9 +251,10 @@ public:
     void reset() noexcept { outer.reset(); inner.reset(); }
 
     static constexpr float kStageALatency = static_cast<float>(Stage::L - 1) / 2.0f;
+    static constexpr float kMaxLatency = kStageALatency + 3.5f;
     float latency() const noexcept
     {
-        if (factor == 4) return kStageALatency + 3.5f;
+        if (factor == 4) return kMaxLatency;
         if (factor == 2) return kStageALatency;
         return 0.0f;
     }

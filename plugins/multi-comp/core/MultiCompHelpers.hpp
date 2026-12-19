@@ -21,6 +21,43 @@
 namespace duskaudio
 {
 
+// Both channels of a band share one curve per block. Detector levels and
+// envelope histories stay independent.
+struct MultibandGainCurve
+{
+    void set(float thresholdDb, float ratio) noexcept
+    {
+        threshold = thresholdDb;
+        kneeStart = threshold - kneeDb * 0.5f;
+        slope = 1.0f - 1.0f / std::max(1.0f, ratio);
+        // Keep the dB comparison authoritative around the knee. A 0.01 dB
+        // guard is much wider than the round trip through float gain and dB.
+        belowKnee = decibelsToGain(kneeStart - 0.01f);
+    }
+
+    float target(float magnitude) const noexcept
+    {
+        const float detector = std::max(magnitude, 1.0e-5f);
+        // An unordered detector also keeps the original unity target.
+        if (!(detector > belowKnee) || slope == 0.0f)
+            return 1.0f;
+
+        const float db = gainToDecibels(detector);
+        if (db <= kneeStart)
+            return 1.0f;
+
+        const float x = db - kneeStart;
+        const float reduction = db < threshold + kneeDb * 0.5f
+            ? slope * (x * x) / (2.0f * kneeDb)
+            : (db - threshold) * slope;
+        return decibelsToGain(-reduction);
+    }
+
+private:
+    static constexpr float kneeDb = 6.0f;
+    float threshold = 0.0f, kneeStart = 0.0f, slope = 0.0f, belowKnee = 0.0f;
+};
+
 // One non-finite input sample latches for good. It lands in the sidechain
 // shelf biquads (every mode filters its detector through them), the
 // oversampler FIR histories, the multiband crossovers and the mode envelopes,
@@ -203,11 +240,32 @@ public:
     float process(float input) noexcept { return high.process(low.process(input)); }
     void reset() noexcept { low.reset(); high.reset(); }
 
+    // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
+    // below unity. Keep that response for the calibrated single-band
+    // detectors. Multiband can share a flat key and Studio VCA can idle it.
+    // Neither path may discard a tail from a previous boost or cut.
+    bool canBypass(bool allowFlatKey) const noexcept
+    {
+        const auto atRest = [](const auto& section) noexcept {
+            const auto& c = section.coeffs();
+            const auto state = section.state();
+            return c.b0 == 1 && c.b1 == c.a1 && c.b2 == c.a2 && state.first == 0 && state.second == 0;
+        };
+        if (allowFlatKey && lowGain == 0.0f && highGain == 0.0f)
+        {
+            const auto lo = low.state();
+            const auto hi = high.state();
+            return lo.first == 0 && lo.second == 0 && hi.first == 0 && hi.second == 0;
+        }
+        return atRest(low) && atRest(high);
+    }
+
     // process() on a left and a right EQ over a block, in place: each lane runs process()'s arithmetic, the low
     // shelf's in double (MultiCompDoubleSection::process) and the high shelf's in float (Biquad::process).
     static void processPair(MultiCompSidechainEQ& left, MultiCompSidechainEQ& right,
-                            float* x0, float* x1, int n) noexcept
+                            float* x0, float* x1, int n, bool allowFlatKey = false) noexcept
     {
+        if (left.canBypass(allowFlatKey) && right.canBypass(allowFlatKey)) return;
 #if defined(__aarch64__)
         struct LowLanes { float64x2_t b0, b1, b2, a1, a2, z1, z2; };
         const auto& kl = left.low.coeffs();
@@ -391,6 +449,22 @@ inline int lookaheadHostSamples(float milliseconds, double hostRate) noexcept
     return static_cast<int>(std::round(milliseconds * 0.001f * static_cast<float>(hostRate)));
 }
 
+// Small, non-overlapping transfers dominate the shortest host blocks.
+// Copy complete groups of four without a library call. The last group
+// can overlap a previous write, but always reads from the same source.
+inline void copyHistory(const float* in, int n, float* out) noexcept
+{
+    if (n <= 0) return;
+    if (n < 4 || n > 32)
+    {
+        std::memcpy(out, in, static_cast<size_t>(n) * sizeof(float));
+        return;
+    }
+    for (int k = 0; k < n - 4; k += 4)
+        std::memcpy(out + k, in + k, 4 * sizeof(float));
+    std::memcpy(out + n - 4, in + n - 4, 4 * sizeof(float));
+}
+
 // A ring-buffer delay line over a block, exactly as the per-sample loop
 //   line[write] = input[i]; output[i] = line[(write - delay) mod size]; advance write
 // leaves it: the first `delay` outputs come from the ring, the rest are the
@@ -400,29 +474,30 @@ inline int lookaheadHostSamples(float milliseconds, double hostRate) noexcept
 inline void delayLineBlock(float* line, int size, int& write, int delay,
                            const float* input, float* output, int n) noexcept
 {
+    if (n <= 0) return;
     if (output != nullptr)
     {
         const int fromRing = std::min(delay, n);
-        int read = wrapRingIndex(write - delay, size);
-        for (int i = 0; i < fromRing; ++i)
+        if (fromRing > 0)
         {
-            output[i] = line[read];
-            read = advanceRingIndex(read, size);
+            const int read = wrapRingIndex(write - delay, size);
+            const int first = std::min(fromRing, size - read);
+            copyHistory(line + read, first, output);
+            if (first < fromRing)
+                copyHistory(line, fromRing - first, output + first);
         }
         if (n > fromRing)
-            std::memcpy(output + fromRing, input, static_cast<size_t>(n - fromRing) * sizeof(float));
+            copyHistory(input, n - fromRing, output + fromRing);
     }
-    // Only the last `size` samples of a long block survive in the ring.
+    // Only the last ringful survives. Split each copy at most once at the wrap.
     const int skip = std::max(0, n - size);
-    int position = (write + skip) % size;
-    for (int i = skip; i < n;)
-    {
-        const int run = std::min(n - i, size - position);
-        std::memcpy(line + position, input + i, static_cast<size_t>(run) * sizeof(float));
-        i += run;
-        position = (position + run) % size;
-    }
-    write = (write + n) % size;
+    const int position = skip ? (write + skip) % size : write;
+    const int count = n - skip;
+    const int first = std::min(count, size - position);
+    copyHistory(input + skip, first, line + position);
+    if (count > first)
+        copyHistory(input + skip + first, count - first, line);
+    write = first == size - position ? count - first : position + first;
 }
 
 class MultiCompAntiAliasing
@@ -439,12 +514,19 @@ public:
         writePosition = 0;
         setFactor(factor);
     }
-    void setFactor(int factorValue) noexcept
+    void setFactor(int factorValue, int inputDelay = 0) noexcept
     {
+        // With the Opto input FIR at 88.2/96 kHz, the 47-tap stage covers
+        // the remaining passband and matches the detector's interpolation.
+        // Park the idle stage at 1x so it restarts without stale audio.
+        const bool classic = inputDelay > 0 && factorValue == 2;
+        if (classic != useClassic) reset();
+        useClassic = classic;
         factor = factorValue;
         oversamplingOff = factorValue <= 1;
         use4x = factorValue >= 4;
-        oversampler.setFactor(oversamplingOff ? 1 : (use4x ? 4 : 2));
+        oversampler.setFactor(oversamplingOff || useClassic ? 1 : (use4x ? 4 : 2));
+        classicStage.setFactor(useClassic ? 2 : 1);
         // The streaming decimators emit their odd polyphase sample, making the
         // rendered delays 62.5 (2x) and 65.75 (4x) with the 127-tap wide stage
         // (22.5 / 25.75 with the classic 47-tap set). Exact phase-rate padding
@@ -456,12 +538,13 @@ public:
             phaseDelay.fill(0.0f);
             phaseWritePosition = 0;
         }
-        compensationDelay = std::clamp(maxLatency - (oversamplingOff ? 0
-            : static_cast<int>(std::lround(oversampler.latency()))), 0, maxLatency);
+        const float stageDelay = useClassic ? classicStage.latency() : oversampler.latency();
+        compensationDelay = std::clamp(maxLatency - inputDelay - static_cast<int>(std::lround(stageDelay)), 0, maxLatency);
     }
     void reset() noexcept
     {
         oversampler.reset();
+        classicStage.reset();
         std::fill(compensation.begin(), compensation.end(), 0.0f);
         phaseDelay.fill(0.0f);
         writePosition = 0;
@@ -474,14 +557,15 @@ public:
             const float wet = oversampler.processSample(input, static_cast<Fn&&>(fn));
             return compensateBaseRate(wet);
         }
-        const float wet = oversampler.processSample(input, [this, &fn](float sample) noexcept {
+        const auto delayedPhase = [this, &fn](float sample) noexcept {
             const float processed = fn(sample);
             const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
             phaseDelay[static_cast<size_t>(phaseWritePosition)] = processed;
             phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
             return delayed;
-        });
-        return compensateBaseRate(wet);
+        };
+        return compensateBaseRate(useClassic ? classicStage.processSample(input, delayedPhase)
+                                             : oversampler.processSample(input, delayedPhase));
     }
     template <class Fn> float processSample(float input, Fn&& fn) noexcept { return process(input, static_cast<Fn&&>(fn)); }
     // process() over a block, for a phase function that does not feed back
@@ -491,7 +575,7 @@ public:
     template <class Fn> void processBlock(const float* input, float* output, int n,
                                           float* phases, Fn&& fn) noexcept
     {
-        const int phaseCount = oversampler.getFactor();
+        const int phaseCount = getFactor();
         upsampleBlock(input, n, phases);
         for (int i = 0; i < n; ++i)
             for (int phase = 0; phase < phaseCount; ++phase)
@@ -502,37 +586,55 @@ public:
     // getFactor() per sample. downsampleBlock() consumes `phases`.
     void upsampleBlock(const float* input, int n, float* phases) noexcept
     {
-        oversampler.upsampleBlock(input, n, phases, blockScratch.data());
+        if (useClassic) classicStage.upsampleBlock(input, n, phases, blockScratch.data());
+        else oversampler.upsampleBlock(input, n, phases, blockScratch.data());
     }
     void downsampleBlock(float* phases, int n, float* output) noexcept
     {
-        // downsampleSample()'s phase delay, phase by phase in order.
-        if (phaseDelaySamples > 0)
-            for (int k = 0; k < n * oversampler.getFactor(); ++k)
+        // The delay spans only the block prefix. Keep the tail in chronological
+        // order so a following sample call can read it from position zero.
+        const int count = n * getFactor();
+        const int delay = phaseDelaySamples;
+        if (delay > 0 && count >= delay)
+        {
+            const auto previous = phaseDelay;
+            std::copy_n(phases + count - delay, delay, phaseDelay.data());
+            std::memmove(phases + delay, phases, static_cast<size_t>(count - delay) * sizeof(float));
+            for (int k = 0; k < delay; ++k)
             {
-                const float delayed = phaseDelay[static_cast<size_t>(phaseWritePosition)];
-                phaseDelay[static_cast<size_t>(phaseWritePosition)] = phases[k];
-                phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
-                phases[k] = delayed;
+                phases[k] = previous[static_cast<size_t>(phaseWritePosition)];
+                phaseWritePosition = advanceRingIndex(phaseWritePosition, delay);
             }
+            phaseWritePosition = 0;
+        }
+        else if (delay > 0)
+        {
+            for (int k = 0; k < count; ++k)
+            {
+                std::swap(phases[k], phaseDelay[static_cast<size_t>(phaseWritePosition)]);
+                phaseWritePosition = advanceRingIndex(phaseWritePosition, delay);
+            }
+        }
         // compensateBaseRate() for every sample: delayLineBlock() is the same ring a block at a time. At 1x the
         // phases are the host-rate samples already.
-        if (oversampler.getFactor() == 1)
+        if (getFactor() == 1)
         {
             compensateBaseRateBlock(phases, output, n);
             return;
         }
-        oversampler.downsampleBlock(phases, n, decimated.data(), blockScratch.data());
+        if (useClassic) classicStage.downsampleBlock(phases, n, decimated.data(), blockScratch.data());
+        else oversampler.downsampleBlock(phases, n, decimated.data(), blockScratch.data());
         compensateBaseRateBlock(decimated.data(), output, n);
     }
-    int getFactor() const noexcept { return oversampler.getFactor(); }
+    int getFactor() const noexcept { return useClassic ? 2 : oversampler.getFactor(); }
     void upsampleSample(float input, float* phases) noexcept
     {
-        oversampler.upsampleSample(input, phases);
+        if (useClassic) classicStage.upsampleSample(input, phases);
+        else oversampler.upsampleSample(input, phases);
     }
     float downsampleSample(float* phases) noexcept
     {
-        const int phaseCount = oversampler.getFactor();
+        const int phaseCount = getFactor();
         if (phaseDelaySamples > 0)
             for (int phase = 0; phase < phaseCount; ++phase)
             {
@@ -541,7 +643,7 @@ public:
                 phaseWritePosition = advanceRingIndex(phaseWritePosition, phaseDelaySamples);
                 phases[phase] = delayed;
             }
-        return compensateBaseRate(oversampler.downsampleSample(phases));
+        return compensateBaseRate(useClassic ? classicStage.downsampleSample(phases) : oversampler.downsampleSample(phases));
     }
     float latency() const noexcept { return static_cast<float>(maxLatency); }
     bool isOversamplingOff() const noexcept { return oversamplingOff; }
@@ -559,7 +661,7 @@ public:
                   "wide and classic stage lengths must differ by a multiple of four");
     int hostSidechainAlignmentSamples() const noexcept
     {
-        return oversamplingOff ? 0 : kHostSidechainAlignmentSamples;
+        return oversamplingOff || useClassic ? 0 : kHostSidechainAlignmentSamples;
     }
 private:
     float compensateBaseRate(float wet) noexcept
@@ -582,6 +684,8 @@ private:
         delayLineBlock(compensation.data(), static_cast<int>(compensation.size()), writePosition,
                        compensationDelay, wet, output, n);
     }
+    MultiCompOversampler classicStage;
+    bool useClassic = false;
     MultiCompOversamplerWide oversampler;   // 127-tap stage A: flat to 20 kHz at 44.1 kHz
     bool oversamplingOff = false, use4x = false;
     std::vector<float> compensation;
@@ -615,7 +719,8 @@ public:
     void reset() noexcept { upsampler.reset(); clearRecord(); }
     void setFactor(int factor) noexcept
     {
-        if (normalised(factor) != upsampler.getFactor()) catchUp();
+        if (normalised(factor) == upsampler.getFactor()) return;
+        catchUp();
         upsampler.setFactor(factor);
     }
     void upsampleSample(float input, float* phases) noexcept
@@ -649,14 +754,7 @@ public:
     void idleBlock(const float* input, int n) noexcept
     {
         if (upsampler.getFactor() == 1 || n <= 0) return;
-        const int skip = std::max(0, n - kRecord);   // only the last kRecord survive
-        int position = (recordWrite + skip) & kRecordMask;
-        for (int i = skip; i < n; ++i)
-        {
-            record[static_cast<size_t>(position)] = input[i];
-            position = (position + 1) & kRecordMask;
-        }
-        recordWrite = position;
+        delayLineBlock(record.data(), kRecord, recordWrite, 0, input, nullptr, n);
         recorded = std::min(recorded + n, kRecord);
     }
 

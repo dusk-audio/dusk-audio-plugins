@@ -97,7 +97,7 @@ struct alignas(16) OptoBiquadState
 // without the element (fifth: -76 / -78 / -97 dBc against the reference's -63 / -66 / -71; third at
 // -24 dBFS -59 against -54), and that test stays red on them. The whole kink (pAsym = 1) with its loss
 // returned through the gain reads -64 / -68 / -83 and -55 there.
-// Z(PR), below, is solved per knob position so that the second harmonic of a settled 1 kHz sine at -14 dBFS rms
+// Z(PR) was originally solved per knob position so that the second harmonic of a settled 1 kHz sine at -14 dBFS rms
 // equals the reference's (tools opto/p_sweep.py; the sines carry a -70 dBFS pilot). The two modes were solved
 // separately: within 0.05 dB of each other up to .75, 0.15-0.4 dB apart from .8 to .925 and 0.7 dB at .95 and
 // above, where Compress asks for more. One table serves both, their mean. (With the whole kink and its loss
@@ -105,11 +105,16 @@ struct alignas(16) OptoBiquadState
 // tables carry instead.) The same sine at -20 and -8 dBFS rms, not used, then reads within 5 % of the
 // reference's second harmonic through .925 and within 9 % at the top. Linear in dB between the positions,
 // the first slope continued below .2; the knob does nothing more above .95, as the reference's.
-inline constexpr std::array<float, 15> kOptoElementPr{{
-    0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.65f, 0.7f, 0.75f, 0.8f, 0.85f, 0.9f, 0.925f, 0.95f, 0.975f, 1.0f}};
-inline constexpr std::array<float, 15> kOptoElementStrengthDb{{
-    -49.881f, -42.566f, -37.486f, -34.251f, -31.558f, -26.907f, -19.006f, -13.420f,
-    -8.637f, -3.642f, 2.925f, 7.670f, 14.136f, 14.175f, 14.175f}};
+// With the whole kink, the 1 kHz sweep needs more even harmonics in the middle of the range.
+// The strength rises more steeply past .635. Interpolating directly from
+// .60 to .65 overstates H2 and H4 across input levels by up to 2.3 dB.
+// Taper the correction back to zero by .95. Raising the strength globally over-compresses
+// settled tones at maximum Peak Reduction.
+inline constexpr std::array<float, 16> kOptoElementPr{{
+    0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.635f, 0.65f, 0.7f, 0.75f, 0.8f, 0.85f, 0.9f, 0.925f, 0.95f, 0.975f, 1.0f}};
+inline constexpr std::array<float, kOptoElementPr.size()> kOptoElementStrengthDb{{
+    -49.881f, -42.566f, -37.236f, -33.501f, -30.758f, -29.200f, -25.857f, -17.582f,
+    -12.550f, -7.787f, -3.072f, 3.425f, 7.920f, 14.136f, 14.175f, 14.175f}};
 
 inline float optoElementStrength(float prNormalised) noexcept
 {
@@ -281,17 +286,21 @@ inline float optoElementStrength(float prNormalised) noexcept
 // -> -1.0007); pooled music +0.0013, eleven +0.007, short +0.005, E1 +0.006 dB; worst holdout / E1 / blind2 +0.007 /
 // +0.038 / +0.009, from hot 1 kHz notes, which read 0.004-0.014 dB deeper settled and 0.07-0.13 dB deeper in their
 // first 40 ms (not traced: the next OPTO item). Accepted by the owner under the patch-53 precedent.
-// kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn
-inline constexpr std::array<float, 106> kOptoCellDefaults{{
+// The 2026-12-10 settled-response check adjusted lfTermGainDb by +0.01 dB.
+// Both modes retained their limits on 54 held-out bass and 42 subsonic tones.
+// 2026-12-16 (#502): refit the element threshold (49) and emission rise gain (100) with Z(PR).
+// In the six core cases the worst harmonic and even/odd errors fell to 0.96 and 0.94 dB.
+// kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn, photoRateBoost
+inline constexpr std::array<float, 107> kOptoCellDefaults{{
     2.11744767e-06f, 0.0f, 8.05137539f, 2.89539862f, 4.60660553f, 23.5234127f,
     0.586750925f, 0.00118519559f, 0.999977779f, 0.990760822f, 0.0365957224f, 2.38673383e-05f,
-    19.8983517f, 0.326484203f, 1.0f, 1.0f, -1.21699251f, 379.874676f,
+    19.8983517f, 0.326484203f, 1.0f, 1.0f, -1.20699251f, 379.874676f,
     40.0f, 0.0f, 2.51558924f, 92.4281616f, 10.2401028f, 6.85569138f,
     0.0f, 0.0193125313f, 0.020685854f, -28.593274f, 42.5204821f, 0.985030591f,
     1.0f, 0.0f, 0.0f, 2.0f, 0.01f, 0.357124388f,
     0.000936036813f, 1.55828697f, 0.301784265f, 0.00367525373f, -1.19515582f, 0.0f,
     0.02f, 875.517212f, 62.0298299f, 3.32803035f, 14.1897856f, 0.896706104f,
-    0.0f, 0.0497f, 0.0f, 1.0f, -58.541214f, 0.990164995f,
+    0.0f, 0.0503f, 0.0f, 1.0f, -58.541214f, 0.990164995f,
     0.082666399f, 0.0f, 0.1f, 0.0f, 0.3125f, 0.015625f,
     59.1923887f, 0.15f, 0.0f, 67.6368847f, -36.5089119f, 1.00680706f,
     0.000151601f, 0.00335447044f, 0.882035191f, 0.02f, 40.0f, 0.635185614f,
@@ -299,7 +308,7 @@ inline constexpr std::array<float, 106> kOptoCellDefaults{{
     27.87475932f, 0.0003f, 0.01f, 0.25f, 0.0005f, 1.0f,
     1.0f, 0.1630389988f, 16.31156673f, 0.1077029333f, 17.38801884f, 0.2356715649f,
     5.404491238e-18f, 5.0f, 1.734882487f, 1.2f, 0.05f, 2.5f,
-    -33.3f, 6.0f, 7.5f, 3.0f, 2.0f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f
+    -33.3f, 6.0f, 7.5f, 3.0f, 1.64f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f, 0.15f
 }};
 
 inline constexpr std::array<float, 37> kOptoCellLightTable{{
@@ -384,6 +393,7 @@ struct OptoCellParams
     // measurement of the shape without it, shipped the way the cell's other lab switches are (inputCouplingOn,
     // conductanceTableOn, hChargeOnly).
     float emitConserveOn;
+    float photoRateBoost;
     const float* lightTable;
     int lightTableSize;
     float lightTableStartDb, lightTableStepDb, lightSlopeAbove;
@@ -404,7 +414,7 @@ static_assert(offsetof(OptoCellParams, pAsym) - offsetof(OptoCellParams, elTauSe
 // Parameters from a kOptoCellDefaults-ordered array (the tables stay the built-in ones). The plugin runs the
 // defaults; a lab passes candidates through this. Slot k is the k-th name of the order comment above (the lab tools
 // address a constant by that name), and every slot is assigned by name.
-inline OptoCellParams optoCellParamsFrom(
+inline constexpr OptoCellParams optoCellParamsFrom(
     const std::array<float, kOptoCellDefaults.size()>& values) noexcept
 {
     OptoCellParams p{};
@@ -467,10 +477,11 @@ inline OptoCellParams optoCellParamsFrom(
     p.emitPeakExp = values[99]; p.emitRiseGain = values[100]; p.emitFadeLoKHz = values[101]; p.emitFadeHiKHz = values[102];
     p.emitFadeTopLoKHz = values[103]; p.emitFadeTopHiKHz = values[104];
     p.emitConserveOn = values[105];
+    p.photoRateBoost = values[106];
     return p;
 }
 
-inline OptoCellParams defaultOptoCellParams() noexcept { return optoCellParamsFrom(kOptoCellDefaults); }
+inline constexpr OptoCellParams defaultOptoCellParams() noexcept { return optoCellParamsFrom(kOptoCellDefaults); }
 
 // LF floor law (OptoCell::process): the applied gain is the e-norm of the cell gain g and the floor,
 //   applied^e = g^e + (1 - g^e) rho^(e / 2),   rho = limitScale? * (P_band / P_input)^shareExponent,
@@ -523,15 +534,22 @@ public:
 
     OptoCell() noexcept
     {
-        cellParams = defaultOptoCellParams();
+        capPower.setExponent(cellParams.elPolCapExp);
+        freqPower.setExponent(0.5 * cellParams.elFreqExponent);
         clockPower.setExponent(static_cast<double>(cellParams.timeScaleExponent));
         buildEmitPrior();
         buildTableQuiet();
     }
 
     // Coefficients at the processing rate; history is kept.
-    void setRate(float sr) noexcept
+    void setRate(float sr, bool halfRate = false) noexcept
     {
+        halfDetectorRate = halfRate;
+        detectorPhase = {};
+        // Only light and charge advance at the detector rate. The element meter
+        // continues to integrate at the audio rate.
+        elementMeterStep = 1.0 - std::exp(-(1.0 / static_cast<double>(sr)) / 0.05);
+        if (halfRate) sr *= 0.5f;
         sampleRate = static_cast<double>(sr);
         dt = 1.0 / sampleRate;
         invDt = sampleRate;   // 1 / dt for the stores' moved charge per second
@@ -618,9 +636,9 @@ public:
         // drive has the other polarity and the share of what it has spent that is still spent after it.
         chargeRefillRate = cellParams.elPolRefill > 0.0f ? dt / static_cast<double>(cellParams.elPolRefill) : 0.0;
         chargeRefillKeep = std::exp(-chargeRefillRate);
-        elementMeterStep = 1.0 - std::exp(-dt / 0.05);   // meterGain(): 50 ms running means
         darkStep = 1.0 - std::exp(-dt / std::max(static_cast<double>(cellParams.darkTau), 1.0e-6));
         darkFloorStep = cellParams.darkFloorTau > 0.0f ? 1.0 - std::exp(-dt / static_cast<double>(cellParams.darkFloorTau)) : 0.0;
+        gainStep = 1.0 - std::exp(-dt / 0.0015);
         emitLeak = std::exp(-dt / 0.005);   // prepareLight: the shape's half-cycle reference leaks in digital silence (5 ms)
         // Truncated like the R14 hold; the clamp keeps a lab-set NaN or absurd value out of the int cast.
         const float darkHold = cellParams.darkHoldSeconds > 0.0f ? std::min(cellParams.darkHoldSeconds, 1.0f) : 0.0f;
@@ -669,6 +687,12 @@ public:
     void reset() noexcept
     {
         state = CellState{};
+        cachedPrNorm = -1.0;
+        compressCurve = {};
+        cachedElementPr = -1.0f;
+        cachedElementStrength = 0.0f;
+        cachedCurvature = 0.0;
+        detectorPhase = {};
         for (auto& channel : loopWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : levelWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : depthWeighting) for (auto& f : channel) f.reset();
@@ -698,10 +722,19 @@ public:
         D light, lawLight, s, floorDrive;
         F floorPower, inputPower;
         bool inert;
+        F ownInputPower = L::f(0.0f), ownInputLowPower = L::f(0.0f);
         // The emission's shape (prepareLight): the faded weight, the sine prior (raw: emitLight fades it with its
         // per-cycle scale) and the fade, applied behind the charge stores (emitLight); clockLight is the emission
         // without the shape: the release side's clock.
         D emitWeight = L::d(1.0), emitPrior = L::d(1.0), emitFade = L::d(0.0), clockLight = L::d(0.0);
+        // Rate weight of the panel whose light reaches the populations.
+        D photoRateWeight = L::d(0.0);
+        D residualChargeRate = L::d(0.0);
+        D refillCredit = L::d(0.0);
+        D negativeOnset = L::d(0.0), reversalPower = L::d(0.0);
+        D panelLoss = L::d(0.0);
+        D residualLoss = L::d(0.0);
+        D reversalLoss = L::d(0.0);
         // timeScale() of the two lights emitLight's charge sums already evaluated, with the lights they were
         // evaluated at (NaN: none): advanceLight reuses a value whose light has not changed since (linkedFrame
         // can replace the light with the partner's).
@@ -720,6 +753,13 @@ public:
     }
 
 private:
+    // Between the onset of asymmetric charging and the high-drive flash,
+    // the first polarity still determines how quickly both stores refill.
+    static double refillWeight(double pr) noexcept
+    {
+        return std::clamp(std::min(pr - 0.80, 0.87 - pr) * 50.0, 0.0, 1.0);
+    }
+
     struct CellState;   // defined with the cell's other state below
 public:
     // ------------------------------------------------------------------------------------------------ lanes
@@ -840,6 +880,13 @@ public:
         inputPower = inputPower + Kf(floorPowerStep) * (base * base - inputPower);
         put<L>(ch, &CellState::floorPower, floorPower);
         put<L>(ch, &CellState::inputPower, inputPower);
+        F ownInputPower = get<L>(ch, &CellState::ownInputPower);
+        F ownInputLowPower = get<L>(ch, &CellState::ownInputLowPower);
+        ownInputPower = ownInputPower + Kf(floorPowerStep) * (base * base - ownInputPower);
+        ownInputLowPower = ownInputLowPower + Kf(floorPowerStep)
+            * (floorHighPassLow * floorHighPassLow - ownInputLowPower);
+        put<L>(ch, &CellState::ownInputPower, ownInputPower);
+        put<L>(ch, &CellState::ownInputLowPower, ownInputLowPower);
 
         // Colour-stage level: pre-gain weighted detector through a 50 us / 40 ms peak follower.
         F levelSignal = base;
@@ -894,18 +941,69 @@ public:
             const F wc = wAbs * wTr * Kf(limit ? 1.0f : cellParams.lfCutCompWeight);
             loop = loop + wc * (biquad<L>(lfCutFilter[0], lfCutState, ch, loop) - loop);
         }
+        const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
+        const bool inert = prNorm <= static_cast<double>(cellParams.prGate);
+        if (prNorm != cachedPrNorm)
+        {
+            cachedPrNorm = prNorm;
+            cachedSideChainGain = sideChainGain(prNorm);
+            compressCurve.peak = std::clamp(1.0f + (peakReduction - 85.0f) * 0.05f, 0.35f, 1.0f);
+            compressCurve.peakShift = std::clamp((peakReduction - 90.0f) * 0.018f, -0.15f, 0.18f);
+            compressCurve.trim = std::clamp((peakReduction - 29.0f) * 0.00032f, 0.0f, 0.013f)
+                - std::clamp((peakReduction - 85.0f) * 0.00027f, 0.0f, 0.004f);
+            compressCurve.deep = std::clamp((peakReduction - 85.0f) * 0.004f, 0.0f, 0.060f);
+        }
         // Production optoDepthWeighting, fed by the cell reduction at n-1; both mode paths advance.
         const F priorReduction = L::toF(get<L>(ch, &CellState::grDb));
-        const F compressShelfWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(1.0f / 20.0f), Kf(0.0f), Kf(1.0f));
+        const auto unit = [&Kf](F x) noexcept { return vclamp(x, Kf(0.0f), Kf(1.0f)); };
+        const F trapLevel = L::toF(get<L>(ch, &CellState::trap));
+        const F held = unit((trapLevel - Kf(0.18f)) * Kf(3.0f));
+        // Sustained shallow reduction needs some shelf before the deep shelf takes over.
+        const F compressShelfWeight = unit((priorReduction - Kf(8.0f)) * Kf(0.05f))
+            + held * Kf(0.19f) * unit((Kf(14.0f) - priorReduction) * Kf(0.20f));
         const F limitShelfWeight = vclamp((priorReduction - Kf(12.0f)) * Kf(1.0f / 28.0f), Kf(0.0f), Kf(1.0f));
         const F depthPeakWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(0.125f), Kf(0.0f), Kf(1.0f));
         F compressDetector = loop + compressShelfWeight * (biquad<L>(depthWeighting[0][0], depthWeightingState[0], ch, loop) - loop);
         F limitDetector = loop + limitShelfWeight * (biquad<L>(depthWeighting[0][2], depthWeightingState[2], ch, loop) - loop);
+        // Keep the initial treble response as the traps fill. The settled peak
+        // is weaker at moderate drive and stronger at the top of the dial.
         compressDetector = compressDetector
-            + depthPeakWeight * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
+            + depthPeakWeight * (Kf(compressCurve.peak) + held * Kf(compressCurve.peakShift))
+                * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
         limitDetector = limitDetector + depthPeakWeight * (biquad<L>(depthWeighting[0][3], depthWeightingState[3], ch, limitDetector) - limitDetector);
         if (cellParams.depthWeighting != 0.0f)
             loop = limit ? limitDetector : compressDetector;
+        if (limit)
+        {
+            // The panel charges faster partway through a sustained exposure.
+            // Taper the extra drive out before it changes the settled ratio.
+            const F charging = unit(vmin((trapLevel - Kf(1.0f)) * Kf(0.75f),
+                                         (Kf(6.0f) - trapLevel) * Kf(0.5f)));
+            loop = loop * (Kf(1.0f) + Kf(0.05f) * charging * unit((priorReduction - Kf(4.0f)) * Kf(0.20f)));
+        }
+        else
+        {
+            // The sustained Compress curve steepens through the knee, then
+            // softens at high drive. Preserve the separate bass floor law.
+            const F mid = unit(vmin(priorReduction - Kf(3.0f), Kf(0.7f) * (Kf(18.0f) - priorReduction)) * Kf(0.34f));
+            const F inversePower = Kf(1.0f) / vmax(ownInputPower, Kf(1.0e-12f));
+            F correction = mid * Kf(compressCurve.trim);
+            if (compressCurve.deep > 0.0f)
+            {
+                const F high = unit(vmin((priorReduction - Kf(16.0f)) * Kf(0.16f),
+                                         (Kf(41.0f) - priorReduction) * Kf(0.055f)));
+                const F band = vmax(Kf(0.0f), Kf(1.0f) - Kf(12.0f) * ownInputLowPower * inversePower);
+                correction = correction - high * band * Kf(compressCurve.deep);
+            }
+
+            // Peaks above twice the local mean power deliver extra charge
+            // once the panel has held light. Measure each key before linking.
+            const F crest = base * base * inversePower;
+            const F excess = unit((crest - Kf(2.1f)) * Kf(0.5f));
+            const F boost = vmin(priorReduction * Kf(0.006f) + Kf(0.085f), Kf(0.18f));
+            const F filled = unit((trapLevel - Kf(2.0f)) * Kf(0.50f));
+            loop = loop * (Kf(1.0f) + held * (correction + boost * excess * filled));
+        }
         // LF detector-law term, fed by the same reduction at n-1.
         if (cellParams.lfTermGainDb != 0.0f)
         {
@@ -913,13 +1011,6 @@ public:
             loop = loop + lfWeight * (biquad<L>(lfTermFilter[0], lfTermState, ch, loop) - loop);
         }
 
-        const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
-        const bool inert = prNorm <= static_cast<double>(cellParams.prGate);
-        if (prNorm != cachedPrNorm)
-        {
-            cachedPrNorm = prNorm;
-            cachedSideChainGain = sideChainGain(prNorm);
-        }
         // The input owns the floor and release laws; a coupling tail continues to supply light only.
         const D floorOwn = inert ? Kd(0.0) : Kd(cachedSideChainGain) * mix * levelAbs;
         const D floorDrive = floorOwn;
@@ -1023,15 +1114,25 @@ public:
             emitPeakPrev = L::sel(visfinite(emitPeakPrev), emitPeakPrev, Kd(0.0));
             put<L>(ch, &CellState::emitPeakPrev, emitPeakPrev);
             put<L>(ch, &CellState::emitPeakCur, emitPeakCur);
-            // A lane whose light is exactly zero and whose last emission is zero takes nothing from the weight, the
-            // fade or the prior below: they multiply the zero light, and the charge term's trapezoid reads the fade
-            // against the zero last emission. With every lane so they are skipped, the state above still advancing;
-            // the shape's sin / cos and reference-log expansions then refresh from wherever the turn and the
-            // reference have moved (results change at the rounding level).
-            const auto shapeIdle = light == Kd(0.0) && get<L>(ch, &CellState::emitLastEmitted) == Kd(0.0);
+            // Outside the shaping band the fade is zero, so the weight is unity and the trapezoid has no effect.
+            // Keep tracking power and peaks above. The turn and log expansions refresh on re-entry as after silence.
+            const D ratio = vclamp(emitSlewPower / vmax(emitDrivePower, Kd(1.0e-30)), Kd(1.0e-4), Kd(1.0e4));
+            D fade = Kd(1.0);
+            if (cellParams.emitFadeHiKHz > cellParams.emitFadeLoKHz)
+            {
+                const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
+                fade = vclamp((ratio - Kd(lo)) * Kd(invFadeLowSpan), Kd(0.0), Kd(1.0));
+            }
+            if (cellParams.emitFadeTopHiKHz > cellParams.emitFadeTopLoKHz)
+            {
+                const double hi = static_cast<double>(cellParams.emitFadeTopHiKHz) * cellParams.emitFadeTopHiKHz;
+                fade = fade * vclamp((Kd(hi) - ratio) * Kd(invFadeTopSpan), Kd(0.0), Kd(1.0));
+            }
+            // At zero light the previous emission can still contribute through the trapezoid.
+            const auto shapeIdle = fade == Kd(0.0) ||
+                (light == Kd(0.0) && get<L>(ch, &CellState::emitLastEmitted) == Kd(0.0));
             if (!L::all(shapeIdle))
             {
-                const D ratio = vclamp(emitSlewPower / vmax(emitDrivePower, Kd(1.0e-30)), Kd(1.0e-4), Kd(1.0e4));
                 const D halfTurn = vmin(Kd(3.141592653589793 * 1000.0) * vsqrt(ratio) * Kd(dt), Kd(1.2));
                 // sin and cos of the half turn on their second-order expansion about the last exact evaluation, which
                 // is redone (per lane) once the turn has moved kShapeTurnTolerance from it: error <= d^3 / 6.
@@ -1060,32 +1161,32 @@ public:
                 if (!L::all(beyond))
                 {
                     D shaped = Kd(1.0);
+                    // Narrow the emission pulse at shallow reduction. Keep the
+                    // original charge law on fresh attacks until the traps fill.
+                    const D held = cellParams.trapCapacity > 0.0f
+                        ? vclamp(get<L>(ch, &CellState::trap) * Kd(2.0 * invTrapCapacity), Kd(0.0), Kd(1.0))
+                        : Kd(0.0);
+                    const double shallow = std::clamp((0.70 - prNorm) * 20.0, 0.0, 1.0);
+                    const double transition = std::clamp((0.75 - prNorm) * 20.0, 0.0, 1.0) - shallow;
                     if (cellParams.emitPeakExp > 0.0f)
                     {
                         const double exponent = static_cast<double>(cellParams.emitPeakExp);
                         const D v = vmin(magnitude / reference, Kd(1.0));
                         shaped = exponent == 3.0 ? v * v * v   // the shipped exponent: two multiplies for the library power
                             : L::map([exponent](double x) noexcept { return std::pow(x, exponent); }, v);
+                        shaped = shaped * (Kd(1.0) + held * Kd(shallow + 0.5 * transition) * (v - Kd(1.0)));
                     }
                     if (cellParams.emitRiseGain != 0.0f)
                     {
                         const D rise = L::sel(s >= Kd(0.0), cosinePart, -cosinePart) / amplitude;
-                        shaped = shaped * vmax(Kd(0.0), Kd(1.0) + Kd(static_cast<double>(cellParams.emitRiseGain))
-                                                               * vclamp(rise, Kd(-1.0), Kd(1.0)));
+                        const D quiet = vclamp((Kd(0.008) - L::toD(inputPower)) * Kd(250.0), Kd(0.0), Kd(1.0));
+                        const D riseGain = Kd(cellParams.emitRiseGain)
+                            + held * (Kd(0.30 * shallow) + Kd(0.76 * transition) * quiet);
+                        shaped = shaped * vmax(Kd(0.0), Kd(1.0) + riseGain * vclamp(rise, Kd(-1.0), Kd(1.0)));
                     }
                     w = L::sel(beyond, w, shaped);
                 }
-                D fade = L::sel(beyond, Kd(0.0), Kd(1.0));
-                if (cellParams.emitFadeHiKHz > cellParams.emitFadeLoKHz)
-                {
-                    const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
-                    fade = fade * vclamp((ratio - Kd(lo)) * Kd(invFadeLowSpan), Kd(0.0), Kd(1.0));
-                }
-                if (cellParams.emitFadeTopHiKHz > cellParams.emitFadeTopLoKHz)
-                {
-                    const double hi = static_cast<double>(cellParams.emitFadeTopHiKHz) * cellParams.emitFadeTopHiKHz;
-                    fade = fade * vclamp((Kd(hi) - ratio) * Kd(invFadeTopSpan), Kd(0.0), Kd(1.0));
-                }
+                fade = L::sel(beyond, Kd(0.0), fade);
                 // An idle lane's expansion is not refreshed and may read NaN: its level is taken as the floor's.
                 const D referenceDb = L::sel(reference > Kd(1.0e-30) && !shapeIdle,
                     Kd(8.685889638065035) * expandedLog<L>(ch, reference, 0.0, &CellState::referenceAt,
@@ -1110,6 +1211,7 @@ public:
             }
         }
         D estimatedFrequencyHz = Kd(1000.0);
+        D photoRateWeight = Kd(0.0);
         if (cellParams.elFreqExponent != 0.0f && cellParams.elRevHysteresis > 0.0f)
         {
             // EL light is emitted at polarity reversals: the last completed half-cycle between significant
@@ -1176,7 +1278,7 @@ public:
             {
                 lawRatio = L::sel(lawStale, ratio, lawRatio);
                 lawInverse = L::sel(lawStale, Kd(1.0) / ratio, lawInverse);
-                lawValue = L::sel(lawStale, lanes::lanemath::pow(ratio, exponent), lawValue);
+                lawValue = L::sel(lawStale, freqPower(ratio), lawValue);
                 drift = L::sel(lawStale, Kd(0.0), drift);
                 put<L>(ch, &CellState::freqLawRatio, lawRatio);
                 put<L>(ch, &CellState::freqLawInverse, lawInverse);
@@ -1201,13 +1303,20 @@ public:
                 put<L>(ch, &CellState::satRaw, satRaw);
                 put<L>(ch, &CellState::satDrive, satDrive);
                 const D level = vmax(satDrive, Kd(1.0e-30));
+                if (cellParams.photoRateBoost > 0.0f)
+                {
+                    // satRaw / level is the squared slew ratio to a 1 kHz sine.
+                    constexpr double cornerKHz = 1.5;
+                    const D highRateShare = satRaw / (satRaw + Kd(cornerKHz * cornerKHz) * level);
+                    photoRateWeight = highRateShare * highRateShare;
+                }
                 const double cornerKHz = cellParams.elFreqCorner > 0.0f ? 1.0e-3 * static_cast<double>(cellParams.elFreqCorner) : 1.0e3;
                 const D fast = vmin(satSlew / level, Kd(1.0 + cornerKHz * cornerKHz))
                     - Kd(1.0) - Kd(static_cast<double>(cellParams.elSatMargin));
                 const auto lit = (fast > Kd(0.0)) && (el > Kd(1.0e-30)) && !dark;
                 if (L::any(lit))
                 {
-                    const D above = (Kd(8.685889638065035) * L::map([](double v) noexcept { return std::log(v); }, el)
+                    const D above = (elLevelDb
                                      - Kd(static_cast<double>(cellParams.elSatKneeDb)))
                         / Kd(std::max(static_cast<double>(cellParams.elSatSpanDb), 1.0e-6));
                     const double lo = static_cast<double>(cellParams.elSatFadeLoKHz) * cellParams.elSatFadeLoKHz;
@@ -1222,9 +1331,117 @@ public:
         }
         put<L>(ch, &CellState::estimatedFrequencyHz, estimatedFrequencyHz);
         FrameT<L> frame{light, lawLight, s, floorDrive, floorPower, inputPower, inert};
+        frame.ownInputPower = ownInputPower;
+        frame.ownInputLowPower = vmin(ownInputLowPower, ownInputPower);
+        frame.photoRateWeight = photoRateWeight;
         frame.emitWeight = emitWeight;
         frame.emitPrior = emitPriorValue;
         frame.emitFade = emitFadeValue;
+        // At high Peak Reduction a strong negative first swing delays the
+        // next few cycles of charging. Fit the delay to the signed LF part
+        // of the key while the slow traps are still nearly empty. The
+        // 1 kHz onset sweep saturates at PR 95 and recovers sooner in Limit.
+        D remaining = get<L>(ch, &CellState::panelRecovery);
+        const bool trackReversal = !limit && prNorm > 0.80;
+        D negativePeak = Kd(0.0);
+        if (trackReversal)
+            negativePeak = vmax(Kd(0.0), get<L>(ch, &CellState::negativePeak) - Kd(10.0 * dt));
+        if (prNorm > 0.80 || L::any(remaining > Kd(0.0)))
+        {
+            const D trap = get<L>(ch, &CellState::trap);
+            const double depth = std::clamp((prNorm - 0.80) / 0.15, 0.0, 1.0);
+            const D strength = Kd(depth * depth * depth);
+            const D low = L::toD(floorHighPassLow);
+            D hold = Kd(0.0);
+            if (prNorm > 0.80 && L::any(trap < Kd(0.025)))
+            {
+                const D onset = vclamp((Kd(0.025) - trap) * Kd(70.0), Kd(0.0), Kd(1.0));
+                const D bias = vmax(-low - Kd(0.005), Kd(0.0));
+                hold = Kd(limit ? 0.0125 : 0.0175) * strength
+                    * onset * bias / (bias + Kd(0.015));
+                // Remember the first swing while the traps are empty. The
+                // signed LF component alone loses its sign on a reversal.
+                if (trackReversal)
+                {
+                    const D negative = vclamp((-low - Kd(0.006)) * Kd(100.0), Kd(0.0), Kd(1.0));
+                    negativePeak = vmax(negativePeak, onset * negative * vmin(-L::toD(base), Kd(1.0)));
+                }
+            }
+            // Seconds of recovery, up to twice as fast below 800 Hz.
+            const D speed = vclamp(Kd(3.0) - estimatedFrequencyHz * Kd(0.0025), Kd(1.0), Kd(2.0));
+            remaining = vmax(remaining - Kd(dt) * speed, hold);
+            put<L>(ch, &CellState::panelRecovery, remaining);
+            const D fade = vclamp((trap - Kd(0.027)) * Kd(160.0), Kd(0.0), Kd(1.0));
+            frame.panelLoss = Kd(0.98) * fade * vmin(remaining * Kd(120.0), Kd(1.0));
+            // After a positive first swing the LF shelf can keep charging
+            // the panel as the key falls quiet. Suppress only the positive
+            // residual, fading out for bass-heavy keys and settled traps.
+            if (prNorm > 0.80 && L::any((trap < Kd(0.25)) && (low > Kd(0.012)) && (s > Kd(0.0))))
+            {
+                const D early = vclamp((Kd(0.25) - trap) * Kd(10.0), Kd(0.0), Kd(1.0));
+                const D quiet = vclamp(Kd(1.0) - Kd(2.0) * vabs(L::toD(base)), Kd(0.0), Kd(1.0));
+                const D residual = vclamp((low - Kd(0.012)) * Kd(80.0), Kd(0.0), Kd(1.0));
+                const D rms = vsqrt(L::toD(ownInputPower));
+                const D weight = vclamp(Kd(0.89) + Kd(16.0) * (Kd(0.45) * rms - low), Kd(0.0), Kd(1.0));
+                const D loss = strength * early * quiet * residual * weight;
+                frame.panelLoss = vmax(frame.panelLoss, L::sel(s > Kd(0.0), loss, Kd(0.0)));
+            }
+        }
+        put<L>(ch, &CellState::negativePeak, negativePeak);
+        if (trackReversal && L::any(negativePeak > Kd(0.25)))
+        {
+            // Scale each key's energy by its own initial peak before linking.
+            // A quieter long exposure can have the same energy as a short one.
+            frame.negativeOnset = vclamp((negativePeak - Kd(0.25)) * Kd(2.0), Kd(0.0), Kd(1.0));
+            const D scale = vmax(Kd(0.0), Kd(0.9) / vmax(Kd(0.16), negativePeak * negativePeak) - Kd(1.0));
+            const D mix = vmin(Kd(1.0), frame.negativeOnset * Kd(2.5));
+            frame.reversalPower = L::sel(negativePeak > Kd(0.25),
+                L::toD(ownInputPower) * (Kd(1.0) + mix * scale), Kd(0.0));
+        }
+        // After a strong asymmetric burst the key can fall quiet while
+        // its LF bias still drives a bright second pulse. Reduce that
+        // pulse before linking. Fade into the high-drive recovery above.
+        if (!limit && prNorm > 0.60 && prNorm < 0.95)
+        {
+            const D low = vabs(L::toD(floorHighPassLow));
+            const D amplitude = vabs(L::toD(base));
+            const D excess = frame.reversalPower - Kd(1.1) * L::toD(ownInputPower);
+            if (L::any(((low > Kd(0.015)) || (excess > Kd(0.0))) && (amplitude < Kd(0.25))))
+            {
+                const double depth = std::min({1.0, (prNorm - 0.60) * 10.0, (0.95 - prNorm) * 20.0});
+                const D rms = vsqrt(L::toD(ownInputPower));
+                const D onset = frame.negativeOnset * Kd(std::clamp((prNorm - 0.80) * 50.0, 0.0, 1.0));
+                const double refill = refillWeight(prNorm);
+                const D threshold = vmax(Kd(0.015), (Kd(0.50) - Kd(0.19 - 0.022 * refill) * onset) * rms);
+                const D bias = vclamp((low - threshold) * Kd(100.0), Kd(0.0), Kd(1.0));
+                // The sidechain gain determines whether the residual can
+                // recharge the panel at this Peak Reduction setting.
+                const D drive = vclamp((rms * Kd(cachedSideChainGain) - Kd(0.011)) * Kd(500.0), Kd(0.0), Kd(1.0));
+                const D quiet = vmax(Kd(1.0) - Kd(4.0) * amplitude, Kd(0.0));
+                const D trap = get<L>(ch, &CellState::trap);
+                const D early = vclamp((Kd(0.12) - trap) * Kd(20.0), Kd(0.0), Kd(1.0));
+                const D strong = onset * vclamp((frame.reversalPower - Kd(0.011)) * Kd(500.0), Kd(0.0), Kd(1.0));
+                const D sustained = strong * vclamp((Kd(0.35) - trap) * Kd(10.0), Kd(0.0), Kd(1.0));
+                const D negativeLoss = Kd(0.90 * depth) + onset * Kd(std::min(1.0, 1.80 * depth) - 0.90 * depth);
+                const D loss = L::sel(floorHighPassLow < Kf(0.0f), negativeLoss, Kd((0.72 + 0.25 * refill) * depth));
+                frame.residualLoss = loss * bias * quiet * drive * vmax(early, sustained);
+                // A lower peak leaves less light after the key falls quiet,
+                // even at the same relative exposure. Treat a partial reversal
+                // and a sustained exposure separately from the delayed flash.
+                if (prNorm > 0.85 && L::any(excess > Kd(0.0)))
+                {
+                    const double strength = std::min({1.0, (prNorm - 0.85) * 50.0, (0.95 - prNorm) * 50.0});
+                    const double partial = 0.34 + 0.36 * std::clamp((prNorm - 0.87) * 16.0, 0.0, 1.0);
+                    const D shortTail = vclamp((Kd(0.008) - frame.reversalPower) * Kd(1000.0), Kd(0.0), Kd(1.0));
+                    const D longTail = vclamp((frame.reversalPower - Kd(0.011)) * Kd(500.0), Kd(0.0), Kd(1.0));
+                    const D reduced = vclamp(excess * Kd(350.0), Kd(0.0), Kd(1.0));
+                    const D fresh = vclamp((Kd(0.36) - trap) * Kd(10.0), Kd(0.0), Kd(1.0));
+                    const D falling = vmin(Kd(1.0) - Kd(2.0) * amplitude, (Kd(0.25) - amplitude) * Kd(20.0));
+                    frame.reversalLoss = Kd(strength) * reduced * (Kd(partial) * shortTail + longTail)
+                        * vmax(Kd(0.0), falling) * drive * fresh;
+                }
+            }
+        }
         return frame;
     }
 
@@ -1262,8 +1479,7 @@ public:
                 const auto grows = law > Kd(leak);
                 if (L::any(grows))
                 {
-                    const double exponent = static_cast<double>(cellParams.elPolCapExp);
-                    const D scaled = cap * lanes::lanemath::pow(L::sel(grows, law / Kd(leak), Kd(1.0)), exponent);
+                    const D scaled = cap * capPower(L::sel(grows, law / Kd(leak), Kd(1.0)));
                     cap = L::sel(grows, scaled, cap);
                 }
             }
@@ -1277,8 +1493,9 @@ public:
             {
                 const D lit = leak > 0.0 ? law / (law + Kd(leak)) : L::sel(law > Kd(0.0), Kd(1.0), Kd(0.0));
                 const D exponent = Kd(-chargeRefillRate) * lit;
-                const D refilled = fullCredit + (other - fullCredit)
-                    * L::sel(exponent == Kd(0.0), Kd(1.0), lanes::lanemath::exp(exponent));
+                const auto idle = exponent == Kd(0.0);
+                const D keep = L::all(idle) ? Kd(1.0) : L::sel(idle, Kd(1.0), lanes::lanemath::exp(exponent));
+                const D refilled = fullCredit + (other - fullCredit) * keep;
                 other = L::sel(refills, refilled, other);
             }
             spent0 = L::sel(negative, other, spent0);
@@ -1289,30 +1506,61 @@ public:
                 spent0 = L::sel(spent0 > Kd(0.0), vmax(spent0 - Kd(drained), Kd(0.0)), vmin(spent0 + Kd(drained), Kd(0.0)));
                 spent1 = L::sel(spent1 > Kd(0.0), vmax(spent1 - Kd(drained), Kd(0.0)), vmin(spent1 + Kd(drained), Kd(0.0)));
             }
-            D sideSpent = L::sel(negative, spent1, spent0);
-            const D ahead = cap - sideSpent;
-            const auto available = ahead > Kd(0.0);
-            // The taper is integrated exactly over the sample for a constant light.
-            const D taper = Kd(static_cast<double>(cellParams.elPolKnee)) * cap;
-            const D wanted = law * Kd(dt);
-            D moved = vmin(wanted, ahead);
-            const auto untapered = !(taper > Kd(0.0)) || (ahead - wanted >= taper);
-            if (L::any(available && !untapered))
+            // With no requested charge the active polarity moves zero.
+            // Refill and leakage above still run on every tick.
+            if (L::all(law == Kd(0.0)))
+                light = Kd(0.0);
+            else
             {
-                const D intoTaper = (ahead - taper) + taper
-                    * (Kd(1.0) - L::map([](double v) noexcept { return std::exp(v); }, -(wanted - (ahead - taper)) / taper));
-                const D withinTaper = ahead
-                    * (Kd(1.0) - L::map([](double v) noexcept { return std::exp(v); }, -wanted / taper));
-                moved = L::sel(untapered, moved, L::sel(ahead > taper, intoTaper, withinTaper));
+                D sideSpent = L::sel(negative, spent1, spent0);
+                // The fixed cap undercharges repeated bursts. Fit the extra capacity
+                // to the previous step's trap occupancy f. The 1 kHz crest sweep
+                // gives 1024 f^3 (1-f)^8, peaking at 1.626 times the base cap at
+                // f = 3/11 and vanishing at empty and full. Apply it only to the
+                // active polarity, keeping the opposite side's refill credit intact.
+                if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f)
+                {
+                    const D filled = vmin(Kd(1.0), vmax(Kd(0.0), get<L>(ch, &CellState::trap) * Kd(invTrapCapacity)));
+                    const D vacant = Kd(1.0) - filled;
+                    const D square = vacant * vacant;
+                    const D fourth = square * square;
+                    cap = cap + cap * Kd(1024.0) * filled * filled * filled * fourth * fourth;
+                }
+                const D ahead = cap - sideSpent;
+                const auto available = ahead > Kd(0.0);
+                // The taper is integrated exactly over the sample for a constant light.
+                const D taper = Kd(static_cast<double>(cellParams.elPolKnee)) * cap;
+                const D wanted = law * Kd(dt);
+                D moved = vmin(wanted, ahead);
+                const auto untapered = !(taper > Kd(0.0)) || (ahead - wanted >= taper);
+                if (L::any(available && !untapered))
+                {
+                    const D intoTaper = (ahead - taper) + taper
+                        * (Kd(1.0) - L::map([](double v) noexcept { return std::exp(v); }, -(wanted - (ahead - taper)) / taper));
+                    const D withinTaper = ahead
+                        * (Kd(1.0) - L::map([](double v) noexcept { return std::exp(v); }, -wanted / taper));
+                    moved = L::sel(untapered, moved, L::sel(ahead > taper, intoTaper, withinTaper));
+                }
+                light = L::sel(available, moved * Kd(invDt), Kd(0.0));
+                sideSpent = L::sel(available, sideSpent + moved, sideSpent);
+                spent0 = L::sel(negative, spent0, sideSpent);
+                spent1 = L::sel(negative, sideSpent, spent1);
             }
-            light = L::sel(available, moved * Kd(invDt), Kd(0.0));
-            sideSpent = L::sel(available, sideSpent + moved, sideSpent);
-            spent0 = L::sel(negative, spent0, sideSpent);
-            spent1 = L::sel(negative, sideSpent, spent1);
             spent0 = L::sel(vabs(spent0) < Kd(1.0e-30), Kd(0.0), spent0);   // no denormal tail
             spent1 = L::sel(vabs(spent1) < Kd(1.0e-30), Kd(0.0), spent1);
             putAt<L>(ch, &CellState::chargeSpent, 0, spent0);
             putAt<L>(ch, &CellState::chargeSpent, 1, spent1);
+            // A single bright lobe leaves more residual drive than a reversal
+            // that puts both stores into refill credit. Link this contribution
+            // like light, keeping the two polarity stores local to each panel.
+            const D spent = vmax(spent0, spent1);
+            const D credit = vclamp(-spent, Kd(0.0), Kd(1.0));
+            frame.residualChargeRate = vmax(Kd(1200.0) * vmin(spent, Kd(1.0)),
+                                            Kd(400.0) * credit);
+            // A quieter, longer exposure can refill both stores without
+            // driving the early flash. Measure each key before linking.
+            frame.refillCredit = credit * vclamp((L::toD(frame.ownInputPower) - Kd(0.002)) * Kd(400.0),
+                                                Kd(0.0), Kd(1.0));
         }
         frame.clockLight = light;   // the panel's emission without the shape below
         if (cellParams.emitPeakExp > 0.0f || cellParams.emitRiseGain != 0.0f)
@@ -1329,10 +1577,20 @@ public:
                 const auto closing = !negative && (emitSide == L::i(1));
                 if (L::any(closing))
                 {
-                    const D conserved = vclamp(scale * L::map([](double x, double y) noexcept { return lanes::lanemath::pow(x, y); },
-                                                              sumPlain / sumApplied, sumFade / sumPlain), Kd(0.5), Kd(2.0));
-                    D closed = L::sel(!(sumPlain > Kd(1.0e-30)), Kd(1.0),
-                                      L::sel(sumApplied > Kd(1.0e-30), conserved, scale));
+                    // A cycle with no fade has a zero exponent. Keep its scale
+                    // without evaluating the power, even if the other lane closes later.
+                    const auto lit = sumPlain > Kd(1.0e-30);
+                    const auto active = closing && lit && (sumApplied > Kd(1.0e-30)) && !(sumFade == Kd(0.0));
+                    D closed = L::sel(lit, scale, Kd(1.0));
+                    if (L::any(active))
+                    {
+                        const D plain = L::sel(active, sumPlain, Kd(1.0));
+                        const D ratio = plain / L::sel(active, sumApplied, Kd(1.0));
+                        const D correction = L::map([](double x, double y) noexcept {
+                            return lanes::lanemath::pow(x, y);
+                        }, ratio, sumFade / plain);
+                        closed = L::sel(active, vclamp(scale * correction, Kd(0.5), Kd(2.0)), closed);
+                    }
                     closed = L::sel(visfinite(closed), closed, Kd(1.0));
                     scale = L::sel(closing, closed, scale);
                     sumPlain = L::sel(closing, Kd(0.0), sumPlain);
@@ -1371,12 +1629,39 @@ public:
                 put<L>(ch, &CellState::emitSumFade, sumFade);
             }
         }
+        // Preserve faint emission during recovery. Attenuate each panel
+        // before linking, leaving its charge stores and release clock alone.
+        if (L::any(frame.panelLoss > Kd(0.0)))
+        {
+            const D bright = vclamp((light - Kd(150.0)) * Kd(0.004), Kd(0.0), Kd(1.0));
+            // After a strong reversal the panel can emit again as soon as
+            // both stores refill, even while the first swing is still held.
+            const D strong = vclamp((L::toD(frame.ownInputPower) - Kd(0.012)) * Kd(500.0), Kd(0.0), Kd(1.0));
+            const D repeated = vclamp((frame.reversalPower - Kd(0.014)) * Kd(500.0), Kd(0.0), Kd(1.0));
+            // Stop the early refill once the traps fill or the high-drive
+            // response takes over. Otherwise sustained keys recharge twice.
+            const D fresh = vclamp((Kd(0.023) - get<L>(ch, &CellState::trap) * Kd(invTrapCapacity)) * Kd(200.0),
+                                   Kd(0.0), Kd(1.0));
+            const D recovered = Kd(std::clamp((0.95 - cachedPrNorm) * 100.0, 0.0, 1.0))
+                * frame.negativeOnset * frame.refillCredit * fresh
+                * vmax(Kd(0.35) * strong, Kd(0.65) * repeated);
+            light = light * (Kd(1.0) - frame.panelLoss * bright * (Kd(1.0) - recovered));
+        }
+        if (L::any(frame.residualLoss > Kd(0.0)))
+        {
+            const double threshold = 400.0 - 180.0 * std::clamp((cachedPrNorm - 0.90) * 50.0, 0.0, 1.0);
+            const D bright = vclamp((light - Kd(threshold)) * Kd(0.002), Kd(0.0), Kd(1.0));
+            light = light * (Kd(1.0) - frame.residualLoss * bright);
+        }
+        // Refill credit already accounts for the part recovered by both stores.
+        if (L::any(frame.reversalLoss > Kd(0.0)))
+            light = light * (Kd(1.0) - frame.reversalLoss * vmax(Kd(0.0), Kd(1.0) - Kd(2.0) * frame.refillCredit));
         frame.light = light;
     }
 
     // The cell behind the panel's emission (emitLight): populations, release, floor. withApplied = false (lab kernel
-    // only) skips the applied-gain floor blend, which feeds no state; every state update is identical, and the returned
-    // value is then the cell gain before the floor.
+    // only) skips the applied-gain floor blend and ripple history. The detector
+    // still advances and returns the cell gain before the floor.
     template <bool withApplied = true>
     float advanceLight(int ch, const LightFrame& frame, bool limit) noexcept
     {
@@ -1406,16 +1691,27 @@ public:
         if (cellParams.lightCeiling > 0.0f)
             floorLight = floorLight / (Kd(1.0) + floorLight / Kd(static_cast<double>(cellParams.lightCeiling)));
         // The floor's input history (see advanceLight's notes): a hold, then two dark stages.
-        const double floorThreshold = std::max(static_cast<double>(cellParams.darkLight), 1.0e-30);
+        // A quiet key can relight the floor before a sustained exposure
+        // has discharged. Let stored charge raise the threshold as the
+        // cell recovers through 17 to 12 dB. Keep deep reduction and
+        // short exposures on the original hold and release law.
+        D floorThreshold = Kd(std::max(static_cast<double>(cellParams.darkLight), 1.0e-30));
+        const D memory = getAt<L>(ch, &CellState::population, 2);
+        const D previousGr = get<L>(ch, &CellState::grDb);
+        if (L::any(memory > Kd(0.04) && previousGr < Kd(17.0)))
+        {
+            const D recovery = vclamp((Kd(17.0) - previousGr) * Kd(0.2), Kd(0.0), Kd(1.0));
+            floorThreshold = floorThreshold + Kd(6.0) * recovery * vmax(Kd(0.0), memory - Kd(0.04));
+        }
         I floorInputHold = get<L>(ch, &CellState::floorInputHold);
-        const auto floorLit = floorLight >= Kd(floorThreshold);
+        const auto floorLit = floorLight >= floorThreshold;
         floorInputHold = L::sel(floorLit, Ki(darkHoldSamples),
                                 L::sel(floorInputHold > Ki(0), floorInputHold - Ki(1), floorInputHold));
         put<L>(ch, &CellState::floorInputHold, floorInputHold);
         // While the input hold runs (the floor lit within darkHoldSamples) the target is 0 without its quotient.
         const auto held = floorInputHold > Ki(0);
         const D floorTarget = L::all(held) ? Kd(0.0) : L::sel(held, Kd(0.0),
-                                     Kd(floorThreshold) / (vmax(floorLight, Kd(0.0)) + Kd(floorThreshold)));
+                                     floorThreshold / (vmax(floorLight, Kd(0.0)) + floorThreshold));
         D floorDark0 = getAt<L>(ch, &CellState::floorDark, 0);
         D floorDark1 = getAt<L>(ch, &CellState::floorDark, 1);
         floorDark0 = L::sel(floorTarget < floorDark0, floorTarget, floorDark0 + Kd(darkStep) * (floorTarget - floorDark0));
@@ -1537,8 +1833,133 @@ public:
                 }
             }
         }
-        const D chargeStep = step * rateScale * darkScale;
-        const D releaseStep = releaseBase * darkScale;
+        D chargeStep = step * rateScale * darkScale;
+        D releaseStep = releaseBase * darkScale;
+        if (cellParams.photoRateBoost > 0.0f)
+        {
+            // Short bright exposures charge the cell faster while the fast
+            // population and the slow traps have room. The same multiplier on
+            // charge and loss preserves constant-light equilibrium. It drops
+            // to one in the dark and tends to one as the traps fill.
+            const D brightness = light / (light + Kd(cellParams.timeScaleLight));
+            const D vacancy = Kd(1.0) / (Kd(1.0) + population[0]);
+            const D trapVacancy = vmax(Kd(0.0), Kd(1.0) - trap * Kd(invTrapCapacity));
+            const D trapVacancySquared = trapVacancy * trapVacancy;
+            const D acceleration = Kd(1.0) + Kd(cellParams.photoRateBoost)
+                * brightness * vacancy * frame.photoRateWeight * trapVacancySquared * trapVacancySquared;
+
+            // Isolated 1 kHz bursts build extra charge after the first bright
+            // half-cycle. Fit this transient to the fast population (0.18 to
+            // 0.305), fading it out as the slower traps acquire exposure.
+            // Only charge changes here. At steady light the traps fill and
+            // the original balance of charge and loss resumes.
+            D chargeRate = acceleration;
+            if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f)
+            {
+                const D fill = trap * Kd(invTrapCapacity);
+                if (L::any(fill < Kd(1.0 / 160.0)))
+                {
+                    const D x = vclamp((population[0] - Kd(0.18)) * Kd(8.0), Kd(0.0), Kd(1.0));
+                    const D remaining = Kd(1.0) - x;
+                    const D bright = vclamp((light - Kd(500.0)) * Kd(0.0005), Kd(0.0), Kd(1.0));
+                    const D freshExposure = vmax(Kd(0.0), Kd(1.0) - Kd(160.0) * fill);
+                    chargeRate = chargeRate + Kd(16.0) * x * remaining * remaining * bright * freshExposure;
+                }
+            }
+            chargeStep = chargeStep * chargeRate;
+            releaseStep = releaseStep * acceleration;
+        }
+        // At high drive a polarity reversal can leave a delayed flash.
+        // Use the linked power and residual drive so a linked pair recovers
+        // together even if only one key supplied the last swing.
+        D flashRate = Kd(0.0);
+        const double highDrive = limit ? 0.0 : std::clamp((cachedPrNorm - 0.90) * 20.0, 0.0, 1.0);
+        const double reversalShare = std::clamp((0.92 - cachedPrNorm) * 100.0, 0.0, 1.0);
+        if (!limit && cachedPrNorm > 0.85 && cellParams.trapCapacity > 0.0f
+            && L::any(light < Kd(500.0) && trap < Kd(0.075 * cellParams.trapCapacity)))
+        {
+            const auto unit = [&](D x) noexcept { return vclamp(x, Kd(0.0), Kd(1.0)); };
+            const D filled = trap * Kd(invTrapCapacity);
+            const D dark = vmax(Kd(0.0), Kd(1.0) - light * Kd(0.002));
+            const D full = unit((population[0] - Kd(1.10)) * Kd(4.0));
+            D drain = Kd(4.0) * full * unit((Kd(0.075) - filled) * Kd(100.0))
+                + Kd(0.5) * frame.refillCredit * unit((Kd(0.030) - filled) * Kd(100.0));
+            drain = drain * Kd(std::min(1.0, (cachedPrNorm - 0.85) * 20.0));
+            const auto canRefill = population[0] > Kd(0.26) && filled < Kd(0.030);
+            if (highDrive > 0.0 && L::any(canRefill))
+            {
+                const D power = L::toD(frame.inputPower);
+                // At low charge only top up what the depleted panel can no
+                // longer supply. A brighter second swing responds immediately.
+                const D active = unit((population[0] - Kd(0.40)) * Kd(12.0));
+                const D weak = unit((population[0] - Kd(0.26)) * Kd(25.0)) * (Kd(1.0) - active);
+                const D reserve = vmax(Kd(0.0), Kd(950.0) - frame.residualChargeRate);
+                const D onset = unit((filled - Kd(0.005)) * Kd(500.0));
+                // Transfer the peak correction to the high-drive flash as
+                // the lower-drive contribution fades. Keep the drain tied
+                // to absolute power throughout the transition.
+                const D flashPower = power + Kd(1.0 - reversalShare)
+                    * vmax(Kd(0.0), Kd(0.90) * frame.reversalPower - power);
+                const D upper = (Kd(0.0125) - flashPower) * Kd(1000.0);
+                // Below full drive the delayed component dominates until a
+                // stronger reversal crosses the immediate flash threshold.
+                const double headroom = 1.0 - highDrive;
+                const D threshold = Kd(0.007 + 0.003 * headroom);
+                const D immediate = unit(vmin((flashPower - threshold) * Kd(750.0 + 3000.0 * headroom), upper));
+                const D delayed = unit(vmin((flashPower - Kd(0.006)) * Kd(1000.0), upper));
+                const D reduced = unit((frame.reversalPower - power) * Kd(300.0));
+                const D delayedRate = Kd(1.0) + (Kd(12.0) - Kd(2.5) * reduced) * Kd(headroom * headroom);
+                // A longer, quieter reversal can leave both stores in credit
+                // after the immediate flash window has closed.
+                const D repeated = unit((frame.reversalPower - Kd(0.014)) * Kd(500.0));
+                const D refill = L::sel(canRefill,
+                    frame.refillCredit * repeated * unit((frame.reversalPower - power) * Kd(200.0)), Kd(0.0));
+                flashRate = Kd(highDrive) * dark
+                    * (Kd(1950.0) * (active * immediate + refill)
+                       + delayedRate * reserve * weak * onset * delayed);
+
+                // A further strong swing accelerates recovery in the dark.
+                const D strong = unit((population[0] - Kd(0.65)) * Kd(10.0));
+                const D residual = unit((frame.residualChargeRate - Kd(700.0)) * Kd(0.003));
+                const D sustained = vclamp((power - Kd(0.012)) * Kd(600.0), Kd(0.75), Kd(1.0));
+                const D fresh = unit((Kd(0.030) - filled) * Kd(180.0));
+                drain = drain + Kd(highDrive * 9.5) * strong * residual * sustained * fresh;
+            }
+            releaseStep = releaseStep + Kd(dt) * dark * drain;
+        }
+        // A reversal can briefly recharge the dark panel. A further swing
+        // starts exhausting the available charge. Both effects taper into
+        // the high-drive response and vanish once the traps fill.
+        if (!limit && cachedPrNorm > 0.80 && cachedPrNorm < 0.92 && cellParams.trapCapacity > 0.0f
+            && L::any(trap < Kd(0.023 * cellParams.trapCapacity)))
+        {
+            const D power = vmax(L::toD(frame.inputPower), frame.reversalPower);
+            const D depth = Kd(std::min((cachedPrNorm - 0.80) * 50.0, reversalShare));
+            const D dark = vclamp(Kd(1.0) - light * Kd(0.002), Kd(0.0), Kd(1.0));
+            const double threshold = 0.007 - 0.00015 * std::clamp((0.87 - cachedPrNorm) * 25.0, 0.0, 1.0);
+            const D exposure = vclamp(vmin((power - Kd(threshold)) * Kd(1000.0),
+                                           (Kd(0.0125) - power) * Kd(1000.0)), Kd(0.0), Kd(1.0));
+            flashRate = flashRate + Kd(1800.0) * depth * frame.negativeOnset * exposure * dark;
+            const D fresh = vclamp((Kd(0.023) - trap * Kd(invTrapCapacity)) * Kd(200.0), Kd(0.0), Kd(1.0));
+            const D bright = vclamp((power - Kd(0.011)) * Kd(500.0), Kd(0.0), Kd(1.0));
+            const D repeated = vclamp((power - Kd(0.014)) * Kd(500.0), Kd(0.0), Kd(1.0));
+            const D positive = Kd(1.0) - frame.negativeOnset;
+            const D loss = (Kd(0.22) + Kd(0.12) * frame.negativeOnset + Kd(0.40) * positive * repeated)
+                * depth * bright * fresh;
+            chargeStep = chargeStep * (Kd(1.0) - loss * Kd(std::min(1.0, (0.92 - cachedPrNorm) * 20.0)));
+        }
+        // Repeated quieter swings exhaust the fast charge while the traps
+        // are still fresh. Use linked energy here so both cells charge alike.
+        if (!limit && cachedPrNorm > 0.85 && cachedPrNorm < 0.95 && cellParams.trapCapacity > 0.0f
+            && L::any(frame.reversalPower > Kd(0.009) && trap < Kd(0.023 * cellParams.trapCapacity)))
+        {
+            const double strength = std::min({1.0, (cachedPrNorm - 0.85) * 25.0, (0.95 - cachedPrNorm) * 33.0});
+            const D exposure = vclamp((frame.reversalPower - Kd(0.009)) * Kd(100.0), Kd(0.0), Kd(1.0));
+            const D fresh = vclamp((Kd(0.023) - trap * Kd(invTrapCapacity)) * Kd(200.0), Kd(0.0), Kd(1.0));
+            const D excess = frame.reversalPower - Kd(1.1) * L::toD(frame.inputPower);
+            const D reduced = vclamp(excess * Kd(150.0), Kd(0.0), Kd(1.0));
+            chargeStep = chargeStep * (Kd(1.0) - Kd(0.30 * strength) * reduced * exposure * fresh);
+        }
         const D trapStep = Kd(dt) * darkScale;
         population[0] = (population[0] + chargeStep * light)
             / (Kd(1.0) + releaseStep * (Kd(cellParams.fastRelease) + Kd(cellParams.fastBimolecular) * population[0]));
@@ -1550,6 +1971,41 @@ public:
         if (cellParams.flashCharge > 0.0f)
             population[3] = (population[3] + chargeStep * Kd(cellParams.flashCharge) * light)
                 / (Kd(1.0) + releaseStep * (Kd(cellParams.flashRelease) + Kd(cellParams.flashBimolecular) * population[3]));
+        // A short, bright exposure can keep charging the flash population
+        // after the drive falls. Use trap occupancy relative to the fast
+        // population as the delay, and taper out as the traps fill.
+        if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f && cellParams.flashCharge > 0.0f)
+        {
+            const D filled = trap * Kd(invTrapCapacity);
+            const auto canFlash = filled < Kd(0.02) && population[0] > Kd(0.16);
+            if (L::any(canFlash))
+            {
+                const D delay = Kd(0.0175) + Kd(0.006 * highDrive)
+                    * vclamp((L::toD(frame.inputPower) - Kd(0.012)) * Kd(1000.0), Kd(0.0), Kd(1.0))
+                    - Kd(limit ? 0.0 : 0.004)
+                    * vclamp((Kd(0.27) - population[0]) * Kd(20.0), Kd(0.0), Kd(1.0));
+                const D rise = vclamp((filled - delay * population[0]) * Kd(1000.0), Kd(0.0), Kd(1.0));
+                const D fade = vmax(Kd(0.0), Kd(1.0) - Kd(50.0) * filled);
+                const D depth = vclamp((population[0] - Kd(0.16)) * Kd(12.5), Kd(0.0), Kd(1.0));
+                // As the flash takes over, taper out the single-lobe charge
+                // so that the same exposure cannot feed both paths in full.
+                const D remaining = Kd(1.0) - Kd(highDrive)
+                    * vclamp((population[0] - Kd(0.38)) * Kd(15.0), Kd(0.0), Kd(1.0));
+                population[3] = population[3] + Kd(dt) * frame.residualChargeRate * depth * rise * fade * remaining;
+                population[3] = population[3] + Kd(dt) * L::sel(canFlash, flashRate, Kd(0.0)) * fade;
+                // A reversal that puts both polarities in credit starts
+                // recharging before the delayed single-lobe response.
+                // Taper this contribution into the high-drive recovery.
+                if (!limit && cachedPrNorm > 0.60 && cachedPrNorm < 0.90)
+                {
+                    const double rate = std::min((cachedPrNorm - 0.60) * 10000.0,
+                                                 (0.90 - cachedPrNorm) * 8000.0);
+                    const D onset = vmin(Kd(1.0), filled * Kd(1000.0));
+                    const D refill = Kd(1.0) + Kd(0.80 * refillWeight(cachedPrNorm)) * (Kd(1.0) - frame.negativeOnset);
+                    population[3] = population[3] + Kd(dt * rate) * refill * frame.refillCredit * depth * onset * fade;
+                }
+            }
+        }
         if (cellParams.trapCapture > 0.0f)
         {
             const D fill = cellParams.trapCapacity > 0.0f
@@ -1583,6 +2039,7 @@ public:
 
         F applied = L::toF(cellGain);
         if (!withApplied) return applied;
+        F floorShare = Kf(0.0f);
         if (cellParams.lowFrequencyFloor != 0.0f)
         {
             // g' = (g^e + (1 - g^e) q)^(1/e) with q = min(1, k share^p)^(e/2) = min(1, k^(e/2) share^(p e/2)). Each
@@ -1592,7 +2049,7 @@ public:
                 state.floorShareInverse = state.floorGainInverse = state.floorInnerInverse = OptoPair<float>{kStaleInverse};
                 floorExpansionMode = static_cast<int>(limit);
             }
-            const F floorShare = frame.floorPower / vmax(frame.inputPower, Kf(1.0e-12f));
+            floorShare = frame.floorPower / vmax(frame.inputPower, Kf(1.0e-12f));
             const float floorExponent = limit ? floorLaw[4] : floorLaw[3];
             const F floorRatioPower = vmin(Kf(limit ? floorLimitRatioScale : 1.0f)
                 * expandedPow<L, float>(ch, floorShare, floorLaw[2] * 0.5f * floorExponent, &CellState::floorShareAt,
@@ -1651,6 +2108,38 @@ public:
                 }
             }
         }
+        // Measure ripple against a 1.5 ms average of the applied gain.
+        // Keep the charge stores and release clock on the unfiltered detector.
+        const D reductionDb = get<L>(ch, &CellState::grDb);
+        const D power = L::toD(frame.inputPower);
+        const D prior = get<L>(ch, &CellState::smoothGain);
+        const D next = prior + Kd(gainStep) * (L::toD(applied) - prior);
+        const D smooth = L::sel(visfinite(next), next, Kd(1.0));
+        put<L>(ch, &CellState::smoothGain, smooth);
+        if (cachedPrNorm < 0.70)
+        {
+            // Shallow reduction needs more ripple. Limit the change on
+            // transients to 0.24% of the gain and never boost above unity.
+            const D depth = vclamp((Kd(21.0) - reductionDb) * Kd(0.0165), Kd(0.0), Kd(0.24));
+            // Avoid adding modulation sidebands when the linked key has high slew.
+            const D band = vclamp(Kd(2.0) * (Kd(1.0) - frame.photoRateWeight), Kd(0.0), Kd(1.0));
+            const D mix = Kd(std::min(1.0, (0.70 - cachedPrNorm) * 30.0)) * depth * band;
+            const D bound = Kd(0.01) * L::toD(applied);
+            const D ripple = vclamp(L::toD(applied) - smooth, -bound, bound);
+            applied = L::toF(vmin(Kd(1.0), L::toD(applied) + mix * ripple));
+        }
+        // Deep, sustained reduction attenuates ripple. Leave bass tracking
+        // to the low-frequency floor.
+        const D hotThreshold = Kd(limit ? 0.017 : 0.025);
+        if (cellParams.trapCapture > 0.0f && cellParams.trapCapacity > 0.0f
+            && L::any(reductionDb > Kd(23.5) && power > hotThreshold))
+        {
+            const D hot = vclamp((power - hotThreshold) * Kd(limit ? 32.0 : 16.0), Kd(0.0), Kd(1.0));
+            const D held = vclamp((trap * Kd(invTrapCapacity) - Kd(0.4)) * Kd(4.0), Kd(0.0), Kd(1.0));
+            const D mix = vclamp((reductionDb - Kd(23.5)) * Kd(0.042), Kd(0.0), Kd(0.575));
+            const D bass = vclamp((L::toD(floorShare) - Kd(1.0e-5)) * Kd(2048.0), Kd(0.0), Kd(1.0));
+            applied = L::toF(L::toD(applied) + mix * hot * held * (Kd(1.0) - bass) * (smooth - L::toD(applied)));
+        }
         put<L>(ch, &CellState::gain, applied);
         if constexpr (L::kLanes == 1) { OPTO_LAB_PROBE(ch, applied, cellGain); }
 #if defined(__aarch64__)
@@ -1669,11 +2158,59 @@ public:
                   bool external, float optoDetector, bool useOptoDetector,
                   bool limit, float peakReduction) noexcept
     {
-        return advanceLight<withApplied>(ch, emitLight(ch, prepareLight(ch, input, compressed,
-            sidechain, external, optoDetector, useOptoDetector, limit, peakReduction)), limit);
+        if (halfDetectorRate)
+        {
+            auto& phase = detectorPhase[static_cast<size_t>(ch)];
+            phase = !phase;
+            if (phase) return gain(ch);
+        }
+        return stepLight<withApplied>(ch, input, compressed, sidechain, external, optoDetector,
+                                      useOptoDetector, limit, peakReduction);
+    }
+
+    // A complete detector tick, shared by the scalar and two-phase block paths.
+    template <bool withApplied = true>
+    float stepLight(int ch, float input, float compressed, float sidechain, bool external,
+                    float optoDetector, bool useOptoDetector, bool limit, float peakReduction) noexcept
+    {
+        auto frame = emitLight(ch, prepareLight(ch, input, compressed,
+            sidechain, external, optoDetector, useOptoDetector, limit, peakReduction));
+        if (limit)
+            frame.inputPower = frame.ownInputPower;
+        return advanceLight<withApplied>(ch, frame, limit);
+    }
+
+    // An odd mono block can leave independent channels on opposite halves
+    // of a detector step. Only lockstep lanes can share the vector clock.
+    bool canPairIndependentChannels() const noexcept
+    {
+#if defined(__aarch64__)
+        return detectorPhase[0] == detectorPhase[1];
+#else
+        return false;
+#endif
     }
 
     bool linked() const noexcept { return linkWeight > 0.0f; }
+
+    template <class L>
+    typename L::F linkedLimitInputPower(typename L::F ownPower, typename L::F ownLow,
+                                         typename L::F partnerPower, typename L::F partnerLow) const noexcept
+    {
+        using lanes::vmax; using lanes::vmin;
+        using F = typename L::F;
+        const F weight = L::f(linkWeight * linkWeight);
+        const F weightedPower = weight * partnerPower;
+        const F weightedLow = weight * partnerLow;
+        const F lowDifference = ownLow - weightedLow;
+        const F highDifference = (ownPower - ownLow) - (weightedPower - weightedLow);
+        // Integrate before taking the dominant channel. Complementary bands let a low tone in one channel and
+        // a high tone in the other both contribute. The additional power vanishes for a pair with equal spectra
+        // and power, preserving the dual-mono identity even during an onset.
+        const F extra = vmax(L::f(0.0f), vmin(lowDifference, -highDifference))
+                      + vmax(L::f(0.0f), vmin(-lowDifference, highDifference));
+        return vmax(ownPower, weightedPower) + extra;
+    }
 
     // What a linked cell is lit by: the larger of its own panel's emission and its partner's, the partner's scaled
     // by the link amount. One law for every link amount: at 0 a cell sees only its own panel, at 1 both cells see
@@ -1683,7 +2220,15 @@ public:
     {
         const double w = static_cast<double>(linkWeight);
         LightFrame frame = own;
-        frame.light = std::max(own.light, w * partner.light);
+        const double partnerLight = w * partner.light;
+        frame.light = std::max(own.light, partnerLight);
+        frame.residualChargeRate = std::max(own.residualChargeRate, w * partner.residualChargeRate);
+        frame.refillCredit = std::max(own.refillCredit, w * partner.refillCredit);
+        frame.negativeOnset = std::max(own.negativeOnset, w * partner.negativeOnset);
+        frame.reversalPower = std::max(own.reversalPower, w * w * partner.reversalPower);
+        const double rateAtTie = std::max(own.photoRateWeight, partner.photoRateWeight);
+        frame.photoRateWeight = own.light == partnerLight ? rateAtTie
+            : own.light < partnerLight ? partner.photoRateWeight : own.photoRateWeight;
         frame.lawLight = std::max(own.lawLight, w * partner.lawLight);
         frame.clockLight = std::max(own.clockLight, w * partner.clockLight);
         frame.floorDrive = std::max(own.floorDrive, w * partner.floorDrive);
@@ -1701,6 +2246,26 @@ public:
                                           const std::array<float, 2>& detector, bool limit,
                                           float peakReduction) noexcept
     {
+        if (halfDetectorRate)
+        {
+            detectorPhase[0] = !detectorPhase[0];
+            detectorPhase[1] = detectorPhase[0];
+            if (detectorPhase[0]) return {{state.gain[0], state.gain[1]}};
+        }
+        return stepLightPair(input, sidechain, external, detector, limit, peakReduction);
+    }
+
+    bool canStepTwoPhases() const noexcept
+    {
+        return halfDetectorRate && !detectorPhase[0] && !detectorPhase[1];
+    }
+
+    // A complete tick leaves the phase counters where they started.
+    OPTO_FORCE_INLINE std::array<float, 2> stepLightPair(const std::array<float, 2>& input,
+                                       const std::array<float, 2>& sidechain, bool external,
+                                       const std::array<float, 2>& detector, bool limit,
+                                       float peakReduction) noexcept
+    {
         const std::array<float, 2> applied{{state.gain[0], state.gain[1]}};
 #if defined(__aarch64__)
         // The whole step with the two channels in the lanes of one register: each lane performs exactly the
@@ -1709,20 +2274,36 @@ public:
         FrameT<P> frame = prepareLightT<P>(0, P::f(input[0], input[1]), P::f(sidechain[0], sidechain[1]),
                                            external, P::f(detector[0], detector[1]), true, limit, peakReduction);
         emitLightRef<P>(0, frame);
-        linkFrameT<P>(frame);
-        // The floor's input-power history is shared in the same proportion before its next update.
-        put<P>(0, &CellState::inputPower, frame.inputPower);
+        if (linked())
+        {
+            linkFrameT<P>(frame);
+            // The floor's input-power history is shared in the same proportion before its next update.
+            put<P>(0, &CellState::inputPower, frame.inputPower);
+            if (limit)
+                frame.inputPower = linkedLimitInputPower<P>(frame.ownInputPower, frame.ownInputLowPower,
+                    P::swap(frame.ownInputPower), P::swap(frame.ownInputLowPower));
+        }
+        else if (limit)
+            frame.inputPower = frame.ownInputPower;
         advanceLightT<P>(0, frame, limit);
 #else
         const auto ownLeft = emitLight(0, prepareLight(0, input[0], 0.0f, sidechain[0], external, detector[0], true,
                                                        limit, peakReduction));
         const auto ownRight = emitLight(1, prepareLight(1, input[1], 0.0f, sidechain[1], external, detector[1], true,
                                                         limit, peakReduction));
-        const auto frameLeft = linkedFrame(ownLeft, ownRight);
-        const auto frameRight = linkedFrame(ownRight, ownLeft);
+        auto frameLeft = linkedFrame(ownLeft, ownRight);
+        auto frameRight = linkedFrame(ownRight, ownLeft);
         // The floor's input-power history is shared in the same proportion before its next update.
         state.inputPower[0] = frameLeft.inputPower;
         state.inputPower[1] = frameRight.inputPower;
+        if (limit)
+        {
+            using L = lanes::Lane1;
+            frameLeft.inputPower = linkedLimitInputPower<L>(ownLeft.ownInputPower, ownLeft.ownInputLowPower,
+                ownRight.ownInputPower, ownRight.ownInputLowPower);
+            frameRight.inputPower = linkedLimitInputPower<L>(ownRight.ownInputPower, ownRight.ownInputLowPower,
+                ownLeft.ownInputPower, ownLeft.ownInputLowPower);
+        }
         advanceLight(0, frameLeft, limit);
         advanceLight(1, frameRight, limit);
 #endif
@@ -1736,7 +2317,17 @@ public:
     {
         using lanes::vmax;
         const auto w = L::d(static_cast<double>(linkWeight));
-        frame.light = vmax(frame.light, w * L::swap(frame.light));
+        const auto partnerLight = w * L::swap(frame.light);
+        const auto partnerRate = L::swap(frame.photoRateWeight);
+        const auto equalLight = frame.light == partnerLight;
+        const auto linkWins = frame.light < partnerLight;
+        frame.photoRateWeight = L::sel(equalLight, vmax(frame.photoRateWeight, partnerRate),
+                                      L::sel(linkWins, partnerRate, frame.photoRateWeight));
+        frame.light = vmax(frame.light, partnerLight);
+        frame.residualChargeRate = vmax(frame.residualChargeRate, w * L::swap(frame.residualChargeRate));
+        frame.refillCredit = vmax(frame.refillCredit, w * L::swap(frame.refillCredit));
+        frame.negativeOnset = vmax(frame.negativeOnset, w * L::swap(frame.negativeOnset));
+        frame.reversalPower = vmax(frame.reversalPower, w * w * L::swap(frame.reversalPower));
         frame.lawLight = vmax(frame.lawLight, w * L::swap(frame.lawLight));
         frame.clockLight = vmax(frame.clockLight, w * L::swap(frame.clockLight));
         frame.floorDrive = vmax(frame.floorDrive, w * L::swap(frame.floorDrive));
@@ -1757,9 +2348,8 @@ public:
     float gain(int ch) const noexcept { return state.gain[static_cast<size_t>(ch)]; }
     // What a reduction meter reads: the gain times the share of the input's own component the input element
     // leaves. That share is 1 - <sample x term> / <sample x sample>, both running means over about 50 ms: for
-    // a sine, the element's loss at the fundamental. Exactly gain() while the element is off or is its even
-    // part alone (pAsym 0), which takes nothing from that component. Display only: nothing in the audio path
-    // reads it.
+    // a sine, the element's loss at the fundamental. At zero asymmetry the even kink contributes
+    // no fundamental loss, but the odd curvature still does. Only the display reads this value.
     float meterGain(int ch) const noexcept
     {
         const size_t c = static_cast<size_t>(ch);
@@ -1828,14 +2418,12 @@ public:
             : (down != 0.0 ? up * over(middle) + down * over(-middle) : up * over(middle));
         state.elementInput[c] = x;
         const float z = cachedElementStrength * gain;
-        const float term = static_cast<float>(0.5 * kink) * z / (1.0f + z);
-        if (cellParams.pAsym != 0.0f)
-        {   // For the meter (meterGain()): what the element takes of the input's own component, as running
-            // means of sample x term and of sample x sample. The even part alone takes none of it.
-            state.elementTaken[c] += elementMeterStep * (x * static_cast<double>(term) - state.elementTaken[c]);
-            state.elementPower[c] += elementMeterStep * (x * x - state.elementPower[c]);
-            if (state.elementPower[c] < 1.0e-30) state.elementTaken[c] = state.elementPower[c] = 0.0;   // no denormal tail
-        }
+        const float curvature = elementCurvature<lanes::Lane1>(middle, gain);
+        const float term = static_cast<float>(0.5 * kink) * z / (1.0f + z) + curvature;
+        const double meterTerm = cellParams.pAsym == 0.0f ? curvature : term;
+        state.elementTaken[c] += elementMeterStep * (x * meterTerm - state.elementTaken[c]);
+        state.elementPower[c] += elementMeterStep * (x * x - state.elementPower[c]);
+        if (state.elementPower[c] < 1.0e-30) state.elementTaken[c] = state.elementPower[c] = 0.0;   // no denormal tail
         return term;
     }
     // elementTerm() for both channels of a pair at once (each lane its channel's arithmetic). The shipped element
@@ -1854,30 +2442,25 @@ public:
             using lanes::vabs;
             updateElementStrength(peakReduction);
             const D threshold = P::d(static_cast<double>(cellParams.pThresh));
-            const D up = P::d(1.0 + static_cast<double>(cellParams.pAsym));
             const D zero = P::d(0.0);
             const D x = P::d(static_cast<double>(input[0]), static_cast<double>(input[1]));
             const D last = get<P>(0, &CellState::elementInput);
-            const D step = x - last;
-            const auto big = vabs(step) > P::d(1.0e-6);
-            const auto below = x <= threshold && last <= threshold;
-            D kink;
-            if (P::all(below))
-                kink = P::sel(big, zero / step, zero);
-            else
-            {   // over() and overIntegral() without a knee: (v - threshold), 0.5 (v - threshold)^2 + 0 at and above it
-                const D dx = x - threshold, dl = last - threshold;
-                const D kneeTerm = P::d(knee * knee / 24.0);
-                const D integralX = P::sel(x >= threshold, P::d(0.5) * dx * dx + kneeTerm, zero);
-                const D integralLast = P::sel(last >= threshold, P::d(0.5) * dl * dl + kneeTerm, zero);
-                const D middle = P::d(0.5) * (x + last);
-                const D overMiddle = P::sel(middle >= threshold, middle - threshold, zero);
-                kink = P::sel(below, P::sel(big, zero / step, zero),
-                              P::sel(big, (up * integralX - up * integralLast) / step, up * overMiddle));
-            }
+            const D middle = P::d(0.5) * (x + last);
             put<P>(0, &CellState::elementInput, x);
-            const F z = P::f(cachedElementStrength) * P::f(gain[0], gain[1]);
-            const F term = P::toF(P::d(0.5) * kink) * z / (P::f(1.0f) + z);
+            F term = elementCurvature<P>(middle, P::f(gain[0], gain[1]));
+            // The one-sided hard knee contributes nothing when the whole
+            // interval stays below threshold. Curvature and metering still run.
+            if (P::any(lanes::vmax(x, last) > threshold))
+            {
+                const D step = x - last;
+                const auto big = vabs(step) > P::d(1.0e-6);
+                const D dx = lanes::vmax(x - threshold, zero);
+                const D dl = lanes::vmax(last - threshold, zero);
+                const D kink = P::sel(big, (dx * dx - dl * dl) / P::sel(big, step, P::d(1.0)),
+                                     P::d(2.0) * lanes::vmax(middle - threshold, zero));
+                const F z = P::f(cachedElementStrength) * P::f(gain[0], gain[1]);
+                term = P::toF(P::d(0.5) * kink) * z / (P::f(1.0f) + z) + term;
+            }
             D taken = get<P>(0, &CellState::elementTaken), power = get<P>(0, &CellState::elementPower);
             taken = taken + P::d(elementMeterStep) * (x * P::toD(term) - taken);
             power = power + P::d(elementMeterStep) * (x * x - power);
@@ -1889,16 +2472,30 @@ public:
 #endif
         return {{elementTerm(0, input[0], gain[0], peakReduction), elementTerm(1, input[1], gain[1], peakReduction)}};
     }
+    // Weak symmetric curvature contributes odd harmonics before deep reduction.
+    // Use the same interval as the asymmetric element. Bound the extra loss
+    // to 0.32% at unity gain and let it fall with the cell's transmitted power.
+    template<class L>
+    typename L::F elementCurvature(typename L::D middle, typename L::F gain) const noexcept
+    {
+        if (cachedCurvature == 0.0)
+            return L::f(0.0f);
+        const auto square = middle * middle;
+        const auto power = L::toD(gain) * L::toD(gain);
+        return L::toF(L::d(cachedCurvature) * power * middle * (square / (square + L::d(0.013))));
+    }
     void updateElementStrength(float peakReduction) noexcept
     {
-        const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
-        if (prNorm != cachedElementPr)
+        if (peakReduction != cachedElementPr)
         {
-            cachedElementPr = prNorm;
+            cachedElementPr = peakReduction;
+            const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
             const float pr = static_cast<float>(prNorm);
             cachedElementStrength = prNorm <= static_cast<double>(cellParams.prGate) ? 0.0f
                 : cellParams.pStrength * optoElementStrength(pr)
                     * (cellParams.pPrExp != 0.0f ? std::pow(pr, cellParams.pPrExp) : 1.0f);
+            cachedCurvature = cachedElementStrength == 0.0f || prNorm <= 0.35 || prNorm >= 0.70
+                ? 0.0 : 0.0032 * std::min({1.0, (prNorm - 0.35) * 10.0, (0.70 - prNorm) * 5.0});
         }
     }
     float dynamicGrDb(int ch) const noexcept { return static_cast<float>(state.grDb[static_cast<size_t>(ch)]); }
@@ -2001,19 +2598,24 @@ public:
     }
 
     // ---- lab-only hooks (fitting kernel) ----
+#if !defined(MULTICOMP_FIXED_OPTO_CALIBRATION)
     void setParams(const OptoCellParams& p) noexcept
     {
         cellParams = p;
+        capPower.setExponent(cellParams.elPolCapExp);
+        freqPower.setExponent(0.5 * cellParams.elFreqExponent);
         clockPower.setExponent(static_cast<double>(cellParams.timeScaleExponent));
         // The frequency law's and the trap fill's expansions hold powers with the old exponents; the floor's
         // restart on their own (floorExpansionMode).
         state.freqLawInverse = state.fillInverse = OptoPair<double>{std::numeric_limits<double>::quiet_NaN()};
         cachedPrNorm = -1.0;
-        cachedElementPr = -1.0;
+        cachedElementPr = -1.0f;
         buildEmitPrior();
         buildTableQuiet();
-        if (sampleRate > 0.0) setRate(static_cast<float>(sampleRate));
+        if (sampleRate > 0.0)
+            setRate(static_cast<float>(sampleRate) * (halfDetectorRate ? 2.0f : 1.0f), halfDetectorRate);
     }
+#endif
     const OptoCellParams& params() const noexcept { return cellParams; }
     void primeEquilibrium(int ch, double el, const double* population) noexcept
     {
@@ -2029,6 +2631,8 @@ public:
         state.driveDb[c] = state.driveSlow[c] = 20.0 * std::log10(std::max(el, kLfCutEnvelopeFloor));
         state.driveHold[c] = cutHoldSamples;
         state.drivePrev[c] = 0.0;
+        state.panelRecovery[c] = 0.0;
+        state.negativePeak[c] = 0.0;
         state.reversalPeak[c] = el;
         state.slewLow[c] = 0.0;
         // The emission's shape (prepareLight, emitLight): its estimator settled like the frequency law's above, the
@@ -2064,6 +2668,7 @@ public:
         if (cellParams.conductanceTableOn != 0.0f) conductance = conductanceFor(conductance);
         state.cellGain[c] = 1.0 / (1.0 + conductance);
         state.gain[c] = static_cast<float>(state.cellGain[c]);
+        state.smoothGain[c] = state.gain[c];
         state.grDb[c] = 8.685889638065035 * std::log1p(conductance);
     }
     double cellGain(int ch) const noexcept { return state.cellGain[static_cast<size_t>(ch)]; }
@@ -2091,11 +2696,13 @@ private:
     // linked pair (lanes::Lane2) reads and writes both at once.
     struct CellState
     {
+        OptoPair<double> smoothGain{1.0};
         OptoPair<double> cellGain{1.0}, grDb{0.0}, el{0.0}, litLevel{0.0}, grRateSmooth{0.0};
         // R14 drive trackers: peak-held envelope, its dB value, the slow dB tracker, and the hold countdown.
         OptoPair<double> driveEnv{0.0}, driveDb{kLfCutFloorDb}, driveSlow{kLfCutFloorDb};
         OptoPair<int> driveHold{0};
         OptoPair<double> estimatedFrequencyHz{1000.0};
+        OptoPair<double> panelRecovery{0.0}, negativePeak{0.0};
         OptoPair<double> drivePower{0.0}, slewPower{0.0}, drivePrev{0.0};
         OptoPair<double> reversalPeak{0.0}, reversalPhi{1.0}, slewLow{0.0}, trap{0.0};
         OptoPair<double> fluxHighPassLow{0.0}, fluxLow{0.0}, fluxPeak{0.0};
@@ -2150,6 +2757,7 @@ private:
         OptoPair<double> elementTaken{0.0}, elementPower{0.0};   // meterGain(): running means, see elementTerm()
         OptoPair<float> floorHighPassLow{0.0f}, floorLow{0.0f}, floorBandLow{0.0f};
         OptoPair<float> floorPower{0.0f}, inputPower{0.0f};
+        OptoPair<float> ownInputPower{0.0f}, ownInputLowPower{0.0f};
     };
 
     double sideChainGain(double prNorm) const noexcept
@@ -2157,7 +2765,16 @@ private:
         const double position = (prNorm - cellParams.prStart) / cellParams.prStep;
         double db;
         if (position <= 0.0)
-            db = cellParams.prGainDb[0] + cellParams.prSlopeBelow * (prNorm - cellParams.prStart);
+        {
+            const double belowStart = cellParams.prStart - prNorm;
+            db = cellParams.prGainDb[0] - cellParams.prSlopeBelow * belowStart;
+            // Fit the low end of the Peak Reduction taper to the reference's
+            // 1 dB crossings in Compress and Limit. The fit covers PR 16-30
+            // and meets the existing gain table at PR 31.25.
+            constexpr double lowTaperSpan = 0.3125 - 0.15;
+            const double distance = belowStart / lowTaperSpan;
+            db += distance * (2.25726186 + distance * (-5.95695884 + distance * 1.94355544));
+        }
         else if (position >= cellParams.prGainRows - 1)
             db = cellParams.prGainDb[cellParams.prGainRows - 1];
         else
@@ -2299,6 +2916,7 @@ private:
         {
             const D v = lanes::vmax(l, Kd(0.0)) * Kd(invTimeScaleLight);
             const auto zero = v == Kd(0.0);
+            if (L::all(zero)) return Kd(dt * static_cast<double>(cellParams.hFloor));
             const D r = L::sel(zero, Kd(0.0), clockPower(L::sel(zero, Kd(1.0), v)));
             return Kd(dt) * (Kd(static_cast<double>(cellParams.hFloor)) + r) / (Kd(1.0) + r);
         }
@@ -2332,7 +2950,9 @@ private:
         invTimeScaleLight = 1.0 / static_cast<double>(cellParams.timeScaleLight);
         invLfLitSpanDb = 1.0 / static_cast<double>(cellParams.lfLitSpanDb);
         invLfTermGrSpan = 1.0f / cellParams.lfTermGrSpan;
-        invTrapCapacity = 1.0 / static_cast<double>(cellParams.trapCapacity);
+        // Disabled traps contribute zero fill to every charge and recovery path.
+        invTrapCapacity = cellParams.trapCapacity > 0.0f
+            ? 1.0 / static_cast<double>(cellParams.trapCapacity) : 0.0;
         {
             const double lo = static_cast<double>(cellParams.emitFadeLoKHz) * cellParams.emitFadeLoKHz;
             const double hi = static_cast<double>(cellParams.emitFadeHiKHz) * cellParams.emitFadeHiKHz;
@@ -2427,7 +3047,11 @@ private:
     double lightFor(double el) const noexcept { return lightForT<lanes::Lane1>(el); }
     double conductanceFor(double sumG) const noexcept { return conductanceForT<lanes::Lane1>(sumG); }
 
-    OptoCellParams cellParams{};
+#if defined(MULTICOMP_FIXED_OPTO_CALIBRATION)
+    static constexpr OptoCellParams cellParams = defaultOptoCellParams();
+#else
+    OptoCellParams cellParams = defaultOptoCellParams();
+#endif
     double lightTableQuiet = 0.0, conductanceTableQuiet = 0.0;   // tableQuiet() of the two tables (buildTableQuiet)
     float floorLimitRatioScale = 1.0f;   // the floor law's Limit ratio scale to the power e/2 (updateFloorBand)
     int floorExpansionMode = -1;         // the mode (Limit) the floor blend's expansions were made for; -1: none
@@ -2443,10 +3067,19 @@ private:
     std::array<OptoBiquadState, 4> depthWeightingState{};
     OptoBiquadState lfTermState{}, limitFloorState{}, lfCutState{};
     std::array<OptoSubsonicHighPass, kChannels> couplingInput;
+    // A callback can end between detector samples. Keep the phase per channel
+    // because the unlinked block path advances one entire channel at a time.
+    bool halfDetectorRate = false;
+    std::array<bool, 2> detectorPhase{};
     double sampleRate = 0.0, dt = 1.0 / 96000.0, elStep = 0.0;
     double cachedPrNorm = -1.0, cachedSideChainGain = 0.0;
+    struct CompressCurve
+    {
+        float peak, peakShift, trim, deep;
+    } compressCurve{};
     // The input element (P): its strength at the knob's position (zero at and below prGate).
-    double cachedElementPr = -1.0;
+    double cachedCurvature = 0.0;
+    float cachedElementPr = -1.0f;
     float cachedElementStrength = 0.0f;
     float linkWeight = 0.0f;
     std::array<float, 6> floorLaw = kOptoFloorLawDefaults;
@@ -2467,8 +3100,10 @@ private:
     double emitLeak = 1.0;
     // Reciprocals of the per-sample divisors (buildTableQuiet, setRate).
     double lightTableInvStep = 1.0, conductanceTableInvStep = 1.0, invTimeScaleLight = 1.0, invLfLitSpanDb = 1.0;
+    double gainStep = 1.0;
     double invTrapCapacity = 1.0, invFadeLowSpan = 1.0, invFadeTopSpan = 1.0, invDt = 1.0;
     float invLfTermGrSpan = 1.0f;
+    lanes::lanemath::FixedPower capPower, freqPower;
     lanes::lanemath::FixedPower clockPower;   // timeScale()'s power of the light (timeScaleExponent; setParams)
     int emitPriorSize = 0;
     float floorHighPassStep = 0.0f, floorLowPassStep = 0.0f, floorBandStep = 0.0f, floorPowerStep = 0.0f;

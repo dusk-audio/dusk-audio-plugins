@@ -26,7 +26,7 @@ public:
     void reset() noexcept
     {
         level = 0.0;
-        published.store(kFloorDb, std::memory_order_relaxed);
+        published.store(0.0, std::memory_order_relaxed);
     }
     void process(float blockPeak, int samples) noexcept
     {
@@ -38,14 +38,17 @@ public:
         }
         const double peak = std::isfinite(blockPeak) ? static_cast<double>(blockPeak) : 0.0;
         level = std::max(peak, level * decay);
-        published.store(level > 1.0e-6 ? static_cast<float>(20.0 * std::log10(level)) : kFloorDb,
-                         std::memory_order_relaxed);
+        published.store(level, std::memory_order_relaxed);
     }
-    float levelDb() const noexcept { return published.load(std::memory_order_relaxed); }
+    float levelDb() const noexcept
+    {
+        const double peak = published.load(std::memory_order_relaxed);
+        return peak > 1.0e-6 ? static_cast<float>(20.0 * std::log10(peak)) : kFloorDb;
+    }
 
 private:
     double rate = 48000.0, level = 0.0, decay = 1.0;
     int decaySamples = -1;
-    std::atomic<float> published{kFloorDb};
+    std::atomic<double> published{0.0};
 };
 }

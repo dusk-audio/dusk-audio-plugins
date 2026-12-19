@@ -24,7 +24,7 @@ public:
     void reset() noexcept
     {
         stages = {};
-        published.store(-120.0f, std::memory_order_relaxed);
+        published.store(0.0, std::memory_order_relaxed);
     }
     void process(const float* const* output, int channels, int samples) noexcept
     {
@@ -74,15 +74,18 @@ public:
             }
         // Per-channel detection preserves anti-phase stereo and one-sided
         // signals; the single needle reports the louder channel.
-        constexpr double rectifiedToRms = 1.1107207345395915;
-        published.store(static_cast<float>(20 * std::log10(std::max(1.0e-6, level * rectifiedToRms))),
-                        std::memory_order_relaxed);
+        published.store(level, std::memory_order_relaxed);
     }
-    float levelDb() const noexcept { return published.load(std::memory_order_relaxed); }
+    float levelDb() const noexcept
+    {
+        const double peak = published.load(std::memory_order_relaxed);
+        constexpr double rectifiedToRms = 1.1107207345395915;
+        return static_cast<float>(20 * std::log10(std::max(1.0e-6, peak * rectifiedToRms)));
+    }
 
 private:
     std::array<std::array<double, 2>, 2> stages{};
     double coefficient = 0;
-    std::atomic<float> published{-120.0f};
+    std::atomic<double> published{0.0};
 };
 }

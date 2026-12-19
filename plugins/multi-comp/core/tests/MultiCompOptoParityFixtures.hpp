@@ -1094,7 +1094,7 @@ struct Steady
 // frequency_limit_reference.json SHA-256 44a7fc78d9e2766432283e8d87907a680dfaac385b9fb4ea1afa278f019cad5a
 // frequency_pr85_reference.json SHA-256 e5b914efb15f5d0cd72005d10ea2e32cdc5dc97a8a7ac1f7ad620d085decb79e
 // frequency_limit_pr85_reference.json SHA-256 f1d9689de83cde86761be4340c1b233ff1c193d1b83b6097009e32663887cab4
-inline constexpr std::array<Steady, 122> steady{{
+inline constexpr std::array<Steady, 126> steady{{
     {-24.00000000f, 50.0, 40.00000000f, 32.18688960f, 0.45437643f, false},
     {-24.00000000f, 50.0, 70.00000000f, 32.18688960f, 11.19753076f, false},
     {-24.00000000f, 50.0, 100.00000000f, 32.18688960f, 19.71805718f, false},
@@ -1217,6 +1217,12 @@ inline constexpr std::array<Steady, 122> steady{{
     {-6.00000000f, 200.0, 85.00000000f, 23.75000000f, 35.62234777f, true},
     {-6.00000000f, 6000.0, 85.00000000f, 23.75000000f, 38.71885212f, true},
     {-6.00000000f, 20000.0, 85.00000000f, 23.75000000f, 38.82715214f, true},
+    // 48 kHz mono AU 01ef6050e946ad69a4f2f71cda8d505eee41a462b14191f8fda4760a07dfb818.
+    // Same 6.0-7.5 s RMS window and zero Peak Reduction control as measureOptoSettledReduction.
+    {-6.0f, 20000.0, 60.0f, 23.75f, 15.953762f, false},
+    {-6.0f, 19000.0, 65.0f, 23.75f, 18.412555f, false},
+    {-12.0f, 20000.0, 70.0f, 23.75f, 17.799509f, false},
+    {-18.0f, 20000.0, 75.0f, 23.75f, 16.296798f, false},
 }};
 
 inline constexpr std::array<Steady, 9> knee{{

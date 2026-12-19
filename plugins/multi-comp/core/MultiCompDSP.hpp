@@ -109,6 +109,11 @@ public:
     // the first block after prepare() or reset(), the parameters'.
     void setHostLatencyPadding(bool enabled) noexcept { hostLatencyPadding = enabled; }
     int getHostLatencySamples() const noexcept;
+    // Latency a fresh activation would use at the prepared rate, even if
+    // the last audio block still carries a different configuration.
+    int getRequestedHostLatencySamples() const noexcept { return getRequestedHostLatencySamples(sampleRate); }
+    // Hosts may query the configured rate before prepare() has run.
+    int getRequestedHostLatencySamples(double hostRate) const noexcept;
     int getLatencyPaddingSamples() const noexcept;
     int getMaximumLatencyPaddingSamples() const noexcept;
 
@@ -267,6 +272,7 @@ private:
     using MultibandPhaseFilters = std::array<std::array<std::array<DuskCrossover,
         kMaxChannels>, kMultiCompBands - 1>, kMultiCompBands - 1>;
     MultibandPhaseFilters multibandPhase, sidechainMultibandPhase;
+    bool separateBandDetector = false;
     std::array<LinearRamp, 3> crossoverRamps;
     std::array<std::vector<float>, 3> crossoverCurves;
     std::array<std::array<std::vector<float>, kMaxChannels>, kMultiCompBands> bands, sidechainBands;
@@ -287,6 +293,7 @@ private:
     // phase, what the pre-stage hands the stage, and the Gain knob per host
     // sample.
     std::array<std::vector<float>, kMaxChannels> optoOwnPhaseBlock, optoOwnFeed;
+    std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
     std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
     // FET block path (processFetRange): each channel's detector feed, the
@@ -299,9 +306,9 @@ private:
     std::array<std::vector<float>, kMaxChannels> busScPhases;
     std::vector<float> busOutputDbCurve, busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
-    // makeup per host sample (dB, then linear).
+    // linear makeup gain shared by both channels.
     std::array<std::vector<float>, kMaxChannels> studioVcaLevels, studioVcaGainCurves;
-    std::vector<float> studioVcaMakeupDb, studioVcaMakeupGain;
+    std::vector<float> studioVcaMakeupGain;
     // Scratch for the input guard. Written only when a block actually carries
     // a non-finite or above-ceiling sample; see sanitizeChannels.
     std::array<std::vector<float>, kMaxChannels> sanitizedInput, sanitizedSidechain;

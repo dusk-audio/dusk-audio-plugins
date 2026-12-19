@@ -27,6 +27,14 @@ float globalLookaheadForMode(MultiCompMode mode, float milliseconds) noexcept
         ? std::clamp(milliseconds, 0.0f, 10.0f) : 0.0f;
 }
 
+int lookaheadLatency(MultiCompMode mode, float globalMs, float digitalMs, double rate) noexcept
+{
+    const int global = lookaheadHostSamples(globalLookaheadForMode(mode, globalMs), rate);
+    const int digital = mode == MultiCompMode::Digital
+        ? lookaheadHostSamples(std::clamp(digitalMs, 0.0f, 10.0f), rate) : 0;
+    return global + digital;
+}
+
 // The Oversampling parameter's factor: 0 off, 1 2x, 2 4x.
 int oversamplingFactorForSetting(int setting) noexcept
 {
@@ -52,19 +60,24 @@ bool isFetBlackAllButtons(int ratio) noexcept
     return std::clamp(ratio, 0, kFetBlackVoice.ratioCount - 1) == kFetBlackVoice.allButtons;
 }
 
-// The curve of n next() calls. A smoother whose step leaves its value's bits unchanged has a fixed state and
-// returns that value for good; a linear ramp that has arrived returns its target without moving. Either way the
-// rest of the block is that value.
+// At long time constants a float step can round away before the target
+// (#462). Finish that glide here, leaving other users of DuskSmoothed alone.
+float advanceGlide(SmoothedValue& smoother) noexcept
+{
+    const float before = smoother.value();
+    const float next = smoother.next();
+    const float target = smoother.targetValue();
+    if (next == before || (target == 0.0f && std::abs(next) < 1.0e-8f))
+        smoother.snap(target);
+    return smoother.value();
+}
+
 void fillRampCurve(SmoothedValue& smoother, float* curve, int n) noexcept
 {
     for (int i = 0; i < n; ++i)
     {
-        const float before = smoother.value();
-        curve[i] = smoother.next();
-        std::uint32_t a, b;
-        std::memcpy(&a, &before, sizeof a);
-        std::memcpy(&b, &curve[i], sizeof b);
-        if (a == b)
+        curve[i] = advanceGlide(smoother);
+        if (curve[i] == smoother.targetValue())
         {
             std::fill(curve + i + 1, curve + n, curve[i]);
             return;
@@ -105,6 +118,7 @@ void fillRampCurve(LinearRamp& ramp, float* curve, int n) noexcept
 float fetStartupPeakTarget(float sourcePeakDbfs, float attackPosition,
                            int ratioIndex) noexcept
 {
+    // External keys and the other ratios retain this source-indexed surface.
     // Reference whole-capture peaks, each entry fitted to the gated 1 kHz
     // dynamics campaign where that measurement exists and to the 4 kHz
     // high-carrier probe where it does not. `testFetStartupPeakSurface` asserts
@@ -121,10 +135,8 @@ float fetStartupPeakTarget(float sourcePeakDbfs, float attackPosition,
     // peak is CARRIER dependent wherever its own detector wins the race to the
     // first crest, so 1 kHz reads 2.4892 at Attack 0.50 where 4 kHz reads
     // 3.1495. A single carrier-independent ceiling cannot serve both, and the
-    // gated carrier wins. The cost is recorded in the scorecard: the 4 kHz
-    // Attack 1.00 row keeps a -3.394 dB residual, where the reference is
-    // detector-bound (its peaks are 0.9113 at 1 kHz against 1.3908 at 4 kHz)
-    // while ours is ceiling-bound and therefore nearly carrier independent.
+    // gated carrier wins for this table. The internal 4:1 path uses the
+    // reconstructed signal directly to preserve carrier-dependent peaks.
     //
     // The -18 and -30 rows are 4 kHz throughout; no 1 kHz row was ever
     // captured at those drives.
@@ -212,12 +224,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
         settingOversampling, sampleRate);
     modes.setOptoSettingFactor(settingOversampling);
     modes.prepare(sampleRate, maxBlock, initialOversampling);
-    // MultiCompModes::prepare deliberately preserves state when its rate and
-    // factor are unchanged. A host prepare is nevertheless a lifecycle reset
-    // for the finite FET post-burst helper, including repeated prepare calls.
-    modes.clearFetPostBurstRecovery();
+    // Clear the BUS path after hardware calibration on a rate change.
     modes.clearBusState();
-    if (vcaLaw::kLifecycleResetEnabled) modes.clearVcaState();
     vcaLifecycleChannels = 0;
     truePeakDetector.prepare();
     truePeakActive = false;
@@ -253,6 +261,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     vcaOutputGains.assign(static_cast<size_t>(maxBlock), 1.0f);
     vcaPhases.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : vcaFeedScratch) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    if (OptoBandwidth::delay(sampleRate) > 0)
+        for (auto& filter : optoBandwidth) filter.prepare(maxBlock, sampleRate);
     for (auto& v : audioPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : optoOwnPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : outputPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
@@ -265,7 +275,6 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     busMixCurve.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaLevels) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaGainCurves) v.assign(static_cast<size_t>(maxBlock), 1.0f);
-    studioVcaMakeupDb.assign(static_cast<size_t>(maxBlock), 0.0f);
     studioVcaMakeupGain.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : optoOwnFeed) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     optoLinkedPhaseBlock.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
@@ -362,6 +371,7 @@ void MultiCompDSP::reset()
     busFadeControl = 0.0f;
     busFadeMeter.store(0.0f, std::memory_order_relaxed);
     modes.reset();
+    for (auto& filter : optoBandwidth) filter.reset();
     vcaLifecycleChannels = 0;
     truePeakDetector.prepare();
     truePeakActive = false;
@@ -725,6 +735,9 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         busCompressionMeter.reset();
         busMeterReading.store(0.0f, std::memory_order_relaxed);
     }
+    bool trackFetStartup = false;
+    int silenceResetSamples = 0, correctionEndSamples = 0;
+    float activeThreshold = 0.0f;
     if (mode != MultiCompMode::FET)
     {
         fetStartupInputPeak = {{0.0f, 0.0f}};
@@ -735,9 +748,27 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     else
     {
         if (nCh == 1) modes.clearFetPostBurstRecovery(1);
+        activeThreshold = decibelsToGain(-60.0f);
+        silenceResetSamples = std::max(1, static_cast<int>(std::lround(0.002 * sampleRate)));
+        correctionEndSamples = antiAliasLatency
+            + std::max(2, static_cast<int>(std::lround(0.00050 * sampleRate)));
+        // After the first crest, a short block cannot re-arm the correction
+        // if even continuous silence would fall short of the reset time.
+        // An active last sample then leaves the silence count at zero.
         for (int ch = 0; ch < nCh; ++ch)
-            std::copy_n(in[ch], nSamples,
-                fetStartupInput.data() + static_cast<size_t>(ch * maxBlock));
+        {
+            const size_t c = static_cast<size_t>(ch);
+            trackFetStartup |= fetStartupActiveSamples[c] < correctionEndSamples
+                || nSamples >= silenceResetSamples - fetStartupSilentSamples[c]
+                || std::abs(in[ch][nSamples - 1]) <= activeThreshold;
+        }
+        for (int ch = 0; ch < nCh; ++ch)
+        {
+            if (trackFetStartup)
+                std::copy_n(in[ch], nSamples, fetStartupInput.data() + static_cast<size_t>(ch * maxBlock));
+            else
+                fetStartupSilentSamples[static_cast<size_t>(ch)] = 0;
+        }
     }
     const int linkMode = std::clamp(params.stereoLinkMode.load(std::memory_order_relaxed), 0, 2);
     const int settingOversampling = oversamplingFactorForSetting(oversamplingSetting);
@@ -753,7 +784,9 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const int hostPadding = hostLatencyPadding ? paddingForMode(static_cast<int>(mode)) : 0;
     const bool requestedBypass = params.bypass.load(std::memory_order_relaxed);
     const bool requestedSidechainListen = params.globalSidechainListen.load(std::memory_order_relaxed);
-    sidechainListenRamp.setTarget(requestedSidechainListen ? 1.0f : 0.0f);
+    // Hosts can restore Listen after reset. Only crossfade once audio has run.
+    if (firstBlock) sidechainListenRamp.snap(requestedSidechainListen ? 1.0f : 0.0f);
+    else sidechainListenRamp.setTarget(requestedSidechainListen ? 1.0f : 0.0f);
     if (requestedBypass != lastBypass)
     {
         lastBypass = requestedBypass;
@@ -810,6 +843,18 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         if (nCh == 1)
             vcaScResponse[1].reset();
     }
+    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
+    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
+    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
+    const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
+        && (mode != MultiCompMode::Multiband || useExternalSidechain);
+    // Keep the original EQ path for Listen (including its fade), so
+    // switching modes never changes the sound of a shared monitor feed.
+    // Studio VCA detects on the audio itself with an internal key. The
+    // monitor history still advances, as it does for a flat Multiband key.
+    const bool allowFlatKey = (mode == MultiCompMode::Multiband || mode == MultiCompMode::StudioVCA)
+        && !useExternalSidechain && !useTruePeak
+        && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
     {
         // VCA stereo: the same three stages per channel (detector coupling, SC
@@ -844,7 +889,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
             sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
         }
-        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples);
+        MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples, allowFlatKey);
     }
     else
     for (int ch = 0; ch < nCh; ++ch)
@@ -853,6 +898,11 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         sidechainFilters[ch].setFrequency(sidechainHP, mode == MultiCompMode::Bus ? 0.5f : 0.707f);
         sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
         sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
+        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(allowFlatKey))
+        {
+            std::copy_n(source, nSamples, processedSidechain[ch].data());
+            continue;
+        }
         for (int i = 0; i < nSamples; ++i)
         {
             float sample = source[i];
@@ -866,11 +916,6 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             processedSidechain[ch][static_cast<size_t>(i)] = sidechainEQ[ch].process(sample);
         }
     }
-    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
-    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
-    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
-    const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
-        && (mode != MultiCompMode::Multiband || useExternalSidechain);
     truePeakDetector.setQuality(params.truePeakQuality.load(std::memory_order_relaxed) == 1
                                     ? MultiCompTruePeakDetector::Quality::High8x
                                     : MultiCompTruePeakDetector::Quality::Standard4x);
@@ -914,6 +959,18 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const bool isMulti = mode == MultiCompMode::Multiband;
     if (hostLatencyPadding && !isMulti)
         multibandDryPad.feed(processingIn, nCh, nSamples);
+    // Keep both Opto FIR histories in physical channels across routing changes.
+    // Only the wet path uses the filtered key. Listen keeps its original timing.
+    const float* modeKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
+    if (mode == MultiCompMode::Opto && OptoBandwidth::delay(sampleRate) > 0)
+    {
+        if (lastMode >= 0 && lastMode != static_cast<int>(mode))
+            for (auto& filter : optoBandwidth) filter.reset();
+        for (int ch = 0; ch < nCh; ++ch)
+            optoBandwidth[ch].process(processingIn[ch], filteredSidechain[ch], nSamples,
+                                      processingIn[ch], modeKey[ch]);
+        if (nCh == 1) optoBandwidth[1].reset();
+    }
     // VCA coupling histories belong to physical L/R channels. Keep them
     // ahead of the optional M/S transform so changing the routing cannot
     // reinterpret stored low-frequency state. The dry copy above is unfiltered.
@@ -1003,7 +1060,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         resetAutoGainMeasurement();
         autoGainSmoother.setTarget(1.0f);
     }
-    processRange(processingIn, filteredSidechain, out, nCh, nSamples,
+    processRange(processingIn, modeKey, out, nCh, nSamples,
                  useExternalSidechain, autoMakeup, mode, linkMode,
                  actualOversampling, digitalLookaheadMs);
     if (nCh > 1 && linkMode == 1)
@@ -1031,7 +1088,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         float* dryChannels[kMaxChannels] = {dry.data(), dry.data() + maxBlock};
         multibandDryPad.process(dryChannels, nCh, nSamples, hostPadding);
     }
-    if (mode == MultiCompMode::FET)
+    if (trackFetStartup)
     {
         // The installed unit's first reconstructed cycle has a short output-
         // stage memory that depends on source peak, Attack, and Ratio. Apply
@@ -1050,16 +1107,30 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         const float outputControlBlend = std::clamp(
             (0.90f - outputPosition) / (0.90f - 0.625915527f),
             0.0f, 1.0f);
-        const float activeThreshold = decibelsToGain(-60.0f);
-        const int silenceResetSamples = std::max(
-            1, static_cast<int>(std::lround(0.002 * sampleRate)));
         const int fullCorrectionSamples = antiAliasLatency
             + std::max(1, static_cast<int>(std::lround(0.00025 * sampleRate)));
-        const int correctionEndSamples = antiAliasLatency
-            + std::max(2, static_cast<int>(std::lround(0.00050 * sampleRate)));
         const float peakRelease = std::exp(
             -1.0f / static_cast<float>(0.010 * sampleRate));
-        constexpr float startupCeilingSlope = 0.10f;
+        // With the internal 4:1 detector, the first crest tracks the Output pot.
+        // The earlier fixed ceiling was measured at Output 0.6259. Keep that
+        // surface for the other ratios and for independent external keys.
+        const bool followsOutput = ratioIndex == 0 && !useExternalSidechain;
+        const float fast = std::clamp((attackPosition - 0.875f) / 0.11f, 0.0f, 1.0f);
+        const float rise = 1.0f / static_cast<float>(0.000045 * sampleRate);
+        const float midAttack = std::min(attackPosition, 0.8f)
+            * std::clamp((1.0f - attackPosition) * 8.0f, 0.0f, 1.0f);
+        const float fastOnset = std::clamp((attackPosition - 0.875f) / 0.025f, 0.0f, 1.0f);
+        // Above 48 kHz the measured crest grows as the sample period falls.
+        // Most of the difference at fast Attack is in the first 80 us.
+        const float rateWeight = std::max(0.0f, 1.0f - static_cast<float>(48000.0 / sampleRate));
+        const float fastKnee = 0.16f + 0.0125f * rateWeight;
+        const float earlyLift = rateWeight * (0.12f * midAttack + 0.37f * fast);
+        const float quietLift = 0.11f * midAttack * (1.0f + 0.28f * rateWeight);
+        const float levelLift = (0.05f + 0.06f * fastOnset) * midAttack * rateWeight;
+        const float stepTrim = 0.16f * midAttack * (1.0f - 0.93f * rateWeight)
+            * std::clamp(2.0f * (attackPosition - 0.25f), 0.0f, 1.0f);
+        const float stepKnee = 0.225f * midAttack * fastOnset;
+        float lastDb = 0.0f, headroom = 1.0f;
         for (int ch = 0; ch < nCh; ++ch)
         {
             int i = 0;
@@ -1137,30 +1208,73 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                         correctionEndSamples);
                 }
                 const float magnitude = std::abs(out[ch][i]);
-                if (startupBlend > 0.0f && outputControlBlend > 0.0f
-                    && magnitude > 0.0f)
+                if (startupBlend <= 0.0f || magnitude <= 0.0f) continue;
+                if (followsOutput)
+                {
+                    // Read the same per-frame Output ramp as the audio path,
+                    // including transitions to and from automatic makeup.
+                    const float db = fetOutputDbCurve[static_cast<size_t>(i)];
+                    if (db != lastDb)
+                    {
+                        headroom = MultiCompModes::fetStartupHeadroom(db);
+                        lastDb = db;
+                    }
+                    // Slow attacks have a near-flat ceiling. At the fast stop
+                    // the first cycle bends earlier, with a gentler slope.
+                    const float slowDrop = 0.96f * std::max(magnitude - 1.01f * headroom, 0.0f);
+                    // At high Output the oversampled stage has already bent the
+                    // largest peaks. Ease the fast trim where the two knees overlap.
+                    const float overload = std::clamp((magnitude - 5.0f) * 0.4f, 0.0f, 1.0f);
+                    const float overlap = std::clamp((headroom - 7.0f) * 0.25f, 0.0f, 1.0f);
+                    // The quieter 4 kHz attack loses its first crest if the
+                    // high-drive knee extends all the way down to silence.
+                    const float peak = fetStartupInputPeak[static_cast<size_t>(ch)];
+                    const float kneeLevel = fastKnee + (0.18f - fastKnee) * std::max(0.0f, 1.0f - peak * 12.0f);
+                    const float fastDrop = (0.535f - 0.22f * overload * overlap)
+                        * std::max(magnitude - kneeLevel * headroom, 0.0f);
+                    const float reduction = slowDrop + fast * (fastDrop - slowDrop);
+                    // At intermediate Attack the quieter bursts lose part of
+                    // their first crest. Ramp up over 45 us from the aligned onset.
+                    const float position = static_cast<float>(
+                        fetStartupActiveSamples[static_cast<size_t>(ch)] - antiAliasLatency - 1);
+                    // Keep full lift through 0.15, then taper to zero at -6 dBFS.
+                    const float quiet = std::clamp(std::min(peak * 40.0f, (0.50f - peak) * (1.0f / 0.35f)), 0.0f, 1.0f);
+                    const float early = std::clamp(std::min(position, 1.45f - position * rise * 0.80f), 0.0f, 1.0f);
+                    const float ramp = std::clamp(position * rise, 0.0f, 1.0f);
+                    // The fast stop still lifts a quiet step. Let that contribution
+                    // fall away with the source peak below the measured range.
+                    const float earlyDrive = std::clamp(peak * 3.8f, 0.2f * fast * quiet, 1.0f);
+                    float lift = (quietLift * quiet + levelLift * (1.0f - early) * std::min(peak * 6.0f, 1.0f))
+                        * ramp + earlyLift * early * earlyDrive;
+                    // Without reconstruction filtering an abrupt step can
+                    // peak on the first sample. Fade its trim out as the ramp rises.
+                    if (actualOversampling == 1 && ramp < 1.0f && midAttack > 0.0f)
+                    {
+                        const float knee = std::clamp((magnitude / headroom - 0.65f) * 3.0f, 0.0f, 1.0f);
+                        lift -= (stepTrim * (1.0f - overload * overlap) + stepKnee * knee)
+                            * (1.0f - ramp) * std::min(1.0f, peak * 8.0f);
+                    }
+                    const float change = (magnitude - reduction) * lift - reduction;
+                    out[ch][i] += std::copysign(startupBlend, out[ch][i]) * change;
+                }
+                else if (outputControlBlend > 0.0f)
                 {
                     const float sourcePeakDbfs = gainToDecibels(std::max(
                         fetStartupInputPeak[static_cast<size_t>(ch)], 1.0e-12f));
                     const float startupCeiling = fetStartupPeakTarget(
                         sourcePeakDbfs, attackPosition, ratioIndex);
-                    // Inert below the target -- that is the property the old
-                    // time-windowed gain lacked. Only samples ABOVE the
-                    // installed unit's measured first-cycle peak are touched,
-                    // so the estimator window is left alone the instant the
-                    // envelope has decayed past it.
                     if (magnitude > startupCeiling)
                     {
-                        const float limited = startupCeiling
-                            + (magnitude - startupCeiling)
-                                * startupCeilingSlope;
+                        const float limited = startupCeiling + (magnitude - startupCeiling) * 0.10f;
                         out[ch][i] += outputControlBlend * startupBlend
                             * (std::copysign(limited, out[ch][i]) - out[ch][i]);
                     }
                 }
             }
         }
-
+    }
+    if (mode == MultiCompMode::FET)
+    {
         // The reference's base-rate output stage compresses only the largest
         // reconstructed startup peaks. Its steady ceiling sweep stays below
         // this knee, so static gain and harmonic measurements remain untouched.
@@ -1238,7 +1352,14 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // Listen, the bypass crossfade) run as one pass per channel. Their ramps
     // advance once per sample, so their curves come first; each output sample
     // then takes the stages in the original order with the original arithmetic.
-    fillRampCurve(globalMixSmoother, mixCurve.data(), nSamples);
+    // All four ramps are stationary at their neutral endpoints. Keep
+    // advancing the dry, listen and bypass histories above so a control
+    // change can start a fade immediately, even in the next short block.
+    const bool steadyWet = targetMix == 1.0f && globalMixSmoother.value() == 1.0f
+        && !autoMakeup && autoGainSmoother.value() == 1.0f
+        && !requestedSidechainListen && sidechainListenRamp.arrived()
+        && !requestedBypass && bypassRamp.arrived();
+    if (!steadyWet) fillRampCurve(globalMixSmoother, mixCurve.data(), nSamples);
     const auto applyMix = [&](int ch) noexcept {
         const float* dryChannel = dry.data() + static_cast<size_t>(ch * maxBlock);
         for (int i = 0; i < nSamples; ++i)
@@ -1263,7 +1384,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     if (!measureAutoGain)
     {
         // Without the measurement each sample only advances the smoother and the hold and skip counts.
-        fillRampCurve(autoGainSmoother, autoGainCurve.data(), nSamples);
+        if (!steadyWet) fillRampCurve(autoGainSmoother, autoGainCurve.data(), nSamples);
         autoGainHoldSamples = std::max(0, autoGainHoldSamples - nSamples);
         autoGainDuckSkip = std::max(0, autoGainDuckSkip - nSamples);
     }
@@ -1300,7 +1421,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 }
             }
         }
-        autoGainCurve[static_cast<size_t>(i)] = autoGainSmoother.next();
+        autoGainCurve[static_cast<size_t>(i)] = advanceGlide(autoGainSmoother);
         if (autoGainHoldSamples > 0) --autoGainHoldSamples;
     }
     const bool addNoise = params.noiseEnable.load(std::memory_order_relaxed)
@@ -1308,10 +1429,10 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // The fade shapes only the wet path, so it runs before the Listen crossfade.
     // Listen holds the fade where it is but keeps applying the current gain, so
     // entering or leaving Listen never jumps a partly faded bus.
-    const bool busFade = mode == MultiCompMode::Bus;
+    const bool fadeOut = mode == MultiCompMode::Bus && params.busFade.load(std::memory_order_relaxed);
+    const bool busFade = mode == MultiCompMode::Bus && (fadeOut || busFadeControl != 0.0f);
     if (busFade)
     {
-        const bool fadeOut = params.busFade.load(std::memory_order_relaxed);
         const double seconds = std::clamp(static_cast<double>(params.busFadeRate.load(std::memory_order_relaxed)), 1.0, 60.0);
         // Fade travel pauses whenever the faded wet path is not what the user
         // is hearing: Listen, leaving BUS, and a settled bypass all hold the
@@ -1330,7 +1451,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         }
     }
     busFadeMeter.store(busFadeControl / busLaw::fadeControlMaximum, std::memory_order_relaxed);
-    fillRampCurve(sidechainListenRamp, listenCurve.data(), nSamples);
+    if (!steadyWet) fillRampCurve(sidechainListenRamp, listenCurve.data(), nSamples);
     if (requestedSidechainListen)
     {
         busMeterReading.store(0.0f, std::memory_order_relaxed);
@@ -1339,14 +1460,17 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     }
     // Bypass is the final gain-stage transition, so its 100% endpoint is the
     // same latency-aligned dry sample the settled branch below copies out.
-    fillRampCurve(bypassRamp, bypassCurve.data(), nSamples);
+    if (!steadyWet) fillRampCurve(bypassRamp, bypassCurve.data(), nSamples);
     // A settled bypass copies the dry out afterwards instead of crossfading.
     const bool crossfadeBypass = !settledBypass && !bypassSettled;
     for (int ch = 0; ch < nCh; ++ch)
     {
-        if (!mixFirst) applyMix(ch);
         float* channel = out[ch];
-        for (int i = 0; i < nSamples; ++i) channel[i] *= autoGainCurve[static_cast<size_t>(i)];
+        if (!steadyWet)
+        {
+            if (!mixFirst) applyMix(ch);
+            for (int i = 0; i < nSamples; ++i) channel[i] *= autoGainCurve[static_cast<size_t>(i)];
+        }
         // The generator advances channel by channel, then sample by sample.
         if (addNoise)
             for (int i = 0; i < nSamples; ++i)
@@ -1357,6 +1481,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             }
         if (busFade)
             for (int i = 0; i < nSamples; ++i) channel[i] *= fadeCurve[static_cast<size_t>(i)];
+        if (steadyWet) continue;
         const float* listenSource = filteredSidechain[ch];
         const float* bypassChannel = bypassDry.data() + static_cast<size_t>(ch * maxBlock);
         for (int i = 0; i < nSamples; ++i)
@@ -1811,7 +1936,8 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     const float linkAmount = std::clamp(params.stereoLink.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    for (auto& os : oversamplers) os.setFactor(actualOs);
+    const int inputDelay = mode == MultiCompMode::Opto ? OptoBandwidth::delay(sampleRate) : 0;
+    for (auto& os : oversamplers) os.setFactor(actualOs, inputDelay);
     optoLinkedDetectorUpsampler.setFactor(actualOs);
     for (auto& os : optoOwnDetectorUpsamplers) os.setFactor(actualOs);
     for (auto& os : busExternalOversamplers) os.setFactor(actualOs);
@@ -2137,12 +2263,18 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
         previousOptoOwnSidechainValid[static_cast<size_t>(ch)] = true;
     }
     const int factor = modes.oversamplingFactor();
+    // Full link feeds both detectors the same absolute maximum. Reuse
+    // the gain curve only when they also start the block in the same state.
+    const bool sharedDetector = link && linkAmount == 1.0f && modes.vcaDetectorsMatch();
+    for (int i = 0; i < nSamples; ++i)
+        vcaOutputGains[static_cast<size_t>(i)] = modes.vcaOutputGainFor(vcaOutputDbCurve[static_cast<size_t>(i)]);
     for (int ch = 0; ch < nCh; ++ch)
     {
-        modes.vcaBlockEnvelopes(ch, vcaSidechain[static_cast<size_t>(ch)].data(), nSamples, modeParams,
-                                vcaEnvelopes.data(), vcaLawScratch.data());
-        for (int i = 0; i < nSamples; ++i)
-            vcaOutputGains[static_cast<size_t>(i)] = modes.vcaOutputGainFor(vcaOutputDbCurve[static_cast<size_t>(i)]);
+        if (ch == 1 && sharedDetector)
+            modes.mirrorVcaDetector();
+        else
+            modes.vcaBlockEnvelopes(ch, vcaSidechain[static_cast<size_t>(ch)].data(), nSamples, modeParams,
+                                    vcaEnvelopes.data(), vcaLawScratch.data());
         const float* envelopes = vcaEnvelopes.data();
         const float* outputGains = vcaOutputGains.data();
         oversamplers[static_cast<size_t>(ch)].processBlock(in[ch], out[ch], nSamples, vcaPhases.data(),
@@ -2155,21 +2287,25 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
 
 // The host-rate bookkeeping of the per-sample loop for a mode that reads none of
 // the detector feeds (VCA, FET, Studio VCA): the host sidechain history advances by its
-// alignment delay (the aligned samples land in vcaFeedScratch[0] and [1]) and
+// alignment delay (above 1x the aligned samples land in vcaFeedScratch[0] and [1]) and
 // every detector feed keeps its history (LazyUpsampler; at 1x there is none to
 // keep, and a stage restarts from rest when a factor steps it again). BUS reads its own
 // feed and passes idleBusFeed = false.
 void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
                                      bool midSideDetector, bool idleBusFeed) noexcept
 {
-    float* aligned0 = vcaFeedScratch[0].data();
-    float* aligned1 = vcaFeedScratch[1].data();
+    // processRange sets every feed to the same factor. At 1x idleBlock
+    // records nothing, but a subsequent mode still needs both delay rings.
+    const bool historyOnly = oversamplers[0].getFactor() == 1;
+    float* aligned0 = historyOnly ? nullptr : vcaFeedScratch[0].data();
+    float* aligned1 = historyOnly ? nullptr : vcaFeedScratch[1].data();
     float* feed = vcaFeedScratch[2].data();
     int write = hostSidechainWrite;
     delayLineBlock(hostSidechainHistory[0].data(), kHostSidechainRing, write, hostSidechainDelay, sc0, aligned0, nSamples);
     write = hostSidechainWrite;
     delayLineBlock(hostSidechainHistory[1].data(), kHostSidechainRing, write, hostSidechainDelay, sc1, aligned1, nSamples);
     hostSidechainWrite = write;
+    if (historyOnly) return;
     if (idleBusFeed)
     {
         busExternalOversamplers[0].idleBlock(sc0, nSamples);
@@ -2206,13 +2342,19 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
     // processBlock has already applied the HP and shelf EQ to the sidechain.
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
-    float* makeupDb = studioVcaMakeupDb.data();
     float* makeup = studioVcaMakeupGain.data();
-    for (int i = 0; i < nSamples; ++i)
-        makeupDb[i] = manualOutputDb * manualMakeupScaleRamp.next();
-    for (int i = 0; i < nSamples; ++i)
-        makeup[i] = i > 0 && makeupDb[i] == makeupDb[i - 1] ? makeup[i - 1] : decibelsToGain(makeupDb[i]);
-    modeParams.studioVcaOutput.store(makeupDb[nSamples - 1], std::memory_order_relaxed);
+    float makeupDb = manualOutputDb * manualMakeupScaleRamp.next();
+    makeup[0] = decibelsToGain(makeupDb);
+    int rampEnd = 1;
+    while (rampEnd < nSamples && !manualMakeupScaleRamp.arrived())
+    {
+        const float nextDb = manualOutputDb * manualMakeupScaleRamp.next();
+        makeup[rampEnd] = nextDb == makeupDb ? makeup[rampEnd - 1] : decibelsToGain(nextDb);
+        makeupDb = nextDb;
+        ++rampEnd;
+    }
+    std::fill(makeup + rampEnd, makeup + nSamples, makeup[rampEnd - 1]);
+    modeParams.studioVcaOutput.store(makeupDb, std::memory_order_relaxed);
     idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector);
     // Each channel's detector level and gain. A fully linked pair whose gain computers agree (from a reset on, they
     // do) computes one gain for both. In the Mid-Side layout processBlock has encoded the audio, not the external
@@ -2269,10 +2411,12 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
     for (int ch = 0; ch < nCh; ++ch)
     {
         const float* gains = studioVcaGainCurves[static_cast<size_t>(std::min(ch, computed - 1))].data();
-        oversamplers[static_cast<size_t>(ch)].processBlock(in[ch], out[ch], nSamples, audioPhaseBlock[0].data(),
-            [&](int i, int /*phase*/, float sample) noexcept {
-                return applyCoreDistortion(sample * inputGain * gains[i] * makeup[i], distortionType, distortionAmount);
-            });
+        // Studio VCA is always 1x. Write the wet block directly, then keep
+        // the usual delay compensation even when the host processes in place.
+        float* wet = audioPhaseBlock[0].data();
+        for (int i = 0; i < nSamples; ++i)
+            wet[i] = applyCoreDistortion(in[ch][i] * inputGain * gains[i] * makeup[i], distortionType, distortionAmount);
+        oversamplers[static_cast<size_t>(ch)].downsampleBlock(wet, nSamples, out[ch]);
     }
 }
 
@@ -2359,11 +2503,12 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
     float* outputDb = fetOutputDbCurve.data();
-    for (int i = 0; i < nSamples; ++i)
-        outputDb[i] = manualOutputDb * manualMakeupScaleRamp.next();
+    if (manualMakeupScaleRamp.arrived())
+        std::fill_n(outputDb, nSamples, manualOutputDb * manualMakeupScaleRamp.next());
+    else
+        for (int i = 0; i < nSamples; ++i)
+            outputDb[i] = manualOutputDb * manualMakeupScaleRamp.next();
     idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector);
-    const float* aligned0 = vcaFeedScratch[0].data();
-    const float* aligned1 = vcaFeedScratch[1].data();
     const float lastOwnSc[kMaxChannels] = {sc0[nSamples - 1], sc1[nSamples - 1]};
     const auto distort = [distortionType, distortionAmount](float sample) noexcept {
         return applyCoreDistortion(sample, distortionType, distortionAmount);
@@ -2381,59 +2526,47 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         float* results[kMaxChannels] = {outputPhaseBlock[0].data(), outputPhaseBlock[1].data()};
         for (int ch = 0; ch < nCh; ++ch)
             oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audio[ch]);
-        if (link)
+        // The internal detector uses the driven audio at its own oversampled
+        // phase. Only external keys need a separate interpolated phase buffer.
+        // Always carry the native endpoint for the next block or key change.
+        for (int ch = 0; ch < nCh; ++ch)
         {
-            // Each channel gets its partner's driven sample at the audio's own phase; an external sidechain
-            // keeps its interpolated path (see the linked path below).
-            for (int ch = 0; ch < 2; ++ch)
+            const size_t c = static_cast<size_t>(ch);
+            const auto nativeKey = [&](int i) noexcept {
+                if (linkMode == 1)
+                    return (ch == 0 ? sc0[i] + sc1[i] : sc0[i] - sc1[i]) * 0.5f;
+                return ch == 0 ? sc0[i] : sc1[i];
+            };
+            if (external)
             {
-                const size_t c = static_cast<size_t>(ch);
-                const float* raw = ch == 0 ? sc0 : sc1;
-                if (!previousOversampledSidechainValid[c])
-                {
-                    previousOversampledSidechain[c] = raw[0];
-                    previousOversampledSidechainValid[c] = true;
-                }
+                float previous = previousOversampledSidechainValid[c] ? previousOversampledSidechain[c] : nativeKey(0);
                 for (int i = 0; i < nSamples; ++i)
+                {
+                    const float current = nativeKey(i);
                     for (int phase = 0; phase < factor; ++phase)
-                    {
-                        const int k = i * factor + phase;
-                        detector[ch][k] = external
-                            ? factor == 1 ? raw[i]
-                                : interpolateOversampledSidechain(
-                                    i == 0 ? previousOversampledSidechain[c] : raw[i - 1], raw[i], phase, factor)
-                            : audio[ch][k];
-                    }
+                        detector[ch][i * factor + phase] = factor == 1 ? current
+                            : interpolateOversampledSidechain(previous, current, phase, factor);
+                    previous = current;
+                }
             }
+            else
+                detector[ch] = audio[ch];
+            previousOversampledSidechain[c] = nativeKey(nSamples - 1);
+            previousOversampledSidechainValid[c] = true;
+            previousOptoOwnSidechain[c] = lastOwnSc[c];
+            previousOptoOwnSidechainValid[c] = true;
+        }
+        if (link && linkAmount == 1.0f)
+        {
+            partners[0] = detector[1];
+            partners[1] = detector[0];
+        }
+        else if (link)
+        {
             for (int k = 0; k < phases; ++k)
             {
                 partners[0][k] = linkAmount * detector[1][k];
                 partners[1][k] = linkAmount * detector[0][k];
-            }
-            previousOversampledSidechain = {{sc0[nSamples - 1], sc1[nSamples - 1]}};
-            previousOptoOwnSidechain = {{sc0[nSamples - 1], sc1[nSamples - 1]}};
-            previousOptoOwnSidechainValid = {{true, true}};
-        }
-        else
-        {
-            // Each channel's detector feed (Mid-Side detects on the encoded sidechain), interpolated causally
-            // from the previous native detector sample to this one.
-            for (int ch = 0; ch < nCh; ++ch)
-            {
-                const size_t c = static_cast<size_t>(ch);
-                float* sc = fetSidechain[c].data();
-                for (int i = 0; i < nSamples; ++i)
-                    sc[i] = linkMode == 1 ? (ch == 0 ? (sc0[i] + sc1[i]) * 0.5f : (sc0[i] - sc1[i]) * 0.5f)
-                                          : (ch == 0 ? sc0[i] : sc1[i]);
-                const float carriedSc = previousOversampledSidechainValid[c] ? previousOversampledSidechain[c] : sc[0];
-                for (int i = 0; i < nSamples; ++i)
-                    for (int phase = 0; phase < factor; ++phase)
-                        detector[ch][i * factor + phase] = factor == 1 ? sc[i]
-                            : interpolateOversampledSidechain(i == 0 ? carriedSc : sc[i - 1], sc[i], phase, factor);
-                previousOversampledSidechain[c] = sc[nSamples - 1];
-                previousOversampledSidechainValid[c] = true;
-                previousOptoOwnSidechain[c] = lastOwnSc[c];
-                previousOptoOwnSidechainValid[c] = true;
             }
         }
         modes.processFetC6Block(nCh, modeParams, external, nSamples, factor, outputDb, audio, detector,
@@ -2441,7 +2574,8 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         modeParams.fetOutput.store(outputDb[nSamples - 1], std::memory_order_relaxed);
         for (int ch = 0; ch < nCh; ++ch)
         {
-            for (int k = 0; k < phases; ++k) results[ch][k] = distort(results[ch][k]);
+            if (distortionType != DistortionType::Off && distortionAmount > 0.0f)
+                for (int k = 0; k < phases; ++k) results[ch][k] = distort(results[ch][k]);
             oversamplers[static_cast<size_t>(ch)].downsampleBlock(results[ch], nSamples, out[ch]);
         }
         return;
@@ -2496,6 +2630,9 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     // classic FIR, so it reads the aligned host samples; external sidechains
     // keep their interpolated path. (Candidate C6 links inside its own loop
     // instead: the block path above.)
+    // At 1x the alignment delay is zero and idleHostRateFeeds skips the scratch writes.
+    const float* aligned0 = factor == 1 ? sc0 : vcaFeedScratch[0].data();
+    const float* aligned1 = factor == 1 ? sc1 : vcaFeedScratch[1].data();
     float* inputLeft = audioPhaseBlock[0].data();
     float* inputRight = audioPhaseBlock[1].data();
     float* outputLeft = outputPhaseBlock[0].data();
@@ -2573,8 +2710,11 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     // processBlock has already applied the HP and shelf EQ to the sidechain.
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
-    for (int i = 0; i < nSamples; ++i)
-        optoGainKnob[static_cast<size_t>(i)] = optoGainDbToKnob(manualOutputDb * manualMakeupScaleRamp.next());
+    if (manualMakeupScaleRamp.arrived())
+        std::fill_n(optoGainKnob.begin(), nSamples, optoGainDbToKnob(manualOutputDb * manualMakeupScaleRamp.next()));
+    else
+        for (int i = 0; i < nSamples; ++i)
+            optoGainKnob[static_cast<size_t>(i)] = optoGainDbToKnob(manualOutputDb * manualMakeupScaleRamp.next());
     // The detector feeds: the BUS one idles, the linked and own ones are read
     // when this block uses them (LazyUpsampler).
     float* aligned0 = vcaFeedScratch[0].data();
@@ -2595,7 +2735,8 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     else
     {
         optoLinkedDetectorUpsampler.idleBlock(scSigned, nSamples);
-        std::fill_n(linkedPhases, nSamples * factor, 0.0f);
+        if (!optoCellLink)
+            std::fill_n(linkedPhases, nSamples * factor, 0.0f);
     }
     float* ownFeed0 = optoOwnFeed[0].data();
     float* ownFeed1 = optoOwnFeed[1].data();
@@ -2610,7 +2751,10 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     if (!external)
     {
         optoOwnDetectorUpsamplers[0].upsampleBlock(ownFeed0, nSamples, ownPhases[0]);
-        optoOwnDetectorUpsamplers[1].upsampleBlock(ownFeed1, nSamples, ownPhases[1]);
+        if (nCh == 2)
+            optoOwnDetectorUpsamplers[1].upsampleBlock(ownFeed1, nSamples, ownPhases[1]);
+        else
+            optoOwnDetectorUpsamplers[1].idleBlock(ownFeed1, nSamples);
     }
     else
     {
@@ -2620,40 +2764,63 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     for (int ch = 0; ch < nCh; ++ch)
         oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audioPhaseBlock[static_cast<size_t>(ch)].data());
 
-    if (optoCellLink)
+    const bool independentPair = nCh == 2 && !link && modes.optoCanPairIndependentChannels();
+    if (optoCellLink || independentPair)
     {
-        // The cell ORs the two panel drives sample by sample, so the pair
-        // advances together: channel 0 then channel 1 at every
-        // oversampling phase, each on its own detector.
         const float* audioLeft = audioPhaseBlock[0].data();
         const float* audioRight = audioPhaseBlock[1].data();
         auto* feedLeft = optoStageFeeds[0].data();
         auto* feedRight = optoStageFeeds[1].data();
-        for (int i = 0; i < nSamples; ++i)
+        // Independent external keys interpolate the routed signal, as in
+        // the scalar path. The linked cell interpolates physical L/R.
+        const auto& previousKey = independentPair ? previousOversampledSidechain : previousOptoOwnSidechain;
+        if (!previousOptoOwnSidechainValid[0] || !previousOptoOwnSidechainValid[1])
+        {
+            previousOptoOwnSidechain = {{sc0[0], sc1[0]}};
+            previousOptoOwnSidechainValid = {{true, true}};
+        }
+        // Internal keys are already interpolated. External interpolation
+        // needs each host sample's routed history in the loop below.
+        const bool batch = !external && modes.tryOptoPreStagePairBlock(
+            audioLeft, audioRight, ownPhases[0], ownPhases[1], modeParams,
+            optoGainKnob.data(), nSamples, feedLeft, feedRight);
+        // After a block pass only the last knob value and key histories
+        // are still needed for the next block, including a routing change.
+        const int phases = batch ? 0 : factor;
+        for (int i = batch ? nSamples - 1 : 0; i < nSamples; ++i)
         {
             modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(i)], std::memory_order_relaxed);
-            if (!previousOptoOwnSidechainValid[0] || !previousOptoOwnSidechainValid[1])
+            const auto key = midSideDetector
+                ? std::array<float, 2>{{(sc0[i] + sc1[i]) * 0.5f, (sc0[i] - sc1[i]) * 0.5f}}
+                : std::array<float, 2>{{sc0[i], sc1[i]}};
+            if (i == 0 && independentPair && external)
             {
-                previousOptoOwnSidechain = {{sc0[i], sc1[i]}};
-                previousOptoOwnSidechainValid = {{true, true}};
+                for (size_t c = 0; c < 2; ++c)
+                    if (!previousOversampledSidechainValid[c])
+                        previousOversampledSidechain[c] = key[c];
             }
-            for (int phase = 0; phase < factor; ++phase)
+            for (int phase = 0; phase < phases; ++phase)
             {
                 const int k = i * factor + phase;
                 const float leftDetector = !external ? ownPhases[0][k]
-                    : factor == 1 ? sc0[i] : interpolateOversampledSidechain(
-                        previousOptoOwnSidechain[0], sc0[i], phase, factor);
+                    : factor == 1 ? key[0] : interpolateOversampledSidechain(
+                        previousKey[0], key[0], phase, factor);
                 const float rightDetector = !external ? ownPhases[1][k]
-                    : factor == 1 ? sc1[i] : interpolateOversampledSidechain(
-                        previousOptoOwnSidechain[1], sc1[i], phase, factor);
+                    : factor == 1 ? key[1] : interpolateOversampledSidechain(
+                        previousKey[1], key[1], phase, factor);
                 modes.optoPreStagePair({{audioLeft[k], audioRight[k]}}, {{sc0[i], sc1[i]}},
                                        modeParams, external, {{leftDetector, rightDetector}},
                                        feedLeft[k], feedRight[k]);
             }
-            const float scLevel = std::max(std::abs(sc0[i]), std::abs(sc1[i]));
-            previousOversampledSidechain = {{
-                std::abs(sc0[i]) * (1.0f - linkAmount) + scLevel * linkAmount,
-                std::abs(sc1[i]) * (1.0f - linkAmount) + scLevel * linkAmount}};
+            if (independentPair)
+                previousOversampledSidechain = key;
+            else
+            {
+                const float scLevel = std::max(std::abs(sc0[i]), std::abs(sc1[i]));
+                previousOversampledSidechain = {{
+                    std::abs(sc0[i]) * (1.0f - linkAmount) + scLevel * linkAmount,
+                    std::abs(sc1[i]) * (1.0f - linkAmount) + scLevel * linkAmount}};
+            }
             previousOversampledSidechainValid = {{true, true}};
             previousOptoOwnSidechain = {{sc0[i], sc1[i]}};
         }
@@ -2668,7 +2835,11 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
             const size_t c = static_cast<size_t>(ch);
             const float* audio = audioPhaseBlock[c].data();
             auto* feeds = optoStageFeeds[c].data();
-            for (int i = 0; i < nSamples; ++i)
+            // Keep the final routed and physical keys for external-key and layout changes.
+            const bool batch = nCh == 1 && !external && modes.tryOptoPreStageMonoBlock(
+                audio, ownPhases[c], modeParams, optoGainKnob.data(), nSamples, feeds);
+            const int phases = batch ? 0 : factor;
+            for (int i = batch ? nSamples - 1 : 0; i < nSamples; ++i)
             {
                 modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(i)], std::memory_order_relaxed);
                 const float ownSc = ch == 0 ? sc0[i] : sc1[i];
@@ -2689,7 +2860,7 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
                     previousOptoOwnSidechainValid[c] = true;
                 }
                 const float previousOptoOwnSc = previousOptoOwnSidechain[c];
-                for (int phase = 0; phase < factor; ++phase)
+                for (int phase = 0; phase < phases; ++phase)
                 {
                     const int k = i * factor + phase;
                     // At 1x the host sample itself; above, interpolated causally
@@ -2719,8 +2890,9 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
         float* phases = outputPhaseBlock[c].data();
         if (nCh != 2)
             modes.optoStageBlock(ch, optoStageFeeds[c].data(), nSamples * factor, phases);
-        for (int k = 0; k < nSamples * factor; ++k)
-            phases[k] = applyCoreDistortion(phases[k], distortionType, distortionAmount);
+        if (distortionType != DistortionType::Off && distortionAmount > 0.0f)
+            for (int k = 0; k < nSamples * factor; ++k)
+                phases[k] = applyCoreDistortion(phases[k], distortionType, distortionAmount);
         oversamplers[c].downsampleBlock(phases, nSamples, out[ch]);
     }
 }
@@ -2729,20 +2901,16 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                                     float* const* output, int nCh, int nSamples, int linkMode)
 {
     updateCrossoverTargets();
-    std::array<float, 3> coefficientFrequencies{{crossoverRamps[0].value(),
-                                                 crossoverRamps[1].value(),
-                                                 crossoverRamps[2].value()}};
     // A 20 ms sample ramp removes the parameter step; coefficient designs are
-    // refreshed every 8 samples to keep the control path bounded and reusable.
+    // refreshed every 8 samples. Advance every ramp even between design ticks.
     for (int i = 0; i < nSamples; ++i)
     {
-        std::array<float, 3> smoothed{};
-        for (int boundary = 0; boundary < 3; ++boundary)
-            smoothed[static_cast<size_t>(boundary)] = crossoverRamps[static_cast<size_t>(boundary)].next();
-        if (i % kCrossoverCoefficientInterval == 0)
-            coefficientFrequencies = smoothed;
-        for (int boundary = 0; boundary < 3; ++boundary)
-            crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)] = coefficientFrequencies[static_cast<size_t>(boundary)];
+        for (size_t boundary = 0; boundary < crossoverRamps.size(); ++boundary)
+        {
+            const float frequency = crossoverRamps[boundary].next();
+            if (i % kCrossoverCoefficientInterval == 0)
+                crossoverCurves[boundary][static_cast<size_t>(i)] = frequency;
+        }
     }
 
     std::uint8_t desiredMask = 0;
@@ -2765,15 +2933,36 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     if (desiredMask != activeBandMask)
         rebuildMultibandTopology(desiredMask);
 
+    // Both LR4 banks start together. Compare the actual feeds after EQ
+    // and lookahead, since matching knob positions do not imply matching
+    // samples. A stereo M/S key still needs encoding below.
+    if (!separateBandDetector && sidechain != nullptr)
+    {
+        bool different = nCh > 1 && linkMode == 1;
+        for (int ch = 0; ch < nCh && !different; ++ch)
+            different = std::memcmp(input[ch], sidechain[ch], static_cast<size_t>(nSamples) * sizeof(float)) != 0;
+        if (different)
+        {
+            // Fork before this block's first coefficient update. Even if
+            // the feeds match again, their histories differ until reset.
+            scCrossover1 = crossover1;
+            scCrossover2 = crossover2;
+            scCrossover3 = crossover3;
+            sidechainMultibandPhase = multibandPhase;
+            separateBandDetector = true;
+        }
+    }
+    if (!separateBandDetector) sidechain = nullptr;
+
     const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
     const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    std::array<float, kMultiCompBands> maxGr{{0, 0, 0, 0}};
+    std::array<float, kMultiCompBands> minimumGain;
+    minimumGain.fill(1.0f);
     std::array<bool, kMultiCompBands> solos{};
     std::array<bool, kMultiCompBands> bypassed{};
-    std::array<float, kMultiCompBands> thresholds{};
-    std::array<float, kMultiCompBands> ratios{};
-    std::array<float, kMultiCompBands> attacks{};
-    std::array<float, kMultiCompBands> releases{};
+    std::array<MultibandGainCurve, kMultiCompBands> curves{};
+    std::array<float, kMultiCompBands> attackCoeffs{};
+    std::array<float, kMultiCompBands> releaseCoeffs{};
     std::array<float, kMultiCompBands> makeupGains{};
     bool anySolo = false;
     for (int band = 0; band < kMultiCompBands; ++band)
@@ -2781,10 +2970,12 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         const size_t bandIndex = static_cast<size_t>(band);
         solos[bandIndex] = params.mbSolo[bandIndex].load(std::memory_order_relaxed);
         bypassed[bandIndex] = params.mbBypass[bandIndex].load(std::memory_order_relaxed);
-        thresholds[bandIndex] = params.mbThreshold[bandIndex].load(std::memory_order_relaxed);
-        ratios[bandIndex] = std::max(1.0f, params.mbRatio[bandIndex].load(std::memory_order_relaxed));
-        attacks[bandIndex] = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
-        releases[bandIndex] = std::max(0.001f, params.mbRelease[bandIndex].load(std::memory_order_relaxed) * 0.001f);
+        curves[bandIndex].set(params.mbThreshold[bandIndex].load(std::memory_order_relaxed),
+                              params.mbRatio[bandIndex].load(std::memory_order_relaxed));
+        const float attack = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
+        const float release = std::max(0.001f, params.mbRelease[bandIndex].load(std::memory_order_relaxed) * 0.001f);
+        attackCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (attack * sampleRate)));
+        releaseCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (release * sampleRate)));
         makeupGains[bandIndex] = decibelsToGain(params.mbMakeup[bandIndex].load(std::memory_order_relaxed));
         // Restored or automated state can retain Solo on a disabled band. An
         // inaudible band must not mute every band that is actually present.
@@ -2825,11 +3016,15 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     {
         for (int i = 0; i < nSamples; ++i)
         {
-            for (int boundary = 0; boundary < 3; ++boundary)
+            const bool updateCoefficients = i % kCrossoverCoefficientInterval == 0;
+            if (updateCoefficients)
             {
-                const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
-                crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
-                crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                for (int boundary = 0; boundary < 3; ++boundary)
+                {
+                    const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
+                    crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
+                    if (sidechain != nullptr) crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                }
             }
             float running = input[ch][i];
             for (int stage = 0; stage < numActiveStages; ++stage)
@@ -2843,7 +3038,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                     float phaseLow, phaseHigh;
                     const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
                     auto& phase = multibandPhase[band][boundary][static_cast<size_t>(ch)];
-                    phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
+                    if (updateCoefficients)
+                        phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
                     phase.processStandard(low, phaseLow, phaseHigh);
                     low = phaseLow + phaseHigh;
                 }
@@ -2868,7 +3064,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                         float phaseLow, phaseHigh;
                         const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
                         auto& phase = sidechainMultibandPhase[band][boundary][static_cast<size_t>(ch)];
-                        phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
+                        if (updateCoefficients)
+                            phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
                         phase.processStandard(low, phaseLow, phaseHigh);
                         low = phaseLow + phaseHigh;
                     }
@@ -2913,40 +3110,20 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 envelope = 1.0f;
                 continue;
             }
-            const float threshold = thresholds[bandIndex];
-            const float ratio = ratios[bandIndex];
-            const float attack = attacks[bandIndex];
-            const float release = releases[bandIndex];
+            const float attack = attackCoeffs[bandIndex];
+            const float release = releaseCoeffs[bandIndex];
             const float makeupGain = makeupGains[bandIndex];
+            // JUCE detects each split channel independently. A unity target
+            // still advances the release envelope and contributes to the meter.
+            auto& audio = bands[bandIndex][static_cast<size_t>(ch)];
+            const auto& detector = sidechain ? sidechainBands[bandIndex][static_cast<size_t>(ch)] : audio;
             for (int i = 0; i < nSamples; ++i)
             {
-                const float own = sidechain != nullptr ? std::abs(sidechainBands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)]) : std::abs(bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)]);
-                // JUCE's multiband compressor processes each split channel's
-                // detector independently; global stereo-link blending is not
-                // applied to this path.
-                const float detector = own;
-                const float db = gainToDecibels(std::max(detector, 1.0e-5f));
-                constexpr float kneeDb = 6.0f;
-                const float kneeStart = threshold - kneeDb * 0.5f;
-                float reduction = 0.0f;
-                if (db > kneeStart)
-                {
-                    if (db < threshold + kneeDb * 0.5f)
-                    {
-                        const float x = db - kneeStart;
-                        reduction = (1.0f - 1.0f / ratio) * (x * x) / (2.0f * kneeDb);
-                    }
-                    else
-                    {
-                        const float over = db - threshold;
-                        reduction = over * (1.0f - 1.0f / ratio);
-                    }
-                }
-                const float target = decibelsToGain(-reduction);
-                const float c = std::exp(-1.0f / ((target < envelope ? attack : release) * sampleRate));
+                const float target = curves[bandIndex].target(std::abs(detector[static_cast<size_t>(i)]));
+                const float c = target < envelope ? attack : release;
                 envelope = c * envelope + (1.0f - c) * target;
-                bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)] *= envelope * makeupGain;
-                maxGr[static_cast<size_t>(band)] = std::min(maxGr[static_cast<size_t>(band)], gainToDecibels(envelope));
+                audio[static_cast<size_t>(i)] *= envelope * makeupGain;
+                minimumGain[bandIndex] = std::min(minimumGain[bandIndex], envelope);
             }
         }
         for (int i = 0; i < nSamples; ++i)
@@ -2961,8 +3138,15 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                                                 distortionType, distortionAmount);
         }
     }
-    for (int band = 0; band < kMultiCompBands; ++band) bandGR[static_cast<size_t>(band)].store(maxGr[static_cast<size_t>(band)], std::memory_order_relaxed);
-    masterGR.store(*std::min_element(maxGr.begin(), maxGr.end()), std::memory_order_relaxed);
+    // dB is monotonic, so convert only the lowest gain across frames and channels.
+    float master = 0.0f;
+    for (size_t band = 0; band < minimumGain.size(); ++band)
+    {
+        const float gr = gainToDecibels(minimumGain[band]);
+        bandGR[band].store(gr, std::memory_order_relaxed);
+        master = std::min(master, gr);
+    }
+    masterGR.store(master, std::memory_order_relaxed);
 }
 
 std::array<float, 3> MultiCompDSP::crossoverTargets() const noexcept
@@ -2975,6 +3159,7 @@ std::array<float, 3> MultiCompDSP::crossoverTargets() const noexcept
 
 void MultiCompDSP::prepareCrossovers() noexcept
 {
+    separateBandDetector = false;
     const auto frequencies = crossoverTargets();
     for (int boundary = 0; boundary < 3; ++boundary)
     {
@@ -2998,6 +3183,7 @@ void MultiCompDSP::prepareCrossovers() noexcept
 
 void MultiCompDSP::resetCrossovers() noexcept
 {
+    separateBandDetector = false;
     const auto frequencies = crossoverTargets();
     for (int boundary = 0; boundary < 3; ++boundary)
         crossoverRamps[static_cast<size_t>(boundary)].snap(frequencies[static_cast<size_t>(boundary)]);
@@ -3112,10 +3298,7 @@ int MultiCompDSP::getLatencySamples() const noexcept
 int MultiCompDSP::latencySamplesForMode(MultiCompMode mode, float globalLookaheadMs,
                                         float digitalLookaheadMs) const noexcept
 {
-    const int lookahead = lookaheadSamples(globalLookaheadForMode(mode, globalLookaheadMs));
-    const int digital = mode == MultiCompMode::Digital
-        ? lookaheadSamples(std::clamp(digitalLookaheadMs, 0.0f, 10.0f)) : 0;
-    return baseLatencyForMode(mode) + lookahead + digital;
+    return baseLatencyForMode(mode) + lookaheadLatency(mode, globalLookaheadMs, digitalLookaheadMs, sampleRate);
 }
 
 int MultiCompDSP::lookaheadSamples(float milliseconds) const noexcept
@@ -3142,11 +3325,17 @@ int MultiCompDSP::getMaximumLatencyPaddingSamples() const noexcept
 int MultiCompDSP::getHostLatencySamples() const noexcept
 {
     const int carried = carriedHostLatency.load(std::memory_order_relaxed);
-    if (carried >= 0) return carried;   // what the last block ran
+    return carried >= 0 ? carried : getRequestedHostLatencySamples();
+}
+
+int MultiCompDSP::getRequestedHostLatencySamples(double hostRate) const noexcept
+{
     const auto mode = static_cast<MultiCompMode>(std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7));
-    return latencySamplesForMode(mode, params.globalLookahead.load(std::memory_order_relaxed),
-                                 params.digitalLookahead.load(std::memory_order_relaxed))
-        + getMaximumLatencyPaddingSamples() - baseLatencyForMode(mode);
+    // All modes are padded to Opto's delay. The oversampler has no prepared storage yet
+    // when the host reuses the previous instance's rate and block size.
+    return static_cast<int>(std::lround(MultiCompOversamplerWide::kMaxLatency)) + optoStageLatencyHost(hostRate)
+        + lookaheadLatency(mode, params.globalLookahead.load(std::memory_order_relaxed),
+                           params.digitalLookahead.load(std::memory_order_relaxed), hostRate);
 }
 
 int MultiCompDSP::getLatencyPaddingSamples() const noexcept
