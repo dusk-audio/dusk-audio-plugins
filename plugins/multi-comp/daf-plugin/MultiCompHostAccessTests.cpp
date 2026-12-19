@@ -363,20 +363,22 @@ void hostLayout()
 // there the bound is 1e-12. Without the reset the delays still hold the tone.
 void hostReset()
 {
-    static constexpr const char* const names[] = {"Opto", "FET Black", "VCA", "Bus"};
     gAllocations.store(0);
     gCountAllocations.store(true);
     void* (*volatile request)(std::size_t) = ::operator new;
     ::operator delete(request(8));
     gCountAllocations.store(false);
     check(gAllocations.load() == 1, "the allocation counter sees an allocation");
-    for (int mode = 0; mode < 4; ++mode)
+    for (int mode = 0; mode < 8; ++mode)
     {
         const auto engaged = [mode] {
             auto plugin = makePlugin();
             multiCompSetHostChannels(plugin->getInstancePointer(), 2);
             plugin->setParameterValue(pid(ParamId::Mode), static_cast<float>(mode));
             plugin->setParameterValue(pid(ParamId::OptoPeakReduction), 80.0f);
+            plugin->setParameterValue(pid(ParamId::GlobalLookahead), 10.0f);
+            plugin->setParameterValue(pid(ParamId::DigitalLookahead), 10.0f);
+            plugin->setParameterValue(pid(ParamId::StudioVcaThreshold), -30.0f);
             plugin->activate();
             return plugin;
         };
@@ -417,7 +419,7 @@ void hostReset()
 
         std::printf("host reset %s: gain reduction %.2f dB, %d allocations, latency %u; silence after it peaks at %g "
                     "(%g without), as a fresh instance's %d; a tone after it as a fresh instance's %d (peak %.4f)\n",
-                    names[mode], static_cast<double>(reduction), allocations, latency,
+                    multicompp::kModes[mode], static_cast<double>(reduction), allocations, latency,
                     static_cast<double>(afterReset), static_cast<double>(withoutReset), quietAsFresh, toneAsFresh,
                     static_cast<double>(peakOf(fresh)));
         check(std::fabs(reduction) > 1.0f, "the instance is compressing when it is reset");
@@ -427,6 +429,30 @@ void hostReset()
               "silence after the reset is a fresh instance's silence from the first sample");
         check(withoutReset > 1.0e-4f, "without the reset the instance still holds the tone");
         check(toneAsFresh && peakOf(fresh) > 0.01f, "a tone after the reset runs as through a fresh instance");
+    }
+    // A mode change can arrive between the last block and the host reset.
+    // The first block must move the new face's needles from rest, as on activation.
+    const auto pending = makePlugin(), fresh = makePlugin();
+    for (auto* plugin : {pending.get(), fresh.get()})
+        multiCompSetHostChannels(plugin->getInstancePointer(), 2);
+    pending->activate();
+    render(*pending, 0.9f, 4);
+    for (auto* plugin : {pending.get(), fresh.get()})
+        plugin->setParameterValue(pid(ParamId::Mode), 2.0f);
+    fresh->activate();
+    void* const resetInstance = pending->getInstancePointer();
+    void* const activated = fresh->getInstancePointer();
+    multiCompResetHost(resetInstance);
+    for (int block = 0; block < 2; ++block)
+    {
+        render(*pending, 0.9f, 1);
+        render(*fresh, 0.9f, 1);
+        const float needle = multiCompGetVcaGainReductionNeedle(resetInstance);
+        const float reference = multiCompGetVcaGainReductionNeedle(activated);
+        std::printf("VCA needle block %d: reset %.8g, fresh %.8g dB\n", block, needle, reference);
+        check(reference < 0.0f && needle == reference
+              && multiCompGetGainReductionNeedle(resetInstance) == multiCompGetGainReductionNeedle(activated),
+              "reset after a pending mode change starts both driven needles from rest");
     }
     multiCompResetHost(nullptr);
 }

@@ -579,7 +579,7 @@ double windowDb(const std::vector<float>& samples, int start, int length)
 // and ten times the two controls' own disagreement.
 void testMultibandMonoResume()
 {
-    constexpr int stereoBefore = 8192, monoCallbacks = 8, resumed = 8192, window = kRate / 100, windows = 10;
+    static constexpr int stereoBefore = 8192, monoCallbacks = 8, resumed = 8192, window = kRate / 100, windows = 10;
     const auto render = [](bool rightCompressed, bool history)
     {
         MultiCompDSP dsp;
@@ -688,8 +688,8 @@ double windowError(const Render& a, const Render& b, int windows)
 //       -40 dBFS: the same, where the external key comes back.
 void testTruePeakRestart()
 {
-    constexpr int loud = 12288, idle = 24576, after = 6144, windows = 12;
-    constexpr float loudLevel = 0.9f, quietLevel = 0.01f;
+    static constexpr int loud = 12288, idle = 24576, after = 6144, windows = 12;
+    static constexpr float loudLevel = 0.9f, quietLevel = 0.01f;
     for (MultiCompMode mode : {MultiCompMode::Digital, MultiCompMode::Opto})
     {
         const auto programme = [mode](float before) {

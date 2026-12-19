@@ -2,8 +2,8 @@
 // The Opto output stage's transfer (the generated curve of MultiCompOptoOutputStage.hpp) evaluated one sample at a
 // time or four at once. Both forms perform the same IEEE single-precision operations in the same order (separate
 // multiply and add, no fusion; the plugin builds with -ffp-contract=off), so a sample's value does not depend on
-// which form computed it. Against optoOutputStageCurve() the only difference is asinh, taken here from its series
-// below |y| = 0.25 (relative error under 2e-8) and from ln(|y| + sqrt(y^2 + 1)) above it, with ln from the
+// which form computed it. The spline uses precomputed cubic coefficients. The asinh approximation uses its series
+// below |y| = 0.25 (relative error under 2e-8) and ln(|y| + sqrt(y^2 + 1)) above it, with ln from the
 // exponent and the atanh series of the mantissa (absolute error under 7e-10): within a few float ulps of the
 // library's (CPU-parity campaign, 2026-10-21).
 #pragma once
@@ -20,14 +20,21 @@
 
 namespace duskaudio::optocurve
 {
-// The generated samples with the curve's end values repeated on either side: the four samples around position p
-// are kPadded[i .. i + 3] for i = floor(p), the reads optoOutputStageCurve()'s clamped at() makes.
-inline constexpr std::array<float, kOptoOutputStageCurve.size() + 3> kPadded = [] {
-    std::array<float, kOptoOutputStageCurve.size() + 3> padded{};
-    const int last = kOptoOutputStageLast;
-    for (int k = 0; k < static_cast<int>(padded.size()); ++k)
-        padded[static_cast<size_t>(k)] = kOptoOutputStageCurve[static_cast<size_t>(std::clamp(k - 1, 0, last))];
-    return padded;
+// Expand the four spline weights once per interval. Use double precision
+// for the differences between adjacent nodes before rounding to float.
+inline constexpr auto kCubics = [] {
+    std::array<std::array<float, 4>, kOptoOutputStageLast> coefficients{};
+    for (size_t i = 0; i < coefficients.size(); ++i)
+    {
+        const double a = kOptoOutputStageCurve[i == 0 ? 0 : i - 1];
+        const double b = kOptoOutputStageCurve[i];
+        const double c = kOptoOutputStageCurve[i + 1];
+        const double d = kOptoOutputStageCurve[std::min(i + 2, coefficients.size())];
+        coefficients[i] = {{static_cast<float>(b), static_cast<float>(0.5 * (c - a)),
+            static_cast<float>(a - 2.5 * b + 2.0 * c - 0.5 * d),
+            static_cast<float>(0.5 * (d - a) + 1.5 * (b - c))}};
+    }
+    return coefficients;
 }();
 
 inline constexpr float kInverseX0 = 1.0f / kOptoOutputStageX0;
@@ -78,12 +85,8 @@ inline float curve(float x) noexcept
     const float position = raw > 0.0f ? (raw < static_cast<float>(last) ? raw : static_cast<float>(last)) : 0.0f;
     const int i = std::min(static_cast<int>(position), last - 1);
     const float t = position - static_cast<float>(i);
-    const float* c = kPadded.data() + i;
-    const float t2 = t * t, t3 = t2 * t;
-    return c[0] * (-0.5f * t3 + t2 - 0.5f * t)
-         + c[1] * (1.5f * t3 - 2.5f * t2 + 1.0f)
-         + c[2] * (-1.5f * t3 + 2.0f * t2 + 0.5f * t)
-         + c[3] * (0.5f * t3 - 0.5f * t2);
+    const auto& c = kCubics[static_cast<size_t>(i)];
+    return c[0] + t * (c[1] + t * (c[2] + t * c[3]));
 }
 
 // curve() for four samples (out[k] = curve(x[k])).
@@ -92,7 +95,7 @@ inline void curve4(const float* x, float* out) noexcept
 #if defined(__aarch64__)
     const float32x4_t y = vmulq_f32(vld1q_f32(x), vdupq_n_f32(kInverseX0));
     const uint32x4_t negative = vcltq_f32(y, vdupq_n_f32(0.0f));
-    const float32x4_t a = vbslq_f32(negative, vnegq_f32(y), y);
+    const float32x4_t a = vabsq_f32(y);
     // Series, |a| < 0.25
     const float32x4_t a2 = vmulq_f32(a, a);
     float32x4_t series = vaddq_f32(vdupq_n_f32(kA7), vmulq_f32(a2, vdupq_n_f32(kA9)));
@@ -123,14 +126,14 @@ inline void curve4(const float* x, float* out) noexcept
     constexpr int last = kOptoOutputStageLast;
     const float32x4_t raw = vdivq_f32(vaddq_f32(s, vdupq_n_f32(kOptoOutputStageSMax)), vdupq_n_f32(kOptoOutputStageStep));
     const float32x4_t lastF = vdupq_n_f32(static_cast<float>(last));
-    const float32x4_t position = vbslq_f32(vcgtq_f32(raw, vdupq_n_f32(0.0f)),
-                                           vbslq_f32(vcltq_f32(raw, lastF), raw, lastF), vdupq_n_f32(0.0f));
+    // Numeric maximum sends a NaN to the same first node as curve().
+    const float32x4_t position = vminq_f32(vmaxnmq_f32(raw, vdupq_n_f32(0.0f)), lastF);
     const int32x4_t index = vminq_s32(vcvtq_s32_f32(position), vdupq_n_s32(last - 1));
     const float32x4_t tt = vsubq_f32(position, vcvtq_f32_s32(index));
-    const float32x4_t r0 = vld1q_f32(kPadded.data() + vgetq_lane_s32(index, 0));
-    const float32x4_t r1 = vld1q_f32(kPadded.data() + vgetq_lane_s32(index, 1));
-    const float32x4_t r2 = vld1q_f32(kPadded.data() + vgetq_lane_s32(index, 2));
-    const float32x4_t r3 = vld1q_f32(kPadded.data() + vgetq_lane_s32(index, 3));
+    const float32x4_t r0 = vld1q_f32(kCubics[static_cast<size_t>(vgetq_lane_s32(index, 0))].data());
+    const float32x4_t r1 = vld1q_f32(kCubics[static_cast<size_t>(vgetq_lane_s32(index, 1))].data());
+    const float32x4_t r2 = vld1q_f32(kCubics[static_cast<size_t>(vgetq_lane_s32(index, 2))].data());
+    const float32x4_t r3 = vld1q_f32(kCubics[static_cast<size_t>(vgetq_lane_s32(index, 3))].data());
     // Transpose: c[j] = {r0[j], r1[j], r2[j], r3[j]}
     const float32x4_t lo01 = vzip1q_f32(r0, r1), hi01 = vzip2q_f32(r0, r1);
     const float32x4_t lo23 = vzip1q_f32(r2, r3), hi23 = vzip2q_f32(r2, r3);
@@ -138,17 +141,9 @@ inline void curve4(const float* x, float* out) noexcept
     const float32x4_t c1 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(lo01), vreinterpretq_f64_f32(lo23)));
     const float32x4_t c2 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(hi01), vreinterpretq_f64_f32(hi23)));
     const float32x4_t c3 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(hi01), vreinterpretq_f64_f32(hi23)));
-    const float32x4_t t2s = vmulq_f32(tt, tt), t3s = vmulq_f32(t2s, tt);
-    const float32x4_t half = vdupq_n_f32(0.5f);
-    const float32x4_t w0 = vsubq_f32(vaddq_f32(vmulq_f32(vdupq_n_f32(-0.5f), t3s), t2s), vmulq_f32(half, tt));
-    const float32x4_t w1 = vaddq_f32(vsubq_f32(vmulq_f32(vdupq_n_f32(1.5f), t3s), vmulq_f32(vdupq_n_f32(2.5f), t2s)),
-                                     vdupq_n_f32(1.0f));
-    const float32x4_t w2 = vaddq_f32(vaddq_f32(vmulq_f32(vdupq_n_f32(-1.5f), t3s), vmulq_f32(vdupq_n_f32(2.0f), t2s)),
-                                     vmulq_f32(half, tt));
-    const float32x4_t w3 = vsubq_f32(vmulq_f32(half, t3s), vmulq_f32(half, t2s));
-    float32x4_t y4 = vaddq_f32(vmulq_f32(c0, w0), vmulq_f32(c1, w1));
-    y4 = vaddq_f32(y4, vmulq_f32(c2, w2));
-    y4 = vaddq_f32(y4, vmulq_f32(c3, w3));
+    float32x4_t y4 = vaddq_f32(c2, vmulq_f32(tt, c3));
+    y4 = vaddq_f32(c1, vmulq_f32(tt, y4));
+    y4 = vaddq_f32(c0, vmulq_f32(tt, y4));
     vst1q_f32(out, y4);
 #else
     for (int k = 0; k < 4; ++k) out[k] = curve(x[k]);

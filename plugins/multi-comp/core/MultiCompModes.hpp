@@ -12,6 +12,7 @@
 #include "MultiCompParams.hpp"
 #include "MultiCompOptoShelf.hpp"
 #include "MultiCompOptoCell.hpp"
+#include "MultiCompOptoBandwidth.hpp"
 #include "MultiCompOptoOutputCurve.hpp"
 #include "MultiCompOptoOutputStage.hpp"
 #include "MultiCompOptoStageOversampler.hpp"
@@ -356,7 +357,8 @@ inline constexpr bool kOptoLinkAtDriveDefault = true;
 // Release position. Nothing is applied: the gain is the charge and the populations, as without it, and settled
 // z = X(c), so the static law is untouched. An applied population cannot carry such a creep at shallow depth: its
 // creep is (1 - slope) times its own deficit, which there would have to exceed the whole reduction. FET BLACK: off.
-inline constexpr std::array<float, 90> kFetDynamicsDefaults{{
+// [90] FET BLACK 4:1 output knee trim, in dB. Zero disables the trim.
+inline constexpr std::array<float, 91> kFetDynamicsDefaults{{
     0.03f, 0.002f, 5.0f, 0.42f, 0.46f, 0.65f,
     0.8f, 0.51f, 0.56f, 0.82f, 1.0f, 0.1f,
     0.7f, 1.0f, 1.24f, 2.0f, -2.17f, 0.82f,
@@ -370,7 +372,8 @@ inline constexpr std::array<float, 90> kFetDynamicsDefaults{{
     0.069821596f, 0.12f, 0.85f, 0.6051005f, 0.0f, 1.2920812f,
     3.8620229f, 5.0f, 1.0f, 0.043717176f, 9.846549f, 3.0176f,
     0.6949f, 5.42614f, 0.72f, -0.1f, 0.4097363f, 0.4356033f,
-    0.3f, 5.0102124f, 19.819176f, 0.0f, 0.0f, 0.0f, 0.02f, 0.0f, 0.0f, 20.0f, 0.145f, 0.145f}};
+    0.3f, 5.0102124f, 19.819176f, 0.0f, 0.0f, 0.0f, 0.02f, 0.0f, 0.0f, 20.0f, 0.145f, 0.145f,
+    0.143f}};
 
 // C5 90-degree all-pass pair: first-order sections (p - s)/(p + s), pole
 // frequencies in Hz, mapped per sample rate by the plain bilinear transform.
@@ -416,6 +419,7 @@ struct FetDynamicsParams
     float fbSloAttackScale, fbSloLoadDb, fbTailInputLimit, fbTailInputReleaseSeconds;
     float fbTipReferenceShare;
     float fbCreepShare, fbCreepCeilingDb, fbCreepChargeSeconds, fbCreepReleaseSeconds;
+    float fbKneeTrimDb;
 
     static FetDynamicsParams fromArray(const std::array<float, kFetDynamicsDefaults.size()>& v) noexcept
     {
@@ -503,6 +507,7 @@ struct FetDynamicsParams
         p.fbCreepCeilingDb = v[87];
         p.fbCreepChargeSeconds = v[88];
         p.fbCreepReleaseSeconds = v[89];
+        p.fbKneeTrimDb = v[90];
         return p;
     }
 };
@@ -570,7 +575,7 @@ struct FetDynamicsParams
 //   reference, which has let go by then. Open.
 // FET BLACK's [43], [44] (unused while the Release pot law, [60], is on) and [54], [55] (no lag) are kept: the
 // fitted values there rendered byte-identically.
-inline constexpr std::array<float, 90> kFetBlueDynamicsDefaults{{
+inline constexpr std::array<float, kFetDynamicsDefaults.size()> kFetBlueDynamicsDefaults{{
     0.03f, 0.002f, 5.0f, 0.42f, 0.46f, 0.65f,
     0.8f, 0.51f, 0.56f, 0.82f, 1.0f, 0.1f,
     0.7f, 1.0f, 1.24f, 2.0f, -2.17f, 0.82f,
@@ -585,7 +590,7 @@ inline constexpr std::array<float, 90> kFetBlueDynamicsDefaults{{
     0.922730625f, 5.0f, 1.0f, 0.043717176f, 13.8013239f, 4.19861269f,
     0.70767647f, 0.186178476f, 0.543351114f, -0.1f, 0.4097363f, 0.4356033f,
     0.0f, 5.0102124f, 19.819176f, 3.98787689f, 1.789222f, 1.0f, 0.254028618f, 1.0f,
-    0.882158995f, 6.83269262f, 0.147758424f, 1.0e-04f}};
+    0.882158995f, 6.83269262f, 0.147758424f, 1.0e-04f, 0.0f}};
 
 // The two FET modes are one engine with two measured voices: FET BLACK (mode 1), the reference the C6 campaign
 // fitted, and FET BLUE (mode 4), measured 2026-10-26/27 (tools fet_ae/: laws.py, tables.py, static_fit.py). A
@@ -655,7 +660,7 @@ inline constexpr FetVoice kFetBlackVoice{
     {{14.12963324f, 7.19106925f, 1.87103644f, 4.83803856f, 4.87980041f}},
     {{38.72f, 38.85f, 39.00f, 39.09f, 38.23f}},
     {{1.0f, 0.65f, 0.45f, 0.25f, 0.90f}},
-    {{1.0f, 0.875f, 0.842f, 0.762f, 1.0f}},
+    {{1.0f, 0.875f, 0.820f, 0.762f, 1.0f}},
     {{}},
     {{-41.949972f, -40.349972f, -37.919972f, -35.199972f,
       -27.579973f, -25.519973f, -23.209974f, -17.159975f,
@@ -692,6 +697,45 @@ inline constexpr std::array<float, 59> kFetBlueAmplifierBreaks{{
     0.161391258f, 0.210838541f, 0.275435567f, 0.359823883f, 0.470067263f, 0.614087164f,
     0.802232027f, 1.04802108f, 1.36911523f, 1.78858674f, 2.33657646f, 3.05246019f,
     3.98767734f, 5.20942736f, 6.80549955f, 8.89057827f, 11.6144857f}};
+
+// Only Blue uses the piecewise amplifier. Its symmetric knots are more than
+// 25% apart on either side of zero. Four equal bins per octave therefore
+// contain at most one knot each. The two extremes are held by the caller.
+inline int fetBlueAmplifierSegment(float x) noexcept
+{
+    static constexpr int centre = static_cast<int>(kFetBlueAmplifierBreaks.size() / 2);
+    // Index by sign, exponent and the top two mantissa bits. Tiny
+    // magnitudes use the central knot, including both signed zeros.
+    struct Bin { float threshold; int knot; };
+    static constexpr auto segments = [] {
+        std::array<Bin, 2048> table{};
+        float base = 1.0f / 256.0f;
+        int index = 0;
+        for (int bin = 0; bin < 1024; ++bin)
+        {
+            if (bin < 4 * (127 - 8) || bin >= 4 * (127 + 4))
+            {
+                table[bin] = table[1024 + bin] = {0.0f, centre};
+                continue;
+            }
+            const float lower = base * (1.0f + 0.25f * (bin % 4));
+            while (index + 1 < centre && kFetBlueAmplifierBreaks[centre + index + 1] < lower) ++index;
+            const int right = centre + index + 1;
+            const int left = centre - index - 1;
+            table[bin] = {kFetBlueAmplifierBreaks[right], right};
+            table[1024 + bin] = {kFetBlueAmplifierBreaks[left], left};
+            if (bin % 4 == 3) base *= 2.0f;
+        }
+        return table;
+    }();
+
+    static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559);
+    std::uint32_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    const Bin bin = segments[bits >> 21];
+    return bin.knot - 1 + (x >= bin.threshold);
+}
+
 inline constexpr std::array<std::array<float, 4>, 58> kFetBlueAmplifierCubics{{
     {{-1.20368552f, 0.0141279018f, -0.0104253301f, 0.00192192779f}},
     {{-1.20371187f, 0.000112858092f, 0.00528013334f, -0.00192120764f}},
@@ -856,7 +900,13 @@ public:
         // member defaults (48 kHz, factor 1: a 48 kHz host with oversampling
         // Off) returns here with digitalDelay still empty and the hardware
         // stages unprepared, and Digital mode then indexes an empty ring buffer.
-        if (prepared && newFs == fs && newFactor == osFactor) return;
+        if (prepared && newFs == fs && newFactor == osFactor)
+        {
+            // Reuse rate-dependent setup, but discard audio and detector
+            // history even when the host did not deactivate first.
+            reset();
+            return;
+        }
         fs = newFs;
         osFactor = newFactor;
         const double modeRate = fs * osFactor;
@@ -907,6 +957,8 @@ public:
         const float sr = static_cast<float>(fs * osFactor);
         // A new rate starts at the first phase of a host sample. Keep the
         // control envelope, but realign its sampling clock.
+        for (auto& d : fet) d.pendingPhase = false;
+        for (auto& d : fetBlue) d.pendingPhase = false;
         for (auto& d : bus) d.detectorPhase = 0;
         for (auto& d : vca) d.phase = 0;
         transientShaper.setRate(sr);
@@ -1029,6 +1081,7 @@ public:
         for (auto& filter : optoPreHighPass) filter.reset();
         for (auto& filter : optoPostHighPass) filter.reset();
         for (auto& d : fet) d = FETState{};
+        fetFeedbackTerms = {};
         for (auto& d : vca) d = VCAState{};
         clearBusState();
         for (auto& d : fetBlue) d = FETState{};
@@ -1074,6 +1127,18 @@ public:
         }
         return input;
     }
+
+    // Even at full link the detectors can still have different histories
+    // from a previous layout, independent key, or link setting.
+    bool vcaDetectorsMatch() const noexcept
+    {
+        const auto& a = vca[0];
+        const auto& b = vca[1];
+        return a.phase == b.phase && a.rmsWrite == b.rmsWrite && a.rms == b.rms
+            && a.envelope == b.envelope && a.rmsHistory == b.rmsHistory;
+    }
+
+    void mirrorVcaDetector() noexcept { vca[1] = vca[0]; }
 
     // The VCA on one channel for a block: the cell gain of every oversampled
     // phase (envelopes[i * osFactor + phase]), the values processVCA reaches
@@ -1166,7 +1231,7 @@ public:
                 - opto[static_cast<size_t>(ch)].meterCorrectionDb;
             case MultiCompMode::FET: return gainToDecibels(
                 fet[ch].envelope * fet[ch].kneeGain
-                    * fet[ch].recoveryGain);
+                    * fet[ch].recoveryGain) + static_cast<float>(fet[ch].kneeTrimDb);
             case MultiCompMode::VCA: return gainToDecibels(vca[ch].envelope);
             case MultiCompMode::Bus: return gainToDecibels(bus[ch].envelope);
             case MultiCompMode::FetBlue: return gainToDecibels(fetBlue[ch].envelope);
@@ -1194,10 +1259,12 @@ public:
             d.programmeExposureSeconds = 0.0f;
             d.programmeMaximumGrDb = 0.0f;
             d.programmeSilentSamples = 0;
+            d.pendingPhase = false;
             d.kneePeak = 0.0f;
             d.kneeBaseReductionDb = 0.0f;
             d.kneeCorrectionDb = 0.0f;
             d.kneeGain = 1.0f;
+            d.clearKneeTrim();
             d.recoveryPreviousInstantLevel = 0.0f;
             d.recoveryMaximumLevelDrop = 0.0f;
             d.recoveryMaximumGrDb = 0.0f;
@@ -1370,6 +1437,7 @@ public:
 
     // OPTO stereo link (see kOptoLinkAtDriveDefault). MultiCompDSP asks which
     // form is active and hands over the link amount once per sample.
+    bool optoCanPairIndependentChannels() const noexcept { return optoCell.canPairIndependentChannels(); }
     bool optoLinksAtDrive() const noexcept { return optoLinkAtDrive; }
 
     // One stereo sample of OPTO. With a link amount set the two cells advance together from their linked
@@ -1390,7 +1458,7 @@ public:
                           const MultiCompParameterState& p, bool external,
                           const std::array<float, 2>& detector, OptoStageFeed& left, OptoStageFeed& right) noexcept
     {
-        if (!optoCell.linked())
+        if (!optoCell.linked() && !optoCanPairIndependentChannels())
         {
             processOptoPreStage(input[0], 0, sidechain[0], p, external, detector[0], true, false, 1.0f, left);
             processOptoPreStage(input[1], 1, sidechain[1], p, external, detector[1], true, false, 1.0f, right);
@@ -1401,35 +1469,109 @@ public:
             p.optoPeakReduction.load(std::memory_order_relaxed));
         if constexpr (!kOptoToneSynthesisEnabled && !kOptoClassifierCorrectionsEnabled && kOptoPreHighPassAhead)
         {   // processOptoPreStage()'s shipped path for both channels (the element's lanes at once)
-            const std::array<float, 2> cellInput{{optoPreHighPass[0].process(input[0]), optoPreHighPass[1].process(input[1])}};
-            const std::array<float, 2> audio{{optoShelf[0].process(cellInput[0]), optoShelf[1].process(cellInput[1])}};
-            const auto term = optoCell.elementTermPair(cellInput, oldGain, p.optoPeakReduction.load(std::memory_order_relaxed));
-            const float gainKnob = p.optoGain.load(std::memory_order_relaxed);
-            if (!(gainKnob == optoMakeupKnob))
-            {
-                optoMakeupKnob = gainKnob;
-                optoMakeup = optoKnobToLinearGain(gainKnob);
-            }
-            const float makeup = optoMakeup;
-            OptoStageFeed* feeds[2] = {&left, &right};
-            for (size_t c = 0; c < 2; ++c)
-            {
-                if (makeup == 0.0f)
-                    *feeds[c] = OptoStageFeed{0.0f, 1.0f, 1.0f, true};
-                else
-                {
-                    const float compressed = (audio[c] - term[c]) * oldGain[c];
-                    feeds[c]->input = (compressed + 0.0f) * makeup;
-                    feeds[c]->muted = false;
-                    feeds[c]->settledGain = 1.0f;
-                    feeds[c]->meterGain = 1.0f;
-                }
-            }
+            optoApplyGainPair(input, oldGain, p.optoPeakReduction.load(std::memory_order_relaxed),
+                              p.optoGain.load(std::memory_order_relaxed), left, right);
             return;
         }
         processOptoPreStage(input[0], 0, sidechain[0], p, external, detector[0], true, true, oldGain[0], left);
         processOptoPreStage(input[1], 1, sidechain[1], p, external, detector[1], true, true, oldGain[1], right);
     }
+
+    OPTO_FORCE_INLINE void optoApplyGainPair(const std::array<float, 2>& input, const std::array<float, 2>& oldGain,
+                                             float peakReduction, float gainKnob,
+                                             OptoStageFeed& left, OptoStageFeed& right) noexcept
+    {
+        const std::array<float, 2> cellInput{{optoPreHighPass[0].process(input[0]), optoPreHighPass[1].process(input[1])}};
+        const std::array<float, 2> audio{{optoShelf[0].process(cellInput[0]), optoShelf[1].process(cellInput[1])}};
+        const auto term = optoCell.elementTermPair(cellInput, oldGain, peakReduction);
+        if (!(gainKnob == optoMakeupKnob))
+        {
+            optoMakeupKnob = gainKnob;
+            optoMakeup = optoKnobToLinearGain(gainKnob);
+        }
+        const float makeup = optoMakeup;
+        OptoStageFeed* feeds[2] = {&left, &right};
+        for (size_t c = 0; c < 2; ++c)
+        {
+            if (makeup == 0.0f)
+                *feeds[c] = OptoStageFeed{0.0f, 1.0f, 1.0f, true};
+            else
+            {
+                const float compressed = (audio[c] - term[c]) * oldGain[c];
+                feeds[c]->input = (compressed + 0.0f) * makeup;
+                feeds[c]->muted = false;
+                feeds[c]->settledGain = 1.0f;
+                feeds[c]->meterGain = 1.0f;
+            }
+        }
+    }
+
+    // Only internal keys arrive as a full block of interpolated phases.
+    bool tryOptoPreStagePairBlock(const float* audioLeft, const float* audioRight,
+                                  const float* keyLeft, const float* keyRight,
+                                  const MultiCompParameterState& p, const float* gainKnob,
+                                  int samples, OptoStageFeed* left, OptoStageFeed* right) noexcept
+    {
+        if constexpr (kOptoToneSynthesisEnabled || kOptoClassifierCorrectionsEnabled || !kOptoPreHighPassAhead)
+            return false;
+        if (osFactor < 2 || !optoCell.canStepTwoPhases() || (!optoCell.linked() && !optoCanPairIndependentChannels()))
+            return false;
+        const int factor = osFactor;
+        const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
+        const bool limit = p.optoLimit.load(std::memory_order_relaxed);
+        // With a complete pair of phases per tick, the detector reads only
+        // the second key. Its feedback uses its own gain, so the filters
+        // and element meter can run afterwards at the full audio rate.
+        // Store the shared gain in the second feed until both inputs use it.
+        for (int k = 1; k < samples * factor; k += 2)
+        {
+            const std::array<float, 2> key{{keyLeft[k], keyRight[k]}};
+            const auto gain = optoCell.stepLightPair({{audioLeft[k], audioRight[k]}}, key, false, key, limit, peakReduction);
+            left[k].input = gain[0];
+            right[k].input = gain[1];
+        }
+        for (int i = 0; i < samples; ++i)
+            for (int phase = 0; phase < factor; phase += 2)
+            {
+                const int k = i * factor + phase;
+                const std::array<float, 2> gain{{left[k + 1].input, right[k + 1].input}};
+                for (int j = k; j < k + 2; ++j)
+                    optoApplyGainPair({{audioLeft[j], audioRight[j]}}, gain, peakReduction, gainKnob[i], left[j], right[j]);
+            }
+        return true;
+    }
+
+    // As in the stereo block path, save the gain from before each tick.
+    // The second phase holds it until both audio phases have consumed it.
+    bool tryOptoPreStageMonoBlock(const float* audio, const float* key, MultiCompParameterState& p,
+                                 const float* gainKnob, int samples, OptoStageFeed* feeds) noexcept
+    {
+        if constexpr (kOptoToneSynthesisEnabled || kOptoClassifierCorrectionsEnabled || !kOptoPreHighPassAhead)
+            return false;
+        if (osFactor < 2 || !optoCell.canStepTwoPhases())
+            return false;
+        const int factor = osFactor;
+        const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
+        const bool limit = p.optoLimit.load(std::memory_order_relaxed);
+        for (int k = 1; k < samples * factor; k += 2)
+        {
+            feeds[k].input = optoCell.gain(0);
+            optoCell.stepLight(0, audio[k], 0.0f, key[k], false, key[k], true, limit, peakReduction);
+        }
+        for (int i = 0; i < samples; ++i)
+        {
+            p.optoGain.store(gainKnob[i], std::memory_order_relaxed);
+            for (int phase = 0; phase < factor; phase += 2)
+            {
+                const int k = i * factor + phase;
+                const float gain = feeds[k + 1].input;
+                for (int j = k; j < k + 2; ++j)
+                    processOptoPreStage(audio[j], 0, key[j], p, false, key[j], true, true, gain, feeds[j]);
+            }
+        }
+        return true;
+    }
+
     void optoPreStage(float input, int ch, float sidechain, const MultiCompParameterState& p, bool external,
                       float optoDetector, bool useOptoDetector, OptoStageFeed& feed) noexcept
     {
@@ -1443,9 +1585,9 @@ public:
     {
         if (count <= 0) return;
         const size_t c = static_cast<size_t>(std::clamp(ch, 0, 1));
-        optoStageCurveBlock(c, feeds, count, outputs);
+        const bool unity = optoStageCurveBlock(c, feeds, count, outputs);
         for (int k = 0; k < count; ++k) outputs[k] = optoPostHighPass[c].process(outputs[k]);
-        optoStageGainBlock(c, feeds, count, outputs);
+        if (!unity) optoStageGainBlock(c, feeds, count, outputs);
     }
     // optoStageBlock() for both channels: each channel's arithmetic unchanged, with the two post high-passes
     // (recursions bound by their own latency) interleaved in one loop.
@@ -1453,19 +1595,28 @@ public:
                             float* outputs1) noexcept
     {
         if (count <= 0) return;
-        optoStageCurveBlock(0, feeds0, count, outputs0);
-        optoStageCurveBlock(1, feeds1, count, outputs1);
+        const bool unity0 = optoStageCurveBlock(0, feeds0, count, outputs0);
+        const bool unity1 = optoStageCurveBlock(1, feeds1, count, outputs1);
         OptoSubsonicHighPass::processPairBlock(optoPostHighPass[0], optoPostHighPass[1], outputs0, outputs1, count);
-        optoStageGainBlock(0, feeds0, count, outputs0);
-        optoStageGainBlock(1, feeds1, count, outputs1);
+        if (!unity0) optoStageGainBlock(0, feeds0, count, outputs0);
+        if (!unity1) optoStageGainBlock(1, feeds1, count, outputs1);
     }
     // optoStageBlock()'s steps ahead of and behind the post high-pass.
-    void optoStageCurveBlock(size_t c, const OptoStageFeed* feeds, int count, float* outputs) noexcept
+    bool optoStageCurveBlock(size_t c, const OptoStageFeed* feeds, int count, float* outputs) noexcept
     {
         float* stage = optoStageScratch.data();
         float* work = stage + count;
-        for (int k = 0; k < count; ++k) stage[k] = feeds[k].muted ? 0.0f : feeds[k].input;
-        opto[c].stage.processBlock(stage, outputs, count, optocurve::OutputCurve{}, work);
+        // Check while gathering the inputs. A mute must still silence the
+        // filtered output, and a non-unity delayed gain can outlast its feed.
+        bool unity = true;
+        for (int k = 0; k < count; ++k)
+        {
+            stage[k] = feeds[k].muted ? 0.0f : feeds[k].input;
+            unity &= !feeds[k].muted && feeds[k].settledGain == 1.0f && feeds[k].meterGain == 1.0f;
+        }
+        auto& d = opto[c];
+        d.stage.processBlock(stage, outputs, count, optocurve::OutputCurve{}, work);
+        return unity && d.settledGainDelay.allOnes() && d.meterGainDelay.allOnes();
     }
     void optoStageGainBlock(size_t c, const OptoStageFeed* feeds, int count, float* outputs) noexcept
     {
@@ -1511,10 +1662,12 @@ public:
     void setOptoLinkAtDrive(bool on) noexcept { optoLinkAtDrive = on; }
     void setOptoFloorLaw(const std::array<float, 6>& law) noexcept { optoCell.setFloorLaw(law); }
     void setOptoFluxLaw(const std::array<float, 6>& law) noexcept { optoCell.setFluxLaw(law); }
+#if !defined(MULTICOMP_FIXED_OPTO_CALIBRATION)
     void setOptoCellConstants(const std::array<float, kOptoCellDefaults.size()>& values) noexcept
     {
         optoCell.setParams(optoCellParamsFrom(values));
     }
+#endif
 
     // Candidate C6's stereo link (see kFetDynamicsDefaults). When the loop
     // runs, a caller that steps process() sample by sample hands each channel
@@ -1546,6 +1699,12 @@ public:
         fetStaticKnobK3Memo.valid = false;
         updateFetDynamicsCoefficients();
     }
+    // Gain relative to the Output midpoint, where the first-cycle limits are measured.
+    static float fetStartupHeadroom(float outputDb) noexcept
+    {
+        return decibelsToGain(fetOutputGainDb(kFetBlackVoice, outputDb)
+                              - fetOutputGainDb(kFetBlackVoice, 0.0f));
+    }
     void setFetLinkPartner(int ch, float sample) noexcept
     {
         fetLinkPartner[static_cast<size_t>(std::clamp(ch, 0, 1))] = sample;
@@ -1555,11 +1714,13 @@ public:
     // MultiCompDSP's FET block path: `channelCount` channels (1 or 2), each one's audio, detector feed and linked
     // partner per oversampled sample k = i * factor + phase (partner null: zero, as unlinked), the Output knob in dB
     // per host sample, the results into `out`. A stereo pair runs in two-lane registers on arm64 (MultiCompLanes.hpp), channel by
-    // channel elsewhere; either way each channel ends exactly as processFET called sample by sample leaves it.
+    // channel elsewhere. At 4x the filters, rectifiers, peak tracking and colour still see every phase.
+    // Each two-phase charge solve fits inside one host sample, including on a one-sample block.
     void processFetC6Block(int channelCount, const MultiCompParameterState& p, bool external, int samples,
                            int factor, const float* outputDb, const float* const* audio,
                            const float* const* sidechain, const float* const* partner, float* const* out) noexcept
     {
+        if (samples <= 0) return;
         // MC2_FET_SINGLE_LANE (verification builds only) steps a pair one channel at a time, so the two-lane
         // path can be byte-compared against it.
 #if defined(__aarch64__) && !defined(MC2_FET_SINGLE_LANE)
@@ -1585,7 +1746,11 @@ public:
     {
         voice = voice == 1 ? 1 : 0;
         fetVoiceDynamics[static_cast<size_t>(voice)] = params;
-        for (auto& d : voice == 1 ? fetBlue : fet) d.carry.valid = false;
+        for (auto& d : voice == 1 ? fetBlue : fet)
+        {
+            d.carry.valid = false;
+            d.pendingPhase = false;
+        }
         if (voice != fetVoiceIndex) return;
         fetDynamics = params;
         fetFeedbackTerms.valid = false;
@@ -1755,8 +1920,16 @@ private:
         int ratioIndex = -1;
         float thresholdControlDb = 0.0f, attackPosition = 0.0f, releasePosition = 0.0f, sr = 0.0f;
     };
+    template <class F>
+    struct FetPhasePair
+    {
+        F firstMagnitude{}, firstTransient{}, k2{}, k3{}, lowK2{};
+    };
     struct FETState
     {
+        // Only the single-phase entry can return halfway through a pair.
+        FetPhasePair<float> partial{};
+        bool pendingPhase = false;
         // The C6 loop's last exact overshoot evaluation (advanceFetFeedback), carried to the next steps: its point
         // (u, its charge, the slow population, the tail reading and the creep element's state), its value without
         // the drive, and its slopes.
@@ -1808,9 +1981,19 @@ private:
         // applied. In double, as the populations.
         double creepGrDb = 0.0;
         float programmeExposureSeconds = 0, programmeMaximumGrDb = 0;
-        float tailInputPeak = 0;   // fbTailInputLimit's peak follower on the detector
+        float tailInputPeak = 0;   // detector peak for tail charging and the output knee
+        double kneeInputEnergy = 0.0, kneeLowEnergy = 0.0, kneeWindowSamples = 0.0;
+        double kneePreviousInput = 0.0, kneeTrimTargetDb = 0.0, kneeTrimDb = 0.0;
+        double kneeLowSquare = 0.0, kneeLowCross = 0.0, kneeLowFourth = 0.0;
+        void clearKneeTrim() noexcept
+        {
+            kneeInputEnergy = kneeLowEnergy = kneeWindowSamples = 0.0;
+            kneePreviousInput = kneeTrimTargetDb = kneeTrimDb = 0.0;
+            kneeLowSquare = kneeLowCross = kneeLowFourth = 0.0;
+        }
         float releaseMemory = 0, sag = 0, tilt = 0, subBass = 0;
         float colourPeak = 0, colourHighPassLow = 0, colourHighPassLower = 0;
+        float fifthDelay = 0;
         float colourLow = 0, colourLower = 0, colourLowPeak = 0;
         float shallowT3Lag = 0, shallowT3Lower = 0, shallowT3Lowest = 0;
         float shallowT5Lag = 0, shallowT5Lower = 0, shallowT5Lowest = 0;
@@ -1892,6 +2075,7 @@ private:
     static constexpr float busAudioControlSmoothingHz2 = 12000.0f;
     float busAudioControlSmoothingStep = 0;
     float busAudioControlSmoothingStep2 = 0;
+    float digitalPeakCoeff = 0, digitalRmsCoeff = 0;
     // The gain envelopes are double for the reason the FET slow populations
     // are: at high processing rates one step of a long release is below the
     // float spacing near unity gain, and a float envelope settles short of its
@@ -1901,6 +2085,23 @@ private:
     {
         double envelope = 1;
         float peak = 0, rms = 0, crest = 1;
+
+        // Key by the full time in samples, including rate, oversampling and
+        // adaptive release. Keep the two directions independent on transients.
+        struct TimeCoefficient
+        {
+            double samples = -1.0, value = 0.0;
+            double get(double duration) noexcept
+            {
+                if (duration != samples)
+                {
+                    samples = duration;
+                    value = std::exp(-1.0 / duration);
+                }
+                return value;
+            }
+        };
+        TimeCoefficient attack, release;
     };
 
     double fs = 48000.0;
@@ -2017,6 +2218,7 @@ private:
     int optoLongEventAgeMaxSamples = 1, optoShortEventGapSamples = 1, optoShortEventAgeMaxSamples = 1;
     float fetTilt = 0, fetHardwareGain = 1.0f;
     float fetColourCorner250 = 0.0f, fetColourPeakRelease = 0.0f, fetLowT3Corner300 = 0.0f;   // updateRateCoefficients
+    float fetFifthPole = 0.0f, fetFifthRate = 0.0f;
     float fetColourDcAlpha = 0.0f;                                                            // updateRateCoefficients
     bool fetConvolutionUnity = false;   // the FET convolution's IR is the unit impulse (prepare)
     float busHardwareGain = 1.0f;
@@ -2060,6 +2262,8 @@ private:
 
     void updateRateCoefficients(float sr) noexcept
     {
+        digitalPeakCoeff = std::exp(-1.0f / (0.1f * sr));
+        digitalRmsCoeff = std::exp(-1.0f / (0.3f * sr));
         // Match trial B's float arithmetic: processing rate divided by OS,
         // then a host-rate pole. Cache only the coefficient, never its history.
         const float busControlRate = sr / static_cast<float>(osFactor);
@@ -2096,7 +2300,10 @@ private:
         vcaDetectorFloorPower = std::pow(10.0f, vcaLaw::kDetectorFloorDb * 0.1f);
         vcaDetectorRise = std::pow(10.0f, vcaLaw::kDetectorRiseDbPerMs * 100.0f / static_cast<float>(fs));
         vcaRmsCoeff = std::exp(-1.0f / (kVcaRmsSeconds * static_cast<float>(fs)));
-        optoCell.setRate(sr);
+        // The detector sees the oversampled stream. At 176.4/192 kHz
+        // advance light and charge at 88.2/96 kHz, keeping audio and the
+        // element meter at the full mode rate. Host FIR delay still uses fs.
+        optoCell.setRate(sr, OptoBandwidth::halfDetectorRate(sr));
         optoColourPeakRelease = std::exp(-optoInvSampleRate / 0.040f);
         optoShortEventRelease = std::exp(-optoInvSampleRate / 0.030f);
         optoEventDropSlowRelease = std::exp(-optoInvSampleRate / 0.120f);
@@ -2134,6 +2341,11 @@ private:
         fetTilt = 1.0f - std::exp(-2.0f * kDuskPi * 800.0f / sr);
         // processFET's colour-stage one-poles, in the form it computed them on every sample.
         fetColourCorner250 = 1.0f - std::exp(-2.0f * kDuskPi * 250.0f / sr);
+        // The phase split runs at the audio processing rate. The measured
+        // phase error scales with the host sample period, even at equal sr.
+        const float fifthWarp = std::tan(kDuskPi * std::min(0.45f, 5000.0f / sr));
+        fetFifthPole = (1.0f - fifthWarp) / (1.0f + fifthWarp);
+        fetFifthRate = std::clamp(static_cast<float>(48000.0 / fs) + 48000.0f / sr - 0.5f, 0.0f, 1.5f);
         fetColourPeakRelease = std::exp(-1.0f / (0.1f * sr));
         fetLowT3Corner300 = 1.0f - std::exp(-2.0f * kDuskPi * 300.0f / sr);
         fetColourDcAlpha = 1.0f / (1.0f + kDuskTwoPi * 10.0f / sr);
@@ -2430,16 +2642,33 @@ private:
 
     // fetFeedbackK3 / K2 / LowFrequencyK2: one reduction grid (dB, the call site's
     // -gainToDecibels(envelope + 0.001f) coordinate) and the three coefficient tables on it.
-    static constexpr std::array<float, 18> kFetFeedbackColourGridDb{{
-        0.0f, 0.5f, 1.0f, 2.0f, 3.0f, 4.5f, 6.0f, 8.0f, 10.0f, 12.5f, 15.0f, 18.0f, 21.0f, 24.0f, 27.0f, 30.0f, 34.0f, 40.0f}};
-    static constexpr std::array<float, 18> kFetFeedbackK3Coefficients{{
-        -0.0037833666f, -0.0042293137f, -0.0047683814f, -0.0045133834f, -0.0042467434f, -0.0041645253f, -0.004137338f, -0.00410022f, -0.0040682144f, -0.0035717501f, -0.0029148753f, -0.0017307282f, -0.00040785203f, 1.9968795e-05f, -0.00047855233f, -0.0002712117f, 0.00094335334f, 0.0021579184f}};
-    static constexpr std::array<float, 18> kFetFeedbackK2Coefficients{{
-        -0.0037055267f, -0.003938718f, -0.0040902914f, -0.0029706408f, -0.0024666698f, -0.0020234112f, -0.0013229456f, -0.00048062025f, 0.00044876084f, 0.0016075863f, 0.0029288072f, 0.0044594146f, 0.006332474f, 0.009714308f, 0.014136585f, 0.016536158f, 0.01659756f, 0.016658964f}};
-    static constexpr std::array<float, 18> kFetFeedbackLowFrequencyK2Coefficients{{
-        -0.0005223149f, -0.0004777339f, -0.00043315292f, -0.00045875664f, -0.000630866f, -0.0010258019f, 9.901148e-05f, 0.0014718693f, 0.0021234842f, 0.0023899924f, 0.0021970607f, 0.0020121632f, 0.0020844045f, 0.0020459061f, 0.002141804f, 0.0021757928f, 0.0021054293f, 0.0020350656f}};
-    // The grid row a reduction falls in (clamped to 0..40 dB) and its fraction of the interval below it; row 18
-    // past the last point (NaN lands there). One search serves all three tables.
+    // Resolve the change in even-harmonic slope around 9 dB on
+    // its own interval. Interpolate the existing fifth at that midpoint.
+    static constexpr std::array<float, 19> kFetFeedbackColourGridDb{{
+        0.0f, 0.5f, 1.0f, 2.0f, 3.0f,
+        4.5f, 6.0f, 8.0f, 9.0f, 10.0f,
+        12.5f, 15.0f, 18.0f, 21.0f, 24.0f,
+        27.0f, 30.0f, 34.0f, 40.0f}};
+    // Taper the extra cubic drive in and out across moderate reduction.
+    // Increasing the shallow rows too pushes the first-cycle peak below
+    // its reference range. Leave the deep sign change and All alone.
+    static constexpr std::array<float, kFetFeedbackColourGridDb.size()> kFetFeedbackK3Coefficients{{
+        -0.0037833666f, -0.0042293137f, -0.0047683814f, -0.0045133834f, -0.0042467434f,
+        -0.0041645253f, -0.004137338f, -0.0041412222f, -0.004165741515f, -0.00419026083f,
+        -0.00380747885f, -0.00312104469f, -0.00178265005f, -0.00040785203f, 1.9968795e-05f,
+        -0.00047855233f, -0.0002712117f, 0.00094335334f, 0.0021579184f}};
+    static constexpr std::array<float, kFetFeedbackColourGridDb.size()> kFetFeedbackK2Coefficients{{
+        -0.0037055267f, -0.004003718f, -0.0040552914f, -0.0029706408f, -0.0024666698f,
+        -0.0020234112f, -0.0013229456f, -0.00048062025f, 0.0005040703f, 0.00077876084f,
+        0.0018525863f, 0.0031288072f, 0.0046194146f, 0.006332474f, 0.009714308f,
+        0.014136585f, 0.016536158f, 0.01659756f, 0.016658964f}};
+    static constexpr std::array<float, kFetFeedbackColourGridDb.size()> kFetFeedbackLowFrequencyK2Coefficients{{
+        -0.0005223149f, -0.0004777339f, -0.00073315292f, 8.124336e-05f, -0.000230866f,
+        -0.0005758019f, 0.00049901148f, 0.0014718693f, 0.00159767675f, 0.0017234842f,
+        0.0022299924f, 0.00191720767f, 0.00076094688f, 0.00044596405f, 0.00044361079f,
+        0.000691804f, 0.0007757928f, 0.0011054293f, 0.0010350656f}};
+    // One search gives all three tables the upper row and interpolation
+    // fraction for a reduction in 0..40 dB. NaN maps one past the last row.
     struct FetColourRow
     {
         size_t row;
@@ -2482,13 +2711,14 @@ private:
     };
     static const FetColourPacked& fetColourPackedRow(size_t row) noexcept
     {
-        static constexpr std::array<FetColourPacked, 18> packed = [] {
+        static constexpr std::array<FetColourPacked, kFetFeedbackColourGridDb.size()> packed = [] {
             const auto& g = kFetFeedbackColourGridDb;
             const auto& a = kFetFeedbackK2Coefficients;
             const auto& b = kFetFeedbackK3Coefficients;
             const auto& c = kFetFeedbackLowFrequencyK2Coefficients;
-            std::array<FetColourPacked, 18> rows{};
-            rows[0] = {{0.0f, 1.0f, a.back(), 0.0f, b.back(), 0.0f, c.back(), 0.0f}};
+            std::array<FetColourPacked, kFetFeedbackColourGridDb.size()> rows{};
+            // A negative width gives the non-finite fallback an empty cache interval.
+            rows[0] = {{0.0f, -1.0f, a.back(), 0.0f, b.back(), 0.0f, c.back(), 0.0f}};
             for (size_t i = 1; i < rows.size(); ++i)
                 rows[i] = {{g[i - 1], g[i] - g[i - 1], a[i - 1], a[i] - a[i - 1], b[i - 1], b[i] - b[i - 1],
                             c[i - 1], c[i] - c[i - 1]}};
@@ -2496,7 +2726,7 @@ private:
         }();
         return packed[row];
     }
-    static float fetFeedbackColourAt(const std::array<float, 18>& coefficients, FetColourRow at) noexcept
+    static float fetFeedbackColourAt(const std::array<float, kFetFeedbackColourGridDb.size()>& coefficients, FetColourRow at) noexcept
     {
         return at.row < coefficients.size()
             ? coefficients[at.row - 1] + at.fraction * (coefficients[at.row] - coefficients[at.row - 1])
@@ -3351,6 +3581,69 @@ private:
                     + fraction * (memoryDb[i] - memoryDb[i - 1]);
             }
         return memoryDb.back();
+    }
+
+    struct FetAllCharge
+    {
+        float weight = 0.0f;
+        float settledReductionDb = 0.0f;
+        float slowChargeDb = 0.0f;
+        float minimumReductionDb = -1.3f;
+        float maximumReductionDb = 60.0f;
+    };
+
+    static FetAllCharge fetAllCharge(float drivenLevelDb, float thresholdDb,
+                                    float releasePosition) noexcept
+    {
+        // Fifteen-second 1 kHz renders of the 1176 at Release .5 and .66595
+        // resolved the steady transfer and the roughly 2 s charge separately.
+        // The fitted knee predicts the held-out -6.5 and -6 dB drives. The
+        // overload model also holds the hard ceiling at the clockwise Input
+        // stop. Outside the measured Release interval, fade to the existing
+        // law at the pot ends, which have separate programme recovery checks.
+        const auto smooth = [](float x) noexcept {
+            x = std::clamp(x, 0.0f, 1.0f);
+            return x * x * (3.0f - 2.0f * x);
+        };
+        const float shiftedDrive = drivenLevelDb - (thresholdDb + 10.0f);
+        // The long-tone sweep resolves the bottom of the knee and the
+        // overload region. Blend back to the existing law in the middle.
+        const float kneeWeight = smooth(-shiftedDrive * 0.2f);
+        const float overloadWeight = smooth((shiftedDrive - 26.0f) / 3.0f);
+        const float releaseWeight = smooth(releasePosition * 2.0f)
+            * smooth((1.0f - releasePosition) / (1.0f - 0.66595459f));
+        const float pot = std::clamp((releasePosition - 0.5f)
+            / (0.66595459f - 0.5f), 0.0f, 1.0f);
+        if (kneeWeight > 0.0f)
+        {
+            const float expansion = fetAllProcessorCorrectionDb(
+                std::min(drivenLevelDb, -8.145f));
+            const float over = std::max(0.0f, shiftedDrive + 8.034f
+                + 0.420f * pot);
+            const float kneeReduction = 0.8992f * over * over
+                / (over + 1.1747f);
+            const float charge = (4.10f - 0.45f * pot)
+                * smooth(over * 4.0f);
+            return {kneeWeight * releaseWeight, expansion + kneeReduction,
+                    charge, expansion, 60.0f};
+        }
+
+        if (overloadWeight > 0.0f)
+        {
+            constexpr size_t all = 4;
+            const float threshold = kFetBlackVoice.thresholdsDb[all]
+                + thresholdDb + 10.0f;
+            const float slope = kFetBlackVoice.reductionSlopes[all];
+            constexpr float capLevel = kFetBlackVoice.maximumDetectorLevelsDb[all];
+            const float cap = slope * (capLevel - threshold)
+                + fetAllProcessorCorrectionDb(capLevel);
+            const float settled = slope * (drivenLevelDb - threshold)
+                + fetAllProcessorCorrectionDb(drivenLevelDb)
+                + 0.035f + 0.291f * pot;
+            return {overloadWeight * releaseWeight,
+                    std::min(60.0f, settled), 5.0f, -1.3f, cap};
+        }
+        return {};
     }
 
     static float fetRatioAttackScale(const FetVoice& voice, int ratioIndex) noexcept
@@ -4627,13 +4920,16 @@ private:
         bool valid = false;
         int ratioIndex = 0;
         float thresholdControlDb = 0.0f, attackPosition = 0.0f, releasePosition = 0.0f, sr = 0.0f;
-        float releaseDepthDb = 0.0f;
+        double invReleaseDepthDb = 0.0, fastDepthScale = 0.0, heldDepthScale = 0.0;
         float releaseScale = 0.0f;      // fbReleaseSeconds x the Release knob's factor x the ratio's scale
-        // fbTipReferenceShare: releaseScale and releaseDepthDb at the nominal Release position (0 while it is off)
-        float releaseScaleNominal = 0.0f, releaseDepthDbNominal = 0.0f;
+        // fbTipReferenceShare: the same terms at the nominal Release position (0 while it is off)
+        float releaseScaleNominal = 0.0f;
+        double invReleaseDepthDbNominal = 0.0;
         float releaseDecades = 0.0f;    // the Release knob's factor, in decades relative to its value at 0.5
         float tipShare = 0.0f;          // fbTipReferenceShare, times the voice's fast-Release share past nominal
         float fullCharge = 0.0f, lagStep = 1.0f;
+        float shallowRelease = 0.0f;   // extra knee slowing at the slow end of the Release pot
+        float fastKneeScale = 0.0f;
         float kneeKnob = 0.0f;          // fbReleaseKneeShare x the knee release's knob factor (4:1)
         double kneeDeepDb = 0.0;        // past this reduction kneeKnob exp(-G / g0) < 2^-25 (+ 0.01 dB margin)
         float tipDenominator = 1.0f;    // fullCharge, or fullCharge (1 - riseOnly / 2)
@@ -4641,7 +4937,8 @@ private:
         float attackLoadDb = 0.0f, maximumReductionDb = 0.0f, turnOnBiasDb = 0.0f;
         double tailStepCharging = 0.0, tailStepReleasing = 0.0;
         double creepStepCharging = 0.0, creepStepReleasing = 0.0;   // fbCreepShare's state, per sample
-        float tailInputDecay = 0.0f;    // fbTailInputLimit's peak follower, per sample
+        float tailInputDecay = 0.0f, phaseInputDecay = 0.0f;
+        float kneeSupportFloor = 0.0f, kneeSupportInvWidth = 1.0f, kneeHandoffGrDb = 0.0f;
         float slowReleaseKnob = 0.0f;   // the slow population's release knob factor
         float slowChargeStep = 0.0f;
     };
@@ -4683,7 +4980,7 @@ private:
             const FetFeedbackTerms nominal
                 = fetFeedbackKnobTermsAt(ratioIndex, thresholdControlDb, attackPosition, fetNominalRelease, sr);
             t.releaseScaleNominal = nominal.releaseScale;
-            t.releaseDepthDbNominal = nominal.releaseDepthDb;
+            t.invReleaseDepthDbNominal = nominal.invReleaseDepthDb;
             // The Release knob's load toward its fast end (FetVoice::fastReleaseLoadDb, fastReleaseTipShares).
             const float faster = nominal.releaseDecades - t.releaseDecades;
             if (faster > 0.0f)
@@ -4724,10 +5021,27 @@ private:
                 fetDynamics.fbReleaseTaperCurve)
             : releasePosition;
         const float releaseOffset = releaseTravel - 0.5f;
+        float attackDecades = fetDynamics.fbAttackCurve * attackOffset * attackOffset
+                            - fetDynamics.fbAttackSlope * attackOffset;
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
+        {
+            // At 4:1 the quadratic turns back near the slow stop. Use a
+            // monotone slow taper and concentrate the extra charge at the
+            // fast end so the mid-travel first-cycle peaks stay intact.
+            if (attackOffset < 0.0f)
+                attackDecades = -0.315f * fetDynamics.fbAttackSlope * attackOffset;
+            else if (attackPosition > 0.9f)
+            {
+                // The 4 kHz burst timing levels off over the last 2.5%
+                // of travel. Keep the measured midrange out of that taper.
+                const float fast = attackPosition - 0.9f;
+                const float stop = 0.25f * fetDynamics.fbAttackCurve
+                                 - 0.5f * fetDynamics.fbAttackSlope - 0.11f;
+                attackDecades = std::max(stop, attackDecades - 32.0f * fast * fast);
+            }
+        }
         float attackSeconds = fetDynamics.fbAttackSeconds
-            * std::exp(decade * (fetDynamics.fbAttackCurve * attackOffset
-                                    * attackOffset
-                                 - fetDynamics.fbAttackSlope * attackOffset))
+            * std::exp(decade * attackDecades)
             * std::pow(fetRatioAttackScale(*fetVoice, ratioIndex),
                        fetDynamics.fbRatioExponent);
         // The Attack knob's SLO detent at its counter-clockwise stop (FET BLUE): its attack scale and threshold raise
@@ -4760,6 +5074,13 @@ private:
                 1.0e-3f, potEnd - fetDynamics.fbReleasePotStart);
             const float travel = std::min(1.0f, std::max(
                 0.0f, (potEnd - releasePosition) / potSpan));
+            t.shallowRelease = 0.94f * travel * travel * (3.0f - 2.0f * travel);
+            // At shallow reduction the measured ripple peaks later than the
+            // pot law predicts. Ease the leak near the end of its travel,
+            // returning to the measured full-speed response at the stop.
+            if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
+                t.fastKneeScale = 0.275f * std::max(0.0f, std::min(
+                    (releasePosition - 0.775f) / 0.075f, (1.0f - releasePosition) / 0.15f));
             const float travelAtHalf = std::min(1.0f, std::max(
                 0.0f, (potEnd - 0.5f) / potSpan));
             releaseKnobDecades = std::log10(
@@ -4772,12 +5093,22 @@ private:
             releaseFastEnd = std::max(
                 0.0f, 1.0f - travel / std::max(travelAtHalf, 1.0e-3f));
         }
-        t.releaseDepthDb = (fetDynamics.fbReleaseDepthDb
+        const float releaseDepthDb = (fetDynamics.fbReleaseDepthDb
                 + fetDynamics.fbReleaseDepthFastDb
                     * releaseFastEnd * releaseFastEnd)
             * std::pow(ratioSlope / (1.0f - ratioSlope)
                            * (1.0f - unitSlope) / unitSlope,
                        fetDynamics.fbReleaseDepthRatioExponent);
+        t.invReleaseDepthDb = 1.0 / static_cast<double>(std::max(releaseDepthDb, 1.0f));
+        // Black's 8:1 and 12:1 recover faster after an isolated burst than
+        // after repeated bursts at the same depth. Fade out by mid travel.
+        if (voice.measuredChain && (ratioIndex == 1 || ratioIndex == 2) && releasePosition < 0.5f)
+        {
+            const float slow = 1.0f - 2.0f * releasePosition;
+            const float share = (ratioIndex == 2 ? 0.335f : 0.16f) * slow * (2.0f - slow);
+            t.fastDepthScale = (1.0 - share) * t.invReleaseDepthDb;
+            t.heldDepthScale = (1.0 + 0.6 * share) * t.invReleaseDepthDb;
+        }
         t.releaseScale = fetDynamics.fbReleaseSeconds
             * std::exp(decade * releaseKnobDecades)
             * fetRatioReleaseScale(voice, ratioIndex);
@@ -4828,7 +5159,21 @@ private:
         const double creepSecondsReleasing = std::max(1.0e-4f, fetDynamics.fbCreepReleaseSeconds);
         t.creepStepCharging = std::exp(-1.0 / (creepSecondsCharging * sr));
         t.creepStepReleasing = std::exp(-1.0 / (creepSecondsReleasing * sr));
-        t.tailInputDecay = std::exp(-1.0f / (std::max(fetDynamics.fbTailInputReleaseSeconds, 1.0e-4f) * sr));
+        const float peakSamples = std::max(fetDynamics.fbTailInputReleaseSeconds, 1.0e-4f) * sr;
+        t.tailInputDecay = std::exp(-1.0f / peakSamples);
+        t.phaseInputDecay = std::exp(-0.5f / peakSamples);
+        if (fetVoice->measuredChain && (ratioIndex == fetVoice->unitRatio || ratioIndex == 1))
+            t.kneeSupportFloor = decibelsToGain(thresholdControlDb - 11.4f);
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
+        {
+            // Fade the stationary knee remap in over a 3 dB band that ends
+            // 3 dB below the measured knee floor. The margin covers the
+            // detector peak's droop on low-frequency held tones.
+            t.kneeHandoffGrDb = fetReferenceReductionDb(voice, thresholdControlDb + 6.01f,
+                                                         ratioIndex, thresholdControlDb);
+            t.kneeSupportInvWidth = 1.0f / (decibelsToGain(thresholdControlDb - 8.4f)
+                - t.kneeSupportFloor);
+        }
         t.slowReleaseKnob = std::exp(decade * releaseKnobDecades
             * (fetDynamics.fbSlowReleaseKnobExponent - 1.0f));
         t.slowChargeStep = std::exp(-1.0f / (std::max(fetDynamics.fbSlowChargeSeconds, 1.0e-4f) * sr));
@@ -4873,28 +5218,101 @@ private:
         return lanesD<L>(v);
     }
 
+    // Complex residuals in millionths of the fundamental on the shared
+    // reduction grid. Each axis has a value at half Release and a change
+    // up to nominal Release. The fifth starts above 1 dB of reduction.
+    static std::array<float, 4> fetOddAt(size_t row, float rate, float release) noexcept
+    {
+        struct Point { float negativeReal, realRise, imag, imagRise; };
+        static constexpr std::array<Point, kFetFeedbackColourGridDb.size()> points{{
+            {}, {}, {}, {6, 4, -0.6f, -0.9f}, {11, 8, -1, -2}, {16, 12, 0.5f, -1},
+            {22, 15, 1.5f, -3}, {28, 16, 3, -4}, {30.5f, 15.5f, 4.5f, -5}, {33, 15, 6, -6}, {37, 13, 7, -3},
+            {38, 12, 3, -5}, {39, 11, -3, -8}, {40, 11, -8, -10}, {41, 11, -11, -10},
+            {42, 11, -14, -12}, {44, 11, -15, -9}, {51, 8, -10, -10}, {51, 8, -10, -10}
+        }};
+        const auto& p = points[row];
+        const float faster = std::clamp((release - 0.5f) / (fetNominalRelease - 0.5f), 0.0f, 1.0f);
+        const float re = -rate * (p.negativeReal + faster * p.realRise);
+        const float im = p.imag + faster * p.imagRise + 0.2f * (1.0f - rate) * (p.negativeReal - p.imag);
+        // Compensate the weighted T5 source's gain and phase at 1 kHz,
+        // fading the correction to zero at the slow end of Release.
+        const float scale = std::min(1.0f, 2.0f * release) * (1.0e-6f / 0.90f);
+        // The third also has a release-dependent component. A real cubic
+        // alone cannot follow its phase as the cell moves into deep reduction.
+        struct Third { float real, realRise, imag, imagRise; };
+        static constexpr std::array<Third, kFetFeedbackColourGridDb.size()> third{{
+            {}, {0, -5, 0, 0}, {0, -2, 0, 0}, {-6, -2, 2, 0}, {-11, -5, 2, 1},
+            {-13, -12, 5, 2}, {-15, -17, 9, 2}, {-17, -17, 13, 1}, {-16, -15, 15, 2},
+            {-15, -13, 16, 2}, {-15, -13, 20, 4}, {-14, -13, 14, 3}, {-31, -11, 4, -6},
+            {-40, -11, -6, -12}, {-20, -18, -13, -15}, {-24, -17, -15, -15},
+            {-3, -14, -16, -18}, {4, -37, -7, -14}, {4, -37, -7, -14}
+        }};
+        const auto& t = third[row];
+        const float depth = std::max(0.0f, kFetFeedbackColourGridDb[row] - 1.0f);
+        const float highRate = std::clamp(2.0f * (1.0f - rate), 0.0f, 1.0f);
+        const float real = t.real + faster * t.realRise + highRate * std::min(depth * 1.60f, 24.0f)
+            * (1.0f + 0.40f * faster);
+        const float imag = t.imag + faster * t.imagRise + highRate * std::min(depth * 0.17f, 4.0f);
+        // Resolve onto the direct and all-pass axes at the third harmonic.
+        // The normalized cubic contributes a small, opposite fifth from
+        // the peak follower's ripple. Cancel that component on both axes.
+        const float direct = scale * 0.90f * (1.132f * real + 0.581f * imag);
+        const float shifted = scale * 0.90f * (0.038f * real + 1.272f * imag);
+        return {{scale * (re - 0.04f * im) + 0.022f * direct,
+                 scale * (im + 0.04f * re) + 0.022f * shifted, direct, shifted}};
+    }
+
     // fetFeedbackK2 / K3 / LowFrequencyK2 at each lane's reduction: fetFeedbackColourRow's row and
     // fetFeedbackColourAt's arithmetic, lane by lane, on the packed rows (a NaN lane reads row 0 at fraction 0,
     // the last values, as At returns them past the last row).
-    template <class L>
-    static void fetFeedbackColourT(typename L::F grDb, typename L::F& k2, typename L::F& k3,
-                                   typename L::F& lowK2) noexcept
+    template <class L, bool paired>
+    std::array<typename L::F, 4> fetFeedbackColourT(typename L::F grDb, FetPhasePair<typename L::F>& pair,
+                                                    typename L::F* v, bool unitRatio, float release) const noexcept
     {
         using F = typename L::F;
-        const F zero = L::f(0.0f), top = L::f(40.0f);
-        const F clamped = L::sel(grDb < zero, zero, L::sel(top < grDb, top, grDb));   // std::clamp
-        const auto number = clamped == clamped;
-        const F g = L::sel(number, clamped, zero);
-        const FetColourPacked* rows[L::kLanes];
-        for (int lane = 0; lane < L::kLanes; ++lane)
-            rows[lane] = &fetColourPackedRow(laneM<L>(number, lane) ? fetColourRowIndex(laneF<L>(g, lane)) : 0);
-        F v[8];
-        lanes::vtranspose4(&rows[0]->v[0], &rows[L::kLanes - 1]->v[0], v);
-        lanes::vtranspose4(&rows[0]->v[4], &rows[L::kLanes - 1]->v[4], v + 4);
+        const bool useOdd = !paired && unitRatio;
+        // Reuse the packed row while every lane is inside its (low, high] interval.
+        // Grid boundaries are exact half-dB multiples. A zero-initialized row cannot hit.
+        F g = grDb;
+        if (!L::all((v[0] < g) && (g <= v[0] + v[1])))
+        {
+            const F zero = L::f(0.0f), top = L::f(40.0f);
+            const F clamped = L::sel(grDb < zero, zero, L::sel(top < grDb, top, grDb));
+            const auto number = clamped == clamped;
+            g = L::sel(number, clamped, zero);
+            const FetColourPacked* rows[L::kLanes];
+            float odd[L::kLanes][8];
+            for (int lane = 0; lane < L::kLanes; ++lane)
+            {
+                const size_t row = laneM<L>(number, lane) ? fetColourRowIndex(laneF<L>(g, lane)) : 0;
+                rows[lane] = &fetColourPackedRow(row);
+                // The row cache lives for one run with fixed Release and ratio.
+                if (useOdd)
+                {
+                    const auto low = fetOddAt(row ? row - 1 : 0, fetFifthRate, release);
+                    const auto high = fetOddAt(row, fetFifthRate, release);
+                    for (size_t i = 0; i < low.size(); ++i)
+                    {
+                        odd[lane][2 * i] = low[i];
+                        odd[lane][2 * i + 1] = high[i] - low[i];
+                    }
+                }
+            }
+            lanes::vtranspose4(&rows[0]->v[0], &rows[L::kLanes - 1]->v[0], v);
+            lanes::vtranspose4(&rows[0]->v[4], &rows[L::kLanes - 1]->v[4], v + 4);
+            if (useOdd)
+            {
+                lanes::vtranspose4(odd[0], odd[L::kLanes - 1], v + 8);
+                lanes::vtranspose4(odd[0] + 4, odd[L::kLanes - 1] + 4, v + 12);
+            }
+        }
         const F fraction = (g - v[0]) / v[1];
-        k2 = v[2] + fraction * v[3];
-        k3 = v[4] + fraction * v[5];
-        lowK2 = v[6] + fraction * v[7];
+        pair.k2 = v[2] + fraction * v[3];
+        pair.k3 = v[4] + fraction * v[5];
+        pair.lowK2 = v[6] + fraction * v[7];
+        if (useOdd) return {{v[8] + fraction * v[9], v[10] + fraction * v[11],
+                             v[12] + fraction * v[13], v[14] + fraction * v[15]}};
+        return {};
     }
 
     // The expansions' anchors (FETState's FetExpansion, FetExpansionD, FetPowExpansion) in lanes.
@@ -5084,6 +5502,13 @@ private:
     struct FetC6Lanes
     {
         typename L::F envelope, fastGrDb, feedbackLag, riseOnlyPreviousMagnitude, tilt, tailInputPeak;
+        // Scratch local to the block. Each phase pair starts and finishes inside one host frame.
+        FetPhasePair<typename L::F> pair{};
+        typename L::F colourRow[16]{};
+        typename L::F fifthDelay;
+        typename L::D kneeInputEnergy, kneeLowEnergy, kneeWindowSamples;
+        typename L::D kneePreviousInput, kneeTrimTargetDb, kneeTrimDb;
+        typename L::D kneeLowSquare, kneeLowCross, kneeLowFourth;
         typename L::F dc, prevSq, colourHighPassLow, colourHighPassLower, colourPeak, colourLow, colourLower;
         typename L::F colourLowPeak, colourLowDc, colourLowPrevSq, colourLowHarmonicDc, kneeCorrectionDb, kneeGain;
         typename L::F subBassHpState;
@@ -5131,8 +5556,18 @@ private:
         s.feedbackLag = f(&FETState::feedbackLag); s.riseOnlyPreviousMagnitude = f(&FETState::riseOnlyPreviousMagnitude);
         s.tilt = f(&FETState::tilt); s.dc = f(&FETState::dc); s.prevSq = f(&FETState::prevSq);
         s.tailInputPeak = f(&FETState::tailInputPeak);
+        s.kneeInputEnergy = g(&FETState::kneeInputEnergy);
+        s.kneeLowEnergy = g(&FETState::kneeLowEnergy);
+        s.kneeWindowSamples = g(&FETState::kneeWindowSamples);
+        s.kneePreviousInput = g(&FETState::kneePreviousInput);
+        s.kneeTrimTargetDb = g(&FETState::kneeTrimTargetDb);
+        s.kneeTrimDb = g(&FETState::kneeTrimDb);
+        s.kneeLowSquare = g(&FETState::kneeLowSquare);
+        s.kneeLowCross = g(&FETState::kneeLowCross);
+        s.kneeLowFourth = g(&FETState::kneeLowFourth);
         s.colourHighPassLow = f(&FETState::colourHighPassLow); s.colourHighPassLower = f(&FETState::colourHighPassLower);
         s.colourPeak = f(&FETState::colourPeak); s.colourLow = f(&FETState::colourLow);
+        s.fifthDelay = f(&FETState::fifthDelay);
         s.colourLower = f(&FETState::colourLower); s.colourLowPeak = f(&FETState::colourLowPeak);
         s.colourLowDc = f(&FETState::colourLowDc); s.colourLowPrevSq = f(&FETState::colourLowPrevSq);
         s.colourLowHarmonicDc = f(&FETState::colourLowHarmonicDc); s.kneeCorrectionDb = f(&FETState::kneeCorrectionDb);
@@ -5203,8 +5638,18 @@ private:
         f(&FETState::feedbackLag, s.feedbackLag); f(&FETState::riseOnlyPreviousMagnitude, s.riseOnlyPreviousMagnitude);
         f(&FETState::tilt, s.tilt); f(&FETState::dc, s.dc); f(&FETState::prevSq, s.prevSq);
         f(&FETState::tailInputPeak, s.tailInputPeak);
+        g(&FETState::kneeInputEnergy, s.kneeInputEnergy);
+        g(&FETState::kneeLowEnergy, s.kneeLowEnergy);
+        g(&FETState::kneeWindowSamples, s.kneeWindowSamples);
+        g(&FETState::kneePreviousInput, s.kneePreviousInput);
+        g(&FETState::kneeTrimTargetDb, s.kneeTrimTargetDb);
+        g(&FETState::kneeTrimDb, s.kneeTrimDb);
+        g(&FETState::kneeLowSquare, s.kneeLowSquare);
+        g(&FETState::kneeLowCross, s.kneeLowCross);
+        g(&FETState::kneeLowFourth, s.kneeLowFourth);
         f(&FETState::colourHighPassLow, s.colourHighPassLow); f(&FETState::colourHighPassLower, s.colourHighPassLower);
         f(&FETState::colourPeak, s.colourPeak); f(&FETState::colourLow, s.colourLow);
+        f(&FETState::fifthDelay, s.fifthDelay);
         f(&FETState::colourLower, s.colourLower); f(&FETState::colourLowPeak, s.colourLowPeak);
         f(&FETState::colourLowDc, s.colourLowDc); f(&FETState::colourLowPrevSq, s.colourLowPrevSq);
         f(&FETState::colourLowHarmonicDc, s.colourLowHarmonicDc); f(&FETState::kneeCorrectionDb, s.kneeCorrectionDb);
@@ -5247,6 +5692,7 @@ private:
     // The knob-derived values a C6 sample shares between its lanes, through the memos processFET reads them by.
     struct FetC6Knobs
     {
+        double kneeStep = 0.0;
         float inputGain = 1.0f, thresholdControlDb = 0.0f, attackPosition = 0.0f, releasePosition = 0.0f;
         float staticKnobK3 = 0.0f, outputGain = 1.0f, sr = 0.0f;
         int ratioIndex = 0;
@@ -5302,15 +5748,16 @@ private:
             k.scFilter = p.fetBlueScFilter.load(std::memory_order_relaxed);
         }
         k.sr = static_cast<float>(fs * osFactor);
+        k.kneeStep = 1.0 / (0.220 * k.sr);
         k.external = external;
         return k;
     }
 
     // A carried evaluation holds only under the knobs it was taken with: a lane whose key differs drops it.
     template <class L>
-    static void holdCarryUnder(FetC6Lanes<L>& s, const FetC6Knobs& k) noexcept
+    static void holdCarryUnder(FetC6Lanes<L>& s, const FetC6Knobs& k, float rate) noexcept
     {
-        const FetCarryKey key{k.ratioIndex, k.thresholdControlDb, k.attackPosition, k.releasePosition, k.sr};
+        const FetCarryKey key{k.ratioIndex, k.thresholdControlDb, k.attackPosition, k.releasePosition, rate};
         bool held[L::kLanes];
         for (int lane = 0; lane < L::kLanes; ++lane)
         {
@@ -5340,12 +5787,7 @@ private:
             const float d = breaks[last] - breaks[last - 1];
             return (((c[3] * d + c[2]) * d + c[1]) * d + c[0]) * fetAmplifierReference;
         }
-        int low = 0, high = last;            // breaks[low] <= x < breaks[high]
-        while (high - low > 1)
-        {
-            const int middle = (low + high) / 2;
-            if (breaks[middle] <= x) low = middle; else high = middle;
-        }
+        const int low = fetBlueAmplifierSegment(x);
         const auto& c = v.amplifierCubics[static_cast<size_t>(low)];
         const float d = x - breaks[low];
         return (((c[3] * d + c[2]) * d + c[1]) * d + c[0]) * fetAmplifierReference;
@@ -5353,18 +5795,24 @@ private:
 
     // FET BLACK's measured colour stage on the C6 arm (FetVoice::measuredChain): `compressed`, the signal behind
     // the gain element, with its measured even and odd terms added.
-    template <class L>
-    typename L::F fetC6MeasuredColour(FetC6Lanes<L>& s, const FetC6Knobs& k, typename L::F compressed) noexcept
+    template <class L, bool paired>
+    typename L::F fetC6MeasuredColour(FetC6Lanes<L>& s, const FetC6Knobs& k, typename L::F compressed,
+                                       bool refresh, typename L::F incoming) noexcept
     {
         using F = typename L::F;
-        using lanes::vmax; using lanes::vabs;
+        using lanes::vabs;
         const auto Kf = [](float x) noexcept { return L::f(x); };
         const auto clampF = [](F v, F lo, F hi) noexcept { return L::sel(v < lo, lo, L::sel(hi < v, hi, v)); };
         const auto all = L::m(true);
         F saturated = compressed;
-        const F grDb = -expandedGainToDecibelsT<L>(s.colourGrDb, s.envelope + Kf(0.001f), all);
-        F k2, k3, lowFrequencyK2;
-        fetFeedbackColourT<L>(grDb, k2, k3, lowFrequencyK2);
+        std::array<F, 4> oddGain{};
+        if (refresh)
+        {
+            const F grDb = -expandedGainToDecibelsT<L>(s.colourGrDb, incoming + Kf(0.001f), all);
+            oddGain = fetFeedbackColourT<L, paired>(grDb, s.pair, s.colourRow,
+                                                     k.ratioIndex == fetVoice->unitRatio, k.releasePosition);
+        }
+        const F k2 = s.pair.k2, k3 = s.pair.k3, lowFrequencyK2 = s.pair.lowK2;
         constexpr float kFetBroadbandK3SourceLimit = 8.0f;
         const F k3Source = clampF(saturated, Kf(-kFetBroadbandK3SourceLimit), Kf(kFetBroadbandK3SourceLimit));
         const F sq = saturated * saturated;
@@ -5383,12 +5831,11 @@ private:
         const F colourHighPassedAbs = vabs(colourHighPassed);
         s.colourPeak = L::sel(colourHighPassedAbs >= s.colourPeak, colourHighPassedAbs,
                               colourHighPassedAbs + (s.colourPeak - colourHighPassedAbs) * colourPeakRelease);
-        // The C6 arm's broadband fifth is zero (fetBroadbandK5 stays with the arms that run the earlier cell), and
-        // so are the low band's third and fifth (below): their terms are left out. Each was 0 times a finite value,
-        // a signed zero, which left the sums unchanged (no output bit moved over the identity scenarios and the
-        // lane fuzz). The high-passed peak above keeps running for the All-buttons arm.
+        // Keep the peak running for All-buttons as well as the 4:1 fifth.
         const F colourLowCoeff = Kf(fetColourCorner250);
-        s.colourLow = s.colourLow + colourLowCoeff * (saturated - s.colourLow);
+        // The first low pass has the same input, pole and reset in both bands,
+        // including while All-buttons is active. Keep both histories in sync.
+        s.colourLow = s.colourHighPassLow;
         s.colourLower = s.colourLower + colourLowCoeff * (s.colourLow - s.colourLower);
         const F colourLowSq = s.colourLower * s.colourLower;
         const F colourLowH2 = alpha * (s.colourLowDc + colourLowSq - s.colourLowPrevSq);
@@ -5398,43 +5845,191 @@ private:
         const F colourLowerAbs = vabs(s.colourLower);
         s.colourLowPeak = L::sel(colourLowerAbs >= s.colourLowPeak, colourLowerAbs,
                                  colourLowerAbs + (s.colourLowPeak - colourLowerAbs) * colourLowPeakRelease);
-        const F lowNormalised = clampF(s.colourLower / vmax(s.colourLowPeak, Kf(1.0e-9f)), Kf(-1.0f), Kf(1.0f));
-        const F low2 = lowNormalised * lowNormalised;
-        const F low4 = low2 * low2;
-        const F lowHarmonicDrive = clampF(grDb / Kf(14.0f), Kf(0.0f), Kf(1.0f));
-        // The C6 loop's own ripple supplies the odd harmonics the fitted K3 / K5 terms stood in for on the
-        // earlier cell (2026-10-15/16): only the even term runs on this arm.
-        F lowHarmonics = s.colourLowPeak * lowHarmonicDrive * (Kf(0.0037f) * (Kf(8.0f) * low4 - Kf(8.0f) * low2));
-        // (The shallow-knee cell runs only with the loop off: processFET.)
-        s.colourLowHarmonicDc = s.colourLowHarmonicDc + (Kf(1.0f) - alpha) * (lowHarmonics - s.colourLowHarmonicDc);
-        lowHarmonics = lowHarmonics - s.colourLowHarmonicDc;
+        // Keep tracking the peak for All-buttons. The feedback arm already
+        // supplies H4 through gain ripple, so let the legacy DC blocker relax
+        // towards zero without adding another fourth harmonic.
+        s.colourLowHarmonicDc = s.colourLowHarmonicDc + (Kf(1.0f) - alpha) * (-s.colourLowHarmonicDc);
         saturated = saturated + (k2 * h2 + lowFrequencyK2 * colourLowH2
-            + k3 * k3Source * k3Source * k3Source
-            + lowHarmonics);
+            + k3 * k3Source * k3Source * k3Source - s.colourLowHarmonicDc);
         if (k.staticKnobK3 != 0.0f)
         {
             const F settledSource = clampF(saturatedBeforeColour, Kf(-1.0f), Kf(1.0f));
             saturated = saturated + k3 * Kf(k.staticKnobK3) * settledSource * settledSource * settledSource;
         }
+        // This fit is for the single-step loop. The paired solver interpolates
+        // its gain across two phases and has a different ripple phase.
+        if (!paired && k.ratioIndex == fetVoice->unitRatio)
+        {
+            // Normalize on the sum of the complementary band peaks. Weight
+            // by the high band without rotating the source itself, which
+            // would multiply its frequency-dependent phase by five.
+            const F inverse = Kf(1.0f) / lanes::vmax(s.colourPeak + s.colourLowPeak,
+                                                     lanes::vmax(vabs(compressed), Kf(1.0e-9f)));
+            const F x = compressed * inverse;
+            const F xx = x * x;
+            const F weight = s.colourPeak * inverse;
+            const F weighted = compressed * (weight * weight);
+            const F fifth = weighted * ((Kf(16.0f) * xx - Kf(20.0f)) * xx + Kf(5.0f));
+            const F third = weighted * (Kf(4.0f) * xx - Kf(3.0f));
+            // Both components share the linear all-pass. It is in quadrature
+            // at 5 kHz, with the phase at 3 kHz accounted for in fetOddAt().
+            const F input = fifth * oddGain[1] + third * oddGain[3];
+            const F shifted = Kf(fetFifthPole) * input - s.fifthDelay;
+            const F delay = input - Kf(fetFifthPole) * shifted;
+            s.fifthDelay = L::sel(lanes::visfinite(delay), delay, Kf(0.0f));
+            saturated = saturated + (fifth * oddGain[0] + shifted + third * oddGain[2]);
+        }
+        else
+            s.fifthDelay = Kf(0.0f);
         return saturated;
     }
 
-    // One C6 sample on the lanes' channels (`channels[lane]`): the colour stage, the detector, the loop, the knee
-    // and the output stage of processFET's vintage arm. `partnerSample` is the linked partner's driven sample
-    // (MultiCompDSP's link feed, zero when unlinked or mono), `transientFactor` the transient shaper's factor.
+    // Low-band fifth, in millionths of the fundamental. Interpolate the
+    // measured residual in drive, before the reduction law flattens out.
+    static float fetLowFifth(float drive) noexcept
+    {
+        struct Point { float db, ppm; };
+        static constexpr Point curve[] = {
+            {-10, 0}, {-9.7f, -2.3f}, {-9.55f, -2.0f}, {-9.4f, 0}, {-8.8f, 0},
+            {-8, 7.5f}, {-7.4f, 8}, {-6.8f, 5}, {-6.4f, -7}, {-5.5f, -4},
+            {-4.8f, 0}, {-4, 20}, {0, 24}, {4, 45}, {8, 78}, {10, 55},
+            {14, -15}, {19, -80}, {25, -105}, {30, -90}, {34, -78}, {40, 0}
+        };
+        if (drive <= curve[0].db) return 0.0f;
+        for (size_t i = 1; i < std::size(curve); ++i)
+            if (drive < curve[i].db)
+            {
+                const auto& a = curve[i - 1];
+                const auto& b = curve[i];
+                return a.ppm + (drive - a.db) * (b.ppm - a.ppm) / (b.db - a.db);
+            }
+        return 0.0f;
+    }
+
+    template <class L, bool paired>
+    typename L::F advanceFetKneeTrim(FetC6Lanes<L>& s, const FetC6Knobs& k,
+                                     typename L::D input, typename L::D filtered) const noexcept
+    {
+        using D = typename L::D;
+        using lanes::visfinite;
+        const D zero = L::d(0.0);
+        const D one = L::d(1.0);
+        const auto valid = visfinite(input) && visfinite(filtered);
+        input = L::sel(valid, input, zero);
+        const D low = L::sel(valid, input - filtered, zero);
+
+        // Take whole-cycle energy so the trim cannot follow the rectified
+        // ripple into H3. Bound the window when there are no crossings.
+        const auto complete = ((input >= zero) && (s.kneePreviousInput < zero))
+            || (s.kneeWindowSamples >= L::d(0.080 * k.sr));
+        if (L::any(complete))
+        {
+            constexpr float kneeStartDb = -10.55f;
+            constexpr float kneeWidthDb = 2.30f;
+            const float release = std::clamp((k.releasePosition - 0.5f)
+                / (fetNominalRelease - 0.5f), 0.0f, 1.0f);
+            const float trim = fetDynamics.fbKneeTrimDb * (1.0f - 1.465f * release);
+            double square[L::kLanes]{}, cross[L::kLanes]{}, fourth[L::kLanes]{};
+            const auto target = whereF<L>(complete, L::f(0.0f), [&](int lane) noexcept {
+                const double energy = laneD<L>(s.kneeInputEnergy, lane);
+                const double power = energy / std::max(1.0, laneD<L>(s.kneeWindowSamples, lane));
+                if (!(power > 1.0e-30)) return 0.0f;
+                const float drive = static_cast<float>(10.0 * std::log10(2.0 * power))
+                    - (k.thresholdControlDb + 10.0f);
+                if (drive <= kneeStartDb || drive >= (paired || k.external ? -4.0f : 40.0f)) return 0.0f;
+                const float fade = std::clamp((-4.0f - drive) / 2.0f, 0.0f, 1.0f);
+                // The 5 Hz detector's complementary taps are in quadrature.
+                // At 100 Hz the low tap has 1 / (1 + 20^2) of the power.
+                // Limit its weight below that band and fade it out above.
+                constexpr double ratio = 100.0 / 5.0;
+                constexpr double normalization = 1.0 + ratio * ratio;
+                const double lowEnergy = laneD<L>(s.kneeLowEnergy, lane);
+                if (!paired && !k.external && lowEnergy > (0.05 / normalization) * energy)
+                {
+                    const double band = normalization * lowEnergy / energy;
+                    const auto ramp = [drive](float start, float end) noexcept {
+                        return std::clamp((drive - start) / (end - start), 0.0f, 1.0f);
+                    };
+                    const double weight = std::clamp((band - 0.05) / 0.95, 0.0, 1.0) / std::max(1.0, band);
+                    const float onset = ramp(-10.5f, -10.46f);
+                    const double scale = -2.0e-6 * weight / power * onset * onset * (3.0f - 2.0f * onset) * fade;
+                    const float radial = std::clamp(9.0f * (drive + 9.36f), -2.8f, 32.0f)
+                        + 3.5f * (ramp(-10.0f, -9.6f) - ramp(-9.6f, -9.0f));
+                    const float lag = -15.4f + 8.4f * ramp(-10.0f, -9.6f)
+                        + 11.0f * ramp(-9.0f, -8.75f) + 12.0f * ramp(-8.75f, -8.0f)
+                        - 23.0f * ramp(-6.75f, -6.4f);
+                    // Rotate the measured third into the detector's phase.
+                    square[lane] = ratio * ratio * scale * (0.98f * radial - 0.20f * lag);
+                    cross[lane] = ratio * scale * (0.98f * lag + 0.20f * radial);
+                    // For normalized low and high taps q and p, multiplying
+                    // the signal by q p (4 q^2 - 1) cancels the third.
+                    const double fifth = 2.0e-6 * ratio * weight / power * fetLowFifth(drive);
+                    // At higher reductions the third tracks the same sign
+                    // and broad turnover as the fifth.
+                    cross[lane] -= fifth * (1.0 + 1.7 * ramp(-4.0f, 1.0f));
+                    fourth[lane] = 2.0 * ratio * ratio * fifth / (power * std::max(1.0, band));
+                }
+                if (drive >= -4.0f) return 0.0f;
+                const float x = std::clamp((drive - kneeStartDb) / kneeWidthDb, 0.0f, 1.0f);
+                const float shape = x + x * (1.0f - x);
+                // First-order approximation of dB lost in the detector high-pass.
+                const float tapLoss = std::clamp(static_cast<float>(4.342944819 * lowEnergy / energy), 0.0f, 0.12f);
+                return shape * fade * fade * (3.0f - 2.0f * fade) * (trim - tapLoss);
+            });
+            s.kneeTrimTargetDb = L::sel(complete, L::toD(target), s.kneeTrimTargetDb);
+            s.kneeLowSquare = L::sel(complete, lanesD<L>(square), s.kneeLowSquare);
+            s.kneeLowCross = L::sel(complete, lanesD<L>(cross), s.kneeLowCross);
+            s.kneeLowFourth = L::sel(complete, lanesD<L>(fourth), s.kneeLowFourth);
+        }
+        s.kneeInputEnergy = L::sel(complete, zero, s.kneeInputEnergy) + input * input;
+        s.kneeLowEnergy = L::sel(complete, zero, s.kneeLowEnergy) + low * low;
+        s.kneeWindowSamples = L::sel(complete, zero, s.kneeWindowSamples) + one;
+        s.kneePreviousInput = input;
+        s.kneeTrimDb = s.kneeTrimDb + L::d(k.kneeStep) * (s.kneeTrimTargetDb - s.kneeTrimDb);
+        D correction = L::d(0.11512925465) * s.kneeTrimDb;
+        if (!paired && !k.external)
+        {
+            const D cross = s.kneeLowCross + low * low * s.kneeLowFourth;
+            const D ripple = low * (low * s.kneeLowSquare + (input - low) * cross);
+            correction = correction + L::sel(ripple < L::d(-0.001), L::d(-0.001),
+                L::sel(ripple > L::d(0.001), L::d(0.001), ripple));
+        }
+        else
+            s.kneeLowSquare = s.kneeLowCross = s.kneeLowFourth = zero;
+        // Third-order expansion of exp for the sub-dB trim.
+        return L::toF(one + correction * (one + correction * (L::d(0.5) + correction * L::d(1.0 / 6.0))));
+    }
+
+    // Keep the feedback step in the oversampled loop so the compiler can
+    // retain lane state across phases on the measured target.
+#if defined(__aarch64__) && defined(__clang__) && defined(__OPTIMIZE__)
+#define MC2_FET_INLINE __attribute__((always_inline))
+#else
+#define MC2_FET_INLINE
+#endif
+
     template <class L>
-    typename L::F fetC6Step(FetC6Lanes<L>& s, const FetC6Knobs& k, const int* channels, typename L::F input,
-                            typename L::F sidechain, typename L::F partnerSample,
-                            typename L::F transientFactor) noexcept
+    struct FetPost
+    {
+        typename L::F compressed, kneeGain, incoming;
+        typename L::D input, filtered;
+        float outputGain;
+    };
+
+    // Detector and gain for one phase. The colour and output stages have no feedback into the detector.
+    // `partnerSample` is the linked partner's driven sample
+    // (MultiCompDSP's link feed, zero when unlinked or mono), `transientFactor` the transient shaper's factor.
+    template <class L, bool paired>
+    MC2_FET_INLINE
+    FetPost<L> fetC6Step(FetC6Lanes<L>& s, const FetC6Knobs& k, const FetFeedbackTerms& terms,
+                         typename L::F input, typename L::F sidechain, typename L::F partnerSample,
+                         typename L::F transientFactor, bool first, bool skipPartnerFilter = false) noexcept
     {
         using F = typename L::F;
         using D = typename L::D;
-        using lanes::vmax; using lanes::vabs; using lanes::visfinite;
+        using lanes::vmax; using lanes::vabs;
         const auto Kf = [](float x) noexcept { return L::f(x); };
         const auto Kd = [](double x) noexcept { return L::d(x); };
-        const auto clampF = [](F v, F lo, F hi) noexcept { return L::sel(v < lo, lo, L::sel(hi < v, hi, v)); };
-        const auto all = L::m(true);
-        const float sr = k.sr;
         const F gained = input * Kf(k.inputGain);
         // The low-frequency section ahead of the gain element (lfAheadHz).
         F gainedAhead = gained;
@@ -5447,16 +6042,7 @@ private:
             s.lfAheadZ2 = Kd(c[2]) * x - Kd(c[4]) * y;
             gainedAhead = L::toF(y);
         }
-        const F compressed = gainedAhead * s.envelope;
-        // Vintage FET saturation is inside the feedback loop. The sidechain must see this signal, not the
-        // post-envelope shortcut (see processFET for the colour stage's measurements).
-        F saturated = compressed;
-        if (fetVoice->measuredChain)
-            saturated = fetC6MeasuredColour<L>(s, k, compressed);
-        else if (fetVoice->amplifierPieces > 0)
-            saturated = whereF<L>(all, compressed, [&](int lane) noexcept {
-                return fetAmplifierSample(laneF<L>(compressed, lane)); });
-
+        const F incoming = s.envelope;
         // Candidate C6: the loop below charges from the audio path itself, rectified through the side chain's
         // high-pass (fbTapHighPassHz), OR-ed with the linked partner's (zero when unlinked or mono); see
         // processFET's notes. fbRectifierImbalance (eps; 0 = symmetric): eps < 0 weights the positive half
@@ -5468,9 +6054,10 @@ private:
             z2 = Kd(c[2]) * x - Kd(c[4]) * y;
             return y;
         };
-        D own = highPass(L::toD(k.external ? sidechain * Kf(k.inputGain) : gained),
-                         s.feedbackHpZ1, s.feedbackHpZ2);
-        D partner = highPass(L::toD(partnerSample * Kf(k.inputGain)), s.partnerHpZ1, s.partnerHpZ2);
+        const D detectorInput = L::toD(k.external ? sidechain * Kf(k.inputGain) : gained);
+        const D detectorPartner = L::toD(partnerSample * Kf(k.inputGain));
+        D own = highPass(detectorInput, s.feedbackHpZ1, s.feedbackHpZ2);
+        D partner = skipPartnerFilter ? Kd(0.0) : highPass(detectorPartner, s.partnerHpZ1, s.partnerHpZ2);
         if (fetVoice->scFilterSections > 0)
         {
             // The voice's side-chain filter (FetVoice) runs on both taps whether or not its switch is in, so the
@@ -5486,23 +6073,141 @@ private:
                 return shelf(fetScFilter[2], x, z3) * Kd(fetScFilterGain);
             };
             const D ownFiltered = filter(own, s.scFilterZ1, s.scFilterZ2, s.scFilterZ3);
-            const D partnerFiltered = filter(partner, s.scFilterPartnerZ1, s.scFilterPartnerZ2, s.scFilterPartnerZ3);
+            const D partnerFiltered = skipPartnerFilter ? Kd(0.0) : filter(partner, s.scFilterPartnerZ1, s.scFilterPartnerZ2, s.scFilterPartnerZ3);
             if (k.scFilter)
             {
                 own = ownFiltered;
                 partner = partnerFiltered;
             }
         }
+        if constexpr (L::kLanes == 2)
+            if (skipPartnerFilter) partner = L::swap(own);
         const double imbalance = fetDynamics.fbRectifierImbalance;
         const auto rectify = [imbalance, Kd](D x) noexcept {
             if (imbalance > 0.0) return L::sel(x < Kd(0.0), -x * Kd(1.0 - imbalance), vabs(x));
             if (imbalance < 0.0) return L::sel(x > Kd(0.0), x * Kd(1.0 + imbalance), vabs(x));
             return vabs(x);
         };
-        const F feedbackMagnitude = L::toF(vmax(rectify(own), rectify(partner)));
+        const D ownMagnitude = rectify(own);
+        const D partnerMagnitude = rectify(partner);
+        const F feedbackMagnitude = L::toF(vmax(ownMagnitude, partnerMagnitude));
         // The tilt keeps running for the All-buttons arm, which reads it.
         s.tilt = s.tilt + Kf(fetTilt) * (feedbackMagnitude - s.tilt);
-        advanceFetFeedback<L>(s, feedbackMagnitude, k, transientFactor);
+        const bool supportsKnee = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
+        if (fetVoice->measuredChain || fetDynamics.fbTailInputLimit > 0.5f)
+            s.tailInputPeak = vmax(feedbackMagnitude, s.tailInputPeak * Kf(paired ? terms.phaseInputDecay : terms.tailInputDecay));
+        if constexpr (paired)
+        {
+            if (first)
+            {
+                if (!supportsKnee) s.kneeGain = Kf(1.0f);
+                s.pair.firstMagnitude = feedbackMagnitude;
+                s.pair.firstTransient = transientFactor;
+            }
+            else
+                advanceFetControl<L, true>(s, k, terms, Kf(0.5f) * (s.pair.firstTransient + transientFactor),
+                                           s.pair.firstMagnitude, feedbackMagnitude);
+        }
+        else
+            advanceFetControl<L, false>(s, k, terms, transientFactor, feedbackMagnitude, feedbackMagnitude);
+
+        // Use the incoming gain on the first phase and 75% of the update on the second.
+        // Holding both at the incoming gain overshoots on fast attacks.
+        F appliedGain = incoming;
+        if constexpr (paired)
+            if (!first) appliedGain = s.envelope + Kf(0.25f) * (incoming - s.envelope);
+        const F compressed = gainedAhead * appliedGain;
+        const auto usePartner = partnerMagnitude > ownMagnitude;
+        return {compressed, s.kneeGain, incoming, L::sel(usePartner, detectorPartner, detectorInput),
+                L::sel(usePartner, partner, own), k.outputGain};
+    }
+
+    template <class L, bool paired>
+    MC2_FET_INLINE
+    typename L::F fetPost(FetC6Lanes<L>& s, const FetC6Knobs& k, const int* channels,
+                          const FetPost<L>& post, bool refresh) noexcept
+    {
+        using F = typename L::F;
+        using D = typename L::D;
+        using lanes::vabs;
+        const auto Kf = [](float x) noexcept { return L::f(x); };
+        const auto Kd = [](double x) noexcept { return L::d(x); };
+        const auto all = L::m(true);
+        const float sr = k.sr;
+        const bool supportsKnee = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
+        const F compressed = post.compressed;
+        F saturated = compressed;
+        if (fetVoice->measuredChain)
+            saturated = fetC6MeasuredColour<L, paired>(s, k, compressed, refresh, post.incoming);
+        else if (fetVoice->amplifierPieces > 0)
+            saturated = whereF<L>(all, compressed, [&](int lane) noexcept {
+                return fetAmplifierSample(laneF<L>(compressed, lane)); });
+
+        // The output stage. The sag gain (All-buttons only) and this arm's recovery gain are 1; the products stay
+        // (with denormals flushed, x * 1 is not x for a subnormal x).
+        F out = saturated * Kf(1.0f);
+        out = out * (post.kneeGain * Kf(1.0f));
+        if (fetVoice->measuredChain)
+        {
+            if (!fetConvolutionUnity)
+                out = whereF<L>(all, out, [&](int lane) noexcept {
+                    return fetConvolution.processSample(laneF<L>(out, lane), channels[lane]); });
+            out = out * Kf(fetHardwareGain);
+        }
+        if (fetDynamics.lfHpOn > 0.5f)
+        {
+            const auto& h = fetLfHighPass;
+            const D x = L::toD(out);
+            const D y = Kd(h[0]) * x + s.lfHpZ1;
+            s.lfHpZ1 = Kd(h[1]) * x - Kd(h[3]) * y + s.lfHpZ2;
+            s.lfHpZ2 = Kd(h[2]) * x - Kd(h[4]) * y;
+            out = L::toF(y);
+        }
+        else
+        {
+            const float hpfAlpha = 1.0f - std::exp(-2.0f * kDuskPi * 5.0f / sr);
+            s.subBassHpState = s.subBassHpState + Kf(hpfAlpha) * (out - s.subBassHpState);
+            out = out - s.subBassHpState;
+        }
+        if (supportsKnee && fetDynamics.fbKneeTrimDb != 0.0f)
+        {
+            out = out * advanceFetKneeTrim<L, paired>(s, k, post.input, post.filtered);
+        }
+        else if (L::any(s.kneeWindowSamples > Kd(0.0)))
+        {
+            s.kneeInputEnergy = s.kneeLowEnergy = s.kneeWindowSamples = Kd(0.0);
+            s.kneePreviousInput = s.kneeTrimTargetDb = s.kneeTrimDb = Kd(0.0);
+            s.kneeLowSquare = s.kneeLowCross = s.kneeLowFourth = Kd(0.0);
+        }
+        // The installed model is linear throughout the measured steady range, then bends startup peaks toward a
+        // ~7.1 linear ceiling (processFET documents the fit).
+        const F drivenOutput = out * Kf(post.outputGain);
+        // The internal 4:1 output sweep remains linear to about 5 before
+        // bending towards the same maximum. Its first-cycle limit is separate.
+        const bool internalUnit = supportsKnee && !k.external;
+        const float ceilingKnee = internalUnit ? 5.0f : 1.97879118f;
+        const float ceilingSpan = internalUnit ? 2.143f : 5.16417142f;
+        const float ceilingScale = internalUnit ? 1.37f : 6.11998526f;
+        const auto above = !(vabs(drivenOutput) <= Kf(ceilingKnee));
+        if (!MC2_UNLIKELY(L::any(above))) return drivenOutput;
+        return whereF<L>(above, drivenOutput, [&](int lane) noexcept {
+            const float driven = laneF<L>(drivenOutput, lane);
+            const float limited = ceilingKnee + ceilingSpan * (2.0f / kDuskPi)
+                * std::atan((std::abs(driven) - ceilingKnee) / ceilingScale);
+            return std::copysign(limited, driven); });
+    }
+
+    template <class L, bool paired>
+    MC2_FET_INLINE
+    void advanceFetControl(FetC6Lanes<L>& s, const FetC6Knobs& k, const FetFeedbackTerms& terms,
+                           typename L::F transientFactor, typename L::F magnitude, typename L::F second) const noexcept
+    {
+        using F = typename L::F;
+        using lanes::visfinite;
+        const auto Kf = [](float x) noexcept { return L::f(x); };
+        const auto clampF = [](F v, F lo, F hi) noexcept { return L::sel(v < lo, lo, L::sel(hi < v, hi, v)); };
+        const bool supportsKnee = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
+        advanceFetFeedback<L, paired>(s, magnitude, k, terms, transientFactor, second);
         // Below All-buttons the envelope's ceiling is 1.
         s.envelope = clampF(s.envelope, Kf(0.001f), Kf(1.0f));
         s.envelope = L::sel(visfinite(s.envelope), s.envelope, Kf(1.0f));
@@ -5515,14 +6220,11 @@ private:
         // with the reduction and the tail population only adds to it, so the other two populations read on the
         // law bound it from below: when that bound clears the handoff by 0.01 dB on every lane, nothing below
         // can change the correction.
-        bool kneeCorrects = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
+        bool kneeCorrects = supportsKnee;
         if (kneeCorrects)
         {
             const F lowerReduction = L::toF(L::toD(s.fastGrDb) + s.slowGrDb);
-            F lowerSlope;
-            const F lowerInput = lowerReduction
-                + fetStaticOutputLevelDbT<L>(*fetVoice, lowerReduction, k.ratioIndex, k.thresholdControlDb, lowerSlope);
-            kneeCorrects = !L::all(lowerInput >= Kf(k.thresholdControlDb + 6.01f));
+            kneeCorrects = !L::all(lowerReduction >= Kf(terms.kneeHandoffGrDb));
         }
         if (kneeCorrects)
         {
@@ -5548,12 +6250,21 @@ private:
             {
                 const F onset = whereF<L>(inKnee, Kf(0.0f), [&](int lane) noexcept {
                     return fetReferenceKneeOnsetDb(laneF<L>(settledInputDb, lane), k.thresholdControlDb); });
+                // The static correction belongs to a driven knee.
+                // Below it, the stored control voltage can still reduce
+                // gain on the way back from a louder signal.
+                const F support = clampF((s.tailInputPeak - Kf(terms.kneeSupportFloor))
+                    * Kf(terms.kneeSupportInvWidth), Kf(0.0f), Kf(1.0f));
                 s.kneeCorrectionDb = L::sel(inKnee,
                     clampF((reductionDb - onset) * (Kf(1.0f) - handoff * handoff * (Kf(3.0f) - Kf(2.0f) * handoff)),
-                           Kf(-0.85f), Kf(0.85f)),
+                           Kf(-0.85f), Kf(0.85f))
+                        * support * support * (Kf(3.0f) - Kf(2.0f) * support),
                     s.kneeCorrectionDb);
             }
         }
+        if (!kneeCorrects)
+            s.kneeGain = Kf(1.0f);
+        else
         {
             float gains[L::kLanes];
             for (int lane = 0; lane < L::kLanes; ++lane)
@@ -5571,46 +6282,6 @@ private:
             }
             s.kneeGain = lanesF<L>(gains);
         }
-
-        // The output stage. The sag gain (All-buttons only) and this arm's recovery gain are 1; the products stay
-        // (with denormals flushed, x * 1 is not x for a subnormal x).
-        F out = saturated * Kf(1.0f);
-        out = out * (s.kneeGain * Kf(1.0f));
-        if (fetVoice->measuredChain)
-        {
-            if (!fetConvolutionUnity)
-                out = whereF<L>(all, out, [&](int lane) noexcept {
-                    return fetConvolution.processSample(laneF<L>(out, lane), channels[lane]); });
-            out = out * Kf(fetHardwareGain);
-        }
-        if (fetDynamics.lfHpOn > 0.5f)
-        {
-            const auto& h = fetLfHighPass;
-            const D x = L::toD(out);
-            const D y = Kd(h[0]) * x + s.lfHpZ1;
-            s.lfHpZ1 = Kd(h[1]) * x - Kd(h[3]) * y + s.lfHpZ2;
-            s.lfHpZ2 = Kd(h[2]) * x - Kd(h[4]) * y;
-            out = L::toF(y);
-        }
-        else
-        {
-            const float hpfAlpha = 1.0f - std::exp(-2.0f * kDuskPi * 5.0f / sr);
-            s.subBassHpState = s.subBassHpState + Kf(hpfAlpha) * (out - s.subBassHpState);
-            out = out - s.subBassHpState;
-        }
-        // The installed model is linear throughout the measured steady range, then bends startup peaks toward a
-        // ~7.1 linear ceiling (processFET documents the fit).
-        const F drivenOutput = out * Kf(k.outputGain);
-        constexpr float ceilingKnee = 1.97879118f;
-        constexpr float ceilingSpan = 5.16417142f;
-        constexpr float ceilingScale = 6.11998526f;
-        const auto above = !(vabs(drivenOutput) <= Kf(ceilingKnee));
-        if (!MC2_UNLIKELY(L::any(above))) return drivenOutput;
-        return whereF<L>(above, drivenOutput, [&](int lane) noexcept {
-            const float driven = laneF<L>(drivenOutput, lane);
-            const float limited = ceilingKnee + ceilingSpan * (2.0f / kDuskPi)
-                * std::atan((std::abs(driven) - ceilingKnee) / ceilingScale);
-            return std::copysign(limited, driven); });
     }
 
     // Candidate C6: one implicit step of the feedback gain computer (see
@@ -5618,9 +6289,11 @@ private:
     // envelope (the loop applies it), fastGrDb the charged capacitor, slowGrDb / slowTailGrDb the slow
     // populations; all in dB of reduction. creepGrDb, the creep element's state, is in dB of the threshold's
     // reading and adds no reduction.
-    template <class L>
+    template <class L, bool paired>
+    MC2_FET_INLINE
     void advanceFetFeedback(FetC6Lanes<L>& s, typename L::F magnitude, const FetC6Knobs& k,
-                             typename L::F transientFactor) const noexcept
+                            const FetFeedbackTerms& terms, typename L::F transientFactor,
+                            typename L::F second) const noexcept
     {
         using F = typename L::F;
         using D = typename L::D;
@@ -5633,10 +6306,8 @@ private:
         // then left out (a block-constant branch).
         const bool unitTransient = L::all(transientFactor == Kf(1.0f));
         const int ratioIndex = k.ratioIndex;
-        const float sr = k.sr;
+        const float sr = terms.sr;
         constexpr float dbToNeper = 0.11512925f;
-        const FetFeedbackTerms& terms = fetFeedbackKnobTerms(ratioIndex, k.thresholdControlDb, k.attackPosition,
-                                                             k.releasePosition, sr);
         const F tailDb = L::toF(s.slowTailGrDb);
         // fbTailKneeDb: the tail's own reading against what it adds.
         const float kneeDb = fetTailKneeDb();
@@ -5654,9 +6325,8 @@ private:
         // The leak slows with depth: 1 + G / D, and at 4:1 with
         // fbReleaseDepthExtraExponent p > 0 the term (P / De)^p is added to that
         // factor, 1 + G / D + (P / De)^p (De fbReleaseDepthExtraDb), P = slow +
-        // tail, the reduction the populations hold. The code applies it as the
-        // multiplier 1 + (P / De)^p / (1 + G / D), exactly 1 at the other ratios, so
-        // they and 4:1's verified rounding stay as they were.
+        // tail, the reduction the populations hold. Black's 8:1 and 12:1
+        // instead reduce the fast contribution to G at slow Release.
         // Measured on the reference unit at 4:1 (2026-10-15/16): its settled
         // Release-proportional ripple, the gain's droop within a cycle, sits 0.3-0.8
         // dB under the linear form's at 24-34 dB GR (fresh 1 kHz and 100 Hz grids);
@@ -5667,11 +6337,8 @@ private:
         // Programme reads 0.001-0.009 dB worse pooled with it and the constants
         // recalibrated alongside (no cell over 1 dB); that trade was accepted on
         // 2026-10-18.
-        const float releaseDepthDb = terms.releaseDepthDb;
         const D reductionSum = L::toD(s.fastGrDb) + s.slowGrDb + L::toD(tailAppliedDb);
-        // Divisions by block-constant values on the path to the leak are multiplications by their reciprocals
-        // (double; the products land on the same floats but for rare last-place ties).
-        const D depthRatio = reductionSum * Kd(1.0 / static_cast<double>(std::max(releaseDepthDb, 1.0f)));
+        D depthRatio = reductionSum * Kd(terms.invReleaseDepthDb);
         // (1 + G / D) (1 + (P / De)^p / (1 + G / D)) is 1 + G / D + (P / De)^p: summed instead (double; the float
         // result moves only at last-place ties), which saves the division.
         D extraDepth = Kd(0.0);
@@ -5680,6 +6347,14 @@ private:
                     vmax(Kd(0.0), (s.slowGrDb + L::toD(tailAppliedDb))
                         * Kd(1.0 / static_cast<double>(std::max(fetDynamics.fbReleaseDepthExtraDb, 1.0f)))),
                     static_cast<double>(fetDynamics.fbReleaseDepthExtraExponent), all);
+        else if (terms.fastDepthScale > 0.0)
+        {
+            // Discount only fast charge above 60% of the held reduction.
+            // Once slow and tail charge dominate, preserve their release.
+            const D weighted = L::toD(s.fastGrDb) * Kd(terms.fastDepthScale)
+                + (s.slowGrDb + L::toD(tailAppliedDb)) * Kd(terms.heldDepthScale);
+            depthRatio = vmin(depthRatio, weighted);
+        }
         const F releaseSeconds = L::toF(Kd(static_cast<double>(terms.releaseScale))
             * ((Kd(1.0) + depthRatio) + extraDepth));
         // dB charged per sample per unit of relative overshoot.
@@ -5694,23 +6369,32 @@ private:
         // sine's level (the tip balance below is told) or the first-cycle peak.
         const float riseOnly = std::clamp(fetDynamics.fbChargeRiseOnly, 0.0f, 1.0f);
         const M driveFalling = magnitude < s.riseOnlyPreviousMagnitude;
-        s.riseOnlyPreviousMagnitude = magnitude;
-        const F charge = riseOnly > 0.0f
+        s.riseOnlyPreviousMagnitude = second;
+        const F charge = !paired && riseOnly > 0.0f
             ? L::sel(driveFalling, Kf(fullCharge * lagStep * (1.0f - riseOnly)), Kf(fullCharge * lagStep))
             : Kf(fullCharge * lagStep);
-        // Knee release (fbReleaseKneeShare a, fbReleaseKneeDb g0,
-        // fbReleaseKneeKnobExponent beta; a = 0 off). At 4:1, whose soft knee
-        // is the onset remap below, the fast capacitor lets go more slowly
-        // near the knee: its leak time x (1 + a (1 / k)^beta exp(-G / g0)), G the
-        // reduction the depth law reads, k the pot's release rate over its fast
-        // end. Read from the 1176's knee probes (100 Hz and 1 kHz, 1 dB steps
-        // across the knee, Release 0 / .5 / .666 / 1, 2026-10-15/16): its
-        // Release-proportional ripple there is 2.1x / 1.8x / 1.5x smaller than the
-        // plain cell's at 0.27 / 0.78 / 1.39 dB GR, and more so at slow Release
-        // positions (about k^0.4 on top of k). The same slowing is the 1176's
-        // last 10 % of a release step (rel90). 20:1 already matches without it.
-        // Past terms.kneeDeepDb the knee term is under 2^-25 and the float factor is exactly 1: lanes there skip
-        // the exponential (its anchor then refreshes later, from wherever the reduction returns to).
+        // Bound and solve on the stronger peak. Keep the direction of each
+        // diode current in time order before sorting the pair per lane.
+        F weaker = second, strongWeight = Kf(1.0f), weakWeight = Kf(1.0f);
+        if constexpr (paired)
+        {
+            const F falling = Kf(1.0f - riseOnly);
+            const F a = L::sel(driveFalling, falling, Kf(1.0f));
+            const F b = L::sel(second < magnitude, falling, Kf(1.0f));
+            const M firstStronger = magnitude >= second;
+            strongWeight = L::sel(firstStronger, a, b);
+            weakWeight = L::sel(firstStronger, b, a);
+            weaker = vmin(magnitude, second);
+            magnitude = vmax(magnitude, second);
+        }
+        // Rectify each overshoot separately. Averaging the magnitudes
+        // before clipping loses isolated peaks and creates foldback.
+        const auto combine = [&](F ratio, F other, F& over, F& effective) noexcept {
+            over = Kf(0.5f) * (strongWeight * (ratio - Kf(1.0f))
+                + weakWeight * vmax(Kf(0.0f), other - Kf(1.0f)));
+            effective = Kf(0.5f) * (strongWeight * ratio
+                + L::sel(other > Kf(1.0f), weakWeight * other, Kf(0.0f)));
+        };
         F kneeReleaseFactor = Kf(1.0f);
         if (fetDynamics.fbReleaseKneeShare > 0.0f && ratioIndex == fetVoice->unitRatio)
         {
@@ -5720,6 +6404,36 @@ private:
                     * expandedExpDT<L>(s.kneeExp,
                         -reductionSum * Kd(1.0 / static_cast<double>(std::max(fetDynamics.fbReleaseKneeDb, 1.0e-3f))),
                         !deep)));
+        }
+        // Black at 4:1 releases too quickly below one dB of reduction.
+        // Blend back to the original leak through the shoulder and at fast Release.
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio && L::any(reductionSum < Kd(1.18)))
+        {
+            const F x = vmin(Kf(1.0f), vmax(Kf(0.0f), (Kf(1.18f) - L::toF(reductionSum)) * Kf(1.0f / 0.30f)));
+            kneeReleaseFactor = kneeReleaseFactor * (Kf(1.0f) + Kf(terms.shallowRelease) * x * x * (Kf(3.0f) - Kf(2.0f) * x));
+        }
+        if (terms.fastKneeScale > 0.0f)
+        {
+            const F depth = L::toF(reductionSum);
+            const F weight = vmax(Kf(0.0f), vmin(Kf(1.0f), vmin(
+                (depth - Kf(0.40f)) * Kf(2.2f), (Kf(4.0f) - depth) * Kf(0.26f))));
+            kneeReleaseFactor = kneeReleaseFactor * (Kf(1.0f) + Kf(terms.fastKneeScale) * weight);
+        }
+        // Once the detector loses support, the lightly charged tail lets
+        // the fast capacitor drain sooner. A deep tail slows the last part
+        // of the discharge. Blend out before a new drive reaches the knee.
+        if (terms.kneeSupportFloor > 0.0f && L::any(s.tailInputPeak < Kf(terms.kneeSupportFloor)))
+        {
+            const auto unit = [Kf](F x) noexcept { return vmin(Kf(1.0f), vmax(Kf(0.0f), x)); };
+            const F unsupported = unit(Kf(2.0f) - s.tailInputPeak * Kf(2.0f / terms.kneeSupportFloor));
+            const F light = unit((Kf(0.40f) - tailDb) * Kf(3.0f));
+            const F low = unit((Kf(0.15f) - tailDb) * Kf(13.0f));
+            const F shallow = unit(Kf(3.0f) - s.fastGrDb);
+            const F deep = unit((tailDb - Kf(0.32f)) * Kf(5.0f));
+            const F released = unit((Kf(12.0f) - s.fastGrDb) * Kf(0.25f));
+            const F change = ratioIndex == 1 ? Kf(0.035f) - Kf(0.095f) * released
+                : Kf(0.155f) * light + Kf(0.30f) * shallow * low - Kf(0.037f) * deep * released;
+            kneeReleaseFactor = kneeReleaseFactor * (Kf(1.0f) - unsupported * change);
         }
         const F leak = smallExpT<L>(
             Kf(-1.0f) / (vmax(releaseSeconds * kneeReleaseFactor, Kf(1.0e-4f)) * Kf(sr)));
@@ -5735,7 +6449,7 @@ private:
         if (terms.tipShare > 0.0f)
         {
             const F nominalSeconds = L::toF(Kd(static_cast<double>(terms.releaseScaleNominal))
-                * ((Kd(1.0) + reductionSum * Kd(1.0 / static_cast<double>(std::max(terms.releaseDepthDbNominal, 1.0f))))
+                * ((Kd(1.0) + reductionSum * Kd(terms.invReleaseDepthDbNominal))
                    + extraDepth));
             const F nominalLeak = smallExpT<L>(
                 Kf(-1.0f) / (vmax(nominalSeconds * kneeReleaseFactor, Kf(1.0e-4f)) * Kf(sr)));
@@ -5897,8 +6611,11 @@ private:
             const F bracket = (unitTransient ? Kf(1.0f) + appliedSlope : (Kf(1.0f) + appliedSlope) / transientFactor)
                 + (creepOn ? Kf(1.0f) + slowSlope + creepSlope : Kf(1.0f) + slowSlope) * levelSlope
                 + floorSlope * (Kf(1.0f) + appliedSlope);
-            r.derivative = Kf(-2.0f) * u * ratio * Kf(dbToNeper) * bracket;
+            F effective = ratio;
             r.over = ratio - Kf(1.0f);
+            if constexpr (paired)
+                combine(ratio, weaker * growth * tipRatio, r.over, effective);
+            r.derivative = Kf(-2.0f) * u * effective * Kf(dbToNeper) * bracket;
             r.quotient = growth * tipRatio;
             r.levelSlope = bracket;
             r.slowSlope = (Kf(1.0f) + appliedSlope) * (Kf(1.0f) + floorSlope);
@@ -6014,12 +6731,17 @@ private:
         {
             const F exponent = Kf(dbToNeper) * (s.carryLevelSlope * (charge0 - s.carryCharge)
                 + s.carrySlowSlope * (slowFloat - s.carrySlow));
-            const F ratio = drive * s.carryQuotient * (Kf(1.0f) - exponent + Kf(0.5f) * exponent * exponent);
-            first.over = L::sel(carried, ratio - Kf(1.0f), first.over);
+            const F scale = Kf(1.0f) - exponent + Kf(0.5f) * exponent * exponent;
+            const F ratio = drive * s.carryQuotient * scale;
+            F over = ratio - Kf(1.0f);
+            F effective = ratio;
+            if constexpr (paired)
+                combine(ratio, weaker * s.carryQuotient * scale, over, effective);
+            first.over = L::sel(carried, over, first.over);
             first.weight = L::sel(carried, vmin(Kf(1.0f), s.carryWeight + s.carryWeightSlope * (u - s.carryU)),
                                   first.weight);
             first.weightSlope = L::sel(carried, s.carryWeightSlope, first.weightSlope);
-            first.derivative = L::sel(carried, Kf(-2.0f) * u * ratio * Kf(dbToNeper) * s.carryLevelSlope,
+            first.derivative = L::sel(carried, Kf(-2.0f) * u * effective * Kf(dbToNeper) * s.carryLevelSlope,
                                       first.derivative);
         }
         const F initial = first.over;
@@ -6084,6 +6806,17 @@ private:
                                                  restSlope, lawSlope);
             slowApplied = L::sel(kneeApplied, L::toF(s.slowGrDb + L::toD(applied)), slow);
         }
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
+        {
+            // At 4:1 the early gain curve is steeper than the settled one.
+            // The measured difference changes sign around 22 dB. Let the
+            // slow population fade it in after onset and out as it fills.
+            const F held = L::toF(s.slowGrDb);
+            const F weight = vmax(Kf(0.0f), vmin(Kf(1.0f) - held * Kf(0.40f),
+                vmin(held * Kf(75.0f), (charged - Kf(4.0f)) * Kf(0.16f))));
+            const F correction = vmin(Kf(0.60f), (charged + slowApplied - Kf(22.0f)) * Kf(0.040f));
+            slowApplied = slowApplied + correction * weight;
+        }
         s.envelope = expandedDecibelsToGainT<L>(s.envelopeGain, unitTransient ? -(charged + slowApplied)
                                                                               : -(charged + slowApplied) / transientFactor, all);
         F unusedSlope;
@@ -6099,7 +6832,6 @@ private:
             // reduction keeps under it; once the signal falls, the tail stops filling. A tail above it is not
             // pulled down: it lets go toward its settled size at the present charge, as without the limit. Lanes
             // whose tail is not charging keep their target as it is (the limit cannot bind there).
-            s.tailInputPeak = vmax(magnitude, s.tailInputPeak * Kf(terms.tailInputDecay));
             const F held = kneeDb > 0.0f ? tailControl : tailDb;
             const M charging = tailTarget > held;
             if (L::any(charging))
@@ -6161,10 +6893,29 @@ private:
         }
     }
 
+#undef MC2_FET_INLINE
+
     // processFET's C6 arm over a run of oversampled samples on the lanes' channels, their state held in lanes
     // throughout (processFetC6Block).
+    bool useFetPhasePairs(int factor) const noexcept
+    {
+        // The optional lag model needs its own update on every phase.
+        return factor == 4 && fetDynamics.fbAttackLagRatio <= 0.0f;
+    }
+
     template <class L>
     void fetC6Run(const int* channels, const MultiCompParameterState& p, bool external, int samples, int factor,
+                  const float* outputDb, const float* const* audio, const float* const* sidechain,
+                  const float* const* partner, float* const* out) noexcept
+    {
+        if (useFetPhasePairs(factor))
+            fetC6Phases<L, true>(channels, p, external, samples, factor, outputDb, audio, sidechain, partner, out);
+        else
+            fetC6Phases<L, false>(channels, p, external, samples, factor, outputDb, audio, sidechain, partner, out);
+    }
+
+    template <class L, bool paired>
+    void fetC6Phases(const int* channels, const MultiCompParameterState& p, bool external, int samples, int factor,
                   const float* outputDb, const float* const* audio, const float* const* sidechain,
                   const float* const* partner, float* const* out) noexcept
     {
@@ -6173,16 +6924,54 @@ private:
         for (int lane = 0; lane < n; ++lane)
         {
             state[lane] = &(fetVoiceIndex == 1 ? fetBlue : fet)[static_cast<size_t>(channels[lane])];
+            state[lane]->pendingPhase = false;
             fetInputTransformerResting[static_cast<size_t>(channels[lane])] = true;
         }
         FetC6Lanes<L> lanesState;
         loadC6(lanesState, state);
+        // A full link can share the opposite detector only while both the input
+        // and every filter delay match. A partial link can leave distinct tails.
+        bool skipPartnerFilter = false;
+        if constexpr (n == 2)
+        {
+            const auto same = [](typename L::D a, typename L::D b) noexcept {
+                const auto reversed = L::swap(b);
+                return std::memcmp(&a, &reversed, sizeof a) == 0;
+            };
+            const auto* detector = external ? sidechain : audio;
+            const auto& z = lanesState;
+            skipPartnerFilter = partner && partner[0] == detector[1] && partner[1] == detector[0]
+                && same(z.partnerHpZ1, z.feedbackHpZ1) && same(z.partnerHpZ2, z.feedbackHpZ2)
+                && same(z.scFilterPartnerZ1, z.scFilterZ1) && same(z.scFilterPartnerZ2, z.scFilterZ2)
+                && same(z.scFilterPartnerZ3, z.scFilterZ3);
+        }
+        else
+        {
+            // A missing partner feeds zero, but its filters can still ring
+            // after leaving stereo. Skip only once all delays are at rest.
+            const auto& z = lanesState;
+            skipPartnerFilter = !partner && z.partnerHpZ1 == 0.0 && z.partnerHpZ2 == 0.0
+                && z.scFilterPartnerZ1 == 0.0 && z.scFilterPartnerZ2 == 0.0 && z.scFilterPartnerZ3 == 0.0;
+        }
         // FET BLACK's Transient extension; FET BLUE has none.
         const float transientAmount = fetVoiceIndex == 0 ? p.fetTransient.load(std::memory_order_relaxed) : 0.0f;
+        // MultiCompDSP snapshots the controls for this run. Only the Output
+        // ramp can change within it, and it is downstream of the feedback loop.
+        FetC6Knobs knobs = fetC6Knobs(p, external, outputDb[0]);
+        const float controlRate = paired ? knobs.sr * 0.5f : knobs.sr;
+        holdCarryUnder<L>(lanesState, knobs, controlRate);
+        const auto& terms = fetFeedbackKnobTerms(knobs.ratioIndex, knobs.thresholdControlDb,
+                                                 knobs.attackPosition, knobs.releasePosition, controlRate);
+        // Run the independent colour and output filters in short batches at 4x. This keeps
+        // their histories in registers outside the feedback solver. Save the ramp gain with
+        // each phase and drain every batch inside this call, including a one-frame tail.
+        constexpr int batch = 16;
+        constexpr int phasesPerBatch = batch * 4;
+        FetPost<L> buffer[paired ? phasesPerBatch : 1];
         for (int i = 0; i < samples; ++i)
         {
-            const FetC6Knobs knobs = fetC6Knobs(p, external, outputDb[i]);
-            holdCarryUnder<L>(lanesState, knobs);
+            if (i > 0 && !sameBits(outputDb[i], outputDb[i - 1]))
+                knobs = fetC6Knobs(p, external, outputDb[i]);
             for (int phase = 0; phase < factor; ++phase)
             {
                 const int k = i * factor + phase;
@@ -6204,9 +6993,39 @@ private:
                                                                                  transientAmount));
                     transientFactor = lanesF<L>(transient);
                 }
-                const auto y = fetC6Step<L>(lanesState, knobs, channels, lanesF<L>(input), lanesF<L>(sc),
-                                            lanesF<L>(partnerSample), transientFactor);
-                for (int lane = 0; lane < n; ++lane) out[lane][k] = laneF<L>(y, lane);
+                const auto post = fetC6Step<L, paired>(lanesState, knobs, terms, lanesF<L>(input), lanesF<L>(sc),
+                                                       lanesF<L>(partnerSample), transientFactor, (phase & 1) == 0, skipPartnerFilter);
+                if constexpr (paired)
+                    buffer[k % phasesPerBatch] = post;
+                else
+                {
+                    const auto y = fetPost<L, false>(lanesState, knobs, channels, post, true);
+                    for (int lane = 0; lane < n; ++lane) out[lane][k] = laneF<L>(y, lane);
+                }
+            }
+            if constexpr (paired)
+            {
+                const int frames = i % batch + 1;
+                if (frames != batch && i + 1 < samples) continue;
+                const int base = (i + 1 - frames) * 4;
+                for (int j = 0; j < frames * 4; ++j)
+                {
+                    const auto y = fetPost<L, true>(lanesState, knobs, channels, buffer[j], (j & 1) == 0);
+                    for (int lane = 0; lane < n; ++lane) out[lane][base + j] = laneF<L>(y, lane);
+                }
+            }
+        }
+        if constexpr (n == 2)
+        {
+            if (skipPartnerFilter)
+            {
+                // Carry both taps into a subsequent unlink or scalar block.
+                auto& z = lanesState;
+                z.partnerHpZ1 = L::swap(z.feedbackHpZ1);
+                z.partnerHpZ2 = L::swap(z.feedbackHpZ2);
+                z.scFilterPartnerZ1 = L::swap(z.scFilterZ1);
+                z.scFilterPartnerZ2 = L::swap(z.scFilterZ2);
+                z.scFilterPartnerZ3 = L::swap(z.scFilterZ3);
             }
         }
         storeC6(lanesState, state);
@@ -6246,12 +7065,28 @@ private:
             const float transientFactor = transientAmount > 0.01f
                 ? std::max(1.0f, transientShaper.process(input, ch, transientAmount)) : 1.0f;
             const FetC6Knobs knobs = fetC6Knobs(p, external, p.fetOutput.load(std::memory_order_relaxed));
-            holdCarryUnder<lanes::Lane1>(lanesState, knobs);
-            const float out = fetC6Step<lanes::Lane1>(lanesState, knobs, &ch, input, sidechain, partner, transientFactor);
+            const bool paired = useFetPhasePairs(osFactor);
+            const float controlRate = paired ? knobs.sr * 0.5f : knobs.sr;
+            holdCarryUnder<lanes::Lane1>(lanesState, knobs, controlRate);
+            const auto& terms = fetFeedbackKnobTerms(knobs.ratioIndex, knobs.thresholdControlDb,
+                                                     knobs.attackPosition, knobs.releasePosition, controlRate);
+            if (d.pendingPhase) lanesState.pair = d.partial;
+            const auto post = paired
+                ? fetC6Step<lanes::Lane1, true>(lanesState, knobs, terms, input, sidechain, partner,
+                                                 transientFactor, !d.pendingPhase)
+                : fetC6Step<lanes::Lane1, false>(lanesState, knobs, terms, input, sidechain, partner,
+                                                  transientFactor, true);
+            const float out = paired
+                ? fetPost<lanes::Lane1, true>(lanesState, knobs, &ch, post, !d.pendingPhase)
+                : fetPost<lanes::Lane1, false>(lanesState, knobs, &ch, post, true);
+            d.pendingPhase = paired && !d.pendingPhase;
+            if (d.pendingPhase) d.partial = lanesState.pair;
             storeC6(lanesState, state);
             return out;
         }
         auto& d = fet[ch];
+        d.pendingPhase = false;
+        d.fifthDelay = 0.0f;
         auto& inT = inputTransformerFet[ch];
         const float inputValue = p.fetInput.load(std::memory_order_relaxed);
         const float inputGain = memoized(fetInputGainMemo[0], inputValue, [](float v) noexcept {
@@ -6265,6 +7100,8 @@ private:
         if (fetInputTransformerResting[static_cast<size_t>(ch)])
         {
             inT.reset();
+            d.tailInputPeak = 0.0f;
+            d.clearKneeTrim();
             fetInputTransformerResting[static_cast<size_t>(ch)] = false;
         }
         const float transformedInput = inT.processSample(input, ch);
@@ -6558,6 +7395,7 @@ private:
         float reduction = 0.0f;
         float kneeTargetReduction = 0.0f;
         float kneeHandoff = 1.0f;
+        FetAllCharge allCharge;
         {
             const float detectorLevelDb = gainToDecibels(
                 std::max(detect, 1.0e-12f));
@@ -6609,7 +7447,12 @@ private:
                     reduction = fetReferenceReductionDb(
                         kFetBlackVoice, detectorLevelDb, ratioIndex, thresholdControlDb);
                 if (ratioIndex == 4)
+                {
                     reduction += fetAllProcessorCorrectionDb(detectorLevelDb);
+                    if (!external && p.fetTransient.load(std::memory_order_relaxed) <= 0.01f)
+                        allCharge = fetAllCharge(detectorLevelDb, thresholdControlDb,
+                                                fetReleasePositionOf(p));
+                }
             }
             if (p.fetTransient.load(std::memory_order_relaxed) > 0.01f)
                 reduction /= std::max(1.0f, transientShaper.process(
@@ -6650,7 +7493,7 @@ private:
                         + ratioSlowOffset
                         + 0.8f * attackPosition2 * attackPosition2)
                 : 0.0f;
-            const float fastTarget
+            float fastTarget
                 = reduction - slowTarget - allOverloadMemory;
             // At the three deep 4:1 drive points, the installed unit's 40--60
             // ms plateau exceeds ours by 0.567 / 0.545 / 0.684 dB while the
@@ -6666,11 +7509,11 @@ private:
             const float intermediateDepth = std::clamp(
                 (positiveReduction - 4.2865f) / (9.1406f - 4.2865f),
                 0.0f, 1.0f);
-            const float intermediateTarget = ratioIndex == 4
+            float intermediateTarget = ratioIndex == 4
                 ? allOverloadMemory
                 : std::min(slowTarget,
                     intermediateTargetCeilingDb * intermediateDepth);
-            const float longSlowTarget = ratioIndex == 4
+            float longSlowTarget = ratioIndex == 4
                 ? slowTarget : slowTarget - intermediateTarget;
             const float ratioAttackScale = fetRatioAttackScale(kFetBlackVoice, ratioIndex);
             const float baseFastAttackSeconds
@@ -6722,9 +7565,19 @@ private:
             const float allOverloadDepth = std::clamp(
                 (basePositiveReduction - 40.50f) / (41.75f - 40.50f),
                 0.0f, 1.0f);
-            const float slowAttackSeconds = ratioIndex == 4
+            float slowAttackSeconds = ratioIndex == 4
                 ? 1.50f - 1.05f * allOverloadDepth
                 : 0.95f + 0.55f * attackPosition2 * attackPosition2;
+            if (allCharge.weight > 0.0f)
+            {
+                fastTarget += allCharge.weight
+                    * (allCharge.settledReductionDb - allCharge.slowChargeDb - fastTarget);
+                longSlowTarget += allCharge.weight * (allCharge.slowChargeDb - longSlowTarget);
+                intermediateTarget *= 1.0f - allCharge.weight;
+                // The same slow charge explains the knee delay and the
+                // approach to the overload ceiling.
+                slowAttackSeconds += allCharge.weight * (2.04f - slowAttackSeconds);
+            }
             const float intermediateAttackSeconds = ratioIndex == 4
                 ? 5.0f : 0.010f;
             // Splitting a fixed target makes the practical 3--5 s "settled"
@@ -6826,13 +7679,25 @@ private:
             const float mappedFastReleaseSeconds
                 = fetProgrammeFastReleaseSeconds(releasePosition)
                     * ratioReleaseScale * exposureReleaseScale;
+            constexpr float allExpansionDb = 1.20005f;
+            float allReleaseSeconds = 0.020f;
+            if (ratioIndex == 4 && fetVoiceIndex == 0 && reduction < 0.0f
+                && releasePosition > 0.5f)
+            {
+                // Below the All-buttons knee, discharge towards the measured
+                // 3.5 ms time at the fast end of the Release pot (0.85 to 1).
+                const float releaseTravel = std::clamp(
+                    (releasePosition - 0.5f) / (0.85f - 0.5f), 0.0f, 1.0f);
+                const float expansion = std::clamp(-reduction / allExpansionDb, 0.0f, 1.0f);
+                allReleaseSeconds += releaseTravel * expansion * (0.0035f - 0.020f);
+            }
             const float fastReleaseSeconds = ratioIndex == 4
-                ? 0.020f
+                ? allReleaseSeconds
                 : legacyFastReleaseSeconds
                     + (mappedFastReleaseSeconds - legacyFastReleaseSeconds)
                         * fetProgrammeReleaseDepth(d.programmeMaximumGrDb);
             const float slowReleaseSeconds = ratioIndex == 4
-                ? 0.020f
+                ? allReleaseSeconds
                 : (fetDynamics.slowRelease[0]
                     + fetDynamics.slowRelease[1] * releasePosition
                     + fetDynamics.slowRelease[2] * releasePosition
@@ -6850,6 +7715,7 @@ private:
                     -1.0f / (std::max(1.0e-6f, time) * sr));
                 return target + (state - target) * coefficient;
             };
+            const float previousReduction = d.fastGrDb + d.intermediateGrDb + d.slowGrDb;
             d.fastGrDb = advance(
                 d.fastGrDb, fastTarget, fastAttackSeconds, fastReleaseSeconds);
             d.intermediateGrDb = advance(
@@ -6861,8 +7727,28 @@ private:
                 -1.0f / (std::max(1.0e-6f, slowTime) * sr));
             d.slowGrDb = longSlowTarget
                 + (d.slowGrDb - longSlowTarget) * slowCoefficient;
-            d.envelope = decibelsToGain(
-                -(d.fastGrDb + d.intermediateGrDb + d.slowGrDb));
+            float appliedReduction = d.fastGrDb + d.intermediateGrDb + d.slowGrDb;
+            if (allCharge.weight > 0.0f)
+            {
+                // The overload limit bleeds the fast cell. Dropping to a
+                // quieter detector level must not reveal charge above the
+                // limit while that cell is releasing.
+                float cap = allCharge.maximumReductionDb;
+                // A Threshold move can lower the ceiling in one sample.
+                // Let charge already held above it follow the fast release.
+                if (previousReduction > cap)
+                    cap = advance(previousReduction, cap, fastAttackSeconds, fastReleaseSeconds);
+                const float clippedCharge = allCharge.weight
+                    * std::max(0.0f, appliedReduction - cap);
+                d.fastGrDb -= clippedCharge;
+                appliedReduction -= clippedCharge;
+
+                appliedReduction += allCharge.weight
+                    * std::max(0.0f, allCharge.minimumReductionDb - appliedReduction);
+            }
+            if (ratioIndex == 4)
+                appliedReduction = std::max(-allExpansionDb, appliedReduction);
+            d.envelope = decibelsToGain(-appliedReduction);
             if (!vintageProgrammeActive
                 && d.programmeSilentSamples > programmeSilenceHoldSamples
                 && d.fastGrDb + d.intermediateGrDb + d.slowGrDb < 0.05f)
@@ -7467,7 +8353,6 @@ private:
     float processDigital(float input, int ch, float sidechain, const MultiCompParameterState& p, float mix, bool /*external*/) noexcept
     {
         auto& d = digital[ch];
-        const float sr = static_cast<float>(fs * osFactor);
         const float lookahead = std::clamp(p.digitalLookahead.load(std::memory_order_relaxed), 0.0f, 10.0f);
         auto& delayLine = digitalDelay[static_cast<size_t>(ch)];
         // Whole host samples, as the latency report counts them, scaled to the mode rate.
@@ -7506,20 +8391,22 @@ private:
             // that same signal, so a common key gets a common release even
             // after the main channels have had different crest histories.
             const float absolute = detect;
-            const float peakCoeff = std::exp(-1.0f / (0.1f * sr));
-            d.peak = absolute > d.peak ? absolute : peakCoeff * d.peak + (1.0f - peakCoeff) * absolute;
-            const float rmsCoeff = std::exp(-1.0f / (0.3f * sr));
-            d.rms = rmsCoeff * d.rms + (1.0f - rmsCoeff) * absolute * absolute;
+            d.peak = absolute > d.peak ? absolute : digitalPeakCoeff * d.peak + (1.0f - digitalPeakCoeff) * absolute;
+            d.rms = digitalRmsCoeff * d.rms + (1.0f - digitalRmsCoeff) * absolute * absolute;
             const float rms = std::sqrt(std::max(d.rms, 0.0f));
             d.crest = std::clamp(rms > 0.0001f ? d.peak / rms : 1.0f, 1.0f, 20.0f);
             const float multiplier = d.crest < 6.0f ? 1.0f + (6.0f - d.crest) / 5.0f
                                                      : 1.0f - std::min(1.0f, (d.crest - 6.0f) / 6.0f) * 0.67f;
             release *= multiplier;
         }
-        const float target = decibelsToGain(-reduction), attack = std::max(0.00001f, p.digitalAttack.load(std::memory_order_relaxed) * 0.001f);
-        const double c = std::exp(-1.0 / (static_cast<double>(target < d.envelope ? attack : release) * fs * osFactor));
+        const float target = reduction == 0.0f ? 1.0f : decibelsToGain(-reduction);
+        const float attack = std::max(0.00001f, p.digitalAttack.load(std::memory_order_relaxed) * 0.001f);
+        const double c = target < d.envelope ? d.attack.get(attack * fs * osFactor)
+                                             : d.release.get(release * fs * osFactor);
         d.envelope = std::clamp(c * d.envelope + (1.0 - c) * target, 0.0001, 1.0);
-        const float wet = std::clamp(delayed * static_cast<float>(d.envelope) * decibelsToGain(p.digitalOutput.load(std::memory_order_relaxed)), -2.0f, 2.0f);
+        const float outputDb = p.digitalOutput.load(std::memory_order_relaxed);
+        const float outputGain = outputDb == 0.0f ? 1.0f : decibelsToGain(outputDb);
+        const float wet = std::clamp(delayed * static_cast<float>(d.envelope) * outputGain, -2.0f, 2.0f);
         // The dry half of the local mix takes the same delayed sample as the wet
         // half; blending against the undelayed input combs by the lookahead time.
         return wet * mix + delayed * (1.0f - mix);

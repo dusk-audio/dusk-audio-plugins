@@ -25,6 +25,9 @@ dusk_daf_embed_font(kMcFontRegular
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options(-ffp-contract=off)
 endif()
+# The plugin and its tests use the published cell constants. Standalone
+# fitting tools compile the core separately and can replace them at runtime.
+add_compile_definitions(MULTICOMP_FIXED_OPTO_CALIBRATION=1)
 daf_add_plugin(multi-comp-2
   TARGETS clap vst3 lv2 jack au
   # Keep MONOLITHIC: the UI uses the same-process meter bridge and LV2 must
