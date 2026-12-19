@@ -141,8 +141,10 @@ go through `lab.py` (full DSP from a patched core copy, byte-exact baseline chec
 
 Digital's approved native target is approximately 0.07–0.09% of one core
 at 48 kHz, stereo, 256 frames and 1× on the arm64 benchmark machine.
-The ceiling is 0.09% for the median render-thread cost over 51 alternating
-pairs. A lower cost passes. At the other 71 settings, the ceiling is 1.05×
+Run 51 alternating pairs for this setting. The 95% confidence interval for
+the median render-thread cost must have an upper bound at or below 0.09%.
+If the interval crosses 0.09%, the result remains unresolved even when
+the median is below the ceiling. At the other 71 settings, the ceiling is 1.05×
 the paired cost of the fixed December 19 Digital build. Use the same machine,
 workload and settings for both builds. Never divide results from separate runs.
 
@@ -175,12 +177,13 @@ Run the same seeded pink-noise bursts on each side (seed 1234, level 0.6,
 150 ms loud every 500 ms, 5 ms ramps). Cover 44.1, 48, 88.2, 96, 176.4 and
 192 kHz, mono and stereo, 16 and 256 frames and all three oversampling
 selections. Multiband always runs at host rate. Warm each side for one second,
-then alternate which renders first over 11 pairs of two seconds each. Record
+then alternate which renders first, with two seconds per side in each pair. Record
 the percentage of one core spent in the render call, missed deadlines and
 the median of paired CPU ratios. Report the range and a two-sided 95% sign-test
-interval for the median. For Digital's native case use the absolute cost
-interval. Repeat with 51 pairs if the interval reaches or exceeds the
-ceiling or either side misses a deadline. Pass when the upper bound is
+interval for the median. For Digital's native case always run 51 pairs and
+use the absolute cost interval. For all other cases start with 11 pairs and
+repeat with 51 if the interval reaches or exceeds the ceiling or either
+side misses a deadline. Pass when the upper bound is
 at or below the ceiling. A confirmed lower bound above the ceiling fails.
 A straddling interval remains unresolved. Report deadline misses separately.
 

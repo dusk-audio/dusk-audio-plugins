@@ -13,6 +13,24 @@ the resolved framework revision, verify all four checksums and bundled manuals,
 and test session restore and editor reopen on each platform. Publish only the text
 below the divider after sign-off.
 
+### Publication approval
+
+Keep `MC2_SIGNOFF` unset until the owner has verified the tag-built downloads,
+staged site and host checks below. The first stable release stays a draft even
+if early access is misconfigured. Confirm its notes have the public date and
+the website has a matching `early-access/YYYY-MM-DD` branch before approval.
+
+After all checks pass, set the plugins repository variable `MC2_SIGNOFF` to
+`multi-comp-2-v1.0.0:<tag-object-sha>:<YYYY-MM-DD>:<site-commit-sha>:<manifest-sha256>`.
+Use the full object ID of the verified tag (`git rev-parse refs/tags/multi-comp-2-v1.0.0`),
+the public date, the full commit ID of the tested website branch and the first
+field of `shasum -a 256 "$DOWNLOADS/SHA256SUMS"`. Approval covers only these inputs.
+Clear the variable if a check fails. Both scheduled and manual publication
+recheck the archives against the staged PDF. Keep approval in place through
+the site merge, then clear it after confirming both public surfaces.
+
+### Verification checklist
+
 - Keep the live page hidden through early access. Website PR #52 merged as `3499987` (#473).
   The merged site passed both visibility checks and the four-platform download check in a release preview.
   Leave `published: false` in `_plugins/multi-comp-2.md`. The website enables the page when the catalog

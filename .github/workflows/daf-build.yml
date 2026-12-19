@@ -1448,7 +1448,8 @@ jobs:
             dist/SHA256SUMS
           generate_release_notes: true
           body_path: release_body.md
-          draft: ${{ steps.ea.outputs.early == 'true' }}
+          # A missing early-access configuration must not bypass first-release approval.
+          draft: ${{ steps.ea.outputs.early == 'true' || github.ref == 'refs/tags/multi-comp-2-v1.0.0' }}
           prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') || contains(github.ref, '-rc') }}
 
       - name: Mirror to early access

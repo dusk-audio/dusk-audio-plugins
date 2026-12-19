@@ -36,5 +36,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # PAT with write access to the website repository.
           WEBSITE_TOKEN: ${{ secrets.GH_TOKEN }}
+          MC2_SIGNOFF: ${{ vars.MC2_SIGNOFF }}
           TAG: ${{ inputs.tag }}
         run: .github/scripts/early_access.sh publish-due "$TAG"

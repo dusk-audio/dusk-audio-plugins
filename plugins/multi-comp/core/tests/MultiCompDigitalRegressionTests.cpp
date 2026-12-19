@@ -310,9 +310,10 @@ void testAdaptiveLink()
     const auto unlinked = renderAdaptive(true, true, 2, 2, 0.0f, 2, false, true, 0, true);
     const auto relinked = renderAdaptive(true, true, 2, 0, 0.0f, 2, false, true, 0, true);
     double recoveryError = 0.0;
-    for (int n = relinked.releaseAt; n < relinked.releaseAt + 12000; ++n)
-        recoveryError = std::max(recoveryError, static_cast<double>(
-            std::abs(unlinked.output[1][n] - relinked.output[1][n])));
+    for (int ch = 0; ch < 2; ++ch)
+        for (int n = relinked.releaseAt; n < relinked.releaseAt + 12000; ++n)
+            recoveryError = std::max(recoveryError, static_cast<double>(
+                std::abs(unlinked.output[ch][n] - relinked.output[ch][n])));
     const float secondHit = unlinked.output[1].back() - relinked.output[1].back();
     std::printf("Digital relink: channel difference %.9g, recovery error %.9g, second hit %.9g\n",
                 channelDifference(unlinked), recoveryError, secondHit);
