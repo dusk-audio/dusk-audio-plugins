@@ -687,6 +687,11 @@ public:
     void reset() noexcept
     {
         state = CellState{};
+        cachedPrNorm = -1.0;
+        compressCurve = {};
+        cachedElementPr = -1.0f;
+        cachedElementStrength = 0.0f;
+        cachedCurvature = 0.0;
         detectorPhase = {};
         for (auto& channel : loopWeighting) for (auto& f : channel) f.reset();
         for (auto& channel : levelWeighting) for (auto& f : channel) f.reset();
@@ -936,22 +941,69 @@ public:
             const F wc = wAbs * wTr * Kf(limit ? 1.0f : cellParams.lfCutCompWeight);
             loop = loop + wc * (biquad<L>(lfCutFilter[0], lfCutState, ch, loop) - loop);
         }
+        const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
+        const bool inert = prNorm <= static_cast<double>(cellParams.prGate);
+        if (prNorm != cachedPrNorm)
+        {
+            cachedPrNorm = prNorm;
+            cachedSideChainGain = sideChainGain(prNorm);
+            compressCurve.peak = std::clamp(1.0f + (peakReduction - 85.0f) * 0.05f, 0.35f, 1.0f);
+            compressCurve.peakShift = std::clamp((peakReduction - 90.0f) * 0.018f, -0.15f, 0.18f);
+            compressCurve.trim = std::clamp((peakReduction - 29.0f) * 0.00032f, 0.0f, 0.013f)
+                - std::clamp((peakReduction - 85.0f) * 0.00027f, 0.0f, 0.004f);
+            compressCurve.deep = std::clamp((peakReduction - 85.0f) * 0.004f, 0.0f, 0.060f);
+        }
         // Production optoDepthWeighting, fed by the cell reduction at n-1; both mode paths advance.
         const F priorReduction = L::toF(get<L>(ch, &CellState::grDb));
-        const F compressShelfWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(1.0f / 20.0f), Kf(0.0f), Kf(1.0f));
+        const auto unit = [&Kf](F x) noexcept { return vclamp(x, Kf(0.0f), Kf(1.0f)); };
+        const F trapLevel = L::toF(get<L>(ch, &CellState::trap));
+        const F held = unit((trapLevel - Kf(0.18f)) * Kf(3.0f));
+        // Sustained shallow reduction needs some shelf before the deep shelf takes over.
+        const F compressShelfWeight = unit((priorReduction - Kf(8.0f)) * Kf(0.05f))
+            + held * Kf(0.19f) * unit((Kf(14.0f) - priorReduction) * Kf(0.20f));
         const F limitShelfWeight = vclamp((priorReduction - Kf(12.0f)) * Kf(1.0f / 28.0f), Kf(0.0f), Kf(1.0f));
         const F depthPeakWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(0.125f), Kf(0.0f), Kf(1.0f));
         F compressDetector = loop + compressShelfWeight * (biquad<L>(depthWeighting[0][0], depthWeightingState[0], ch, loop) - loop);
         F limitDetector = loop + limitShelfWeight * (biquad<L>(depthWeighting[0][2], depthWeightingState[2], ch, loop) - loop);
-        // The 20 kHz peak builds later on the Compress dial than the shelf. Full
-        // weighting at moderate Peak Reduction over-compresses loud treble by
-        // up to 1.58 dB in the core. Keep the measured full-depth response from 85 up.
-        const float compressPeak = std::clamp(1.0f + (peakReduction - 85.0f) * 0.05f, 0.35f, 1.0f);
+        // Keep the initial treble response as the traps fill. The settled peak
+        // is weaker at moderate drive and stronger at the top of the dial.
         compressDetector = compressDetector
-            + depthPeakWeight * Kf(compressPeak) * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
+            + depthPeakWeight * (Kf(compressCurve.peak) + held * Kf(compressCurve.peakShift))
+                * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
         limitDetector = limitDetector + depthPeakWeight * (biquad<L>(depthWeighting[0][3], depthWeightingState[3], ch, limitDetector) - limitDetector);
         if (cellParams.depthWeighting != 0.0f)
             loop = limit ? limitDetector : compressDetector;
+        if (limit)
+        {
+            // The panel charges faster partway through a sustained exposure.
+            // Taper the extra drive out before it changes the settled ratio.
+            const F charging = unit(vmin((trapLevel - Kf(1.0f)) * Kf(0.75f),
+                                         (Kf(6.0f) - trapLevel) * Kf(0.5f)));
+            loop = loop * (Kf(1.0f) + Kf(0.05f) * charging * unit((priorReduction - Kf(4.0f)) * Kf(0.20f)));
+        }
+        else
+        {
+            // The sustained Compress curve steepens through the knee, then
+            // softens at high drive. Preserve the separate bass floor law.
+            const F mid = unit(vmin(priorReduction - Kf(3.0f), Kf(0.7f) * (Kf(18.0f) - priorReduction)) * Kf(0.34f));
+            const F inversePower = Kf(1.0f) / vmax(ownInputPower, Kf(1.0e-12f));
+            F correction = mid * Kf(compressCurve.trim);
+            if (compressCurve.deep > 0.0f)
+            {
+                const F high = unit(vmin((priorReduction - Kf(16.0f)) * Kf(0.16f),
+                                         (Kf(41.0f) - priorReduction) * Kf(0.055f)));
+                const F band = vmax(Kf(0.0f), Kf(1.0f) - Kf(12.0f) * ownInputLowPower * inversePower);
+                correction = correction - high * band * Kf(compressCurve.deep);
+            }
+
+            // Peaks above twice the local mean power deliver extra charge
+            // once the panel has held light. Measure each key before linking.
+            const F crest = base * base * inversePower;
+            const F excess = unit((crest - Kf(2.1f)) * Kf(0.5f));
+            const F boost = vmin(priorReduction * Kf(0.006f) + Kf(0.085f), Kf(0.18f));
+            const F filled = unit((trapLevel - Kf(2.0f)) * Kf(0.50f));
+            loop = loop * (Kf(1.0f) + held * (correction + boost * excess * filled));
+        }
         // LF detector-law term, fed by the same reduction at n-1.
         if (cellParams.lfTermGainDb != 0.0f)
         {
@@ -959,13 +1011,6 @@ public:
             loop = loop + lfWeight * (biquad<L>(lfTermFilter[0], lfTermState, ch, loop) - loop);
         }
 
-        const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
-        const bool inert = prNorm <= static_cast<double>(cellParams.prGate);
-        if (prNorm != cachedPrNorm)
-        {
-            cachedPrNorm = prNorm;
-            cachedSideChainGain = sideChainGain(prNorm);
-        }
         // The input owns the floor and release laws; a coupling tail continues to supply light only.
         const D floorOwn = inert ? Kd(0.0) : Kd(cachedSideChainGain) * mix * levelAbs;
         const D floorDrive = floorOwn;
@@ -2397,31 +2442,25 @@ public:
             using lanes::vabs;
             updateElementStrength(peakReduction);
             const D threshold = P::d(static_cast<double>(cellParams.pThresh));
-            const D up = P::d(1.0 + static_cast<double>(cellParams.pAsym));
             const D zero = P::d(0.0);
             const D x = P::d(static_cast<double>(input[0]), static_cast<double>(input[1]));
             const D last = get<P>(0, &CellState::elementInput);
-            const D step = x - last;
-            const auto big = vabs(step) > P::d(1.0e-6);
-            const auto below = x <= threshold && last <= threshold;
-            D kink;
-            if (P::all(below))
-                kink = P::sel(big, zero / step, zero);
-            else
-            {   // over() and overIntegral() without a knee: (v - threshold), 0.5 (v - threshold)^2 + 0 at and above it
-                const D dx = x - threshold, dl = last - threshold;
-                const D kneeTerm = P::d(knee * knee / 24.0);
-                const D integralX = P::sel(x >= threshold, P::d(0.5) * dx * dx + kneeTerm, zero);
-                const D integralLast = P::sel(last >= threshold, P::d(0.5) * dl * dl + kneeTerm, zero);
-                const D middle = P::d(0.5) * (x + last);
-                const D overMiddle = P::sel(middle >= threshold, middle - threshold, zero);
-                kink = P::sel(below, P::sel(big, zero / step, zero),
-                              P::sel(big, (up * integralX - up * integralLast) / step, up * overMiddle));
-            }
+            const D middle = P::d(0.5) * (x + last);
             put<P>(0, &CellState::elementInput, x);
-            const F z = P::f(cachedElementStrength) * P::f(gain[0], gain[1]);
-            const F term = P::toF(P::d(0.5) * kink) * z / (P::f(1.0f) + z)
-                + elementCurvature<P>(P::d(0.5) * (x + last), P::f(gain[0], gain[1]));
+            F term = elementCurvature<P>(middle, P::f(gain[0], gain[1]));
+            // The one-sided hard knee contributes nothing when the whole
+            // interval stays below threshold. Curvature and metering still run.
+            if (P::any(lanes::vmax(x, last) > threshold))
+            {
+                const D step = x - last;
+                const auto big = vabs(step) > P::d(1.0e-6);
+                const D dx = lanes::vmax(x - threshold, zero);
+                const D dl = lanes::vmax(last - threshold, zero);
+                const D kink = P::sel(big, (dx * dx - dl * dl) / P::sel(big, step, P::d(1.0)),
+                                     P::d(2.0) * lanes::vmax(middle - threshold, zero));
+                const F z = P::f(cachedElementStrength) * P::f(gain[0], gain[1]);
+                term = P::toF(P::d(0.5) * kink) * z / (P::f(1.0f) + z) + term;
+            }
             D taken = get<P>(0, &CellState::elementTaken), power = get<P>(0, &CellState::elementPower);
             taken = taken + P::d(elementMeterStep) * (x * P::toD(term) - taken);
             power = power + P::d(elementMeterStep) * (x * x - power);
@@ -2439,23 +2478,24 @@ public:
     template<class L>
     typename L::F elementCurvature(typename L::D middle, typename L::F gain) const noexcept
     {
-        if (cachedElementStrength == 0.0f || cachedElementPr <= 0.35 || cachedElementPr >= 0.70)
+        if (cachedCurvature == 0.0)
             return L::f(0.0f);
-        const double amount = std::min({1.0, (cachedElementPr - 0.35) * 10.0, (0.70 - cachedElementPr) * 5.0});
         const auto square = middle * middle;
         const auto power = L::toD(gain) * L::toD(gain);
-        return L::toF(L::d(0.0032 * amount) * power * middle * (square / (square + L::d(0.013))));
+        return L::toF(L::d(cachedCurvature) * power * middle * (square / (square + L::d(0.013))));
     }
     void updateElementStrength(float peakReduction) noexcept
     {
-        const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
-        if (prNorm != cachedElementPr)
+        if (peakReduction != cachedElementPr)
         {
-            cachedElementPr = prNorm;
+            cachedElementPr = peakReduction;
+            const double prNorm = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
             const float pr = static_cast<float>(prNorm);
             cachedElementStrength = prNorm <= static_cast<double>(cellParams.prGate) ? 0.0f
                 : cellParams.pStrength * optoElementStrength(pr)
                     * (cellParams.pPrExp != 0.0f ? std::pow(pr, cellParams.pPrExp) : 1.0f);
+            cachedCurvature = cachedElementStrength == 0.0f || prNorm <= 0.35 || prNorm >= 0.70
+                ? 0.0 : 0.0032 * std::min({1.0, (prNorm - 0.35) * 10.0, (0.70 - prNorm) * 5.0});
         }
     }
     float dynamicGrDb(int ch) const noexcept { return static_cast<float>(state.grDb[static_cast<size_t>(ch)]); }
@@ -2569,7 +2609,7 @@ public:
         // restart on their own (floorExpansionMode).
         state.freqLawInverse = state.fillInverse = OptoPair<double>{std::numeric_limits<double>::quiet_NaN()};
         cachedPrNorm = -1.0;
-        cachedElementPr = -1.0;
+        cachedElementPr = -1.0f;
         buildEmitPrior();
         buildTableQuiet();
         if (sampleRate > 0.0)
@@ -3033,8 +3073,13 @@ private:
     std::array<bool, 2> detectorPhase{};
     double sampleRate = 0.0, dt = 1.0 / 96000.0, elStep = 0.0;
     double cachedPrNorm = -1.0, cachedSideChainGain = 0.0;
+    struct CompressCurve
+    {
+        float peak, peakShift, trim, deep;
+    } compressCurve{};
     // The input element (P): its strength at the knob's position (zero at and below prGate).
-    double cachedElementPr = -1.0;
+    double cachedCurvature = 0.0;
+    float cachedElementPr = -1.0f;
     float cachedElementStrength = 0.0f;
     float linkWeight = 0.0f;
     std::array<float, 6> floorLaw = kOptoFloorLawDefaults;

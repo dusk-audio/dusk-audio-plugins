@@ -99,7 +99,7 @@ private:
         std::copy_n(input, n, line + history);
         float* out = line + history + n;
         for (int i = 0; i < n; ++i) out[i] = taps[0] * line[radius + i];
-        halfbandSums<radius, 1>(out, line, n, taps + 1, out);
+        halfbandSums<radius>(out, line, n, taps + 1, out);
         std::memmove(line, line + n, history * sizeof(float));
         return out;
     }

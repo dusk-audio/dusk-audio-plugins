@@ -1984,13 +1984,16 @@ private:
         float tailInputPeak = 0;   // detector peak for tail charging and the output knee
         double kneeInputEnergy = 0.0, kneeLowEnergy = 0.0, kneeWindowSamples = 0.0;
         double kneePreviousInput = 0.0, kneeTrimTargetDb = 0.0, kneeTrimDb = 0.0;
+        double kneeLowSquare = 0.0, kneeLowCross = 0.0, kneeLowFourth = 0.0;
         void clearKneeTrim() noexcept
         {
             kneeInputEnergy = kneeLowEnergy = kneeWindowSamples = 0.0;
             kneePreviousInput = kneeTrimTargetDb = kneeTrimDb = 0.0;
+            kneeLowSquare = kneeLowCross = kneeLowFourth = 0.0;
         }
         float releaseMemory = 0, sag = 0, tilt = 0, subBass = 0;
         float colourPeak = 0, colourHighPassLow = 0, colourHighPassLower = 0;
+        float fifthDelay = 0;
         float colourLow = 0, colourLower = 0, colourLowPeak = 0;
         float shallowT3Lag = 0, shallowT3Lower = 0, shallowT3Lowest = 0;
         float shallowT5Lag = 0, shallowT5Lower = 0, shallowT5Lowest = 0;
@@ -2215,6 +2218,7 @@ private:
     int optoLongEventAgeMaxSamples = 1, optoShortEventGapSamples = 1, optoShortEventAgeMaxSamples = 1;
     float fetTilt = 0, fetHardwareGain = 1.0f;
     float fetColourCorner250 = 0.0f, fetColourPeakRelease = 0.0f, fetLowT3Corner300 = 0.0f;   // updateRateCoefficients
+    float fetFifthPole = 0.0f, fetFifthRate = 0.0f;
     float fetColourDcAlpha = 0.0f;                                                            // updateRateCoefficients
     bool fetConvolutionUnity = false;   // the FET convolution's IR is the unit impulse (prepare)
     float busHardwareGain = 1.0f;
@@ -2337,6 +2341,11 @@ private:
         fetTilt = 1.0f - std::exp(-2.0f * kDuskPi * 800.0f / sr);
         // processFET's colour-stage one-poles, in the form it computed them on every sample.
         fetColourCorner250 = 1.0f - std::exp(-2.0f * kDuskPi * 250.0f / sr);
+        // The phase split runs at the audio processing rate. The measured
+        // phase error scales with the host sample period, even at equal sr.
+        const float fifthWarp = std::tan(kDuskPi * std::min(0.45f, 5000.0f / sr));
+        fetFifthPole = (1.0f - fifthWarp) / (1.0f + fifthWarp);
+        fetFifthRate = std::clamp(static_cast<float>(48000.0 / fs) + 48000.0f / sr - 0.5f, 0.0f, 1.5f);
         fetColourPeakRelease = std::exp(-1.0f / (0.1f * sr));
         fetLowT3Corner300 = 1.0f - std::exp(-2.0f * kDuskPi * 300.0f / sr);
         fetColourDcAlpha = 1.0f / (1.0f + kDuskTwoPi * 10.0f / sr);
@@ -2633,19 +2642,33 @@ private:
 
     // fetFeedbackK3 / K2 / LowFrequencyK2: one reduction grid (dB, the call site's
     // -gainToDecibels(envelope + 0.001f) coordinate) and the three coefficient tables on it.
-    static constexpr std::array<float, 18> kFetFeedbackColourGridDb{{
-        0.0f, 0.5f, 1.0f, 2.0f, 3.0f, 4.5f, 6.0f, 8.0f, 10.0f, 12.5f, 15.0f, 18.0f, 21.0f, 24.0f, 27.0f, 30.0f, 34.0f, 40.0f}};
+    // Resolve the change in even-harmonic slope around 9 dB on
+    // its own interval. Interpolate the existing fifth at that midpoint.
+    static constexpr std::array<float, 19> kFetFeedbackColourGridDb{{
+        0.0f, 0.5f, 1.0f, 2.0f, 3.0f,
+        4.5f, 6.0f, 8.0f, 9.0f, 10.0f,
+        12.5f, 15.0f, 18.0f, 21.0f, 24.0f,
+        27.0f, 30.0f, 34.0f, 40.0f}};
     // Taper the extra cubic drive in and out across moderate reduction.
     // Increasing the shallow rows too pushes the first-cycle peak below
     // its reference range. Leave the deep sign change and All alone.
-    static constexpr std::array<float, 18> kFetFeedbackK3Coefficients{{
-        -0.0037833666f, -0.0042293137f, -0.0047683814f, -0.0045133834f, -0.0042467434f, -0.0041645253f, -0.004137338f, -0.0041412222f, -0.00419026083f, -0.00373247885f, -0.00304604469f, -0.00178265005f, -0.00040785203f, 1.9968795e-05f, -0.00047855233f, -0.0002712117f, 0.00094335334f, 0.0021579184f}};
-    static constexpr std::array<float, 18> kFetFeedbackK2Coefficients{{
-        -0.0037055267f, -0.003938718f, -0.0040902914f, -0.0029706408f, -0.0024666698f, -0.0020234112f, -0.0013229456f, -0.00048062025f, 0.00044876084f, 0.0016075863f, 0.0029288072f, 0.0044594146f, 0.006332474f, 0.009714308f, 0.014136585f, 0.016536158f, 0.01659756f, 0.016658964f}};
-    static constexpr std::array<float, 18> kFetFeedbackLowFrequencyK2Coefficients{{
-        -0.0005223149f, -0.0004777339f, -0.00043315292f, -0.00045875664f, -0.000630866f, -0.0010258019f, 9.901148e-05f, 0.0014718693f, 0.0021234842f, 0.0023899924f, 0.00208720767f, 0.00181094688f, 0.00187596405f, 0.00194361079f, 0.002141804f, 0.0021757928f, 0.0021054293f, 0.0020350656f}};
-    // The grid row a reduction falls in (clamped to 0..40 dB) and its fraction of the interval below it; row 18
-    // past the last point (NaN lands there). One search serves all three tables.
+    static constexpr std::array<float, kFetFeedbackColourGridDb.size()> kFetFeedbackK3Coefficients{{
+        -0.0037833666f, -0.0042293137f, -0.0047683814f, -0.0045133834f, -0.0042467434f,
+        -0.0041645253f, -0.004137338f, -0.0041412222f, -0.004165741515f, -0.00419026083f,
+        -0.00380747885f, -0.00312104469f, -0.00178265005f, -0.00040785203f, 1.9968795e-05f,
+        -0.00047855233f, -0.0002712117f, 0.00094335334f, 0.0021579184f}};
+    static constexpr std::array<float, kFetFeedbackColourGridDb.size()> kFetFeedbackK2Coefficients{{
+        -0.0037055267f, -0.004003718f, -0.0040552914f, -0.0029706408f, -0.0024666698f,
+        -0.0020234112f, -0.0013229456f, -0.00048062025f, 0.0005040703f, 0.00077876084f,
+        0.0018525863f, 0.0031288072f, 0.0046194146f, 0.006332474f, 0.009714308f,
+        0.014136585f, 0.016536158f, 0.01659756f, 0.016658964f}};
+    static constexpr std::array<float, kFetFeedbackColourGridDb.size()> kFetFeedbackLowFrequencyK2Coefficients{{
+        -0.0005223149f, -0.0004777339f, -0.00073315292f, 8.124336e-05f, -0.000230866f,
+        -0.0005758019f, 0.00049901148f, 0.0014718693f, 0.00159767675f, 0.0017234842f,
+        0.0022299924f, 0.00191720767f, 0.00076094688f, 0.00044596405f, 0.00044361079f,
+        0.000691804f, 0.0007757928f, 0.0011054293f, 0.0010350656f}};
+    // One search gives all three tables the upper row and interpolation
+    // fraction for a reduction in 0..40 dB. NaN maps one past the last row.
     struct FetColourRow
     {
         size_t row;
@@ -2688,12 +2711,12 @@ private:
     };
     static const FetColourPacked& fetColourPackedRow(size_t row) noexcept
     {
-        static constexpr std::array<FetColourPacked, 18> packed = [] {
+        static constexpr std::array<FetColourPacked, kFetFeedbackColourGridDb.size()> packed = [] {
             const auto& g = kFetFeedbackColourGridDb;
             const auto& a = kFetFeedbackK2Coefficients;
             const auto& b = kFetFeedbackK3Coefficients;
             const auto& c = kFetFeedbackLowFrequencyK2Coefficients;
-            std::array<FetColourPacked, 18> rows{};
+            std::array<FetColourPacked, kFetFeedbackColourGridDb.size()> rows{};
             // A negative width gives the non-finite fallback an empty cache interval.
             rows[0] = {{0.0f, -1.0f, a.back(), 0.0f, b.back(), 0.0f, c.back(), 0.0f}};
             for (size_t i = 1; i < rows.size(); ++i)
@@ -2703,7 +2726,7 @@ private:
         }();
         return packed[row];
     }
-    static float fetFeedbackColourAt(const std::array<float, 18>& coefficients, FetColourRow at) noexcept
+    static float fetFeedbackColourAt(const std::array<float, kFetFeedbackColourGridDb.size()>& coefficients, FetColourRow at) noexcept
     {
         return at.row < coefficients.size()
             ? coefficients[at.row - 1] + at.fraction * (coefficients[at.row] - coefficients[at.row - 1])
@@ -4998,10 +5021,27 @@ private:
                 fetDynamics.fbReleaseTaperCurve)
             : releasePosition;
         const float releaseOffset = releaseTravel - 0.5f;
+        float attackDecades = fetDynamics.fbAttackCurve * attackOffset * attackOffset
+                            - fetDynamics.fbAttackSlope * attackOffset;
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
+        {
+            // At 4:1 the quadratic turns back near the slow stop. Use a
+            // monotone slow taper and concentrate the extra charge at the
+            // fast end so the mid-travel first-cycle peaks stay intact.
+            if (attackOffset < 0.0f)
+                attackDecades = -0.315f * fetDynamics.fbAttackSlope * attackOffset;
+            else if (attackPosition > 0.9f)
+            {
+                // The 4 kHz burst timing levels off over the last 2.5%
+                // of travel. Keep the measured midrange out of that taper.
+                const float fast = attackPosition - 0.9f;
+                const float stop = 0.25f * fetDynamics.fbAttackCurve
+                                 - 0.5f * fetDynamics.fbAttackSlope - 0.11f;
+                attackDecades = std::max(stop, attackDecades - 32.0f * fast * fast);
+            }
+        }
         float attackSeconds = fetDynamics.fbAttackSeconds
-            * std::exp(decade * (fetDynamics.fbAttackCurve * attackOffset
-                                    * attackOffset
-                                 - fetDynamics.fbAttackSlope * attackOffset))
+            * std::exp(decade * attackDecades)
             * std::pow(fetRatioAttackScale(*fetVoice, ratioIndex),
                        fetDynamics.fbRatioExponent);
         // The Attack knob's SLO detent at its counter-clockwise stop (FET BLUE): its attack scale and threshold raise
@@ -5122,6 +5162,8 @@ private:
         const float peakSamples = std::max(fetDynamics.fbTailInputReleaseSeconds, 1.0e-4f) * sr;
         t.tailInputDecay = std::exp(-1.0f / peakSamples);
         t.phaseInputDecay = std::exp(-0.5f / peakSamples);
+        if (fetVoice->measuredChain && (ratioIndex == fetVoice->unitRatio || ratioIndex == 1))
+            t.kneeSupportFloor = decibelsToGain(thresholdControlDb - 11.4f);
         if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
         {
             // Fade the stationary knee remap in over a 3 dB band that ends
@@ -5129,7 +5171,6 @@ private:
             // detector peak's droop on low-frequency held tones.
             t.kneeHandoffGrDb = fetReferenceReductionDb(voice, thresholdControlDb + 6.01f,
                                                          ratioIndex, thresholdControlDb);
-            t.kneeSupportFloor = decibelsToGain(thresholdControlDb - 11.4f);
             t.kneeSupportInvWidth = 1.0f / (decibelsToGain(thresholdControlDb - 8.4f)
                 - t.kneeSupportFloor);
         }
@@ -5177,14 +5218,59 @@ private:
         return lanesD<L>(v);
     }
 
+    // Complex residuals in millionths of the fundamental on the shared
+    // reduction grid. Each axis has a value at half Release and a change
+    // up to nominal Release. The fifth starts above 1 dB of reduction.
+    static std::array<float, 4> fetOddAt(size_t row, float rate, float release) noexcept
+    {
+        struct Point { float negativeReal, realRise, imag, imagRise; };
+        static constexpr std::array<Point, kFetFeedbackColourGridDb.size()> points{{
+            {}, {}, {}, {6, 4, -0.6f, -0.9f}, {11, 8, -1, -2}, {16, 12, 0.5f, -1},
+            {22, 15, 1.5f, -3}, {28, 16, 3, -4}, {30.5f, 15.5f, 4.5f, -5}, {33, 15, 6, -6}, {37, 13, 7, -3},
+            {38, 12, 3, -5}, {39, 11, -3, -8}, {40, 11, -8, -10}, {41, 11, -11, -10},
+            {42, 11, -14, -12}, {44, 11, -15, -9}, {51, 8, -10, -10}, {51, 8, -10, -10}
+        }};
+        const auto& p = points[row];
+        const float faster = std::clamp((release - 0.5f) / (fetNominalRelease - 0.5f), 0.0f, 1.0f);
+        const float re = -rate * (p.negativeReal + faster * p.realRise);
+        const float im = p.imag + faster * p.imagRise + 0.2f * (1.0f - rate) * (p.negativeReal - p.imag);
+        // Compensate the weighted T5 source's gain and phase at 1 kHz,
+        // fading the correction to zero at the slow end of Release.
+        const float scale = std::min(1.0f, 2.0f * release) * (1.0e-6f / 0.90f);
+        // The third also has a release-dependent component. A real cubic
+        // alone cannot follow its phase as the cell moves into deep reduction.
+        struct Third { float real, realRise, imag, imagRise; };
+        static constexpr std::array<Third, kFetFeedbackColourGridDb.size()> third{{
+            {}, {0, -5, 0, 0}, {0, -2, 0, 0}, {-6, -2, 2, 0}, {-11, -5, 2, 1},
+            {-13, -12, 5, 2}, {-15, -17, 9, 2}, {-17, -17, 13, 1}, {-16, -15, 15, 2},
+            {-15, -13, 16, 2}, {-15, -13, 20, 4}, {-14, -13, 14, 3}, {-31, -11, 4, -6},
+            {-40, -11, -6, -12}, {-20, -18, -13, -15}, {-24, -17, -15, -15},
+            {-3, -14, -16, -18}, {4, -37, -7, -14}, {4, -37, -7, -14}
+        }};
+        const auto& t = third[row];
+        const float depth = std::max(0.0f, kFetFeedbackColourGridDb[row] - 1.0f);
+        const float highRate = std::clamp(2.0f * (1.0f - rate), 0.0f, 1.0f);
+        const float real = t.real + faster * t.realRise + highRate * std::min(depth * 1.60f, 24.0f)
+            * (1.0f + 0.40f * faster);
+        const float imag = t.imag + faster * t.imagRise + highRate * std::min(depth * 0.17f, 4.0f);
+        // Resolve onto the direct and all-pass axes at the third harmonic.
+        // The normalized cubic contributes a small, opposite fifth from
+        // the peak follower's ripple. Cancel that component on both axes.
+        const float direct = scale * 0.90f * (1.132f * real + 0.581f * imag);
+        const float shifted = scale * 0.90f * (0.038f * real + 1.272f * imag);
+        return {{scale * (re - 0.04f * im) + 0.022f * direct,
+                 scale * (im + 0.04f * re) + 0.022f * shifted, direct, shifted}};
+    }
+
     // fetFeedbackK2 / K3 / LowFrequencyK2 at each lane's reduction: fetFeedbackColourRow's row and
     // fetFeedbackColourAt's arithmetic, lane by lane, on the packed rows (a NaN lane reads row 0 at fraction 0,
     // the last values, as At returns them past the last row).
-    template <class L>
-    static void fetFeedbackColourT(typename L::F grDb, typename L::F& k2, typename L::F& k3,
-                                   typename L::F& lowK2, typename L::F* v) noexcept
+    template <class L, bool paired>
+    std::array<typename L::F, 4> fetFeedbackColourT(typename L::F grDb, FetPhasePair<typename L::F>& pair,
+                                                    typename L::F* v, bool unitRatio, float release) const noexcept
     {
         using F = typename L::F;
+        const bool useOdd = !paired && unitRatio;
         // Reuse the packed row while every lane is inside its (low, high] interval.
         // Grid boundaries are exact half-dB multiples. A zero-initialized row cannot hit.
         F g = grDb;
@@ -5195,15 +5281,38 @@ private:
             const auto number = clamped == clamped;
             g = L::sel(number, clamped, zero);
             const FetColourPacked* rows[L::kLanes];
+            float odd[L::kLanes][8];
             for (int lane = 0; lane < L::kLanes; ++lane)
-                rows[lane] = &fetColourPackedRow(laneM<L>(number, lane) ? fetColourRowIndex(laneF<L>(g, lane)) : 0);
+            {
+                const size_t row = laneM<L>(number, lane) ? fetColourRowIndex(laneF<L>(g, lane)) : 0;
+                rows[lane] = &fetColourPackedRow(row);
+                // The row cache lives for one run with fixed Release and ratio.
+                if (useOdd)
+                {
+                    const auto low = fetOddAt(row ? row - 1 : 0, fetFifthRate, release);
+                    const auto high = fetOddAt(row, fetFifthRate, release);
+                    for (size_t i = 0; i < low.size(); ++i)
+                    {
+                        odd[lane][2 * i] = low[i];
+                        odd[lane][2 * i + 1] = high[i] - low[i];
+                    }
+                }
+            }
             lanes::vtranspose4(&rows[0]->v[0], &rows[L::kLanes - 1]->v[0], v);
             lanes::vtranspose4(&rows[0]->v[4], &rows[L::kLanes - 1]->v[4], v + 4);
+            if (useOdd)
+            {
+                lanes::vtranspose4(odd[0], odd[L::kLanes - 1], v + 8);
+                lanes::vtranspose4(odd[0] + 4, odd[L::kLanes - 1] + 4, v + 12);
+            }
         }
         const F fraction = (g - v[0]) / v[1];
-        k2 = v[2] + fraction * v[3];
-        k3 = v[4] + fraction * v[5];
-        lowK2 = v[6] + fraction * v[7];
+        pair.k2 = v[2] + fraction * v[3];
+        pair.k3 = v[4] + fraction * v[5];
+        pair.lowK2 = v[6] + fraction * v[7];
+        if (useOdd) return {{v[8] + fraction * v[9], v[10] + fraction * v[11],
+                             v[12] + fraction * v[13], v[14] + fraction * v[15]}};
+        return {};
     }
 
     // The expansions' anchors (FETState's FetExpansion, FetExpansionD, FetPowExpansion) in lanes.
@@ -5395,9 +5504,11 @@ private:
         typename L::F envelope, fastGrDb, feedbackLag, riseOnlyPreviousMagnitude, tilt, tailInputPeak;
         // Scratch local to the block. Each phase pair starts and finishes inside one host frame.
         FetPhasePair<typename L::F> pair{};
-        typename L::F colourRow[8]{};
+        typename L::F colourRow[16]{};
+        typename L::F fifthDelay;
         typename L::D kneeInputEnergy, kneeLowEnergy, kneeWindowSamples;
         typename L::D kneePreviousInput, kneeTrimTargetDb, kneeTrimDb;
+        typename L::D kneeLowSquare, kneeLowCross, kneeLowFourth;
         typename L::F dc, prevSq, colourHighPassLow, colourHighPassLower, colourPeak, colourLow, colourLower;
         typename L::F colourLowPeak, colourLowDc, colourLowPrevSq, colourLowHarmonicDc, kneeCorrectionDb, kneeGain;
         typename L::F subBassHpState;
@@ -5451,8 +5562,12 @@ private:
         s.kneePreviousInput = g(&FETState::kneePreviousInput);
         s.kneeTrimTargetDb = g(&FETState::kneeTrimTargetDb);
         s.kneeTrimDb = g(&FETState::kneeTrimDb);
+        s.kneeLowSquare = g(&FETState::kneeLowSquare);
+        s.kneeLowCross = g(&FETState::kneeLowCross);
+        s.kneeLowFourth = g(&FETState::kneeLowFourth);
         s.colourHighPassLow = f(&FETState::colourHighPassLow); s.colourHighPassLower = f(&FETState::colourHighPassLower);
         s.colourPeak = f(&FETState::colourPeak); s.colourLow = f(&FETState::colourLow);
+        s.fifthDelay = f(&FETState::fifthDelay);
         s.colourLower = f(&FETState::colourLower); s.colourLowPeak = f(&FETState::colourLowPeak);
         s.colourLowDc = f(&FETState::colourLowDc); s.colourLowPrevSq = f(&FETState::colourLowPrevSq);
         s.colourLowHarmonicDc = f(&FETState::colourLowHarmonicDc); s.kneeCorrectionDb = f(&FETState::kneeCorrectionDb);
@@ -5529,8 +5644,12 @@ private:
         g(&FETState::kneePreviousInput, s.kneePreviousInput);
         g(&FETState::kneeTrimTargetDb, s.kneeTrimTargetDb);
         g(&FETState::kneeTrimDb, s.kneeTrimDb);
+        g(&FETState::kneeLowSquare, s.kneeLowSquare);
+        g(&FETState::kneeLowCross, s.kneeLowCross);
+        g(&FETState::kneeLowFourth, s.kneeLowFourth);
         f(&FETState::colourHighPassLow, s.colourHighPassLow); f(&FETState::colourHighPassLower, s.colourHighPassLower);
         f(&FETState::colourPeak, s.colourPeak); f(&FETState::colourLow, s.colourLow);
+        f(&FETState::fifthDelay, s.fifthDelay);
         f(&FETState::colourLower, s.colourLower); f(&FETState::colourLowPeak, s.colourLowPeak);
         f(&FETState::colourLowDc, s.colourLowDc); f(&FETState::colourLowPrevSq, s.colourLowPrevSq);
         f(&FETState::colourLowHarmonicDc, s.colourLowHarmonicDc); f(&FETState::kneeCorrectionDb, s.kneeCorrectionDb);
@@ -5676,7 +5795,7 @@ private:
 
     // FET BLACK's measured colour stage on the C6 arm (FetVoice::measuredChain): `compressed`, the signal behind
     // the gain element, with its measured even and odd terms added.
-    template <class L>
+    template <class L, bool paired>
     typename L::F fetC6MeasuredColour(FetC6Lanes<L>& s, const FetC6Knobs& k, typename L::F compressed,
                                        bool refresh, typename L::F incoming) noexcept
     {
@@ -5686,10 +5805,12 @@ private:
         const auto clampF = [](F v, F lo, F hi) noexcept { return L::sel(v < lo, lo, L::sel(hi < v, hi, v)); };
         const auto all = L::m(true);
         F saturated = compressed;
+        std::array<F, 4> oddGain{};
         if (refresh)
         {
             const F grDb = -expandedGainToDecibelsT<L>(s.colourGrDb, incoming + Kf(0.001f), all);
-            fetFeedbackColourT<L>(grDb, s.pair.k2, s.pair.k3, s.pair.lowK2, s.colourRow);
+            oddGain = fetFeedbackColourT<L, paired>(grDb, s.pair, s.colourRow,
+                                                     k.ratioIndex == fetVoice->unitRatio, k.releasePosition);
         }
         const F k2 = s.pair.k2, k3 = s.pair.k3, lowFrequencyK2 = s.pair.lowK2;
         constexpr float kFetBroadbandK3SourceLimit = 8.0f;
@@ -5710,10 +5831,7 @@ private:
         const F colourHighPassedAbs = vabs(colourHighPassed);
         s.colourPeak = L::sel(colourHighPassedAbs >= s.colourPeak, colourHighPassedAbs,
                               colourHighPassedAbs + (s.colourPeak - colourHighPassedAbs) * colourPeakRelease);
-        // The C6 arm's broadband fifth is zero (fetBroadbandK5 stays with the arms that run the earlier cell), and
-        // so are the low band's third and fifth (below): their terms are left out. Each was 0 times a finite value,
-        // a signed zero, which left the sums unchanged (no output bit moved over the identity scenarios and the
-        // lane fuzz). The high-passed peak above keeps running for the All-buttons arm.
+        // Keep the peak running for All-buttons as well as the 4:1 fifth.
         const F colourLowCoeff = Kf(fetColourCorner250);
         // The first low pass has the same input, pole and reset in both bands,
         // including while All-buttons is active. Keep both histories in sync.
@@ -5738,10 +5856,57 @@ private:
             const F settledSource = clampF(saturatedBeforeColour, Kf(-1.0f), Kf(1.0f));
             saturated = saturated + k3 * Kf(k.staticKnobK3) * settledSource * settledSource * settledSource;
         }
+        // This fit is for the single-step loop. The paired solver interpolates
+        // its gain across two phases and has a different ripple phase.
+        if (!paired && k.ratioIndex == fetVoice->unitRatio)
+        {
+            // Normalize on the sum of the complementary band peaks. Weight
+            // by the high band without rotating the source itself, which
+            // would multiply its frequency-dependent phase by five.
+            const F inverse = Kf(1.0f) / lanes::vmax(s.colourPeak + s.colourLowPeak,
+                                                     lanes::vmax(vabs(compressed), Kf(1.0e-9f)));
+            const F x = compressed * inverse;
+            const F xx = x * x;
+            const F weight = s.colourPeak * inverse;
+            const F weighted = compressed * (weight * weight);
+            const F fifth = weighted * ((Kf(16.0f) * xx - Kf(20.0f)) * xx + Kf(5.0f));
+            const F third = weighted * (Kf(4.0f) * xx - Kf(3.0f));
+            // Both components share the linear all-pass. It is in quadrature
+            // at 5 kHz, with the phase at 3 kHz accounted for in fetOddAt().
+            const F input = fifth * oddGain[1] + third * oddGain[3];
+            const F shifted = Kf(fetFifthPole) * input - s.fifthDelay;
+            const F delay = input - Kf(fetFifthPole) * shifted;
+            s.fifthDelay = L::sel(lanes::visfinite(delay), delay, Kf(0.0f));
+            saturated = saturated + (fifth * oddGain[0] + shifted + third * oddGain[2]);
+        }
+        else
+            s.fifthDelay = Kf(0.0f);
         return saturated;
     }
 
-    template <class L>
+    // Low-band fifth, in millionths of the fundamental. Interpolate the
+    // measured residual in drive, before the reduction law flattens out.
+    static float fetLowFifth(float drive) noexcept
+    {
+        struct Point { float db, ppm; };
+        static constexpr Point curve[] = {
+            {-10, 0}, {-9.7f, -2.3f}, {-9.55f, -2.0f}, {-9.4f, 0}, {-8.8f, 0},
+            {-8, 7.5f}, {-7.4f, 8}, {-6.8f, 5}, {-6.4f, -7}, {-5.5f, -4},
+            {-4.8f, 0}, {-4, 20}, {0, 24}, {4, 45}, {8, 78}, {10, 55},
+            {14, -15}, {19, -80}, {25, -105}, {30, -90}, {34, -78}, {40, 0}
+        };
+        if (drive <= curve[0].db) return 0.0f;
+        for (size_t i = 1; i < std::size(curve); ++i)
+            if (drive < curve[i].db)
+            {
+                const auto& a = curve[i - 1];
+                const auto& b = curve[i];
+                return a.ppm + (drive - a.db) * (b.ppm - a.ppm) / (b.db - a.db);
+            }
+        return 0.0f;
+    }
+
+    template <class L, bool paired>
     typename L::F advanceFetKneeTrim(FetC6Lanes<L>& s, const FetC6Knobs& k,
                                      typename L::D input, typename L::D filtered) const noexcept
     {
@@ -5764,29 +5929,73 @@ private:
             const float release = std::clamp((k.releasePosition - 0.5f)
                 / (fetNominalRelease - 0.5f), 0.0f, 1.0f);
             const float trim = fetDynamics.fbKneeTrimDb * (1.0f - 1.465f * release);
+            double square[L::kLanes]{}, cross[L::kLanes]{}, fourth[L::kLanes]{};
             const auto target = whereF<L>(complete, L::f(0.0f), [&](int lane) noexcept {
                 const double energy = laneD<L>(s.kneeInputEnergy, lane);
                 const double power = energy / std::max(1.0, laneD<L>(s.kneeWindowSamples, lane));
                 if (!(power > 1.0e-30)) return 0.0f;
                 const float drive = static_cast<float>(10.0 * std::log10(2.0 * power))
                     - (k.thresholdControlDb + 10.0f);
-                if (drive <= kneeStartDb || drive >= -4.0f) return 0.0f;
+                if (drive <= kneeStartDb || drive >= (paired || k.external ? -4.0f : 40.0f)) return 0.0f;
+                const float fade = std::clamp((-4.0f - drive) / 2.0f, 0.0f, 1.0f);
+                // The 5 Hz detector's complementary taps are in quadrature.
+                // At 100 Hz the low tap has 1 / (1 + 20^2) of the power.
+                // Limit its weight below that band and fade it out above.
+                constexpr double ratio = 100.0 / 5.0;
+                constexpr double normalization = 1.0 + ratio * ratio;
+                const double lowEnergy = laneD<L>(s.kneeLowEnergy, lane);
+                if (!paired && !k.external && lowEnergy > (0.05 / normalization) * energy)
+                {
+                    const double band = normalization * lowEnergy / energy;
+                    const auto ramp = [drive](float start, float end) noexcept {
+                        return std::clamp((drive - start) / (end - start), 0.0f, 1.0f);
+                    };
+                    const double weight = std::clamp((band - 0.05) / 0.95, 0.0, 1.0) / std::max(1.0, band);
+                    const float onset = ramp(-10.5f, -10.46f);
+                    const double scale = -2.0e-6 * weight / power * onset * onset * (3.0f - 2.0f * onset) * fade;
+                    const float radial = std::clamp(9.0f * (drive + 9.36f), -2.8f, 32.0f)
+                        + 3.5f * (ramp(-10.0f, -9.6f) - ramp(-9.6f, -9.0f));
+                    const float lag = -15.4f + 8.4f * ramp(-10.0f, -9.6f)
+                        + 11.0f * ramp(-9.0f, -8.75f) + 12.0f * ramp(-8.75f, -8.0f)
+                        - 23.0f * ramp(-6.75f, -6.4f);
+                    // Rotate the measured third into the detector's phase.
+                    square[lane] = ratio * ratio * scale * (0.98f * radial - 0.20f * lag);
+                    cross[lane] = ratio * scale * (0.98f * lag + 0.20f * radial);
+                    // For normalized low and high taps q and p, multiplying
+                    // the signal by q p (4 q^2 - 1) cancels the third.
+                    const double fifth = 2.0e-6 * ratio * weight / power * fetLowFifth(drive);
+                    // At higher reductions the third tracks the same sign
+                    // and broad turnover as the fifth.
+                    cross[lane] -= fifth * (1.0 + 1.7 * ramp(-4.0f, 1.0f));
+                    fourth[lane] = 2.0 * ratio * ratio * fifth / (power * std::max(1.0, band));
+                }
+                if (drive >= -4.0f) return 0.0f;
                 const float x = std::clamp((drive - kneeStartDb) / kneeWidthDb, 0.0f, 1.0f);
                 const float shape = x + x * (1.0f - x);
-                const float fade = std::clamp((-4.0f - drive) / 2.0f, 0.0f, 1.0f);
                 // First-order approximation of dB lost in the detector high-pass.
-                const float tapLoss = std::clamp(static_cast<float>(4.342944819
-                    * laneD<L>(s.kneeLowEnergy, lane) / energy), 0.0f, 0.12f);
+                const float tapLoss = std::clamp(static_cast<float>(4.342944819 * lowEnergy / energy), 0.0f, 0.12f);
                 return shape * fade * fade * (3.0f - 2.0f * fade) * (trim - tapLoss);
             });
             s.kneeTrimTargetDb = L::sel(complete, L::toD(target), s.kneeTrimTargetDb);
+            s.kneeLowSquare = L::sel(complete, lanesD<L>(square), s.kneeLowSquare);
+            s.kneeLowCross = L::sel(complete, lanesD<L>(cross), s.kneeLowCross);
+            s.kneeLowFourth = L::sel(complete, lanesD<L>(fourth), s.kneeLowFourth);
         }
         s.kneeInputEnergy = L::sel(complete, zero, s.kneeInputEnergy) + input * input;
         s.kneeLowEnergy = L::sel(complete, zero, s.kneeLowEnergy) + low * low;
         s.kneeWindowSamples = L::sel(complete, zero, s.kneeWindowSamples) + one;
         s.kneePreviousInput = input;
         s.kneeTrimDb = s.kneeTrimDb + L::d(k.kneeStep) * (s.kneeTrimTargetDb - s.kneeTrimDb);
-        const D correction = L::d(0.11512925465) * s.kneeTrimDb;
+        D correction = L::d(0.11512925465) * s.kneeTrimDb;
+        if (!paired && !k.external)
+        {
+            const D cross = s.kneeLowCross + low * low * s.kneeLowFourth;
+            const D ripple = low * (low * s.kneeLowSquare + (input - low) * cross);
+            correction = correction + L::sel(ripple < L::d(-0.001), L::d(-0.001),
+                L::sel(ripple > L::d(0.001), L::d(0.001), ripple));
+        }
+        else
+            s.kneeLowSquare = s.kneeLowCross = s.kneeLowFourth = zero;
         // Third-order expansion of exp for the sub-dB trim.
         return L::toF(one + correction * (one + correction * (L::d(0.5) + correction * L::d(1.0 / 6.0))));
     }
@@ -5913,7 +6122,7 @@ private:
                 L::sel(usePartner, partner, own), k.outputGain};
     }
 
-    template <class L>
+    template <class L, bool paired>
     MC2_FET_INLINE
     typename L::F fetPost(FetC6Lanes<L>& s, const FetC6Knobs& k, const int* channels,
                           const FetPost<L>& post, bool refresh) noexcept
@@ -5929,7 +6138,7 @@ private:
         const F compressed = post.compressed;
         F saturated = compressed;
         if (fetVoice->measuredChain)
-            saturated = fetC6MeasuredColour<L>(s, k, compressed, refresh, post.incoming);
+            saturated = fetC6MeasuredColour<L, paired>(s, k, compressed, refresh, post.incoming);
         else if (fetVoice->amplifierPieces > 0)
             saturated = whereF<L>(all, compressed, [&](int lane) noexcept {
                 return fetAmplifierSample(laneF<L>(compressed, lane)); });
@@ -5962,12 +6171,13 @@ private:
         }
         if (supportsKnee && fetDynamics.fbKneeTrimDb != 0.0f)
         {
-            out = out * advanceFetKneeTrim<L>(s, k, post.input, post.filtered);
+            out = out * advanceFetKneeTrim<L, paired>(s, k, post.input, post.filtered);
         }
         else if (L::any(s.kneeWindowSamples > Kd(0.0)))
         {
             s.kneeInputEnergy = s.kneeLowEnergy = s.kneeWindowSamples = Kd(0.0);
             s.kneePreviousInput = s.kneeTrimTargetDb = s.kneeTrimDb = Kd(0.0);
+            s.kneeLowSquare = s.kneeLowCross = s.kneeLowFourth = Kd(0.0);
         }
         // The installed model is linear throughout the measured steady range, then bends startup peaks toward a
         // ~7.1 linear ceiling (processFET documents the fit).
@@ -6208,6 +6418,22 @@ private:
             const F weight = vmax(Kf(0.0f), vmin(Kf(1.0f), vmin(
                 (depth - Kf(0.40f)) * Kf(2.2f), (Kf(4.0f) - depth) * Kf(0.26f))));
             kneeReleaseFactor = kneeReleaseFactor * (Kf(1.0f) + Kf(terms.fastKneeScale) * weight);
+        }
+        // Once the detector loses support, the lightly charged tail lets
+        // the fast capacitor drain sooner. A deep tail slows the last part
+        // of the discharge. Blend out before a new drive reaches the knee.
+        if (terms.kneeSupportFloor > 0.0f && L::any(s.tailInputPeak < Kf(terms.kneeSupportFloor)))
+        {
+            const auto unit = [Kf](F x) noexcept { return vmin(Kf(1.0f), vmax(Kf(0.0f), x)); };
+            const F unsupported = unit(Kf(2.0f) - s.tailInputPeak * Kf(2.0f / terms.kneeSupportFloor));
+            const F light = unit((Kf(0.40f) - tailDb) * Kf(3.0f));
+            const F low = unit((Kf(0.15f) - tailDb) * Kf(13.0f));
+            const F shallow = unit(Kf(3.0f) - s.fastGrDb);
+            const F deep = unit((tailDb - Kf(0.32f)) * Kf(5.0f));
+            const F released = unit((Kf(12.0f) - s.fastGrDb) * Kf(0.25f));
+            const F change = ratioIndex == 1 ? Kf(0.035f) - Kf(0.095f) * released
+                : Kf(0.155f) * light + Kf(0.30f) * shallow * low - Kf(0.037f) * deep * released;
+            kneeReleaseFactor = kneeReleaseFactor * (Kf(1.0f) - unsupported * change);
         }
         const F leak = smallExpT<L>(
             Kf(-1.0f) / (vmax(releaseSeconds * kneeReleaseFactor, Kf(1.0e-4f)) * Kf(sr)));
@@ -6580,6 +6806,17 @@ private:
                                                  restSlope, lawSlope);
             slowApplied = L::sel(kneeApplied, L::toF(s.slowGrDb + L::toD(applied)), slow);
         }
+        if (fetVoice->measuredChain && ratioIndex == fetVoice->unitRatio)
+        {
+            // At 4:1 the early gain curve is steeper than the settled one.
+            // The measured difference changes sign around 22 dB. Let the
+            // slow population fade it in after onset and out as it fills.
+            const F held = L::toF(s.slowGrDb);
+            const F weight = vmax(Kf(0.0f), vmin(Kf(1.0f) - held * Kf(0.40f),
+                vmin(held * Kf(75.0f), (charged - Kf(4.0f)) * Kf(0.16f))));
+            const F correction = vmin(Kf(0.60f), (charged + slowApplied - Kf(22.0f)) * Kf(0.040f));
+            slowApplied = slowApplied + correction * weight;
+        }
         s.envelope = expandedDecibelsToGainT<L>(s.envelopeGain, unitTransient ? -(charged + slowApplied)
                                                                               : -(charged + slowApplied) / transientFactor, all);
         F unusedSlope;
@@ -6762,7 +6999,7 @@ private:
                     buffer[k % phasesPerBatch] = post;
                 else
                 {
-                    const auto y = fetPost<L>(lanesState, knobs, channels, post, true);
+                    const auto y = fetPost<L, false>(lanesState, knobs, channels, post, true);
                     for (int lane = 0; lane < n; ++lane) out[lane][k] = laneF<L>(y, lane);
                 }
             }
@@ -6773,7 +7010,7 @@ private:
                 const int base = (i + 1 - frames) * 4;
                 for (int j = 0; j < frames * 4; ++j)
                 {
-                    const auto y = fetPost<L>(lanesState, knobs, channels, buffer[j], (j & 1) == 0);
+                    const auto y = fetPost<L, true>(lanesState, knobs, channels, buffer[j], (j & 1) == 0);
                     for (int lane = 0; lane < n; ++lane) out[lane][base + j] = laneF<L>(y, lane);
                 }
             }
@@ -6839,7 +7076,9 @@ private:
                                                  transientFactor, !d.pendingPhase)
                 : fetC6Step<lanes::Lane1, false>(lanesState, knobs, terms, input, sidechain, partner,
                                                   transientFactor, true);
-            const float out = fetPost<lanes::Lane1>(lanesState, knobs, &ch, post, !d.pendingPhase);
+            const float out = paired
+                ? fetPost<lanes::Lane1, true>(lanesState, knobs, &ch, post, !d.pendingPhase)
+                : fetPost<lanes::Lane1, false>(lanesState, knobs, &ch, post, true);
             d.pendingPhase = paired && !d.pendingPhase;
             if (d.pendingPhase) d.partial = lanesState.pair;
             storeC6(lanesState, state);
@@ -6847,6 +7086,7 @@ private:
         }
         auto& d = fet[ch];
         d.pendingPhase = false;
+        d.fifthDelay = 0.0f;
         auto& inT = inputTransformerFet[ch];
         const float inputValue = p.fetInput.load(std::memory_order_relaxed);
         const float inputGain = memoized(fetInputGainMemo[0], inputValue, [](float v) noexcept {

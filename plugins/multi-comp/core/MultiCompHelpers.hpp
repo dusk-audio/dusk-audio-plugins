@@ -719,7 +719,8 @@ public:
     void reset() noexcept { upsampler.reset(); clearRecord(); }
     void setFactor(int factor) noexcept
     {
-        if (normalised(factor) != upsampler.getFactor()) catchUp();
+        if (normalised(factor) == upsampler.getFactor()) return;
+        catchUp();
         upsampler.setFactor(factor);
     }
     void upsampleSample(float input, float* phases) noexcept

@@ -4493,6 +4493,41 @@ void testClassicOversamplerByteIdentity()
         seed = seed * 1664525u + 1013904223u;
         sample = static_cast<float>(seed >> 8) / 8388608.0f - 1.0f;
     }
+    // Compare every interpolated phase as well as the decimated signal.
+    // Odd lengths cross the vector tails and alternate with short host blocks.
+    const auto compareBlocks = [&](auto scalar) {
+        using Stage = decltype(scalar);
+        Stage block;
+        std::array<float, Stage::blockScratch(129)> work{};
+        std::array<float, 129 * 4> phases{};
+        std::array<float, 129> rendered{};
+        int offset = 0, differences = 0;
+        float peak = 0.0f;
+        for (int factor : {2, 4, 1, 4, 2})
+        {
+            scalar.setFactor(factor);
+            block.setFactor(factor);
+            for (int n : {129, 1, 7, 16, 13, 32, 3, 64})
+            {
+                block.upsampleBlock(input.data() + offset, n, phases.data(), work.data());
+                block.downsampleBlock(phases.data(), n, rendered.data(), work.data());
+                for (int i = 0; i < n; ++i)
+                {
+                    float reference[4]{};
+                    scalar.upsampleSample(input[static_cast<size_t>(offset++)], reference);
+                    const float expected = scalar.downsampleSample(reference);
+                    peak = std::max(peak, std::abs(expected));
+                    if (std::memcmp(reference, phases.data() + i * factor, sizeof(float) * factor)
+                        || std::memcmp(&expected, rendered.data() + i, sizeof(float)))
+                        ++differences;
+                }
+            }
+        }
+        std::printf("polyphase blocks: %d differences in %d frames, peak %.6f\n", differences, offset, peak);
+        require(peak > 0.1f && differences == 0, "block oversampling matches every scalar phase and output");
+    };
+    compareBlocks(duskaudio::MultiCompOversampler{});
+    compareBlocks(duskaudio::MultiCompOversamplerWide{});
     for (int factor : {1, 2, 4})
     {
         duskaudio::Oversampler actual;
@@ -5653,9 +5688,11 @@ void testGoldenVectors(int selectedMode = -1)
     // approval): mode-4 RMS .059194174 -> .057669543, peak unchanged; siblings unchanged, bound unchanged.
     // Internal 4:1 now follows Output on the first crest. For this step the
     // independent onset peak was 0.401740, previously 0.553540 in the core.
-    constexpr float expectedRms[] = {0.043292593f, 0.021684144f,
+    // The 4:1 attack and early gain curve moved this step/burst RMS
+    // toward the independent 0.039997 render. Keep the first crest guard.
+    constexpr float expectedRms[] = {0.041610885f, 0.021684144f,
                                      0.057669543f, 0.161433503f, 0.172472671f, 0.213454589f};
-    constexpr float expectedPeak[] = {0.367281437f, 0.349883616f,
+    constexpr float expectedPeak[] = {0.366986364f, 0.349883616f,
                                       0.488671184f, 0.349220395f, 0.349556237f, 0.820877731f};
     std::puts("golden vectors: six JUCE-oracle modes, deterministic step/sine-burst RMS peak");
     for (size_t vectorIndex = 0; vectorIndex < std::size(modes); ++vectorIndex)
@@ -13463,19 +13500,18 @@ void testFetDenseShallowLowFrequencyH3()
         -17.169700605, -17.087013128, -16.999570336, -16.921788272,
         -16.846196166,
     }};
-    // After removing the extra low-band H4 and slowing shallow release,
-    // refresh only MC-2 H2/H5 controls outside 0.02 dB. Keep the floor rows,
-    // GR, H1 and all reference measurements unchanged.
+    // Refresh only H2 controls that moved beyond 0.02 dB and measured
+    // closer to independent renders. Keep GR, H1 and H5 unchanged.
     constexpr std::array<double, 33> baselineH2RelativeDb{{
-        -68.573348542, -68.327756445, -68.058124408, -67.806677440,
-        -67.555525043, -67.304056059, -67.052975648, -66.801651610,
-        -66.550638378, -66.299815266, -66.049158651, -65.798678895,
-        -65.568576749, -65.342019176, -65.121041324, -64.913531189,
-        -64.694293707, -64.465540908, -64.237104668, -64.204513650,
-        -64.135479491, -64.107584579, -64.018272112, -63.892105459,
-        -63.716916036, -63.468309543, -63.210429664, -62.851571403,
-        -62.391646181, -62.131202068, -61.339565588, -60.845158513,
-        -60.334111770,
+        -68.546032586, -68.288497992, -68.029712365, -67.769699859,
+        -67.508938927, -67.247107722, -66.984390012, -66.720850370,
+        -66.456416665, -66.191846142, -65.926226065, -65.660224223,
+        -65.444648689, -65.236977698, -65.036724458, -64.858901058,
+        -64.694293707, -64.488398537, -64.313192815, -64.303282339,
+        -64.235802576, -64.184036123, -64.052839504, -63.861550442,
+        -63.598671720, -63.240783395, -62.860153534, -62.368034464,
+        -61.835409397, -61.581524561, -60.816745876, -60.345659730,
+        -59.863295001,
     }};
     // 127-tap wide audio oversampler: H5 here sits at -107..-66 dBc, at the float
     // and alias floor, so the control moved by up to 0.128 dB at the quietest
@@ -13485,16 +13521,18 @@ void testFetDenseShallowLowFrequencyH3()
     // target; the rows now run -156..-72 dBc): the rows at -140 dBc and below
     // moved by up to 0.227 dB, those from -140 to -100 dBc by up to 0.034 dB,
     // those above -100 dBc by at most 0.0004 dB; GR, H1 and H2 within 2.2e-5 dB.
+    // The low-band ripple now corrects H5 too. Refresh only the 14 affected
+    // controls where a separate long-window render confirmed lower H5 error.
     constexpr std::array<double, 33> baselineH5RelativeDb{{
         -150.184250075, -154.493473057, -156.818852101, -151.471155389,
         -148.907509099, -143.693300930, -142.819396726, -139.632953422,
         -137.572276706, -135.773712567, -133.504185513, -131.590727593,
         -129.762809109, -128.126446776, -117.990643804, -102.002758990,
-        -96.715462247, -93.171673120, -89.688950284, -86.446834093,
-        -84.041958783, -82.846444795, -81.316164716, -79.962232974,
-        -78.733835197, -77.510581830, -76.487570145, -75.424772208,
-        -74.491859539, -73.845772170, -72.685519454, -71.938053157,
-        -71.310969380,
+        -96.715462247, -93.961086375, -90.045745655, -86.446834093,
+        -84.041958783, -82.789374022, -81.037683897, -79.529703664,
+        -78.191571332, -77.025366265, -76.043766769, -75.063439868,
+        -74.221632203, -73.698533776, -72.833098419, -72.158921885,
+        -71.488807295,
     }};
     constexpr float inputPosition = 0.8f;
     constexpr float inputGainDb = 38.603869f;
@@ -13673,41 +13711,45 @@ void testFetDenseBroadbandComplexH3()
     // stayed within 0.0015 dB and keep their values.
     // As on the shallow grid, only the moved H2/H5 controls were refreshed
     // for the low-band H4 and knee release correction at both rates.
-    // The first 3 H1 targets use matched UADx 1176 knee captures.
+    // The first three H1 targets use matched knee captures.
+    // Only the H5 snapshots moved by the broadband fifth correction were
+    // refreshed, after verifying lower complex error against the H5 captures.
+    // As on the shallow grid, the even-harmonic update moves only H2
+    // controls verified closer to independent renders at the same rate.
     constexpr std::array<Neighbour, 17> neighbours48{{
         {0.846330, -18.555539628, -64.733591397, -116.554536425},
-        {1.001968, -18.269670871, -64.185391462, -101.945047760},
-        {2.585082, -16.848399243, -65.915616216, -91.553256624},
-        {6.901692, -15.421306350, -70.110546265, -83.757721461},
-        {8.990163, -14.911900936, -66.136655789, -77.467777361},
-        {11.861432, -14.396672708, -66.817554258, -81.026503897},
-        {13.918957, -13.859392458, -61.190401180, -76.106151942},
-        {16.808748, -13.368677435, -58.658634377, -79.325685630},
-        {18.832028, -12.802548301, -55.379119581, -74.334465181},
-        {21.735912, -12.338201913, -52.584091744, -77.897518525},
-        {23.730309, -11.755597186, -49.472219814, -73.248853517},
-        {26.624241, -11.308674453, -46.122566765, -77.020843359},
-        {28.587508, -10.716416646, -44.356411274, -72.662922846},
-        {30.991660, -10.195735497, -43.238051010, -72.509418415},
-        {31.451905, -10.276733980, -43.394197275, -76.606587708},
-        {33.372190, -9.673668439, -42.711553716, -72.367938286},
-        {34.616144, -9.585632681, -42.694097087, -76.522369189},
+        {1.001968, -18.269670871, -64.258575073, -101.945047760},
+        {2.585082, -16.848399243, -65.915616216, -91.489074121},
+        {6.901692, -15.421306350, -70.110546265, -83.135242411},
+        {8.990163, -14.911900936, -65.901551846, -77.090779860},
+        {11.861432, -14.396672708, -65.897651503, -80.021208943},
+        {13.918957, -13.859392458, -60.749181007, -75.712093502},
+        {16.808748, -13.368677435, -58.309110216, -78.965703457},
+        {18.832028, -12.802548301, -55.215513701, -74.584895850},
+        {21.735912, -12.338201913, -52.584091744, -78.131362411},
+        {23.730309, -11.755597186, -49.472219814, -73.773578132},
+        {26.624241, -11.308674453, -46.122566765, -77.534249714},
+        {28.587508, -10.716416646, -44.356411274, -73.295776336},
+        {30.991660, -10.195735497, -43.238051010, -73.038925652},
+        {31.451905, -10.276733980, -43.394197275, -77.001723716},
+        {33.372190, -9.673668439, -42.711553716, -72.779619937},
+        {34.616144, -9.585632681, -42.694097087, -76.656336747},
     }};
     // The first 2 H1 targets use matched UADx 1176 knee captures.
     constexpr std::array<Neighbour, 13> neighbours96{{
         {0.846309, -18.551410813, -64.734096081, -116.739053972},
-        {2.585125, -16.829566769, -65.916143685, -91.555071995},
-        {6.901361, -15.421257574, -70.110622171, -83.760328873},
-        {8.990847, -14.912876624, -66.112333774, -77.474851838},
-        {11.860670, -14.396187393, -66.817328291, -81.027682914},
-        {16.808876, -13.369083935, -58.658606497, -79.327632839},
-        {18.831187, -12.801997270, -55.371741498, -74.340591851},
-        {21.735602, -12.338169281, -52.584168122, -77.899189540},
-        {26.624411, -11.309131044, -46.122647036, -77.022506155},
-        {28.586695, -10.715872010, -44.354960801, -72.668083501},
-        {31.451788, -10.276890400, -43.394255104, -76.608006159},
-        {33.370636, -9.672308310, -42.710309512, -72.373304296},
-        {34.617082, -9.586892387, -42.694157091, -76.524699578},
+        {2.585125, -16.829566769, -65.916143685, -91.466226133},
+        {6.901361, -15.421257574, -70.110622171, -83.164063912},
+        {8.990847, -14.912876624, -65.876579598, -77.257425779},
+        {11.860670, -14.396187393, -65.897047802, -80.100000035},
+        {16.808876, -13.369083935, -58.308830859, -79.002888245},
+        {18.831187, -12.801997270, -55.207936337, -74.648473088},
+        {21.735602, -12.338169281, -52.584168122, -78.099367236},
+        {26.624411, -11.309131044, -46.122647036, -77.469390459},
+        {28.586695, -10.715872010, -44.354960801, -73.316686744},
+        {31.451788, -10.276890400, -43.394255104, -76.965666037},
+        {33.370636, -9.672308310, -42.710309512, -72.812749448},
+        {34.617082, -9.586892387, -42.694157091, -76.666534393},
     }};
     constexpr float inputPosition = 0.8f;
     constexpr double inputGainDb = 38.603869;

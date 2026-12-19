@@ -43,15 +43,14 @@ Draft reviewed 2026-12-18. Before publishing the text below the line, check the 
   zero reference count warnings. A separate instrumented run recorded 16 timer registrations, 309
   callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
   DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
-- Review the reference differences (#474). On macOS arm64 Release, #486 recorded 27 failed assertions
-  in the report-only `MultiCompParity` suite (14 Opto, 13 FET Black). On #497 with DAF #150,
-  25 remained (14 Opto, 11 FET Black). FET Black's dense broadband third harmonic improved from 1.066832
-  to 0.921586 dB worst level error, with 9.445154 degrees worst phase error. The low-frequency second
-  harmonic improved from 1.016727 to 0.947071 dB. Both level errors are below 1 dB but still exceed
-  their respective 0.25 and 0.35 dB test limits. Third-harmonic phase also exceeds the 3 degree limit.
-  The post-#514 development build has 21 report-only misses (10 Opto, 11 FET Black).
-  Opto's short-event charge, release and crest errors and FET Black's low-frequency fifth
-  harmonic are now below 1 dB. The high-drive burst sweep stayed within 0.992 dB across
+- Recheck all four `MultiCompParity` groups on the release binaries (#474, #502).
+  The December 18 arm64 development build following #515 passed all four groups with
+  zero failed assertions, down from 21 after #514. At 100 Hz, FET Black's shallow
+  third harmonic had a maximum level error of 0.206 dB, an adjacent error step of
+  0.127 dB and a phase error of 2.074 degrees. The worst fifth-harmonic error across
+  the 11 reduction anchors was 0.153 dB. Post-burst recovery stayed within 0.138 dB
+  at 48 and 96 kHz.
+  The earlier high-drive burst sweep stayed within 0.992 dB across
   2,940 readings. In the independent 1 kHz sweep at Gain 25, all 288 harmonic and balance
   comparisons above the reference floor were within 0.966 dB. Recheck both on the release build.
   Keep timing and phase errors separate from the 1 dB level target.
@@ -69,7 +68,6 @@ Draft reviewed 2026-12-18. Before publishing the text below the line, check the 
   All 36 stereo pink-noise comparisons at 48 kHz 4× with 32–1,024 frames also passed.
   The smallest margins were under 1% for stereo Bus at 192 kHz
   and Opto at 48 kHz. Check these again with the final binaries.
-  Track the separate harmonic and short-event errors in #502.
 
 ---
 
