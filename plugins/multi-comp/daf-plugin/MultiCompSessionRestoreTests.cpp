@@ -43,8 +43,6 @@
 //   MultiCompSessionRestoreTest --vst3 <binary inside multi-comp-2.vst3>
 //   MultiCompSessionRestoreTest --clap <binary inside multi-comp-2.clap>
 //   MultiCompSessionRestoreTest --au <binary inside multi-comp-2.component>   (macOS)
-//
-// Linux and macOS only (dlopen); CMake registers what the platform can load.
 
 #include <algorithm>
 #include <array>
@@ -58,7 +56,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include "clap/entry.h"
 #include "clap/ext/audio-ports.h"
@@ -89,6 +93,35 @@ namespace
 using multicompp::ParamId;
 
 int gFailures = 0;
+
+// One test process per binary. Keep the module mapped through plugin teardown.
+#ifdef _WIN32
+using Module = HMODULE;
+Module loadModule(const char* binary)
+{
+    const auto module = LoadLibraryA(binary);
+    if (!module) std::fprintf(stderr, "FAIL: loading %s (error %lu)\n", binary, GetLastError());
+    return module;
+}
+#else
+using Module = void*;
+Module loadModule(const char* binary)
+{
+    const auto module = dlopen(binary, RTLD_NOW | RTLD_LOCAL);
+    if (!module) std::fprintf(stderr, "FAIL: dlopen(%s): %s\n", binary, dlerror());
+    return module;
+}
+#endif
+
+template <typename T>
+T lookup(Module module, const char* name)
+{
+#ifdef _WIN32
+    return reinterpret_cast<T>(GetProcAddress(module, name));
+#else
+    return reinterpret_cast<T>(dlsym(module, name));
+#endif
+}
 
 void check(bool passed, const char* format, ...)
 {
@@ -441,17 +474,25 @@ public:
 
     explicit Vst3Format(const char* binary)
     {
-        library = dlopen(binary, RTLD_NOW | RTLD_LOCAL);
-        if (library == nullptr) { std::fprintf(stderr, "FAIL: dlopen(%s): %s\n", binary, dlerror()); return; }
-       #ifdef __APPLE__
-        moduleEntry = (bool (*)(void*)) dlsym(library, "bundleEntry");
-        moduleExit = (bool (*)()) dlsym(library, "bundleExit");
+        const auto library = loadModule(binary);
+        if (!library) return;
+        const auto getFactory = lookup<v3_plugin_factory** (*)()>(library, "GetPluginFactory");
+        if (!getFactory) return;
+       #ifdef _WIN32
+        const auto enter = lookup<bool (*)()>(library, "InitDll");
+        const auto leave = lookup<bool (*)()>(library, "ExitDll");
+        if (!enter || !leave || !enter()) return;
        #else
-        moduleEntry = (bool (*)(void*)) dlsym(library, "ModuleEntry");
-        moduleExit = (bool (*)()) dlsym(library, "ModuleExit");
+        #ifdef __APPLE__
+        const auto enter = lookup<bool (*)(void*)>(library, "bundleEntry");
+        const auto leave = lookup<bool (*)()>(library, "bundleExit");
+        #else
+        const auto enter = lookup<bool (*)(void*)>(library, "ModuleEntry");
+        const auto leave = lookup<bool (*)()>(library, "ModuleExit");
+        #endif
+        if (enter && !enter(library)) return;
        #endif
-        const auto getFactory = (v3_plugin_factory** (*)()) dlsym(library, "GetPluginFactory");
-        if (getFactory == nullptr || (moduleEntry != nullptr && !moduleEntry(library))) return;
+        moduleExit = leave;
         factory = getFactory();
         if (factory == nullptr) return;
         if (v3_cpp_obj_query_interface(factory, v3_plugin_factory_3_iid, &factory3) == V3_OK && factory3 != nullptr)
@@ -656,8 +697,6 @@ private:
         return done;
     }
 
-    void* library = nullptr;
-    bool (*moduleEntry)(void*) = nullptr;
     bool (*moduleExit)() = nullptr;
     v3_plugin_factory** factory = nullptr;
     v3_plugin_factory_3** factory3 = nullptr;
@@ -708,9 +747,9 @@ public:
 
     explicit ClapFormat(const char* binary)
     {
-        library = dlopen(binary, RTLD_NOW | RTLD_LOCAL);
-        if (library == nullptr) { std::fprintf(stderr, "FAIL: dlopen(%s): %s\n", binary, dlerror()); return; }
-        entry = (const clap_plugin_entry_t*) dlsym(library, "clap_entry");
+        const auto library = loadModule(binary);
+        if (!library) return;
+        entry = lookup<const clap_plugin_entry_t*>(library, "clap_entry");
         if (entry == nullptr || !entry->init(binary)) { entry = nullptr; return; }
         factory = (const clap_plugin_factory_t*) entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
         descriptor = factory != nullptr && factory->get_plugin_count(factory) > 0
@@ -922,7 +961,6 @@ public:
     }
 
 private:
-    void* library = nullptr;
     const clap_plugin_entry_t* entry = nullptr;
     const clap_plugin_factory_t* factory = nullptr;
     const clap_plugin_descriptor_t* descriptor = nullptr;

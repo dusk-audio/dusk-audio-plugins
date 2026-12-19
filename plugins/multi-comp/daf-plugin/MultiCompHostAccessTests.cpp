@@ -194,6 +194,32 @@ Rendered render(DAF_NAMESPACE::PluginExporter& plugin, float level, int blocks)
     return result;
 }
 
+void testMeterSwitch()
+{
+    auto plugin = makePlugin();
+    void* const instance = plugin->getInstancePointer();
+    multiCompSetHostChannels(instance, 2);
+    plugin->setParameterValue(pid(ParamId::Mode), 0.0f);
+    plugin->activate();
+    for (const int mode : {6, 7})
+    {
+        render(*plugin, 0.5f, 100);
+        const float active = multiCompGetOutputVuLevel(instance);
+        plugin->setParameterValue(pid(ParamId::Mode), static_cast<float>(mode));
+        render(*plugin, 0.5f, 100);
+        const float idle = multiCompGetOutputVuLevel(instance);
+        const float peak = multiCompGetOutputChannelLevel(instance, 1);
+        render(*plugin, 0.0f, 100);
+        plugin->setParameterValue(pid(ParamId::Mode), 0.0f);
+        render(*plugin, 0.0f, 1);
+        const float resumed = multiCompGetOutputVuLevel(instance);
+        std::printf("Mode %d output VU before %.3f, idle %.3f, channel peak %.3f, resumed %.3f dB\n",
+                    mode, active, idle, peak, resumed);
+        check(active > -60.0f && idle == -120.0f && peak > -60.0f && resumed == -120.0f,
+              "Channel meters retire the output VU and let it restart from silence");
+    }
+}
+
 float peakOf(const Rendered& r)
 {
     float peak = 0.0f;
@@ -311,6 +337,7 @@ int main()
 {
     faceMask();
     hostChannels();
+    testMeterSwitch();
     hostReset();
     std::printf("host access failures=%d\n", failures);
     return failures == 0 ? 0 : 1;

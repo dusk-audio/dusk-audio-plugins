@@ -122,6 +122,48 @@ double delta(const std::vector<float>& a, const std::vector<float>& b, int start
     return largest;
 }
 
+// The first short block ends on a transient. The next must interpolate
+// from that key, then the remaining quiet blocks must continue releasing.
+// In Multiband the crossover and phase histories cross the same boundaries.
+void testBlockBoundaries()
+{
+    for (const auto mode : {MultiCompMode::Digital, MultiCompMode::Multiband})
+    {
+        const auto render = [mode](int frames) {
+            MultiCompDSP dsp;
+            configure(dsp, mode, true);
+            dsp.setOversampling(2);
+            dsp.setParameter(P::DigitalAttack, 0.01f);
+            for (int band = 0; band < 4; ++band)
+                dsp.setMultibandParameter(band, B::Attack, 0.1f + band * 0.1f);
+            dsp.prepare(kRate, kBlock);
+            std::array<std::array<float, kBlock>, 2> audio{};
+            audio[1][15] = 0.9f;
+            for (int i = 0; i < kBlock; ++i) audio[0][i] = tone(i, 700.0f, 0.01f);
+            for (int i = 0; i < kBlock; i += frames)
+            {
+                float* channels[] = {audio[0].data() + i, audio[1].data() + i};
+                dsp.processBlock(channels, channels, 2, frames);
+            }
+            return audio;
+        };
+        const auto whole = render(kBlock);
+        const auto split = render(16);
+        float error = 0.0f, tail = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < kBlock; ++i)
+            {
+                finiteAudio &= std::isfinite(whole[ch][i]) && std::isfinite(split[ch][i]);
+                error = std::max(error, std::abs(whole[ch][i] - split[ch][i]));
+                if (ch == 0 && i >= kBlock / 2) tail = std::max(tail, std::abs(whole[ch][i]));
+            }
+        std::printf("Mode %d block boundaries: peak error %.9g, tail %.9g\n", static_cast<int>(mode), error, tail);
+        check(mode == MultiCompMode::Digital ? "Digital preserves interpolation and release across quiet blocks"
+                                             : "Multiband preserves crossover and band histories across blocks",
+              tail > 0.001f && error < 1.0e-6f);
+    }
+}
+
 void testCrossover()
 {
     // Every host-valid topology with at least two bands, including non-adjacent
@@ -741,6 +783,7 @@ void testTruePeakRestart()
 int main(int argc, char** argv)
 {
     const auto selected = [&](const char* name) { return argc == 1 || (argc == 2 && std::strcmp(argv[1], name) == 0); };
+    if (selected("--boundaries")) testBlockBoundaries();
     if (selected("--crossover")) testCrossover();
     if (selected("--digital-hp")) testDigitalHighPass();
     if (selected("--lookahead")) testLookahead();

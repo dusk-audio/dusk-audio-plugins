@@ -198,7 +198,7 @@ struct Render
 Render renderAdaptive(bool adaptive, bool external, int factorSetting,
                       int linkMode, float linkPercent, int channels,
                       bool unequalMain = true, bool unequalKey = false,
-                      int lifecycle = 0)
+                      int lifecycle = 0, bool relinkDuringRelease = false)
 {
     constexpr double rate = 48000.0;
     constexpr int count = 76800, releaseAt = 28800, block = 256;
@@ -230,6 +230,8 @@ Render renderAdaptive(bool adaptive, bool external, int factorSetting,
             const float main = external ? 0.05f : (n < releaseAt ? 0.2f : 0.005f);
             input[ch][n] = unequalMain && ch == 1 && n < releaseAt && n % 128 != 0 ? 0.0f : main;
             key[ch][n] = n < releaseAt && (!unequalKey || ch == 0 || n % 128 == 0) ? 0.5f : 0.0f;
+            if (relinkDuringRelease && ch == 0 && n >= releaseAt + 12000)
+                key[ch][n] = 0.5f;
         }
     }
     // Exercise stale adaptive/envelope/delay state before a lifecycle boundary.
@@ -258,6 +260,8 @@ Render renderAdaptive(bool adaptive, bool external, int factorSetting,
     }
     for (int start = 0; start < count; start += block)
     {
+        if (relinkDuringRelease && start >= releaseAt && start < releaseAt + block)
+            dsp.setStereoLink(100.0f);
         const float* ip[] = {input[0].data() + start, input[1].data() + start};
         const float* sp[] = {key[0].data() + start, key[1].data() + start};
         float* op[] = {result.output[0].data() + start, result.output[1].data() + start};
@@ -299,6 +303,21 @@ void testAdaptiveLink()
         }
     check(linkedError < 1.0e-8 && offError < 1.0e-8 && smallestAdaptiveEffect > 1.0e-4,
           "100% Digital stereo link has equal nontrivial gain recovery with Adaptive on/off, internal/external, OS off/2x/4x");
+
+    // Once the key falls silent, relinking must preserve the unequal release
+    // histories. A second left-only key must then drive the right channel
+    // in stereo, while Dual Mono ignores the change in link amount.
+    const auto unlinked = renderAdaptive(true, true, 2, 2, 0.0f, 2, false, true, 0, true);
+    const auto relinked = renderAdaptive(true, true, 2, 0, 0.0f, 2, false, true, 0, true);
+    double recoveryError = 0.0;
+    for (int n = relinked.releaseAt; n < relinked.releaseAt + 12000; ++n)
+        recoveryError = std::max(recoveryError, static_cast<double>(
+            std::abs(unlinked.output[1][n] - relinked.output[1][n])));
+    const float secondHit = unlinked.output[1].back() - relinked.output[1].back();
+    std::printf("Digital relink: channel difference %.9g, recovery error %.9g, second hit %.9g\n",
+                channelDifference(unlinked), recoveryError, secondHit);
+    check(channelDifference(unlinked) > 1.0e-4 && recoveryError < 1.0e-8 && secondHit > 1.0e-3f,
+          "Digital full link retains unequal detector histories during release at 4x");
 
     const auto independent = renderAdaptive(true, true, 0, 2, 100.0f, 2, false, true);
     const auto zeroLink = renderAdaptive(true, true, 0, 0, 0.0f, 2, false, true);

@@ -73,9 +73,12 @@ struct StereoBufferList
 };
 }
 
-int main()
+int main(int argc, char** argv)
 {
-    void* const image = dlopen(MULTICOMP_AU_BINARY, RTLD_NOW | RTLD_LOCAL);
+    require(argc <= 2, "usage: MultiCompAUTest [AU binary]");
+    const char* const binary = argc == 2 ? argv[1] : MULTICOMP_AU_BINARY;
+    std::printf("Testing AU binary: %s\n", binary);
+    void* const image = dlopen(binary, RTLD_NOW | RTLD_LOCAL);
     require(image != nullptr, dlerror());
 
     using Factory = void* (*)(const AudioComponentDescription*);
