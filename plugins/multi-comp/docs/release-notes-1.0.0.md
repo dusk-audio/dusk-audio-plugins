@@ -25,9 +25,21 @@ After all checks pass, set the plugins repository variable `MC2_SIGNOFF` to
 Use the full object ID of the verified tag (`git rev-parse refs/tags/multi-comp-2-v1.0.0`),
 the public date, the full commit ID of the tested website branch and the first
 field of `shasum -a 256 "$DOWNLOADS/SHA256SUMS"`. Approval covers only these inputs.
-Clear the variable if a check fails. Both scheduled and manual publication
-recheck the archives against the staged PDF. Keep approval in place through
-the site merge, then clear it after confirming both public surfaces.
+Clear the variable if a check fails.
+
+Only the owner publishes this draft. The release API cannot condition that
+operation on the verified asset hashes. On the public date, secure exclusive
+write access to the release and tag, including stopping any build reruns.
+If other writers cannot be excluded, leave the draft private. While holding
+exclusive access, download the draft again into an empty directory, repeat
+the archive check below and match all five approval fields before publishing.
+
+Keep exclusive access through the website update. Run the publisher with
+`multi-comp-2-v1.0.0` or wait for the scheduled run. It rechecks the public
+archives against the staged PDF and fast-forwards the site to the approved
+commit. If website main has diverged, incorporate its changes on the staging
+branch, rebuild and verify the preview, then renew approval before retrying.
+Clear the variable after confirming both public surfaces.
 
 ### Verification checklist
 

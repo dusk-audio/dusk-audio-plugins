@@ -2,8 +2,8 @@ name: Publish early-access releases
 
 # Plugin releases tagged while EARLY_ACCESS_DAYS is set go out as drafts and are
 # mirrored to the private early-access repo for Patreon members (see
-# .github/scripts/early_access.sh). This job makes each draft public on the date
-# in its release notes and merges the website branch /release-plugin left for it.
+# .github/scripts/early_access.sh). This job publishes due drafts and updates
+# their websites. For MC-2 1.0.0 the owner publishes the draft first.
 
 on:
   schedule:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Publish this tag now, ahead of its date (leave empty for the normal daily run)'
+        description: 'Publish this tag now (MC-2 1.0.0 only updates the site after owner publication). Leave empty for the daily run.'
         required: false
         default: ''
 

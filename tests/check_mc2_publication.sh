@@ -37,16 +37,29 @@ case "$1 $2" in
     cp "$fixtures"/* "${!#}/"
     touch "$GH_LOG.downloaded"
     if [ "${corrupt:-}" = true ]; then echo bad >> "${!#}/multi-comp-2-linux.zip"; fi ;;
-  "release edit") echo "publish $3" >> "$GH_LOG" ;;
-  "api "*/branches) echo "$FAKE_BRANCH" ;;
+  "release edit")
+    if [ "${replace:-}" = true ] && [ -e "$GH_LOG.downloaded" ]; then
+      echo "publish replacement" >> "$GH_LOG"
+    else echo "publish $3" >> "$GH_LOG"; fi ;;
+  "api "*/branches)
+    echo "$FAKE_BRANCH"
+    if [ "${later:-}" = true ]; then echo early-access/2000-01-02; fi ;;
   "api "*/git/ref/heads/*)
+    if [[ "$2" == */2000-01-02 ]]; then echo "$FAKE_REF"; exit 0; fi
     if [ "${during:-}" = true ] && [ -e "$GH_LOG.downloaded" ]; then echo "$FAKE_REF"; exit 0; fi
-    if [ "${moved:-}" = true ] && grep -q "^publish" "$GH_LOG"; then echo "$FAKE_REF"; else echo "$FAKE_HEAD"; fi ;;
+    echo "$FAKE_HEAD" ;;
   "api "*/contents/_data/plugins.yml*)
+    if [[ "$2" == *ref="$FAKE_HEAD" && "${missing:-}" = true ]]; then exit 1; fi
     if [[ "$2" == *ref=main && "${missing_main:-}" = true ]]; then exit 1; fi
     echo '- slug: multi-comp-2'
-    if [[ "$2" == *ref=main || "${other:-}" = true ]]; then echo '  status: in-dev'
+    if [[ "$2" == *ref=main || "$2" == *ref="$FAKE_REF" || "${other:-}" = true ]]; then echo '  status: in-dev'
     else printf '  status: released\n  version: 1.0.0\n'; fi ;;
+  "api "*/compare/main...*)
+    printf '{"files":%s}' "${changes:-[]}" | jq -r "${!#}" ;;
+  "api "*/git/refs/heads/main)
+    [[ "$*" == *"-X PATCH"* && "$*" == *"sha=$FAKE_HEAD"* && "$*" == *"force=false"* ]] || exit 2
+    if [ "${diverged:-}" = true ]; then exit 1; fi
+    echo "advance approved" >> "$GH_LOG" ;;
   "api "*/contents/assets/manuals/*) printf '%%PDF-%s' "${pdf:-approved}" ;;
   "api "*/merges) echo "merge $*" >> "$GH_LOG" ;;
   "api -X") echo delete >> "$GH_LOG" ;;
@@ -65,7 +78,7 @@ run() {
   : > "$GH_LOG"
   rm -f "$GH_LOG.downloaded"
   bash "$script" publish-due "${3:-}" > "$work/out" 2>&1 || rc=$?
-  actual=$(sed -e "s|.*head=$FAKE_HEAD .*|merge approved|" "$GH_LOG" | paste -sd, -)
+  actual=$(sed -e "s|.*head=$FAKE_HEAD .*|merge approved|" -e "s|.*head=$FAKE_REF .*|merge later|" "$GH_LOG" | paste -sd, -)
   if [ "$rc:$actual" != "$expected" ]; then
     echo "FAIL $label expected $expected got $rc:$actual"
     cat "$work/out"
@@ -74,6 +87,11 @@ run() {
 }
 MC2_SIGNOFF='' run 'unsigned' '1:'
 MC2_SIGNOFF='' run 'manual unsigned' '1:' "$FAKE_TAG"
+replace=true run 'replacement at draft edit' '1:'
+run 'signed draft still requires owner publication' '1:'
+run 'manual dispatch cannot expose draft' '1:' "$FAKE_TAG"
+listing=$(row "$FAKE_TAG" false)
+MC2_SIGNOFF='' run 'unsigned website retry' '1:'
 FAKE_REF=cccccccccccccccccccccccccccccccccccccccc run 'changed tag' '1:'
 FAKE_HEAD=cccccccccccccccccccccccccccccccccccccccc run 'changed site' '1:'
 MC2_SIGNOFF="$FAKE_TAG:$FAKE_REF:$FAKE_DAY:$FAKE_HEAD:stale" run 'changed manifest' '1:'
@@ -81,13 +99,16 @@ pdf=stale run 'wrong staged manual' '1:'
 corrupt=true run 'damaged ZIP' '1:'
 list_result=1 run 'partial listing' '1:'
 during=true run 'site changed during validation' '1:'
+export changes='[{"filename":"_data/plugins.yml"}]'
 listing='' missing_main=true run 'failed catalog lookup' '1:'
 listing='' run 'orphan staging branch' '1:'
-listing="$(row "$FAKE_TAG" false)" MC2_SIGNOFF='' run 'unsigned website retry' '1:'
-listing="$(row "$FAKE_TAG" false)" run 'approved website retry' '0:merge approved,delete'
-moved=true run 'site changed after publication' "1:publish $FAKE_TAG"
-run 'approved publication' "0:publish $FAKE_TAG,merge approved,delete"
-run 'manual approved' "0:publish $FAKE_TAG,merge approved,delete" "$FAKE_TAG"
+listing='' missing=true later=true run 'catalog error isolated to one branch' '1:merge later,delete'
+listing='' missing=true changes='[{"filename":"news.md"}]' run 'unrelated site without catalog' '0:merge approved,delete'
+run 'approved website retry' '0:advance approved,delete'
+diverged=true run 'main changed before site update' '1:'
+run 'manual approved website retry' '0:advance approved,delete' "$FAKE_TAG"
+WEBSITE_TOKEN='' run 'manual retry without website access' '1:' "$FAKE_TAG"
+FAKE_BRANCH='early-access/2000-01-02' run 'manual retry without matching branch' '1:' "$FAKE_TAG"
 listing="$(row other-v1.0.0 true)" other=true MC2_SIGNOFF='' run 'unrelated release' '0:publish other-v1.0.0,merge approved,delete'
-listing="$listing,$(row other-v1.0.0 true)" MC2_SIGNOFF='' run 'shared date' '1:publish other-v1.0.0'
+listing="$(row "$FAKE_TAG" true),$(row other-v1.0.0 true)" MC2_SIGNOFF='' run 'shared date' '1:publish other-v1.0.0'
 exit "$fail"
