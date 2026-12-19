@@ -135,11 +135,21 @@ public:
             float* in = scratch;                        // the ring's history, then the block
             float* even = scratch + (kHistory + n);     // the local-rate phases, likewise
             float* odd = scratch + 2 * (kHistory + n);
-            for (int j = 0; j < kHistory; ++j)
+            // Only scalar calls can leave the history wrapped.
+            if (inputWrite == 0 && phaseWrite == 0)
             {
-                in[kHistory - 1 - j] = at(input, inputWrite - 1 - j);
-                even[kHistory - 1 - j] = at(phase0, phaseWrite - 1 - j);
-                odd[kHistory - 1 - j] = at(phase1, phaseWrite - 1 - j);
+                std::copy_n(input.data(), kHistory, in);
+                std::copy_n(phase0.data(), kHistory, even);
+                std::copy_n(phase1.data(), kHistory, odd);
+            }
+            else
+            {
+                for (int j = 0; j < kHistory; ++j)
+                {
+                    in[kHistory - 1 - j] = at(input, inputWrite - 1 - j);
+                    even[kHistory - 1 - j] = at(phase0, phaseWrite - 1 - j);
+                    odd[kHistory - 1 - j] = at(phase1, phaseWrite - 1 - j);
+                }
             }
             for (int k = 0; k < n; ++k) in[kHistory + k] = x[k];
             // Local-rate samples 2m and 2m+1 (zero-stuffed input, gain 2), through the curve.
@@ -181,17 +191,12 @@ public:
                 for (int i = 0; i < 12; ++i) sum += kEven[static_cast<size_t>(i)] * even[kHistory + k - i];
                 y[k] = sum + 0.5f * odd[kHistory + k - 6];
             }
-            // The rings keep the block's tail.
-            for (int j = 0; j < std::min(n, kHistory); ++j)
-            {
-                const auto inputPosition = static_cast<size_t>((inputWrite + n - 1 - j) % kHistory);
-                const auto phasePosition = static_cast<size_t>((phaseWrite + n - 1 - j) % kHistory);
-                input[inputPosition] = in[kHistory + n - 1 - j];
-                phase0[phasePosition] = even[kHistory + n - 1 - j];
-                phase1[phasePosition] = odd[kHistory + n - 1 - j];
-            }
-            inputWrite = (inputWrite + n) % kHistory;
-            phaseWrite = (phaseWrite + n) % kHistory;
+            // Each scratch span includes the old history, so the last
+            // kHistory values begin at n even for a shorter block.
+            std::copy_n(in + n, kHistory, input.data());
+            std::copy_n(even + n, kHistory, phase0.data());
+            std::copy_n(odd + n, kHistory, phase1.data());
+            inputWrite = phaseWrite = 0;
         }
         else
             for (int k = 0; k < n; ++k) y[k] = curve(x[k]);

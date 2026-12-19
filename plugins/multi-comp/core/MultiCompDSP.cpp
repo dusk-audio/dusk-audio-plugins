@@ -735,6 +735,9 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         busCompressionMeter.reset();
         busMeterReading.store(0.0f, std::memory_order_relaxed);
     }
+    bool trackFetStartup = false;
+    int silenceResetSamples = 0, correctionEndSamples = 0;
+    float activeThreshold = 0.0f;
     if (mode != MultiCompMode::FET)
     {
         fetStartupInputPeak = {{0.0f, 0.0f}};
@@ -745,9 +748,27 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     else
     {
         if (nCh == 1) modes.clearFetPostBurstRecovery(1);
+        activeThreshold = decibelsToGain(-60.0f);
+        silenceResetSamples = std::max(1, static_cast<int>(std::lround(0.002 * sampleRate)));
+        correctionEndSamples = antiAliasLatency
+            + std::max(2, static_cast<int>(std::lround(0.00050 * sampleRate)));
+        // After the first crest, a short block cannot re-arm the correction
+        // if even continuous silence would fall short of the reset time.
+        // An active last sample then leaves the silence count at zero.
         for (int ch = 0; ch < nCh; ++ch)
-            std::copy_n(in[ch], nSamples,
-                fetStartupInput.data() + static_cast<size_t>(ch * maxBlock));
+        {
+            const size_t c = static_cast<size_t>(ch);
+            trackFetStartup |= fetStartupActiveSamples[c] < correctionEndSamples
+                || nSamples >= silenceResetSamples - fetStartupSilentSamples[c]
+                || std::abs(in[ch][nSamples - 1]) <= activeThreshold;
+        }
+        for (int ch = 0; ch < nCh; ++ch)
+        {
+            if (trackFetStartup)
+                std::copy_n(in[ch], nSamples, fetStartupInput.data() + static_cast<size_t>(ch * maxBlock));
+            else
+                fetStartupSilentSamples[static_cast<size_t>(ch)] = 0;
+        }
     }
     const int linkMode = std::clamp(params.stereoLinkMode.load(std::memory_order_relaxed), 0, 2);
     const int settingOversampling = oversamplingFactorForSetting(oversamplingSetting);
@@ -1067,7 +1088,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         float* dryChannels[kMaxChannels] = {dry.data(), dry.data() + maxBlock};
         multibandDryPad.process(dryChannels, nCh, nSamples, hostPadding);
     }
-    if (mode == MultiCompMode::FET)
+    if (trackFetStartup)
     {
         // The installed unit's first reconstructed cycle has a short output-
         // stage memory that depends on source peak, Attack, and Ratio. Apply
@@ -1086,13 +1107,8 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         const float outputControlBlend = std::clamp(
             (0.90f - outputPosition) / (0.90f - 0.625915527f),
             0.0f, 1.0f);
-        const float activeThreshold = decibelsToGain(-60.0f);
-        const int silenceResetSamples = std::max(
-            1, static_cast<int>(std::lround(0.002 * sampleRate)));
         const int fullCorrectionSamples = antiAliasLatency
             + std::max(1, static_cast<int>(std::lround(0.00025 * sampleRate)));
-        const int correctionEndSamples = antiAliasLatency
-            + std::max(2, static_cast<int>(std::lround(0.00050 * sampleRate)));
         const float peakRelease = std::exp(
             -1.0f / static_cast<float>(0.010 * sampleRate));
         // With the internal 4:1 detector, the first crest tracks the Output pot.
@@ -1256,7 +1272,9 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 }
             }
         }
-
+    }
+    if (mode == MultiCompMode::FET)
+    {
         // The reference's base-rate output stage compresses only the largest
         // reconstructed startup peaks. Its steady ceiling sweep stays below
         // this knee, so static gain and harmonic measurements remain untouched.
@@ -2556,7 +2574,8 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         modeParams.fetOutput.store(outputDb[nSamples - 1], std::memory_order_relaxed);
         for (int ch = 0; ch < nCh; ++ch)
         {
-            for (int k = 0; k < phases; ++k) results[ch][k] = distort(results[ch][k]);
+            if (distortionType != DistortionType::Off && distortionAmount > 0.0f)
+                for (int k = 0; k < phases; ++k) results[ch][k] = distort(results[ch][k]);
             oversamplers[static_cast<size_t>(ch)].downsampleBlock(results[ch], nSamples, out[ch]);
         }
         return;
@@ -2871,8 +2890,9 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
         float* phases = outputPhaseBlock[c].data();
         if (nCh != 2)
             modes.optoStageBlock(ch, optoStageFeeds[c].data(), nSamples * factor, phases);
-        for (int k = 0; k < nSamples * factor; ++k)
-            phases[k] = applyCoreDistortion(phases[k], distortionType, distortionAmount);
+        if (distortionType != DistortionType::Off && distortionAmount > 0.0f)
+            for (int k = 0; k < nSamples * factor; ++k)
+                phases[k] = applyCoreDistortion(phases[k], distortionType, distortionAmount);
         oversamplers[c].downsampleBlock(phases, nSamples, out[ch]);
     }
 }
