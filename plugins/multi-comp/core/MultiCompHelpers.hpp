@@ -241,9 +241,9 @@ public:
     void reset() noexcept { low.reset(); high.reset(); }
 
     // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
-    // below unity. Keep that response for the calibrated single-band
-    // detectors. Multiband can share a flat key and Studio VCA can idle it.
-    // Neither path may discard a tail from a previous boost or cut.
+    // below unity. A flat key skips that response; otherwise only an exact
+    // identity is skipped. Neither may discard a tail from a previous boost
+    // or cut.
     bool canBypass(bool allowFlatKey) const noexcept
     {
         const auto atRest = [](const auto& section) noexcept {

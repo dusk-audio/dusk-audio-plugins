@@ -9537,6 +9537,216 @@ void testMultibandDetectorHistory()
     }
 }
 
+// The first 0 dB side-chain high shelf corners from 8 kHz up, in 100 Hz steps, whose coefficients round short of
+// unity and are exactly unity at this rate. The rounding depends on the platform's maths, so the tests find them.
+struct FlatShelfCorners { float inexact, unity; };
+
+FlatShelfCorners flatHighShelfCorners(double rate)
+{
+    const auto exact = [rate](float corner) {
+        const auto c = duskaudio::Biquad::shelfSlope1(rate, corner, 0.0f, true);
+        return c.b0 == 1.0f && c.b1 == c.a1 && c.b2 == c.a2;
+    };
+    FlatShelfCorners corners{8000.0f, 8000.0f};
+    while (corners.inexact < 16000.0f && exact(corners.inexact))
+        corners.inexact += 100.0f;
+    while (corners.unity < 16000.0f && !exact(corners.unity))
+        corners.unity += 100.0f;
+    requireStructure(!exact(corners.inexact) && exact(corners.unity),
+                     "the side-chain has a 0 dB high shelf of each kind at the test rate");
+    return corners;
+}
+
+// The internal key skips its shelves while both are flat and at rest, except in Opto and at FET's Ratio All (whose
+// running outputs are unchanged) and on VCA's tilt path (which is unchanged). A 0 dB high shelf can round
+// a0 * (1 / a0) one ulp short of unity (the default 8 kHz one usually does at 48 kHz), so it matches a 0 dB shelf
+// whose coefficients are exactly unity only where the flat key is skipped. In their default settings FET, Bus and
+// FET Blue detect without this key, so each mode then hands over to Digital, which reads it: a mode that ran the
+// inexact shelf leaves a tail that Digital cannot skip. Each case runs in stereo (both channels' shelves at once)
+// and in mono (the per-channel path). Only the internal key is skipped: the modes this skip newly covers keep both
+// shelves with an external key or True Peak, which each case turns off at the handover.
+void testFlatKeySkipsInexactShelf()
+{
+    using duskaudio::MultiCompMode;
+    using P = MultiCompDSP::Parameter;
+    constexpr double rate = 48000.0;
+    constexpr int frames = 128;
+    constexpr int handover = 64;
+    const FlatShelfCorners corners = flatHighShelfCorners(rate);
+    enum class Gate { None, ExternalKey, TruePeak };
+    struct Case { MultiCompMode mode; const char* name; bool ratioAll; Gate gate; bool skipsFlatKey; };
+    const Case cases[]{
+        {MultiCompMode::Opto, "Opto", false, Gate::None, false},
+        {MultiCompMode::FET, "FET", false, Gate::None, true},
+        {MultiCompMode::VCA, "VCA", false, Gate::None, false},
+        {MultiCompMode::Bus, "Bus", false, Gate::None, true},
+        {MultiCompMode::FetBlue, "FET Blue", false, Gate::None, true},
+        {MultiCompMode::StudioVCA, "Studio VCA", false, Gate::None, true},
+        {MultiCompMode::Digital, "Digital", false, Gate::None, true},
+        {MultiCompMode::Multiband, "Multiband", false, Gate::None, true},
+        {MultiCompMode::FET, "FET All", true, Gate::None, false},
+        {MultiCompMode::FET, "FET external key", false, Gate::ExternalKey, false},
+        {MultiCompMode::Bus, "Bus external key", false, Gate::ExternalKey, false},
+        {MultiCompMode::FetBlue, "FET Blue external key", false, Gate::ExternalKey, false},
+        {MultiCompMode::FET, "FET True Peak", false, Gate::TruePeak, false},
+        {MultiCompMode::Bus, "Bus True Peak", false, Gate::TruePeak, false},
+        {MultiCompMode::FetBlue, "FET Blue True Peak", false, Gate::TruePeak, false}};
+    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 7,
+                  "every mode, then FET at Ratio All and both gates in each mode the skip newly covers");
+    const auto compress = [](MultiCompDSP& dsp, MultiCompMode mode) {
+        switch (mode)
+        {
+            case MultiCompMode::Opto: dsp.setParameter(P::OptoPeakReduction, 60.0f); break;
+            case MultiCompMode::FET:
+            case MultiCompMode::FetBlue: dsp.setParameter(P::FetInput, 20.0f); break;
+            case MultiCompMode::Bus: dsp.setParameter(P::BusThreshold, -20.0f); break;
+            case MultiCompMode::StudioVCA: dsp.setParameter(P::StudioVcaThreshold, -25.0f); break;
+            case MultiCompMode::Digital: dsp.setParameter(P::DigitalThreshold, -30.0f); break;
+            case MultiCompMode::Multiband:
+                for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+                    dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -38.0f);
+                break;
+            case MultiCompMode::VCA: break;
+        }
+    };
+    for (const auto& [mode, name, ratioAll, gate, skipsFlatKey] : cases)
+        for (const int channels : {2, 1})
+        {
+            MultiCompDSP shelved, identity;
+            for (auto* dsp : {&shelved, &identity})
+            {
+                compress(*dsp, MultiCompMode::Digital);
+                compress(*dsp, mode);
+                if (ratioAll)
+                {
+                    dsp->setParameter(P::FetRatio, 4.0f);
+                    dsp->setParameter(P::StereoLink, 100.0f);
+                    dsp->setParameter(P::StereoLinkMode, 0.0f);
+                }
+                dsp->setParameter(P::ExternalSidechain, gate == Gate::ExternalKey ? 1.0f : 0.0f);
+                dsp->setParameter(P::TruePeakEnable, gate == Gate::TruePeak ? 1.0f : 0.0f);
+                dsp->setMode(static_cast<int>(mode));
+                dsp->prepare(rate, frames);
+            }
+            shelved.setParameter(P::ScHighFreq, corners.inexact);
+            identity.setParameter(P::ScHighFreq, corners.unity);
+            float left[frames], right[frames], key[frames], a[2][frames]{}, b[2][frames]{};
+            const float* input[]{left, right};
+            const float* sidechain[]{key, key};
+            float* outA[]{a[0], a[1]};
+            float* outB[]{b[0], b[1]};
+            bool equal = true;
+            float deepest = 0.0f, deepestDigital = 0.0f;
+            for (int block = 0; block < 2 * handover; ++block)
+            {
+                if (block == handover)
+                    for (auto* dsp : {&shelved, &identity})
+                    {
+                        dsp->setParameter(P::ExternalSidechain, 0.0f);
+                        dsp->setParameter(P::TruePeakEnable, 0.0f);
+                        dsp->setMode(static_cast<int>(MultiCompMode::Digital));
+                    }
+                for (int i = 0; i < frames; ++i)
+                {
+                    const int n = block * frames + i;
+                    const float level = (n / 3000) % 2 == 0 ? 0.9f : 0.05f;
+                    left[i] = level * std::sin(0.031f * static_cast<float>(n));
+                    right[i] = level * std::sin(0.047f * static_cast<float>(n) + 0.4f);
+                    key[i] = level * std::sin(0.023f * static_cast<float>(n) + 1.1f);
+                }
+                shelved.processBlockExternal(input, sidechain, outA, channels, frames);
+                identity.processBlockExternal(input, sidechain, outB, channels, frames);
+                equal = equal && std::memcmp(a, b, sizeof a[0] * static_cast<size_t>(channels)) == 0
+                    && shelved.getGainReduction() == identity.getGainReduction();
+                float& depth = block < handover ? deepest : deepestDigital;
+                depth = std::min(depth, shelved.getGainReduction());
+            }
+            std::printf("flat key %s, %d ch, then Digital: shelves %.0f / %.0f Hz, equal %d, "
+                        "deepest GR %.3f / %.3f dB\n",
+                        name, channels, static_cast<double>(corners.inexact), static_cast<double>(corners.unity),
+                        equal, static_cast<double>(deepest), static_cast<double>(deepestDigital));
+            require(deepest < -1.0f && deepestDigital < -1.0f,
+                    "the flat-key comparison compresses before and after the handover");
+            require(equal == skipsFlatKey, skipsFlatKey
+                        ? "a skipped flat internal key gives the same output whatever its shelf frequency"
+                        : "Opto, VCA, FET at Ratio All, an external key and True Peak keep the flat shelves' response");
+        }
+}
+
+// The flat key skips the shelves only from rest. After a boost returns to 0 dB, a section still holds the tail of
+// what it last did: canBypass(true) must refuse, and the stereo block path must play the tail out as the
+// per-channel path does. Each section is checked on its own, with both shelves at corners whose 0 dB coefficients
+// are exact, so no section but the boosted one holds any state. A reset brings the skip back.
+void testFlatKeyKeepsShelfTail()
+{
+    constexpr double rate = 48000.0, kTwoPi = 6.283185307179586476925286766559;
+    constexpr int kBlock = 61, kBlocks = 10;
+    constexpr float lowCorner = 100.0f;
+    const float highCorner = flatHighShelfCorners(rate).unity;
+    for (const bool lowSection : {true, false})
+    {
+        std::array<duskaudio::MultiCompSidechainEQ, 2> pair, single;
+        const auto setGain = [&](float gainDb) {
+            for (auto* eqs : {&pair, &single})
+                for (auto& eq : *eqs)
+                {
+                    eq.setLowShelf(lowCorner, lowSection ? gainDb : 0.0f);
+                    eq.setHighShelf(highCorner, lowSection ? 0.0f : gainDb);
+                }
+        };
+        for (auto* eqs : {&pair, &single})
+            for (auto& eq : *eqs)
+                eq.prepare(rate);
+        setGain(0.0f);
+        requireStructure(pair[0].canBypass(false) && pair[1].canBypass(false),
+                         "the tail test's shelves are exact identities at 0 dB");
+        setGain(6.0f);
+        std::array<float, kBlock> left{}, right{};
+        for (int block = 0; block < kBlocks; ++block)
+        {
+            for (int i = 0; i < kBlock; ++i)
+            {
+                const double t = static_cast<double>(block * kBlock + i) / rate;
+                const auto at = static_cast<size_t>(i);
+                left[at] = static_cast<float>(0.4 * std::sin(kTwoPi * 90.0 * t) + 0.1 * std::sin(kTwoPi * 7000.0 * t));
+                right[at] = static_cast<float>(0.3 * std::sin(kTwoPi * 210.0 * t));
+            }
+            std::array<float, kBlock> pairLeft = left, pairRight = right;
+            duskaudio::MultiCompSidechainEQ::processPair(pair[0], pair[1], pairLeft.data(), pairRight.data(), kBlock,
+                                                         true);
+            for (int i = 0; i < kBlock; ++i)
+            {
+                single[0].process(left[static_cast<size_t>(i)]);
+                single[1].process(right[static_cast<size_t>(i)]);
+            }
+        }
+        setGain(0.0f);
+        const bool tailRefused = !pair[0].canBypass(true) && !pair[1].canBypass(true);
+        std::array<float, kBlock> pairLeft{}, pairRight{};
+        duskaudio::MultiCompSidechainEQ::processPair(pair[0], pair[1], pairLeft.data(), pairRight.data(), kBlock, true);
+        bool identical = true;
+        float tail = 0.0f;
+        for (int i = 0; i < kBlock; ++i)
+        {
+            const auto at = static_cast<size_t>(i);
+            const float l = single[0].process(0.0f);
+            const float r = single[1].process(0.0f);
+            identical = identical && std::memcmp(&l, &pairLeft[at], sizeof l) == 0
+                && std::memcmp(&r, &pairRight[at], sizeof r) == 0;
+            tail = std::max({tail, std::abs(pairLeft[at]), std::abs(pairRight[at])});
+        }
+        for (auto& eq : pair)
+            eq.reset();
+        const bool resetSkips = pair[0].canBypass(true) && pair[1].canBypass(true);
+        std::printf("flat key tail, %s shelf (%.0f / %.0f Hz): tail refused %d, tail peak %.3e, identical %d, "
+                    "reset skips %d\n", lowSection ? "low" : "high", static_cast<double>(lowCorner),
+                    static_cast<double>(highCorner), tailRefused, static_cast<double>(tail), identical, resetSkips);
+        require(tailRefused, "a flat key keeps a shelf's tail after it returns to 0 dB");
+        require(tail > 0.0f && identical, "the stereo block path plays that tail out as the per-channel path does");
+        require(resetSkips, "a reset brings the flat key's skip back");
+    }
+}
+
 void testSettledBypassClearsGainReductionMeters()
 {
     MultiCompDSP dsp;
@@ -16517,6 +16727,8 @@ static void runSignalGates()
     testMultibandGainCurve();
     testMultibandBlockPeakMeters();
     testMultibandDetectorHistory();
+    testFlatKeySkipsInexactShelf();
+    testFlatKeyKeepsShelfTail();
     testInputMeterWithAliasedBuffers();
     testSingleBandModeClearsMultibandGainReductionMeters();
     testMultibandMidSideMixAndAutoMakeupDomains();

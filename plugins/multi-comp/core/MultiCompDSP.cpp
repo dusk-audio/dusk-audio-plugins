@@ -882,10 +882,21 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         && (mode != MultiCompMode::Multiband || useExternalSidechain);
     // Keep the original EQ path for Listen (including its fade), so
     // switching modes never changes the sound of a shared monitor feed.
-    // Digital and Multiband can use the uncoloured internal key when both
-    // shelves are flat and at rest. The monitor history still advances.
-    const bool allowFlatKey = (mode == MultiCompMode::Digital || mode == MultiCompMode::Multiband
-                               || mode == MultiCompMode::StudioVCA)
+    // Otherwise the internal key skips the shelves while both are flat and at
+    // rest: for some pairs of rate and corner (48 kHz with the default 8 kHz
+    // among them) the 0 dB high shelf rounds one ulp short of unity, so it
+    // would run on every sample and move the key by a few ulps of the signal
+    // level. Opto and FET BLACK's All buttons keep it, so their running output
+    // is unchanged: both detectors read this key (All as a linked stereo pair)
+    // and can turn a change that small into a larger one. Entered from a
+    // setting that skipped, the shelves start from rest. FET below All and
+    // FET Blue run their loops (the shipped dynamics keep both on), which
+    // detect without this key. VCA's tilt path is unchanged. The monitor
+    // history still advances.
+    const bool allowFlatKey = ((mode == MultiCompMode::FET && !isFetBlackAllButtons(blockFetRatio))
+                               || mode == MultiCompMode::Bus || mode == MultiCompMode::FetBlue
+                               || mode == MultiCompMode::StudioVCA || mode == MultiCompMode::Digital
+                               || mode == MultiCompMode::Multiband)
         && !useExternalSidechain && !useTruePeak
         && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
