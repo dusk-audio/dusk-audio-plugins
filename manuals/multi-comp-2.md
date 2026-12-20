@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-12-19
+last_updated: 2026-12-20
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
