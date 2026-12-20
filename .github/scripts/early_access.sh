@@ -234,7 +234,7 @@ site_excludes_mc2_launch() {
 # The owner attests to the host checks for this exact tag, site and asset set.
 # Recheck the public archives against the pinned site manual before deployment.
 mc2_verified_head() (
-  local when="$1" head tag_sha dir sums
+  local when="$1" head tag_sha dir sums manual_sha
   [ -n "${MC2_SIGNOFF:-}" ] && [ -n "${WEBSITE_TOKEN:-}" ] || return 1
   head=$(site_head "early-access/$when") || return 1
   tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$MC2_TAG" --jq .object.sha) || return 1
@@ -246,8 +246,12 @@ mc2_verified_head() (
   gh release download "$MC2_TAG" -R "$GITHUB_REPOSITORY" --dir "$dir" >&2 || return 1
   sums=$(shasum -a 256 "$dir/SHA256SUMS") || return 1
   [ "$MC2_SIGNOFF" = "$MC2_TAG:$tag_sha:$when:$head:${sums%% *}" ] || return 1
-  GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/contents/assets/manuals/multi-comp-2-manual.pdf?ref=$head" \
-    -H 'Accept: application/vnd.github.raw+json' > "$dir/manual.pdf" || return 1
+  # Keep binary PDF bytes out of the CLI's text output path.
+  manual_sha=$(GH_TOKEN="$WEBSITE_TOKEN" gh api \
+    "repos/$WEBSITE_REPO/contents/assets/manuals/multi-comp-2-manual.pdf?ref=$head" --jq .sha) || return 1
+  [[ "$manual_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  GH_TOKEN="$WEBSITE_TOKEN" gh api "repos/$WEBSITE_REPO/git/blobs/$manual_sha" --jq .content \
+    | base64 -d > "$dir/manual.pdf" || return 1
   python3 "$(dirname "$0")/../../plugins/multi-comp/tests/check_release_archives.py" \
     "$dir" "$dir/manual.pdf" >&2 || return 1
   # Downloads can take minutes. A moved ref invalidates the check.

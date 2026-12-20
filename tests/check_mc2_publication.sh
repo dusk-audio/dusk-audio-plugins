@@ -8,6 +8,7 @@ trap 'rm -rf "$work"' EXIT
 export PATH="$work:$PATH" GITHUB_REPOSITORY=example/plugins WEBSITE_TOKEN=test GH_LOG="$work/log"
 export FAKE_TAG=multi-comp-2-v1.0.0 FAKE_DAY=2000-01-01 FAKE_HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export FAKE_REF=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export FAKE_BLOB=dddddddddddddddddddddddddddddddddddddddd
 export FAKE_BRANCH="early-access/$FAKE_DAY" fixtures="$work/files"
 mkdir "$fixtures"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$root" "$fixtures" <<'PY'
@@ -22,7 +23,7 @@ with (out / "SHA256SUMS").open("w") as sums:
         with zipfile.ZipFile(path, "w") as archive:
             for item in payloads(platform):
                 archive.writestr(f"{path.stem}/{item}", b"content")
-            archive.writestr(f"{path.stem}/multi-comp-2-manual.pdf", b"%PDF-approved")
+            archive.writestr(f"{path.stem}/multi-comp-2-manual.pdf", b"%PDF-\xff\x00approved")
         print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name, file=sums)
 PY
 cat > "$work/gh" <<'EOF'
@@ -60,7 +61,13 @@ case "$1 $2" in
     [[ "$*" == *"-X PATCH"* && "$*" == *"sha=$FAKE_HEAD"* && "$*" == *"force=false"* ]] || exit 2
     if [ "${diverged:-}" = true ]; then exit 1; fi
     echo "advance approved" >> "$GH_LOG" ;;
-  "api "*/contents/assets/manuals/*) printf '%%PDF-%s' "${pdf:-approved}" ;;
+  "api "*/contents/assets/manuals/multi-comp-2-manual.pdf\?ref="$FAKE_HEAD")
+    [[ "$3 $4" == "--jq .sha" ]] || exit 1
+    echo "$FAKE_BLOB" ;;
+  "api "*/git/blobs/"$FAKE_BLOB")
+    [[ "$3 $4" == "--jq .content" ]] || exit 1
+    printf '%%PDF-\377\000%s' "${pdf:-approved}" | base64
+    exit "${blob_result:-0}" ;;
   "api "*/merges) echo "merge $*" >> "$GH_LOG" ;;
   "api -X") echo delete >> "$GH_LOG" ;;
   *) echo "Unexpected call $*" >&2; exit 2 ;;
@@ -96,6 +103,7 @@ FAKE_REF=cccccccccccccccccccccccccccccccccccccccc run 'changed tag' '1:'
 FAKE_HEAD=cccccccccccccccccccccccccccccccccccccccc run 'changed site' '1:'
 MC2_SIGNOFF="$FAKE_TAG:$FAKE_REF:$FAKE_DAY:$FAKE_HEAD:stale" run 'changed manifest' '1:'
 pdf=stale run 'wrong staged manual' '1:'
+blob_result=1 run 'failed manual transfer despite complete output' '1:'
 corrupt=true run 'damaged ZIP' '1:'
 list_result=1 run 'partial listing' '1:'
 during=true run 'site changed during validation' '1:'
