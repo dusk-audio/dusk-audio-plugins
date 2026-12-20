@@ -9500,7 +9500,7 @@ void testMultibandTargetsBlock()
     constexpr int kSpecials = static_cast<int>(sizeof(specials) / sizeof(specials[0]));
     constexpr int kFixed = kSpecials + 12;   // the specials, then three levels at each of four knee edges
     std::vector<float> input(64), buffer(64);
-    // Every 956th float from about -140 to +40 dB, in one block.
+    // About every 956th float from -140 to +40 dB, in one block.
     constexpr int kSweep = 1 << 18;
     std::vector<float> sweep(static_cast<size_t>(kSweep)), sweepOut(static_cast<size_t>(kSweep));
     {
@@ -9515,12 +9515,12 @@ void testMultibandTargetsBlock()
         }
     }
     std::uint32_t seed = 0x2468ace1u;
-    int checked = 0, laneChecked = 0, swept = 0, mismatches = 0, outOfRange = 0, computed = 0;
-    const auto check = [&](float x, float got) {
+    int checked = 0, laneChecked = 0, swept = 0, mismatches = 0, outOfRange = 0, computed = 0, sweptComputed = 0;
+    const auto check = [&](float x, float got, int& reduced) {
         const float expected = curve.target(std::abs(x));
         if (std::memcmp(&expected, &got, sizeof(float)) != 0) ++mismatches;
         if (!(got > 0.0f && got <= 1.0f)) ++outOfRange;
-        if (got < 1.0f) ++computed;
+        if (got < 1.0f) ++reduced;
     };
     for (float threshold : {-60.0f, -36.0f, -12.0f, 0.0f})
         for (float ratio : {1.0f, 1.5f, 4.0f, 20.0f})
@@ -9552,7 +9552,7 @@ void testMultibandTargetsBlock()
                         std::fill(buffer.begin(), buffer.end(), -7.0f);
                         curve.targets(x, out, n);
                         for (int i = 0; i < n; ++i, ++checked)
-                            check(x[i], out[i]);
+                            check(x[i], out[i], computed);
                         for (int j = 0; j < static_cast<int>(buffer.size()); ++j)
                             if ((j < 4 + shift || j >= 4 + shift + n) && buffer[static_cast<size_t>(j)] != -7.0f) ++mismatches;
                     }
@@ -9566,16 +9566,16 @@ void testMultibandTargetsBlock()
                         float out[4] = {};
                         curve.targets(group, out, 4);
                         for (int i = 0; i < 4; ++i, ++laneChecked)
-                            check(group[i], out[i]);
+                            check(group[i], out[i], computed);
                     }
             curve.targets(sweep.data(), sweepOut.data(), kSweep);
             for (int i = 0; i < kSweep; ++i, ++swept)
-                check(sweep[static_cast<size_t>(i)], sweepOut[static_cast<size_t>(i)]);
+                check(sweep[static_cast<size_t>(i)], sweepOut[static_cast<size_t>(i)], sweptComputed);
         }
-    std::printf("multiband block targets: %d checked, %d in lane groups, %d swept, %d reduced, %d mismatches, %d out of range\n",
-                checked, laneChecked, swept, computed, mismatches, outOfRange);
+    std::printf("multiband block targets: %d checked, %d in lane groups, %d reduced; %d swept, %d reduced; %d mismatches, %d out of range\n",
+                checked, laneChecked, computed, swept, sweptComputed, mismatches, outOfRange);
     require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && swept == 16 * kSweep
-                && computed > (checked + laneChecked + swept) / 8,
+                && computed > (checked + laneChecked) / 8 && sweptComputed > swept / 8,
             "the block test reaches the reduced branch");
     require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length, alignment and lane");
 }
