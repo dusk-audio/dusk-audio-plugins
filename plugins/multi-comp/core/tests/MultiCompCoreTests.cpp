@@ -9400,7 +9400,7 @@ void testMultibandGainCurve()
     // Compare the linear shortcut to the full dB-domain detector near both
     // knee boundaries, in the guard interval and well outside the knee. The
     // full curve uses the curve's own conversions (testMultibandGainConversions
-    // holds those to the library's).
+    // holds those to exact values).
     duskaudio::MultibandGainCurve curve;
     int checked = 0, mismatches = 0;
     for (float threshold : {-60.0f, -37.25f, -12.0f, 0.0f})
@@ -9487,60 +9487,78 @@ void testMultibandGainConversions()
 
 void testMultibandTargetsBlock()
 {
-    // The block form gives the one-sample targets bit for bit at every length
-    // and alignment, so the host's block size cannot move Multiband's gain.
+    // The block form gives the one-sample targets bit for bit at every length,
+    // input alignment and output alignment, so the host's block size cannot
+    // move Multiband's gain. Each special value and knee edge also sits in
+    // every lane of a group of four, beside loud levels and beside quiet ones,
+    // so the lanes meet it both computed and masked.
     duskaudio::MultibandGainCurve curve;
-    std::vector<float> input;
-    std::uint32_t seed = 0x2468ace1u;
-    for (int i = 0; i < 509; ++i)
-    {
-        seed = seed * 1664525u + 1013904223u;
-        const float unit = static_cast<float>(seed >> 8) * (1.0f / 16777216.0f);
-        const float db = -130.0f + 160.0f * unit;
-        input.push_back(((seed & 1u) ? -1.0f : 1.0f) * duskaudio::decibelsToGain(db));
-    }
     const float specials[] = {0.0f, -0.0f, 1.0e-5f, std::nextafter(1.0e-5f, 0.0f), 1.0e-40f, 1.0f, -1.0f,
                               std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
                               -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::max(), 1.0e30f};
-    int cursor = 3;
-    for (float special : specials) { input[static_cast<size_t>(cursor)] = special; cursor += 41; }
-    int checked = 0, mismatches = 0, outOfRange = 0, computed = 0;
-    std::vector<float> out(64);
+    constexpr int kSpecials = static_cast<int>(sizeof(specials) / sizeof(specials[0]));
+    constexpr int kFixed = kSpecials + 12;   // the specials, then three levels at each of four knee edges
+    std::vector<float> input(64), buffer(64);
+    std::uint32_t seed = 0x2468ace1u;
+    int checked = 0, laneChecked = 0, mismatches = 0, outOfRange = 0, computed = 0;
+    const auto check = [&](float x, float got) {
+        const float expected = curve.target(std::abs(x));
+        if (std::memcmp(&expected, &got, sizeof(float)) != 0) ++mismatches;
+        if (!(got > 0.0f && got <= 1.0f)) ++outOfRange;
+        if (got < 1.0f) ++computed;
+    };
     for (float threshold : {-60.0f, -36.0f, -12.0f, 0.0f})
         for (float ratio : {1.0f, 1.5f, 4.0f, 20.0f})
         {
             curve.set(threshold, ratio);
+            int k = 0;
+            for (float special : specials) input[static_cast<size_t>(k++)] = special;
             // The knee's guard and its edges.
             for (float offset : {-3.01f, -3.0f, -2.99f, 3.0f})
             {
                 const float edge = duskaudio::decibelsToGain(threshold + offset);
-                input[static_cast<size_t>(cursor % 500)] = std::nextafter(edge, 0.0f);
-                input[static_cast<size_t>(cursor % 500 + 1)] = edge;
-                input[static_cast<size_t>(cursor % 500 + 2)] = std::nextafter(edge, 2.0f);
-                cursor += 7;
+                input[static_cast<size_t>(k++)] = std::nextafter(edge, 0.0f);
+                input[static_cast<size_t>(k++)] = edge;
+                input[static_cast<size_t>(k++)] = std::nextafter(edge, 2.0f);
             }
-            for (int start = 0; start < 8; ++start)
-                for (int n = 0; n <= 45; ++n)
-                {
-                    const float* x = input.data() + start * 53;
-                    std::fill(out.begin(), out.end(), -7.0f);
-                    curve.targets(x, out.data(), n);
-                    for (int i = 0; i < n; ++i)
+            // Then levels from -130 to +30 dB of either sign.
+            for (; k < static_cast<int>(input.size()); ++k)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                const float unit = static_cast<float>(seed >> 8) * (1.0f / 16777216.0f);
+                input[static_cast<size_t>(k)] = ((seed & 1u) ? -1.0f : 1.0f) * duskaudio::decibelsToGain(-130.0f + 160.0f * unit);
+            }
+            for (int start = 0; start < 8; ++start)           // every input alignment, twice
+                for (int shift = 0; shift < 4; ++shift)       // every output alignment
+                    for (int n = 0; n <= 45; ++n)
                     {
-                        const float expected = curve.target(std::abs(x[i]));
-                        if (std::memcmp(&expected, &out[static_cast<size_t>(i)], sizeof(float)) != 0) ++mismatches;
-                        if (!(out[static_cast<size_t>(i)] > 0.0f && out[static_cast<size_t>(i)] <= 1.0f)) ++outOfRange;
-                        if (out[static_cast<size_t>(i)] < 1.0f) ++computed;
-                        ++checked;
+                        const float* x = input.data() + start;
+                        float* out = buffer.data() + 4 + shift;   // four guard values before the output
+                        std::fill(buffer.begin(), buffer.end(), -7.0f);
+                        curve.targets(x, out, n);
+                        for (int i = 0; i < n; ++i, ++checked)
+                            check(x[i], out[i]);
+                        for (int j = 0; j < static_cast<int>(buffer.size()); ++j)
+                            if ((j < 4 + shift || j >= 4 + shift + n) && buffer[static_cast<size_t>(j)] != -7.0f) ++mismatches;
                     }
-                    for (int i = n; i < 64; ++i)
-                        if (out[static_cast<size_t>(i)] != -7.0f) ++mismatches;
-                }
+            const float loud = duskaudio::decibelsToGain(threshold + 12.0f);
+            for (int f = 0; f < kFixed; ++f)
+                for (float other : {loud, 1.0e-7f})
+                    for (int lane = 0; lane < 4; ++lane)
+                    {
+                        float group[4] = {other, -other, other, -other};
+                        group[lane] = input[static_cast<size_t>(f)];
+                        float out[4] = {};
+                        curve.targets(group, out, 4);
+                        for (int i = 0; i < 4; ++i, ++laneChecked)
+                            check(group[i], out[i]);
+                    }
         }
-    std::printf("multiband block targets: %d checked, %d reduced, %d mismatches, %d out of range\n",
-                checked, computed, mismatches, outOfRange);
-    require(checked > 100000 && computed > checked / 8, "the block test reaches the reduced branch");
-    require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length and alignment");
+    std::printf("multiband block targets: %d checked, %d in lane groups, %d reduced, %d mismatches, %d out of range\n",
+                checked, laneChecked, computed, mismatches, outOfRange);
+    require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && computed > (checked + laneChecked) / 8,
+            "the block test reaches the reduced branch");
+    require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length, alignment and lane");
 }
 
 void testMultibandBlockPeakMeters()

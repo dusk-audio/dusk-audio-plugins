@@ -25,8 +25,9 @@ namespace duskaudio
 // envelope histories stay independent.
 //
 // Above the knee every sample needs a dB conversion each way. They are written
-// as separate multiplies and adds with no library call, so the four-lane block
-// form (targets) and the one-sample form (target) give the same bits, a block
+// as separate multiplies and adds with no library call (no fusion; the plugin
+// builds with -ffp-contract=off), so the four-lane block form (targets) and
+// the one-sample form (target) give the same bits, a block
 // gives the same targets wherever the host divides it, and every platform
 // computes the same curve. Both are about as close to the exact values as the
 // library's float conversions they replace (testMultibandGainConversions).
@@ -99,8 +100,8 @@ struct MultibandGainCurve
     {
         std::uint32_t bits = 0;
         std::memcpy(&bits, &detector, sizeof(bits));
-        // detector = 2^e m with m in [sqrt(1/2), sqrt(2)).
-        const std::int32_t exponent = static_cast<std::int32_t>(bits - kSqrtHalfBits) >> 23;
+        // detector = 2^e m with m in [sqrt(1/2), sqrt(2)), in unsigned arithmetic.
+        const std::int32_t exponent = static_cast<std::int32_t>((bits + kExponentOffset) >> 23) - 127;
         const std::uint32_t mantissaBits = bits - (static_cast<std::uint32_t>(exponent) << 23);
         float m = 0.0f;
         std::memcpy(&m, &mantissaBits, sizeof(m));
@@ -135,7 +136,9 @@ private:
     static constexpr float kDbPerNeper = 8.68588964f;
     static constexpr float kNegOctavesPerDb = -0.166096404f;  // -log2(10) / 20
     static constexpr float kLn2 = 0.693147181f;
-    static constexpr std::uint32_t kSqrtHalfBits = 0x3f3504f3u;   // the bits of sqrt(1/2)
+    // The bits of 1 less those of sqrt(1/2). Added to a level's bits, it moves each step of the exponent
+    // field from 2^k to 2^k sqrt(2), so the field less 127 is e for m in [sqrt(1/2), sqrt(2)).
+    static constexpr std::uint32_t kExponentOffset = 0x3f800000u - 0x3f3504f3u;
     // ln m = 2 atanh(s), s = (m - 1) / (m + 1), |s| <= 0.1716 for m in [sqrt(1/2), sqrt(2)): the series to
     // s^9 leaves 7e-10. 2^f = e^g, g = f ln 2, |g| <= 0.347: the series to g^7 leaves 5e-9 relative.
     static constexpr float kC3 = 1.0f / 3.0f, kC5 = 1.0f / 5.0f, kC7 = 1.0f / 7.0f, kC9 = 1.0f / 9.0f;
@@ -147,8 +150,9 @@ private:
     static float32x4_t decibelLanes(float32x4_t x) noexcept
     {
         const uint32x4_t bits = vreinterpretq_u32_f32(x);
-        const int32x4_t exponent = vshrq_n_s32(vreinterpretq_s32_u32(vsubq_u32(bits, vdupq_n_u32(kSqrtHalfBits))), 23);
-        const float32x4_t m = vreinterpretq_f32_u32(vsubq_u32(bits, vreinterpretq_u32_s32(vshlq_n_s32(exponent, 23))));
+        const int32x4_t exponent = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vaddq_u32(bits, vdupq_n_u32(kExponentOffset)), 23)),
+                                             vdupq_n_s32(127));
+        const float32x4_t m = vreinterpretq_f32_u32(vsubq_u32(bits, vshlq_n_u32(vreinterpretq_u32_s32(exponent), 23)));
         const float32x4_t one = vdupq_n_f32(1.0f);
         const float32x4_t s = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
         const float32x4_t s2 = vmulq_f32(s, s);
