@@ -27,10 +27,10 @@ namespace duskaudio
 // Above the knee every sample needs a dB conversion each way. They are written
 // as separate multiplies and adds with no library call (no fusion; the plugin
 // builds with -ffp-contract=off), so the four-lane block form (targets) and
-// the one-sample form (target) give the same bits, a block
-// gives the same targets wherever the host divides it, and every platform
-// computes the same curve. Both are about as close to the exact values as the
-// library's float conversions they replace (testMultibandGainConversions).
+// the one-sample form (target) give the same bits, a block gives the same
+// targets wherever the host divides it, and every platform computes the same
+// curve. Both are about as close to the exact values as the library's float
+// conversions they replace (testMultibandGainConversions).
 struct MultibandGainCurve
 {
     void set(float thresholdDb, float ratio) noexcept
@@ -137,7 +137,7 @@ private:
     static constexpr float kNegOctavesPerDb = -0.166096404f;  // -log2(10) / 20
     static constexpr float kLn2 = 0.693147181f;
     // The bits of 1 less those of sqrt(1/2). Added to a level's bits, it moves each step of the exponent
-    // field from 2^k to 2^k sqrt(2), so the field less 127 is e for m in [sqrt(1/2), sqrt(2)).
+    // field down from 2^k to 2^k sqrt(1/2), so the field less 127 is e for m in [sqrt(1/2), sqrt(2)).
     static constexpr std::uint32_t kExponentOffset = 0x3f800000u - 0x3f3504f3u;
     // ln m = 2 atanh(s), s = (m - 1) / (m + 1), |s| <= 0.1716 for m in [sqrt(1/2), sqrt(2)): the series to
     // s^9 leaves 7e-10. 2^f = e^g, g = f ln 2, |g| <= 0.347: the series to g^7 leaves 5e-9 relative.

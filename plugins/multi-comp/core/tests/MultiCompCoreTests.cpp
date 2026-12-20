@@ -9491,7 +9491,8 @@ void testMultibandTargetsBlock()
     // input alignment and output alignment, so the host's block size cannot
     // move Multiband's gain. Each special value and knee edge also sits in
     // every lane of a group of four, beside loud levels and beside quiet ones,
-    // so the lanes meet it both computed and masked.
+    // so the lanes meet it both computed and masked. A dense sweep in level
+    // then catches a lane fault that moves only an occasional rounding.
     duskaudio::MultibandGainCurve curve;
     const float specials[] = {0.0f, -0.0f, 1.0e-5f, std::nextafter(1.0e-5f, 0.0f), 1.0e-40f, 1.0f, -1.0f,
                               std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
@@ -9499,8 +9500,22 @@ void testMultibandTargetsBlock()
     constexpr int kSpecials = static_cast<int>(sizeof(specials) / sizeof(specials[0]));
     constexpr int kFixed = kSpecials + 12;   // the specials, then three levels at each of four knee edges
     std::vector<float> input(64), buffer(64);
+    // Every 956th float from about -140 to +40 dB, in one block.
+    constexpr int kSweep = 1 << 18;
+    std::vector<float> sweep(static_cast<size_t>(kSweep)), sweepOut(static_cast<size_t>(kSweep));
+    {
+        std::uint32_t low = 0, high = 0;
+        const float lowLevel = 1.0e-7f, highLevel = 100.0f;
+        std::memcpy(&low, &lowLevel, sizeof(low));
+        std::memcpy(&high, &highLevel, sizeof(high));
+        for (int i = 0; i < kSweep; ++i)
+        {
+            const auto bits = static_cast<std::uint32_t>(low + static_cast<std::uint64_t>(high - low) * static_cast<std::uint64_t>(i) / kSweep);
+            std::memcpy(&sweep[static_cast<size_t>(i)], &bits, sizeof(float));
+        }
+    }
     std::uint32_t seed = 0x2468ace1u;
-    int checked = 0, laneChecked = 0, mismatches = 0, outOfRange = 0, computed = 0;
+    int checked = 0, laneChecked = 0, swept = 0, mismatches = 0, outOfRange = 0, computed = 0;
     const auto check = [&](float x, float got) {
         const float expected = curve.target(std::abs(x));
         if (std::memcmp(&expected, &got, sizeof(float)) != 0) ++mismatches;
@@ -9553,10 +9568,14 @@ void testMultibandTargetsBlock()
                         for (int i = 0; i < 4; ++i, ++laneChecked)
                             check(group[i], out[i]);
                     }
+            curve.targets(sweep.data(), sweepOut.data(), kSweep);
+            for (int i = 0; i < kSweep; ++i, ++swept)
+                check(sweep[static_cast<size_t>(i)], sweepOut[static_cast<size_t>(i)]);
         }
-    std::printf("multiband block targets: %d checked, %d in lane groups, %d reduced, %d mismatches, %d out of range\n",
-                checked, laneChecked, computed, mismatches, outOfRange);
-    require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && computed > (checked + laneChecked) / 8,
+    std::printf("multiband block targets: %d checked, %d in lane groups, %d swept, %d reduced, %d mismatches, %d out of range\n",
+                checked, laneChecked, swept, computed, mismatches, outOfRange);
+    require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && swept == 16 * kSweep
+                && computed > (checked + laneChecked + swept) / 8,
             "the block test reaches the reduced branch");
     require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length, alignment and lane");
 }
