@@ -9397,8 +9397,10 @@ void testSidechainListenCrossfadeIsLatencyAligned()
 
 void testMultibandGainCurve()
 {
-    // Compare the linear shortcut to the original dB-domain detector near
-    // both knee boundaries, in the guard interval and well outside the knee.
+    // Compare the linear shortcut to the full dB-domain detector near both
+    // knee boundaries, in the guard interval and well outside the knee. The
+    // full curve uses the curve's own conversions (testMultibandGainConversions
+    // holds those to the library's).
     duskaudio::MultibandGainCurve curve;
     int checked = 0, mismatches = 0;
     for (float threshold : {-60.0f, -37.25f, -12.0f, 0.0f})
@@ -9411,14 +9413,14 @@ void testMultibandGainCurve()
                 const float centre = duskaudio::decibelsToGain(threshold + offset);
                 for (float level : {std::nextafter(centre, 0.0f), centre, std::nextafter(centre, 10.0f)})
                 {
-                    const float db = duskaudio::gainToDecibels(std::max(level, 1.0e-5f));
+                    const float db = duskaudio::MultibandGainCurve::decibels(std::max(level, 1.0e-5f));
                     const float x = db - (threshold - 3.0f);
                     float reduction = 0.0f;
                     if (x > 0.0f)
                         reduction = db < threshold + 3.0f
                             ? (1.0f - 1.0f / ratio) * (x * x) / 12.0f
                             : (db - threshold) * (1.0f - 1.0f / ratio);
-                    const float expected = duskaudio::decibelsToGain(-reduction);
+                    const float expected = duskaudio::MultibandGainCurve::gain(reduction);
                     if (curve.target(level) != expected) ++mismatches;
                     ++checked;
                 }
@@ -9429,6 +9431,116 @@ void testMultibandGainCurve()
             "unordered multiband detector keeps a finite unity target");
     std::printf("multiband target mismatches %d / %d\n", mismatches, checked);
     require(checked == 672 && mismatches == 0, "multiband gain targets match the full dB curve");
+}
+
+void testMultibandGainConversions()
+{
+    // The curve's dB conversions against exact (double) values and the
+    // library's float path they replace. Bounds from float precision: the
+    // logarithm's result is rounded once more than the library's (about
+    // half an ulp of the dB value, 3.8e-6 dB at 100 dB), and the power's
+    // argument carries the rounding of r log2(10) / 20 (about 1e-6 relative at
+    // 120 dB). Outside them: any series term but the last dropped, the low
+    // part of 20 log10(2) dropped, or its high part, 20 / ln(10), ln(2) or
+    // log2(10) / 20 wrong in the fifth significant digit.
+    using Curve = duskaudio::MultibandGainCurve;
+    double worstDb = 0.0, worstLibraryDb = 0.0;
+    int levels = 0;
+    for (double db = -100.0; db <= 100.0; db += 0.0137)
+    {
+        const float centre = static_cast<float>(std::pow(10.0, db / 20.0));
+        for (float level : {std::nextafter(centre, 0.0f), centre, std::nextafter(centre, 1.0e9f)})
+        {
+            const double exact = 20.0 * std::log10(static_cast<double>(level));
+            worstDb = std::max(worstDb, std::abs(static_cast<double>(Curve::decibels(level)) - exact));
+            worstLibraryDb = std::max(worstLibraryDb, std::abs(static_cast<double>(duskaudio::gainToDecibels(level)) - exact));
+            ++levels;
+        }
+    }
+    for (int k = -16; k <= 16; ++k)
+    {
+        const float power = std::ldexp(1.0f, k);
+        worstDb = std::max(worstDb, std::abs(static_cast<double>(Curve::decibels(power)) - 20.0 * std::log10(static_cast<double>(power))));
+    }
+    double worstGain = 0.0, worstLibraryGain = 0.0;
+    int reductions = 0;
+    for (double r = 0.0; r <= 120.0; r += 0.00731)
+    {
+        const float reduction = static_cast<float>(r);
+        const double exact = std::pow(10.0, -static_cast<double>(reduction) / 20.0);
+        worstGain = std::max(worstGain, std::abs(static_cast<double>(Curve::gain(reduction)) / exact - 1.0));
+        worstLibraryGain = std::max(worstLibraryGain, std::abs(static_cast<double>(duskaudio::decibelsToGain(-reduction)) / exact - 1.0));
+        ++reductions;
+    }
+    std::printf("multiband conversions: dB worst %.3g (library %.3g) over %d levels, gain worst %.3g (library %.3g) over %d reductions\n",
+                worstDb, worstLibraryDb, levels, worstGain, worstLibraryGain, reductions);
+    require(levels > 40000 && worstDb <= 1.0e-5, "multiband dB conversion within 1e-5 dB of exact over +-100 dB");
+    require(reductions > 16000 && worstGain <= 2.0e-6, "multiband gain conversion within 2e-6 of exact over 120 dB");
+    require(Curve::gain(0.0f) == 1.0f && Curve::decibels(1.0f) == 0.0f, "unity maps to 0 dB and back exactly");
+    // Far past audibility the gain holds at the smallest normal float; an infinite detector reads as a finite level.
+    require(Curve::gain(1.0e6f) == std::ldexp(1.0f, -126) && Curve::gain(760.0f) == std::ldexp(1.0f, -126),
+            "deep reductions hold at the smallest normal gain");
+    require(std::isfinite(Curve::decibels(std::numeric_limits<float>::infinity()))
+                && Curve::decibels(std::numeric_limits<float>::max()) <= Curve::decibels(std::numeric_limits<float>::infinity()),
+            "an infinite detector reads as a finite, highest level");
+}
+
+void testMultibandTargetsBlock()
+{
+    // The block form gives the one-sample targets bit for bit at every length
+    // and alignment, so the host's block size cannot move Multiband's gain.
+    duskaudio::MultibandGainCurve curve;
+    std::vector<float> input;
+    std::uint32_t seed = 0x2468ace1u;
+    for (int i = 0; i < 509; ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const float unit = static_cast<float>(seed >> 8) * (1.0f / 16777216.0f);
+        const float db = -130.0f + 160.0f * unit;
+        input.push_back(((seed & 1u) ? -1.0f : 1.0f) * duskaudio::decibelsToGain(db));
+    }
+    const float specials[] = {0.0f, -0.0f, 1.0e-5f, std::nextafter(1.0e-5f, 0.0f), 1.0e-40f, 1.0f, -1.0f,
+                              std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::max(), 1.0e30f};
+    int cursor = 3;
+    for (float special : specials) { input[static_cast<size_t>(cursor)] = special; cursor += 41; }
+    int checked = 0, mismatches = 0, outOfRange = 0, computed = 0;
+    std::vector<float> out(64);
+    for (float threshold : {-60.0f, -36.0f, -12.0f, 0.0f})
+        for (float ratio : {1.0f, 1.5f, 4.0f, 20.0f})
+        {
+            curve.set(threshold, ratio);
+            // The knee's guard and its edges.
+            for (float offset : {-3.01f, -3.0f, -2.99f, 3.0f})
+            {
+                const float edge = duskaudio::decibelsToGain(threshold + offset);
+                input[static_cast<size_t>(cursor % 500)] = std::nextafter(edge, 0.0f);
+                input[static_cast<size_t>(cursor % 500 + 1)] = edge;
+                input[static_cast<size_t>(cursor % 500 + 2)] = std::nextafter(edge, 2.0f);
+                cursor += 7;
+            }
+            for (int start = 0; start < 8; ++start)
+                for (int n = 0; n <= 45; ++n)
+                {
+                    const float* x = input.data() + start * 53;
+                    std::fill(out.begin(), out.end(), -7.0f);
+                    curve.targets(x, out.data(), n);
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const float expected = curve.target(std::abs(x[i]));
+                        if (std::memcmp(&expected, &out[static_cast<size_t>(i)], sizeof(float)) != 0) ++mismatches;
+                        if (!(out[static_cast<size_t>(i)] > 0.0f && out[static_cast<size_t>(i)] <= 1.0f)) ++outOfRange;
+                        if (out[static_cast<size_t>(i)] < 1.0f) ++computed;
+                        ++checked;
+                    }
+                    for (int i = n; i < 64; ++i)
+                        if (out[static_cast<size_t>(i)] != -7.0f) ++mismatches;
+                }
+        }
+    std::printf("multiband block targets: %d checked, %d reduced, %d mismatches, %d out of range\n",
+                checked, computed, mismatches, outOfRange);
+    require(checked > 100000 && computed > checked / 8, "the block test reaches the reduced branch");
+    require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length and alignment");
 }
 
 void testMultibandBlockPeakMeters()
@@ -16144,7 +16256,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--golden-multiband") == 0)
     { testGoldenVectors(static_cast<int>(duskaudio::MultiCompMode::Multiband)); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--multiband-topology") == 0)
-    { testMultibandEnabledTopology(); testMultibandGainCurve(); testMultibandBlockPeakMeters(); return 0; }
+    { testMultibandEnabledTopology(); testMultibandGainCurve(); testMultibandGainConversions(); testMultibandTargetsBlock(); testMultibandBlockPeakMeters(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--same-rate-reprepare") == 0)
     { testSameRateReprepare(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--settled-glides") == 0)
@@ -16725,6 +16837,8 @@ static void runSignalGates()
     testBypassCompletesDuringSidechainListen();
     testMultibandSoloMasksDryReference();
     testMultibandGainCurve();
+    testMultibandGainConversions();
+    testMultibandTargetsBlock();
     testMultibandBlockPeakMeters();
     testMultibandDetectorHistory();
     testFlatKeySkipsInexactShelf();

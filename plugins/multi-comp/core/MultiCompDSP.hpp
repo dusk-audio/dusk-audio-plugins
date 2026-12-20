@@ -281,6 +281,7 @@ private:
     std::array<LinearRamp, 3> crossoverRamps;
     std::array<std::vector<float>, 3> crossoverCurves;
     std::array<std::array<std::vector<float>, kMaxChannels>, kMultiCompBands> bands, sidechainBands;
+    std::array<std::vector<float>, kMultiCompBands> multibandTargets;   // one channel's gain targets per band
     std::vector<float> multibandOutputGains;
     std::array<std::vector<float>, kMaxChannels> processedSidechain;
     std::array<std::vector<float>, kMaxChannels> modeInput;

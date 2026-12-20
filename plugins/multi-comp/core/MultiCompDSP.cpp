@@ -284,6 +284,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& f : sidechainEQ) f.prepare(sampleRate);
     for (auto& band : bands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& band : sidechainBands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    for (auto& v : multibandTargets) v.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : processedSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : modeInput) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : vcaSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
@@ -3323,18 +3324,18 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
             && std::none_of(bypassed.begin(), bypassed.end(), [](bool v) { return v; }))
         {
             // Advance the four independent envelopes together. The audio
-            // for this frame is also the key, so read every target first.
+            // is also the key, so take every target before any gain.
             float env[kMultiCompBands];
             for (int b = 0; b < kMultiCompBands; ++b) env[b] = multibandEnvelopes[b * kMaxChannels + ch];
+            for (int b = 0; b < kMultiCompBands; ++b)
+                curves[b].targets(bands[b][ch].data(), multibandTargets[b].data(), nSamples);
             for (int i = 0; i < nSamples; ++i)
             {
-                float target[kMultiCompBands];
-                for (int b = 0; b < kMultiCompBands; ++b)
-                    target[b] = curves[b].target(std::abs(bands[b][ch][i]));
                 for (int b = 0; b < kMultiCompBands; ++b)
                 {
-                    const float c = target[b] < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
-                    env[b] = c * env[b] + (1.0f - c) * target[b];
+                    const float target = multibandTargets[b][i];
+                    const float c = target < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
+                    env[b] = c * env[b] + (1.0f - c) * target;
                     minimumGain[b] = std::min(minimumGain[b], env[b]);
                     bands[b][ch][i] *= env[b] * makeupGains[b];
                 }
@@ -3373,9 +3374,12 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 // still advances the release envelope and contributes to the meter.
                 auto& audio = bands[bandIndex][static_cast<size_t>(ch)];
                 const auto& detector = sidechain ? sidechainBands[bandIndex][static_cast<size_t>(ch)] : audio;
+                // Every target from the band before its gain, as with its own audio as the key.
+                float* bandTargets = multibandTargets[bandIndex].data();
+                curves[bandIndex].targets(detector.data(), bandTargets, nSamples);
                 for (int i = 0; i < nSamples; ++i)
                 {
-                    const float target = curves[bandIndex].target(std::abs(detector[static_cast<size_t>(i)]));
+                    const float target = bandTargets[i];
                     const float c = target < envelope ? attack : release;
                     envelope = c * envelope + (1.0f - c) * target;
                     audio[static_cast<size_t>(i)] *= envelope * makeupGain;
