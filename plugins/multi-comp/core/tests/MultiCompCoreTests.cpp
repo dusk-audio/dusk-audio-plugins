@@ -9499,7 +9499,9 @@ void testMultibandTargetsBlock()
                               -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::max(), 1.0e30f};
     constexpr int kSpecials = static_cast<int>(sizeof(specials) / sizeof(specials[0]));
     constexpr int kFixed = kSpecials + 12;   // the specials, then three levels at each of four knee edges
-    std::vector<float> input(64), buffer(64);
+    // Eight windows of 45 samples, back to back (45 = 1 mod 4: every input alignment, twice). The specials
+    // and knee edges open the first; random levels fill the rest.
+    std::vector<float> input(8 * 45), buffer(64);
     // About every 956th float from -140 to +40 dB, in one block.
     constexpr int kSweep = 1 << 18;
     std::vector<float> sweep(static_cast<size_t>(kSweep)), sweepOut(static_cast<size_t>(kSweep));
@@ -9515,7 +9517,8 @@ void testMultibandTargetsBlock()
         }
     }
     std::uint32_t seed = 0x2468ace1u;
-    int checked = 0, laneChecked = 0, swept = 0, mismatches = 0, outOfRange = 0, computed = 0, laneComputed = 0, sweptComputed = 0;
+    int checked = 0, laneChecked = 0, probedChecked = 0, swept = 0, mismatches = 0, outOfRange = 0;
+    int computed = 0, laneComputed = 0, probedComputed = 0, sweptComputed = 0;
     const auto check = [&](float x, float got, int& reduced) {
         const float expected = curve.target(std::abs(x));
         if (std::memcmp(&expected, &got, sizeof(float)) != 0) ++mismatches;
@@ -9543,11 +9546,11 @@ void testMultibandTargetsBlock()
                 const float unit = static_cast<float>(seed >> 8) * (1.0f / 16777216.0f);
                 input[static_cast<size_t>(k)] = ((seed & 1u) ? -1.0f : 1.0f) * duskaudio::decibelsToGain(-130.0f + 160.0f * unit);
             }
-            for (int start = 0; start < 8; ++start)           // every input alignment, twice
+            for (int start = 0; start < 8; ++start)
                 for (int shift = 0; shift < 4; ++shift)       // every output alignment
                     for (int n = 0; n <= 45; ++n)
                     {
-                        const float* x = input.data() + start;
+                        const float* x = input.data() + start * 45;
                         float* out = buffer.data() + 4 + shift;   // four guard values before the output
                         std::fill(buffer.begin(), buffer.end(), -7.0f);
                         curve.targets(x, out, n);
@@ -9567,15 +9570,19 @@ void testMultibandTargetsBlock()
                         curve.targets(group, out, 4);
                         for (int i = 0; i < 4; ++i, ++laneChecked)
                             check(group[i], out[i], laneComputed);
+                        ++probedChecked;
+                        if (out[lane] < 1.0f) ++probedComputed;
                     }
             curve.targets(sweep.data(), sweepOut.data(), kSweep);
             for (int i = 0; i < kSweep; ++i, ++swept)
                 check(sweep[static_cast<size_t>(i)], sweepOut[static_cast<size_t>(i)], sweptComputed);
         }
-    std::printf("multiband block targets: %d checked, %d reduced; %d in lane groups, %d reduced; %d swept, %d reduced; %d mismatches, %d out of range\n",
-                checked, computed, laneChecked, laneComputed, swept, sweptComputed, mismatches, outOfRange);
-    require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && swept == 16 * kSweep
-                && computed > checked / 8 && laneComputed > laneChecked / 8 && sweptComputed > swept / 8,
+    std::printf("multiband block targets: %d checked, %d reduced; %d in lane groups, %d reduced (probed %d of %d); %d swept, %d reduced;"
+                " %d mismatches, %d out of range\n",
+                checked, computed, laneChecked, laneComputed, probedComputed, probedChecked, swept, sweptComputed, mismatches, outOfRange);
+    require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && probedChecked == 16 * kFixed * 2 * 4
+                && swept == 16 * kSweep && computed > checked / 8 && laneComputed > laneChecked / 8
+                && probedComputed > probedChecked / 8 && sweptComputed > swept / 8,
             "the block test reaches the reduced branch");
     require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length, alignment and lane");
 }
