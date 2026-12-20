@@ -74,6 +74,12 @@ struct alignas(16) OptoBiquadState
 {
     OptoPair<float> z1, z2;
 };
+// Two biquad sections' coefficients for one four-lane step (OptoCell::biquadQuad): section a's on lanes 0 and 1
+// (both channels), section b's on lanes 2 and 3. The defaults pass the signal through, as BiquadCoeffs' do.
+struct alignas(16) OptoBiquadQuadCoeffs
+{
+    float b0[4]{1.0f, 1.0f, 1.0f, 1.0f}, b1[4]{}, b2[4]{}, a1[4]{}, a2[4]{};
+};
 
 // The one-sided input element (OptoCell::elementTerm). The reference clips the positive side of the cell's
 // input softly above a fixed level, more the further Peak Reduction is turned up and the less the cell is
@@ -615,6 +621,27 @@ public:
             channel[2].setCoeffs(Biquad::shelf(sr, 2200.0f, 2.4f, 0.70710678f, true));
             channel[3].setCoeffs(Biquad::peak(sr, 20000.0f, 1.0f, 2.5f));
         }
+        {   // The same coefficients, paired for biquadQuad().
+            const auto pair = [](OptoBiquadQuadCoeffs& q, const BiquadCoeffs& a, const BiquadCoeffs& b) noexcept {
+                const auto fill = [](float (&v)[4], float x, float y) noexcept {
+                    v[0] = v[1] = x;
+                    v[2] = v[3] = y;
+                };
+                fill(q.b0, a.b0, b.b0);
+                fill(q.b1, a.b1, b.b1);
+                fill(q.b2, a.b2, b.b2);
+                fill(q.a1, a.a1, b.a1);
+                fill(q.a2, a.a2, b.a2);
+            };
+            for (size_t section = 0; section < kWeightingSections; ++section)
+            {
+                const auto& level = levelWeighting[0][section].coeffs();
+                pair(weightingQuad[section], level, loopWeighting[0][section].coeffs());
+                pair(weightingQuadLit[section], level, loopWeighting[0][(section + 1) % kWeightingSections].coeffs());
+            }
+            pair(depthWeightingQuad[0], depthWeighting[0][0].coeffs(), depthWeighting[0][2].coeffs());
+            pair(depthWeightingQuad[1], depthWeighting[0][1].coeffs(), depthWeighting[0][3].coeffs());
+        }
         // LF detector-law term (low shelf; blended by the cell reduction).
         for (auto& filter : lfTermFilter)
             filter.setCoeffs(Biquad::shelf(sr, cellParams.lfTermFrequency > 0.0f ? cellParams.lfTermFrequency : 100.0f,
@@ -834,6 +861,111 @@ public:
         }
 #endif
     }
+#if defined(__aarch64__)
+    // biquad<Lane2>() on two sections in one four-lane step: section a (state a) on lanes 0 and 1, section b
+    // (state b) on lanes 2 and 3, with k's coefficients. Every lane does biquad<Lane2>()'s arithmetic in its order.
+    // a and b must be different states (b's store would overwrite a's).
+    static float32x4_t biquadQuad(const OptoBiquadQuadCoeffs& k, OptoBiquadState& a, OptoBiquadState& b,
+                                  float32x4_t x) noexcept
+    {
+        const auto halves = [](float32x4_t lo, float32x4_t hi, bool upper) noexcept {
+            const float64x2_t l = vreinterpretq_f64_f32(lo), h = vreinterpretq_f64_f32(hi);
+            return vreinterpretq_f32_f64(upper ? vzip2q_f64(l, h) : vzip1q_f64(l, h));
+        };
+        const float32x4_t za = vld1q_f32(a.z1.v), zb = vld1q_f32(b.z1.v);   // {z1 0, z1 1, z2 0, z2 1} each
+        const float32x4_t s1 = halves(za, zb, false), s2 = halves(za, zb, true);
+        const float32x4_t y = vaddq_f32(vmulq_f32(vld1q_f32(k.b0), x), s1);
+        const float32x4_t n1 = vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(k.b1), x), vmulq_f32(vld1q_f32(k.a1), y)), s2);
+        const float32x4_t n2 = vsubq_f32(vmulq_f32(vld1q_f32(k.b2), x), vmulq_f32(vld1q_f32(k.a2), y));
+        vst1q_f32(a.z1.v, halves(n1, n2, false));
+        vst1q_f32(b.z1.v, halves(n1, n2, true));
+        return y;
+    }
+#endif
+    // optoDepthWeighting's detectors from loop: a shelf blended in by its weight, then a peak on that blended in
+    // by its weight (compress: sections 0 and 1, limit: 2 and 3). With both channels at once the compress and limit
+    // sections share four-lane steps.
+    template <class L>
+    OPTO_FORCE_INLINE void depthDetectors(int ch, typename L::F loop, typename L::F compressShelfWeight,
+                                          typename L::F limitShelfWeight, typename L::F compressPeakWeight,
+                                          typename L::F limitPeakWeight, typename L::F& compressDetector,
+                                          typename L::F& limitDetector) noexcept
+    {
+        if constexpr (L::kLanes == 1)
+        {
+            compressDetector = loop + compressShelfWeight
+                * (biquad<L>(depthWeighting[0][0], depthWeightingState[0], ch, loop) - loop);
+            limitDetector = loop + limitShelfWeight
+                * (biquad<L>(depthWeighting[0][2], depthWeightingState[2], ch, loop) - loop);
+            compressDetector = compressDetector + compressPeakWeight
+                * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
+            limitDetector = limitDetector + limitPeakWeight
+                * (biquad<L>(depthWeighting[0][3], depthWeightingState[3], ch, limitDetector) - limitDetector);
+        }
+#if defined(__aarch64__)
+        else
+        {
+            const float32x4_t x = vcombine_f32(loop.v, loop.v);
+            const float32x4_t shelf = biquadQuad(depthWeightingQuad[0], depthWeightingState[0], depthWeightingState[2], x);
+            float32x4_t d = vaddq_f32(x, vmulq_f32(vcombine_f32(compressShelfWeight.v, limitShelfWeight.v),
+                                                   vsubq_f32(shelf, x)));
+            const float32x4_t peak = biquadQuad(depthWeightingQuad[1], depthWeightingState[1], depthWeightingState[3], d);
+            d = vaddq_f32(d, vmulq_f32(vcombine_f32(compressPeakWeight.v, limitPeakWeight.v), vsubq_f32(peak, d)));
+            compressDetector = lanes::F2{vget_low_f32(d)};
+            limitDetector = lanes::F2{vget_high_f32(d)};
+        }
+#endif
+    }
+    // The colour-stage level weighting (sections 0..4) on level, and the loop weighting on loop. With the lit-gated
+    // LF shelf (litGatedShelf: lfLitSpanDb > 0) the loop takes sections 1..4 and weightingNormalisation14, and
+    // shelved gets section 0 on that, times shelfNormalisation; otherwise the loop takes sections 0..4 and
+    // weightingNormalisation and shelved is left alone. With both channels at once the two chains share four-lane
+    // steps.
+    template <class L>
+    OPTO_FORCE_INLINE void weightLevelAndLoop(int ch, bool litGatedShelf, typename L::F& level, typename L::F& loop,
+                                              typename L::F& shelved) noexcept
+    {
+        if constexpr (L::kLanes == 1)
+        {
+            for (size_t section = 0; section < kWeightingSections; ++section)
+                level = biquad<L>(levelWeighting[0][section], levelWeightingState[section], ch, level);
+            if (litGatedShelf)
+            {
+                for (size_t section = 1; section < kWeightingSections; ++section)
+                    loop = biquad<L>(loopWeighting[0][section], loopWeightingState[section], ch, loop);
+                loop = loop * L::f(weightingNormalisation14);
+                shelved = biquad<L>(loopWeighting[0][0], loopWeightingState[0], ch, loop) * L::f(shelfNormalisation);
+            }
+            else
+            {
+                for (size_t section = 0; section < kWeightingSections; ++section)
+                    loop = biquad<L>(loopWeighting[0][section], loopWeightingState[section], ch, loop);
+                loop = loop * L::f(weightingNormalisation);
+            }
+        }
+#if defined(__aarch64__)
+        else
+        {
+            const auto& k = litGatedShelf ? weightingQuadLit : weightingQuad;
+            const size_t shift = litGatedShelf ? 1 : 0;   // the loop section on lanes 2 and 3 of step s is s + shift
+            float32x4_t x = vcombine_f32(level.v, loop.v);
+            for (size_t s = 0; s + 1 < kWeightingSections; ++s)
+                x = biquadQuad(k[s], levelWeightingState[s], loopWeightingState[s + shift], x);
+            if (litGatedShelf)
+            {
+                loop = lanes::F2{vget_high_f32(x)} * L::f(weightingNormalisation14);
+                x = vcombine_f32(vget_low_f32(x), loop.v);
+            }
+            constexpr size_t last = kWeightingSections - 1;
+            x = biquadQuad(k[last], levelWeightingState[last], loopWeightingState[litGatedShelf ? 0 : last], x);
+            level = lanes::F2{vget_low_f32(x)};
+            if (litGatedShelf)
+                shelved = lanes::F2{vget_high_f32(x)} * L::f(shelfNormalisation);
+            else
+                loop = lanes::F2{vget_high_f32(x)} * L::f(weightingNormalisation);
+        }
+#endif
+    }
     template <class V> static V vclamp(V v, V lo, V hi) noexcept
     {   // std::clamp: (v < lo) ? lo : (hi < v) ? hi : v, NaN through
         using lanes::Lane1;
@@ -888,12 +1020,6 @@ public:
         put<L>(ch, &CellState::ownInputPower, ownInputPower);
         put<L>(ch, &CellState::ownInputLowPower, ownInputLowPower);
 
-        // Colour-stage level: pre-gain weighted detector through a 50 us / 40 ms peak follower.
-        F levelSignal = base;
-        for (size_t section = 0; section < kWeightingSections; ++section)
-            levelSignal = biquad<L>(levelWeighting[0][section], levelWeightingState[section], ch, levelSignal);
-        const D levelAbs = vabs(L::toD(levelSignal) * Kd(levelNormalisation));
-
         // Feedback side chain on the cell gain (before the floor).
         const D gPrev = get<L>(ch, &CellState::cellGain);
         const D mix = limit
@@ -909,13 +1035,16 @@ public:
             coupled = L::toF(y);
         }
         F loop = L::toF(mix * L::toD(cellParams.inputCouplingOn != 0.0f ? coupled : base));
-        if (cellParams.lfLitSpanDb > 0.0f)
+        // Colour-stage level: the pre-gain detector through the production weighting. Its magnitude, with the side
+        // chain's gain and mix, drives the floor law's EL (floorDrive). The loop's weighting runs beside it.
+        const bool litGatedShelf = cellParams.lfLitSpanDb > 0.0f;
+        F levelSignal = base;
+        F shelved{};   // the lit-gated shelf's branch (litGatedShelf only)
+        weightLevelAndLoop<L>(ch, litGatedShelf, levelSignal, loop, shelved);
+        const D levelAbs = vabs(L::toD(levelSignal) * Kd(levelNormalisation));
+        if (litGatedShelf)
         {
             // Lit-gated LF shelf: the LF sensitivity needs an illuminated photocell (tracked EL level at n-1).
-            for (size_t section = 1; section < kWeightingSections; ++section)
-                loop = biquad<L>(loopWeighting[0][section], loopWeightingState[section], ch, loop);
-            loop = loop * Kf(weightingNormalisation14);
-            const F shelved = biquad<L>(loopWeighting[0][0], loopWeightingState[0], ch, loop) * Kf(shelfNormalisation);
             const D litLevel = get<L>(ch, &CellState::litLevel);
             const D litDb = cellParams.lfLitLog != 0.0f ? litLevel
                 : Kd(20.0) * L::map([](double v) noexcept { return std::log10(v); }, vmax(litLevel, Kd(1.0e-12)));
@@ -923,12 +1052,6 @@ public:
                                            * Kd(invLfLitSpanDb)), Kf(0.0f), Kf(1.0f));
             const F w = Kf(cellParams.lfLitFloor) + Kf(1.0f - cellParams.lfLitFloor) * engage;
             loop = loop + w * (shelved - loop);
-        }
-        else
-        {
-            for (size_t section = 0; section < kWeightingSections; ++section)
-                loop = biquad<L>(loopWeighting[0][section], loopWeightingState[section], ch, loop);
-            loop = loop * Kf(weightingNormalisation);
         }
         if (cellParams.lfCutDb != 0.0f)
         {   // R14: LF loss in the side-chain drive at the onset of a loud passage (see prepareLight's notes)
@@ -963,14 +1086,12 @@ public:
             + held * Kf(0.19f) * unit((Kf(14.0f) - priorReduction) * Kf(0.20f));
         const F limitShelfWeight = vclamp((priorReduction - Kf(12.0f)) * Kf(1.0f / 28.0f), Kf(0.0f), Kf(1.0f));
         const F depthPeakWeight = vclamp((priorReduction - Kf(8.0f)) * Kf(0.125f), Kf(0.0f), Kf(1.0f));
-        F compressDetector = loop + compressShelfWeight * (biquad<L>(depthWeighting[0][0], depthWeightingState[0], ch, loop) - loop);
-        F limitDetector = loop + limitShelfWeight * (biquad<L>(depthWeighting[0][2], depthWeightingState[2], ch, loop) - loop);
         // Keep the initial treble response as the traps fill. The settled peak
         // is weaker at moderate drive and stronger at the top of the dial.
-        compressDetector = compressDetector
-            + depthPeakWeight * (Kf(compressCurve.peak) + held * Kf(compressCurve.peakShift))
-                * (biquad<L>(depthWeighting[0][1], depthWeightingState[1], ch, compressDetector) - compressDetector);
-        limitDetector = limitDetector + depthPeakWeight * (biquad<L>(depthWeighting[0][3], depthWeightingState[3], ch, limitDetector) - limitDetector);
+        const F compressPeakWeight = depthPeakWeight * (Kf(compressCurve.peak) + held * Kf(compressCurve.peakShift));
+        F compressDetector, limitDetector;
+        depthDetectors<L>(ch, loop, compressShelfWeight, limitShelfWeight, compressPeakWeight, depthPeakWeight,
+                          compressDetector, limitDetector);
         if (cellParams.depthWeighting != 0.0f)
             loop = limit ? limitDetector : compressDetector;
         if (limit)
@@ -3062,9 +3183,15 @@ private:
     std::array<Biquad, kChannels> lfTermFilter;
     std::array<Biquad, kChannels> limitFloorFilter;
     std::array<Biquad, kChannels> lfCutFilter;
-    // The sections' states (biquad()): the filters above hold the coefficients.
+    // The sections' states, stepped by biquad() and biquadQuad(): the filters above hold the coefficients, and
+    // the paired tables below the same coefficients for biquadQuad().
     std::array<OptoBiquadState, kWeightingSections> loopWeightingState{}, levelWeightingState{};
     std::array<OptoBiquadState, 4> depthWeightingState{};
+    // The weighting sections paired for biquadQuad() (setRate): level section s with loop section s, or with loop
+    // section s + 1 (mod 5) on the lit-gated path (weightLevelAndLoop), and the depth weighting's compress
+    // sections 0 / 1 with its limit sections 2 / 3 (depthDetectors).
+    std::array<OptoBiquadQuadCoeffs, kWeightingSections> weightingQuad{}, weightingQuadLit{};
+    std::array<OptoBiquadQuadCoeffs, 2> depthWeightingQuad{};
     OptoBiquadState lfTermState{}, limitFloorState{}, lfCutState{};
     std::array<OptoSubsonicHighPass, kChannels> couplingInput;
     // A callback can end between detector samples. Keep the phase per channel
