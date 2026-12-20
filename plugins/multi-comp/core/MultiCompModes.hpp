@@ -935,7 +935,7 @@ public:
             inputTransformerFet[ch].reset(); outputTransformerFet[ch].reset();
             inputTransformerBus[ch].reset(); outputTransformerBus[ch].reset();
         }
-        // Digital's longest delay: its 10 ms lookahead at 4x (processDigital).
+        // Digital's longest delay: its 10 ms lookahead at 4x.
         for (auto& delay : digitalDelay)
             delay.assign(static_cast<size_t>(4 * lookaheadHostSamples(10.0f, fs) + 1), 0.0f);
         digitalWrite.fill(0);
@@ -1122,7 +1122,15 @@ public:
                 return processFET(input, ch, sc, p, external, useOptoDetector);
             // Studio VCA runs a block at a time at the host rate (MultiCompDSP::processStudioVcaRange).
             case MultiCompMode::StudioVCA: return input;
-            case MultiCompMode::Digital: return processDigital(input, ch, sc, p, localMix, external);
+            case MultiCompMode::Digital:
+            {
+                const auto controls = digitalControls(p);
+                const float db = p.digitalOutput.load(std::memory_order_relaxed);
+                const float gain = advanceDigitalEnvelope(ch, std::abs(sc), controls);
+                float delayed;
+                delayDigitalBlock(ch, controls.delay, &input, &delayed, 1);
+                return renderDigital(delayed, gain, localMix, db == 0.0f ? 1.0f : decibelsToGain(db));
+            }
             case MultiCompMode::Multiband: return input;
         }
         return input;
@@ -8350,41 +8358,91 @@ private:
         return renderBusOutput(input, ch, p, mix);
     }
 
-    float processDigital(float input, int ch, float sidechain, const MultiCompParameterState& p, float mix, bool /*external*/) noexcept
+public:
+    // The detector curve is shared across a block. Each channel retains its
+    // own delay, envelope and adaptive release history across link changes.
+    struct DigitalControls
+    {
+        float threshold, halfKnee, slope, belowKnee;
+        double attackSamples;
+        float release;
+        int delay;
+        bool adaptive;
+
+        float target(float magnitude) const noexcept
+        {
+            // Use the same conservative guard as Multiband. Preserve the
+            // original order of operations through the soft knee.
+            const float detector = std::max(magnitude, 0.00001f);
+            if (!(detector > belowKnee) || slope == 0.0f) return 1.0f;
+            const float db = gainToDecibels(detector);
+            if (db <= threshold - halfKnee) return 1.0f;
+            const float distance = db - threshold + halfKnee;
+            const float reduction = db < threshold + halfKnee
+                ? slope * distance * distance / (4.0f * halfKnee) : (db - threshold) * slope;
+            return reduction > 0.0f ? decibelsToGain(-reduction) : 1.0f;
+        }
+    };
+
+    DigitalControls digitalControls(const MultiCompParameterState& p) const noexcept
+    {
+        const float threshold = p.digitalThreshold.load(std::memory_order_relaxed);
+        const float ratio = std::max(1.0f, p.digitalRatio.load(std::memory_order_relaxed));
+        const float halfKnee = std::max(0.0f, p.digitalKnee.load(std::memory_order_relaxed)) * 0.5f;
+        const float attack = std::max(0.00001f, p.digitalAttack.load(std::memory_order_relaxed) * 0.001f);
+        const float release = std::max(0.001f, p.digitalRelease.load(std::memory_order_relaxed) * 0.001f);
+        const float lookahead = std::clamp(p.digitalLookahead.load(std::memory_order_relaxed), 0.0f, 10.0f);
+        // Round in whole host samples, as the latency report does.
+        const int delay = std::min(lookaheadHostSamples(lookahead, fs) * osFactor,
+                                   static_cast<int>(digitalDelay[0].size()) - 1);
+        return {threshold, halfKnee, 1.0f - 1.0f / ratio, decibelsToGain(threshold - halfKnee - 0.01f),
+                attack * fs * osFactor, release, delay, p.digitalAdaptive.load(std::memory_order_relaxed)};
+    }
+
+    bool digitalDetectorsMatch() const noexcept
+    {
+        const auto& a = digital[0];
+        const auto& b = digital[1];
+        return a.envelope == b.envelope && a.peak == b.peak && a.rms == b.rms;
+    }
+
+    void mirrorDigitalDetector() noexcept { digital[1] = digital[0]; }
+
+    void releaseDigitalBlock(float* gains, int count, const DigitalControls& controls) noexcept
+    {
+        auto& d = digital[0];
+        const double release = d.release.get(controls.release * fs * osFactor);
+        double envelope = d.envelope;
+        for (int i = 0; i < count; ++i)
+        {
+            envelope = release * envelope + (1.0 - release);
+            gains[i] = static_cast<float>(envelope);
+        }
+        d.envelope = envelope;
+    }
+
+    void smoothDigitalBlock(float* gains, int count, const DigitalControls& controls) noexcept
+    {
+        auto& d = digital[0];
+        const double attack = d.attack.get(controls.attackSamples);
+        const double release = d.release.get(controls.release * fs * osFactor);
+        double envelope = d.envelope;
+        for (int i = 0; i < count; ++i)
+        {
+            const double target = gains[i];
+            const double c = target < envelope ? attack : release;
+            envelope = std::clamp(c * envelope + (1.0 - c) * target, 0.0001, 1.0);
+            gains[i] = static_cast<float>(envelope);
+        }
+        d.envelope = envelope;
+    }
+
+    float advanceDigitalEnvelope(int ch, float detect, const DigitalControls& controls) noexcept
     {
         auto& d = digital[ch];
-        const float lookahead = std::clamp(p.digitalLookahead.load(std::memory_order_relaxed), 0.0f, 10.0f);
-        auto& delayLine = digitalDelay[static_cast<size_t>(ch)];
-        // Whole host samples, as the latency report counts them, scaled to the mode rate.
-        const int delay = std::min(lookaheadHostSamples(lookahead, fs) * osFactor, static_cast<int>(delayLine.size()) - 1);
-        int& wp = digitalWrite[ch];
-        float delayed = input;
-        if (delay > 0)
-        {
-            const int rp = (wp - delay + static_cast<int>(delayLine.size())) % static_cast<int>(delayLine.size());
-            delayed = delayLine[static_cast<size_t>(rp)];
-        }
-        delayLine[static_cast<size_t>(wp)] = input;
-        wp = (wp + 1) % static_cast<int>(delayLine.size());
-        const float detect = std::abs(sidechain);
-        const float db = gainToDecibels(std::max(detect, 0.00001f));
-        const float threshold = p.digitalThreshold.load(std::memory_order_relaxed), ratio = std::max(1.0f, p.digitalRatio.load(std::memory_order_relaxed)), knee = std::max(0.0f, p.digitalKnee.load(std::memory_order_relaxed));
-        float reduction = 0.0f;
-        if (knee > 0.0f && db > threshold - knee * 0.5f)
-        {
-            // The quadratic joins zero reduction with the full-ratio line,
-            // matching both value and slope at the two knee boundaries.
-            if (db < threshold + knee * 0.5f)
-            {
-                const float distance = db - threshold + knee * 0.5f;
-                reduction = (1.0f - 1.0f / ratio) * distance * distance / (2.0f * knee);
-            }
-            else reduction = (db - threshold) * (1.0f - 1.0f / ratio);
-        }
-        else if (db > threshold) reduction = (db - threshold) * (1.0f - 1.0f / ratio);
-        reduction = std::max(0.0f, reduction);
-        float release = std::max(0.001f, p.digitalRelease.load(std::memory_order_relaxed) * 0.001f);
-        if (p.digitalAdaptive.load(std::memory_order_relaxed))
+        const float target = controls.target(detect);
+        float release = controls.release;
+        if (controls.adaptive)
         {
             // The routed detector already carries the stereo-link blend or
             // the channel's independent/M-S key. Derive programme timing from
@@ -8399,14 +8457,21 @@ private:
                                                      : 1.0f - std::min(1.0f, (d.crest - 6.0f) / 6.0f) * 0.67f;
             release *= multiplier;
         }
-        const float target = reduction == 0.0f ? 1.0f : decibelsToGain(-reduction);
-        const float attack = std::max(0.00001f, p.digitalAttack.load(std::memory_order_relaxed) * 0.001f);
-        const double c = target < d.envelope ? d.attack.get(attack * fs * osFactor)
+        const double c = target < d.envelope ? d.attack.get(controls.attackSamples)
                                              : d.release.get(release * fs * osFactor);
         d.envelope = std::clamp(c * d.envelope + (1.0 - c) * target, 0.0001, 1.0);
-        const float outputDb = p.digitalOutput.load(std::memory_order_relaxed);
-        const float outputGain = outputDb == 0.0f ? 1.0f : decibelsToGain(outputDb);
-        const float wet = std::clamp(delayed * static_cast<float>(d.envelope) * outputGain, -2.0f, 2.0f);
+        return static_cast<float>(d.envelope);
+    }
+
+    void delayDigitalBlock(int ch, int delay, const float* input, float* output, int count) noexcept
+    {
+        auto& line = digitalDelay[static_cast<size_t>(ch)];
+        delayLineBlock(line.data(), static_cast<int>(line.size()), digitalWrite[ch], delay, input, output, count);
+    }
+
+    static float renderDigital(float delayed, float gain, float mix, float outputGain) noexcept
+    {
+        const float wet = std::clamp(delayed * gain * outputGain, -2.0f, 2.0f);
         // The dry half of the local mix takes the same delayed sample as the wet
         // half; blending against the undelayed input combs by the lookahead time.
         return wet * mix + delayed * (1.0f - mix);

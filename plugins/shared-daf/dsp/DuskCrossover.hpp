@@ -68,6 +68,24 @@ public:
         high = processHigh(input);
     }
 
+    // Pack both branches in adjacent lanes, leaving the live filters intact
+    // on a precision fallback. Restore before any retune or routing change.
+    template <int Lanes>
+    bool copyToLanes(BiquadLanes<2, Lanes>& bank, int lane) const noexcept
+    {
+        return lowA.copyToLane(bank, 0, lane) && lowB.copyToLane(bank, 1, lane)
+            && highA.copyToLane(bank, 0, lane + 1) && highB.copyToLane(bank, 1, lane + 1);
+    }
+
+    template <int Lanes>
+    void restoreLanes(const BiquadLanes<2, Lanes>& bank, int lane) noexcept
+    {
+        lowA.restoreLane(bank, 0, lane);
+        lowB.restoreLane(bank, 1, lane);
+        highA.restoreLane(bank, 0, lane + 1);
+        highB.restoreLane(bank, 1, lane + 1);
+    }
+
     static constexpr float butterworthQ() noexcept { return kButterworthQ; }
 
 private:

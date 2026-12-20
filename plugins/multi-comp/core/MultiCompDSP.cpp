@@ -6,12 +6,44 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace duskaudio
 {
 
 namespace
 {
+// Process both branches in parallel. Copying through fixed-size arrays keeps
+// alignment independent of the filter bank and avoids type aliasing.
+template <int N>
+inline void processBranches(BiquadLanes<2, N>& bank, float (&values)[N]) noexcept
+{
+#if defined(__clang__) || defined(__GNUC__)
+    static_assert(N == 2 || N == 4);
+    using Pair = float __attribute__((vector_size(8)));
+    using Quad = float __attribute__((vector_size(16)));
+    using Lanes = std::conditional_t<N == 2, Pair, Quad>;
+    const auto load = [](const float* ptr) {
+        Lanes v;
+        std::memcpy(&v, ptr, sizeof(v));
+        return v;
+    };
+    Lanes x = load(values);
+    for (int stage = 0; stage < 2; ++stage)
+    {
+        const auto y = load(bank.b0[stage]) * x + load(bank.z1[stage]);
+        const auto z1 = load(bank.b1[stage]) * x - load(bank.a1[stage]) * y + load(bank.z2[stage]);
+        const auto z2 = load(bank.b2[stage]) * x - load(bank.a2[stage]) * y;
+        std::memcpy(bank.z1[stage], &z1, sizeof(z1));
+        std::memcpy(bank.z2[stage], &z2, sizeof(z2));
+        x = y;
+    }
+    std::memcpy(values, &x, sizeof(x));
+#else
+    bank.process(values);
+#endif
+}
+
 template <typename T>
 void copyParameter(std::atomic<T>& destination, const std::atomic<T>& source) noexcept
 {
@@ -252,6 +284,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& f : sidechainEQ) f.prepare(sampleRate);
     for (auto& band : bands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& band : sidechainBands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    for (auto& v : multibandTargets) v.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : processedSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : modeInput) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : vcaSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
@@ -850,9 +883,21 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         && (mode != MultiCompMode::Multiband || useExternalSidechain);
     // Keep the original EQ path for Listen (including its fade), so
     // switching modes never changes the sound of a shared monitor feed.
-    // Studio VCA detects on the audio itself with an internal key. The
-    // monitor history still advances, as it does for a flat Multiband key.
-    const bool allowFlatKey = (mode == MultiCompMode::Multiband || mode == MultiCompMode::StudioVCA)
+    // Otherwise the internal key skips the shelves while both are flat and at
+    // rest: for some pairs of rate and corner (48 kHz with the default 8 kHz
+    // among them) the 0 dB high shelf rounds one ulp short of unity, so it
+    // would run on every sample and move the key by a few ulps of the signal
+    // level. Opto and FET BLACK's All buttons keep it, so their running output
+    // is unchanged: both detectors read this key (All as a linked stereo pair)
+    // and can turn a change that small into a larger one. Entered from a
+    // setting that skipped, the shelves start from rest. FET below All and
+    // FET Blue run their loops (the shipped dynamics keep both on), which
+    // detect without this key. VCA's tilt path is unchanged. The monitor
+    // history still advances.
+    const bool allowFlatKey = ((mode == MultiCompMode::FET && !isFetBlackAllButtons(blockFetRatio))
+                               || mode == MultiCompMode::Bus || mode == MultiCompMode::FetBlue
+                               || mode == MultiCompMode::StudioVCA || mode == MultiCompMode::Digital
+                               || mode == MultiCompMode::Multiband)
         && !useExternalSidechain && !useTruePeak
         && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
@@ -1919,7 +1964,6 @@ void MultiCompDSP::syncModeParameters(MultiCompMode mode, float digitalLookahead
             copyParameter(modeParams.digitalAttack, params.digitalAttack);
             copyParameter(modeParams.digitalRelease, params.digitalRelease);
             modeParams.digitalLookahead.store(digitalLookaheadMs, std::memory_order_relaxed);
-            copyParameter(modeParams.digitalOutput, params.digitalOutput);
             copyParameter(modeParams.digitalAdaptive, params.digitalAdaptive);
             break;
         case MultiCompMode::Multiband:
@@ -1988,6 +2032,9 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     if (mode == MultiCompMode::StudioVCA)
         processStudioVcaRange(in, sidechain, out, nCh, nSamples, external, linkAmount, linkMode, hostSidechainDelay,
                               manualOutputDb, distortionType, distortionAmount);
+    if (mode == MultiCompMode::Digital)
+        processDigitalRange(in, sidechain, out, nCh, nSamples, linkAmount, linkMode, actualOs,
+                            hostSidechainDelay, manualOutputDb, distortionType, distortionAmount);
     // BUS takes the block path as a linked stereo pair (the default layout).
     const bool busBlockPath = mode == MultiCompMode::Bus && linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
     if (busBlockPath)
@@ -1995,7 +2042,7 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
                         manualOutputDb, distortionType, distortionAmount);
     const bool blockPath = mode == MultiCompMode::VCA || mode == MultiCompMode::Opto
         || mode == MultiCompMode::FET || mode == MultiCompMode::FetBlue || mode == MultiCompMode::StudioVCA
-        || busBlockPath;
+        || mode == MultiCompMode::Digital || busBlockPath;
     for (int i = 0; i < nSamples && !blockPath; ++i)
     {
         const float scaledOutputDb = manualOutputDb * manualMakeupScaleRamp.next();
@@ -2007,11 +2054,10 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
             case MultiCompMode::VCA: modeParams.vcaOutput.store(scaledOutputDb, std::memory_order_relaxed); break;
             case MultiCompMode::Bus: modeParams.busMakeup.store(scaledOutputDb, std::memory_order_relaxed); break;
             case MultiCompMode::StudioVCA: modeParams.studioVcaOutput.store(scaledOutputDb, std::memory_order_relaxed); break;
-            case MultiCompMode::Digital: modeParams.digitalOutput.store(scaledOutputDb, std::memory_order_relaxed); break;
+            case MultiCompMode::Digital:
             case MultiCompMode::Multiband: break;
         }
-        const float localBusMix = mode == MultiCompMode::Bus ? busMixRamp.next() : 1.0f;
-        const float localDigitalMix = mode == MultiCompMode::Digital ? digitalMixRamp.next() : 1.0f;
+        const float localMix = mode == MultiCompMode::Bus ? busMixRamp.next() : 1.0f;
         const float rawSc0 = sidechain != nullptr ? sidechain[0][i] : in[0][i];
         const float rawSc1 = sidechain != nullptr ? sidechain[std::min(1, nCh - 1)][i] : in[std::min(1, nCh - 1)][i];
         // processBlock has already applied the HP and shelf EQ once. Keeping
@@ -2141,7 +2187,6 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
                 previousOptoOwnSidechainValid[channelIndex] = true;
             }
             const float previousOptoOwnSc = previousOptoOwnSidechain[channelIndex];
-            const float localMix = mode == MultiCompMode::Digital ? localDigitalMix : localBusMix;
             // Internal OPTO always takes the explicit detector: the classic-FIR
             // own feed (or its linked blend), never the wide-FIR audio sample.
             // External keeps its interpolated sidechain path unchanged.
@@ -2207,6 +2252,134 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     const float gr = std::min(modes.gainReduction(mode, 0), nCh > 1 ? modes.gainReduction(mode, 1) : modes.gainReduction(mode, 0));
     masterGR.store(gr, std::memory_order_relaxed);
     for (auto& meter : bandGR) meter.store(0.0f, std::memory_order_relaxed);
+}
+
+// Digital interpolates the routed host key independently of the audio FIR.
+// Consume both input channels and the key before writing in-place output.
+void MultiCompDSP::processDigitalRange(const float* const* in, const float* const* sidechain,
+                                       float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
+                                       int factor, int hostSidechainDelay, float manualOutputDb,
+                                       DistortionType distortionType, float distortionAmount) noexcept
+{
+    if (nSamples <= 0) return;
+    const auto* key = sidechain ? sidechain : in;
+    const float* left = key[0];
+    const float* right = key[nCh - 1];
+    const bool linked = linkMode == 0 && linkAmount > 0.0001f && nCh == 2;
+    // Full link shares a detector only after both the interpolation endpoints
+    // and the envelope histories agree. The lookahead rings always run separately.
+    const bool shared = linked && linkAmount == 1.0f && modes.digitalDetectorsMatch()
+        && previousOversampledSidechainValid[0] == previousOversampledSidechainValid[1]
+        && (!previousOversampledSidechainValid[0] || previousOversampledSidechain[0] == previousOversampledSidechain[1]);
+    const auto controls = modes.digitalControls(modeParams);
+    modes.setOptoLinkWeight(0.0f);
+    idleHostRateFeeds(left, right, nSamples, hostSidechainDelay, linkMode == 1 && nCh == 2);
+    for (int ch = 0; ch < nCh; ++ch)
+    {
+        oversamplers[ch].upsampleBlock(in[ch], nSamples, audioPhaseBlock[ch].data());
+        modes.delayDigitalBlock(ch, controls.delay, audioPhaseBlock[ch].data(), outputPhaseBlock[ch].data(),
+                                nSamples * factor);
+    }
+    // With a single detector and steady controls, the key, envelope and
+    // audio can run as separate passes. Reuse the upsample buffer once the
+    // lookahead rings have consumed it.
+    if ((shared || nCh == 1) && !controls.adaptive && manualMakeupScaleRamp.arrived()
+        && digitalMixRamp.arrived() && (distortionType == DistortionType::Off || distortionAmount <= 0.0f))
+    {
+        float* gains = audioPhaseBlock[0].data();
+        const auto level = [&](int i) {
+            return shared ? std::max(std::abs(left[i]), std::abs(right[i])) : left[i];
+        };
+        float previous = previousOversampledSidechainValid[0] ? previousOversampledSidechain[0] : level(0);
+        const int count = nSamples * factor;
+        // A linearly interpolated key stays within its endpoint peaks. The
+        // existing margin below the knee covers interpolation roundoff.
+        float peak = blockAbsPeak(left, nSamples, std::abs(previous));
+        if (shared) peak = blockAbsPeak(right, nSamples, peak);
+        if (std::max(peak, 1.0e-5f) < controls.belowKnee)
+        {
+            modes.releaseDigitalBlock(gains, count, controls);
+            previous = level(nSamples - 1);
+        }
+        else
+        {
+            const auto detect = [&](auto phases) {
+                constexpr int count = decltype(phases)::value;
+                for (int i = 0; i < nSamples; ++i)
+                {
+                    const float current = level(i);
+                    for (int j = 0; j < count; ++j)
+                    {
+                        const float sc = count == 1 ? current : interpolateOversampledSidechain(previous, current, j, count);
+                        gains[i * count + j] = controls.target(std::abs(sc));
+                    }
+                    previous = current;
+                }
+            };
+            if (factor == 4) detect(std::integral_constant<int, 4>{});
+            else if (factor == 2) detect(std::integral_constant<int, 2>{});
+            else detect(std::integral_constant<int, 1>{});
+            modes.smoothDigitalBlock(gains, count, controls);
+        }
+        previousOversampledSidechain[0] = previous;
+        previousOversampledSidechainValid[0] = true;
+        const float outputGain = decibelsToGain(manualOutputDb * manualMakeupScaleRamp.next());
+        const float mix = digitalMixRamp.next();
+        for (int ch = 0; ch < nCh; ++ch)
+        {
+            float* audio = outputPhaseBlock[ch].data();
+            for (int k = 0; k < count; ++k)
+                audio[k] = modes.renderDigital(audio[k], gains[k], mix, outputGain);
+        }
+    }
+    else
+    {
+        for (int i = 0; i < nSamples; ++i)
+        {
+            const float db = manualOutputDb * manualMakeupScaleRamp.next();
+            const float outputGain = db == 0.0f ? 1.0f : decibelsToGain(db);
+            const float mix = digitalMixRamp.next();
+            const float peak = std::max(std::abs(left[i]), std::abs(right[i]));
+            for (int ch = 0; ch < (shared ? 1 : nCh); ++ch)
+            {
+                const float own = key[ch][i];
+                float current = own;
+                if (linked)
+                    current = std::abs(own) * (1.0f - linkAmount) + peak * linkAmount;
+                else if (linkMode == 1)
+                    current = (ch == 0 ? left[i] + right[i] : left[i] - right[i]) * 0.5f;
+                const float previous = previousOversampledSidechainValid[ch] ? previousOversampledSidechain[ch] : current;
+                for (int phase = 0; phase < factor; ++phase)
+                {
+                    const float sc = factor == 1 ? current : interpolateOversampledSidechain(previous, current, phase, factor);
+                    const int k = i * factor + phase;
+                    const float gain = modes.advanceDigitalEnvelope(ch, std::abs(sc), controls);
+                    const auto render = [&](int channel) noexcept {
+                        auto& sample = outputPhaseBlock[channel][k];
+                        sample = applyCoreDistortion(modes.renderDigital(sample, gain, mix, outputGain),
+                                                     distortionType, distortionAmount);
+                    };
+                    render(ch);
+                    if (shared) render(1);
+                }
+                previousOversampledSidechain[ch] = current;
+                previousOversampledSidechainValid[ch] = true;
+            }
+        }
+    }
+    if (shared)
+    {
+        modes.mirrorDigitalDetector();
+        previousOversampledSidechain[1] = previousOversampledSidechain[0];
+        previousOversampledSidechainValid[1] = true;
+    }
+    for (int ch = 0; ch < nCh; ++ch)
+    {
+        previousOptoOwnSidechain[ch] = key[ch][nSamples - 1];
+        previousOptoOwnSidechainValid[ch] = true;
+    }
+    for (int ch = 0; ch < nCh; ++ch)
+        oversamplers[ch].downsampleBlock(outputPhaseBlock[ch].data(), nSamples, out[ch]);
 }
 
 // VCA mode's share of processRange, a block at a time. The VCA is feed-forward
@@ -2901,9 +3074,12 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                                     float* const* output, int nCh, int nSamples, int linkMode)
 {
     updateCrossoverTargets();
-    // A 20 ms sample ramp removes the parameter step; coefficient designs are
-    // refreshed every 8 samples. Advance every ramp even between design ticks.
-    for (int i = 0; i < nSamples; ++i)
+    const bool settled = std::all_of(crossoverRamps.begin(), crossoverRamps.end(),
+                                     [](const auto& ramp) { return ramp.arrived(); });
+    // A settled ramp returns its target without advancing. During the 20 ms
+    // transition keep every sample step and the original eight-sample ticks.
+    const int curveSamples = settled ? 1 : nSamples;
+    for (int i = 0; i < curveSamples; ++i)
     {
         for (size_t boundary = 0; boundary < crossoverRamps.size(); ++boundary)
         {
@@ -2990,7 +3166,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     // A reduced-channel callback must not retain the absent channel's split,
     // phase-compensation or band-envelope histories for a subsequent stereo
     // block: that channel resumes from rest.
-    if (nCh == 1)
+    if (nCh == 1 && rightBandHistory)
     {
         for (int boundary = 0; boundary < 3; ++boundary)
         {
@@ -3005,6 +3181,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         for (int band = 0; band < kMultiCompBands; ++band)
             multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + 1)] = 1.0f;
     }
+    rightBandHistory = nCh > 1;
     for (int band = 0; band < kMultiCompBands; ++band)
         if ((activeBandMask & static_cast<std::uint8_t>(1u << band)) == 0)
             for (int ch = 0; ch < nCh; ++ch)
@@ -3014,66 +3191,122 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
             }
     for (int ch = 0; ch < nCh; ++ch)
     {
-        for (int i = 0; i < nSamples; ++i)
+        bool packed = false;
+        if (settled && sidechain == nullptr && numEnabledBands == kMultiCompBands)
         {
-            const bool updateCoefficients = i % kCrossoverCoefficientInterval == 0;
-            if (updateCoefficients)
+            // All bands active, with the same key as the audio. Keep the
+            // existing sections warm for subsequent routing or tuning changes.
+            auto& first = crossover1[ch];
+            auto& second = crossover2[ch];
+            auto& third = crossover3[ch];
+            auto& phase01 = multibandPhase[0][1][ch];
+            auto& phase02 = multibandPhase[0][2][ch];
+            auto& phase12 = multibandPhase[1][2][ch];
+            first.setFrequency(crossoverCurves[0][0]);
+            second.setFrequency(crossoverCurves[1][0]);
+            third.setFrequency(crossoverCurves[2][0]);
+            phase01.setFrequency(crossoverCurves[1][0]);
+            phase02.setFrequency(crossoverCurves[2][0]);
+            phase12.setFrequency(crossoverCurves[2][0]);
+            // At each boundary the remaining high branch and all lower
+            // bands can run together. Pack the phase filters beside the
+            // split so the recurrence and all four output sums stay intact.
+            BiquadLanes<2, 2> a;
+            BiquadLanes<2, 4> b;
+            BiquadLanes<2, 4> c;
+            BiquadLanes<2, 2> d;
+            if (first.copyToLanes(a, 0) && second.copyToLanes(b, 0) && phase01.copyToLanes(b, 2)
+                && third.copyToLanes(c, 0) && phase02.copyToLanes(c, 2) && phase12.copyToLanes(d, 0))
             {
-                for (int boundary = 0; boundary < 3; ++boundary)
+                for (int i = 0; i < nSamples; ++i)
                 {
-                    const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
-                    crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
-                    if (sidechain != nullptr) crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                    const float x = input[ch][i];
+                    float one[] = {x, x};
+                    processBranches(a, one);
+                    float two[] = {one[1], one[1], one[0], one[0]};
+                    processBranches(b, two);
+                    const float low = two[2] + two[3];
+                    float three[] = {two[1], two[1], low, low};
+                    float four[] = {two[0], two[0]};
+                    processBranches(d, four);
+                    processBranches(c, three);
+                    bands[0][ch][i] = three[2] + three[3];
+                    bands[1][ch][i] = four[0] + four[1];
+                    bands[2][ch][i] = three[0];
+                    bands[3][ch][i] = three[1];
                 }
+                first.restoreLanes(a, 0);
+                second.restoreLanes(b, 0);
+                phase01.restoreLanes(b, 2);
+                third.restoreLanes(c, 0);
+                phase02.restoreLanes(c, 2);
+                phase12.restoreLanes(d, 0);
+                packed = true;
             }
-            float running = input[ch][i];
-            for (int stage = 0; stage < numActiveStages; ++stage)
+        }
+        if (!packed)
+        {
+            for (int i = 0; i < nSamples; ++i)
             {
-                float low = 0.0f, high = 0.0f;
-                crossoverForBoundary(stageBoundaryIndices[static_cast<size_t>(stage)], ch, false)
-                    .processStandard(running, low, high);
-                const size_t band = static_cast<size_t>(enabledBandIndices[static_cast<size_t>(stage)]);
-                for (int later = stage + 1; later < numActiveStages; ++later)
+                const bool updateCoefficients = i < curveSamples && i % kCrossoverCoefficientInterval == 0;
+                if (updateCoefficients)
                 {
-                    float phaseLow, phaseHigh;
-                    const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
-                    auto& phase = multibandPhase[band][boundary][static_cast<size_t>(ch)];
-                    if (updateCoefficients)
-                        phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
-                    phase.processStandard(low, phaseLow, phaseHigh);
-                    low = phaseLow + phaseHigh;
+                    for (int boundary = 0; boundary < 3; ++boundary)
+                    {
+                        const float frequency = crossoverCurves[static_cast<size_t>(boundary)][static_cast<size_t>(i)];
+                        crossoverForBoundary(boundary, ch, false).setFrequency(frequency);
+                        if (sidechain != nullptr) crossoverForBoundary(boundary, ch, true).setFrequency(frequency);
+                    }
                 }
-                bands[band]
-                     [static_cast<size_t>(ch)][static_cast<size_t>(i)] = low;
-                running = high;
-            }
-            bands[static_cast<size_t>(topBandIndex)][static_cast<size_t>(ch)][static_cast<size_t>(i)] = running;
-            if (sidechain != nullptr)
-            {
-                float scRunning = nCh > 1 && linkMode == 1
-                    ? (sidechain[0][i] + (ch == 0 ? sidechain[1][i] : -sidechain[1][i])) * 0.5f
-                    : sidechain[std::min(ch, nCh - 1)][i];
+                float running = input[ch][i];
                 for (int stage = 0; stage < numActiveStages; ++stage)
                 {
                     float low = 0.0f, high = 0.0f;
-                    crossoverForBoundary(stageBoundaryIndices[static_cast<size_t>(stage)], ch, true)
-                        .processStandard(scRunning, low, high);
+                    crossoverForBoundary(stageBoundaryIndices[static_cast<size_t>(stage)], ch, false)
+                        .processStandard(running, low, high);
                     const size_t band = static_cast<size_t>(enabledBandIndices[static_cast<size_t>(stage)]);
                     for (int later = stage + 1; later < numActiveStages; ++later)
                     {
                         float phaseLow, phaseHigh;
                         const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
-                        auto& phase = sidechainMultibandPhase[band][boundary][static_cast<size_t>(ch)];
+                        auto& phase = multibandPhase[band][boundary][static_cast<size_t>(ch)];
                         if (updateCoefficients)
                             phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
                         phase.processStandard(low, phaseLow, phaseHigh);
                         low = phaseLow + phaseHigh;
                     }
-                    sidechainBands[band]
-                                  [static_cast<size_t>(ch)][static_cast<size_t>(i)] = low;
-                    scRunning = high;
+                    bands[band]
+                         [static_cast<size_t>(ch)][static_cast<size_t>(i)] = low;
+                    running = high;
                 }
-                sidechainBands[static_cast<size_t>(topBandIndex)][static_cast<size_t>(ch)][static_cast<size_t>(i)] = scRunning;
+                bands[static_cast<size_t>(topBandIndex)][static_cast<size_t>(ch)][static_cast<size_t>(i)] = running;
+                if (sidechain != nullptr)
+                {
+                    float scRunning = nCh > 1 && linkMode == 1
+                        ? (sidechain[0][i] + (ch == 0 ? sidechain[1][i] : -sidechain[1][i])) * 0.5f
+                        : sidechain[std::min(ch, nCh - 1)][i];
+                    for (int stage = 0; stage < numActiveStages; ++stage)
+                    {
+                        float low = 0.0f, high = 0.0f;
+                        crossoverForBoundary(stageBoundaryIndices[static_cast<size_t>(stage)], ch, true)
+                            .processStandard(scRunning, low, high);
+                        const size_t band = static_cast<size_t>(enabledBandIndices[static_cast<size_t>(stage)]);
+                        for (int later = stage + 1; later < numActiveStages; ++later)
+                        {
+                            float phaseLow, phaseHigh;
+                            const size_t boundary = static_cast<size_t>(stageBoundaryIndices[static_cast<size_t>(later)]);
+                            auto& phase = sidechainMultibandPhase[band][boundary][static_cast<size_t>(ch)];
+                            if (updateCoefficients)
+                                phase.setFrequency(crossoverCurves[boundary][static_cast<size_t>(i)]);
+                            phase.processStandard(low, phaseLow, phaseHigh);
+                            low = phaseLow + phaseHigh;
+                        }
+                        sidechainBands[band]
+                                      [static_cast<size_t>(ch)][static_cast<size_t>(i)] = low;
+                        scRunning = high;
+                    }
+                    sidechainBands[static_cast<size_t>(topBandIndex)][static_cast<size_t>(ch)][static_cast<size_t>(i)] = scRunning;
+                }
             }
         }
         // JUCE captures the uncompressed split-band sum as the dry reference.
@@ -3087,43 +3320,71 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                     splitDry += bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)];
             dry[static_cast<size_t>(ch * maxBlock + i)] = splitDry;
         }
-        for (int band = 0; band < kMultiCompBands; ++band)
+        if (numEnabledBands == kMultiCompBands && !anySolo && sidechain == nullptr
+            && std::none_of(bypassed.begin(), bypassed.end(), [](bool v) { return v; }))
         {
-            const size_t bandIndex = static_cast<size_t>(band);
-            const bool solo = solos[bandIndex];
-            const bool mutedBySolo = anySolo && !solo;
-            float& envelope = multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + ch)];
-            if ((activeBandMask & static_cast<std::uint8_t>(1u << band)) == 0)
-            {
-                envelope = 1.0f;
-                continue;
-            }
-            if (mutedBySolo)
-            {
-                std::fill(bands[bandIndex][static_cast<size_t>(ch)].begin(),
-                          bands[bandIndex][static_cast<size_t>(ch)].begin() + nSamples, 0.0f);
-                envelope = 1.0f;
-                continue;
-            }
-            if (bypassed[bandIndex])
-            {
-                envelope = 1.0f;
-                continue;
-            }
-            const float attack = attackCoeffs[bandIndex];
-            const float release = releaseCoeffs[bandIndex];
-            const float makeupGain = makeupGains[bandIndex];
-            // JUCE detects each split channel independently. A unity target
-            // still advances the release envelope and contributes to the meter.
-            auto& audio = bands[bandIndex][static_cast<size_t>(ch)];
-            const auto& detector = sidechain ? sidechainBands[bandIndex][static_cast<size_t>(ch)] : audio;
+            // Advance the four independent envelopes together. The audio
+            // is also the key, so take every target before any gain.
+            float env[kMultiCompBands];
+            for (int b = 0; b < kMultiCompBands; ++b) env[b] = multibandEnvelopes[b * kMaxChannels + ch];
+            for (int b = 0; b < kMultiCompBands; ++b)
+                curves[b].targets(bands[b][ch].data(), multibandTargets[b].data(), nSamples);
             for (int i = 0; i < nSamples; ++i)
             {
-                const float target = curves[bandIndex].target(std::abs(detector[static_cast<size_t>(i)]));
-                const float c = target < envelope ? attack : release;
-                envelope = c * envelope + (1.0f - c) * target;
-                audio[static_cast<size_t>(i)] *= envelope * makeupGain;
-                minimumGain[bandIndex] = std::min(minimumGain[bandIndex], envelope);
+                for (int b = 0; b < kMultiCompBands; ++b)
+                {
+                    const float target = multibandTargets[b][i];
+                    const float c = target < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
+                    env[b] = c * env[b] + (1.0f - c) * target;
+                    minimumGain[b] = std::min(minimumGain[b], env[b]);
+                    bands[b][ch][i] *= env[b] * makeupGains[b];
+                }
+            }
+            for (int b = 0; b < kMultiCompBands; ++b) multibandEnvelopes[b * kMaxChannels + ch] = env[b];
+        }
+        else
+        {
+            for (int band = 0; band < kMultiCompBands; ++band)
+            {
+                const size_t bandIndex = static_cast<size_t>(band);
+                const bool solo = solos[bandIndex];
+                const bool mutedBySolo = anySolo && !solo;
+                float& envelope = multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + ch)];
+                if ((activeBandMask & static_cast<std::uint8_t>(1u << band)) == 0)
+                {
+                    envelope = 1.0f;
+                    continue;
+                }
+                if (mutedBySolo)
+                {
+                    std::fill(bands[bandIndex][static_cast<size_t>(ch)].begin(),
+                              bands[bandIndex][static_cast<size_t>(ch)].begin() + nSamples, 0.0f);
+                    envelope = 1.0f;
+                    continue;
+                }
+                if (bypassed[bandIndex])
+                {
+                    envelope = 1.0f;
+                    continue;
+                }
+                const float attack = attackCoeffs[bandIndex];
+                const float release = releaseCoeffs[bandIndex];
+                const float makeupGain = makeupGains[bandIndex];
+                // Each split channel has its own detector. A unity target
+                // still advances the release envelope and contributes to the meter.
+                auto& audio = bands[bandIndex][static_cast<size_t>(ch)];
+                const auto& detector = sidechain ? sidechainBands[bandIndex][static_cast<size_t>(ch)] : audio;
+                // Every target from the band before its gain, as with its own audio as the key.
+                float* bandTargets = multibandTargets[bandIndex].data();
+                curves[bandIndex].targets(detector.data(), bandTargets, nSamples);
+                for (int i = 0; i < nSamples; ++i)
+                {
+                    const float target = bandTargets[i];
+                    const float c = target < envelope ? attack : release;
+                    envelope = c * envelope + (1.0f - c) * target;
+                    audio[static_cast<size_t>(i)] *= envelope * makeupGain;
+                    minimumGain[bandIndex] = std::min(minimumGain[bandIndex], envelope);
+                }
             }
         }
         for (int i = 0; i < nSamples; ++i)
@@ -3160,6 +3421,7 @@ std::array<float, 3> MultiCompDSP::crossoverTargets() const noexcept
 void MultiCompDSP::prepareCrossovers() noexcept
 {
     separateBandDetector = false;
+    rightBandHistory = false;
     const auto frequencies = crossoverTargets();
     for (int boundary = 0; boundary < 3; ++boundary)
     {
@@ -3184,6 +3446,7 @@ void MultiCompDSP::prepareCrossovers() noexcept
 void MultiCompDSP::resetCrossovers() noexcept
 {
     separateBandDetector = false;
+    rightBandHistory = false;
     const auto frequencies = crossoverTargets();
     for (int boundary = 0; boundary < 3; ++boundary)
         crossoverRamps[static_cast<size_t>(boundary)].snap(frequencies[static_cast<size_t>(boundary)]);

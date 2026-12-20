@@ -23,6 +23,14 @@ namespace duskaudio
 
 // Both channels of a band share one curve per block. Detector levels and
 // envelope histories stay independent.
+//
+// Above the knee every sample needs a dB conversion each way. They are written
+// as separate multiplies and adds with no library call (no fusion; the plugin
+// builds with -ffp-contract=off), so the four-lane block form (targets) and
+// the one-sample form (target) give the same bits, a block gives the same
+// targets wherever the host divides it, and every platform computes the same
+// curve. Both are about as close to the exact values as the library's float
+// conversions they replace (testMultibandGainConversions).
 struct MultibandGainCurve
 {
     void set(float thresholdDb, float ratio) noexcept
@@ -42,7 +50,7 @@ struct MultibandGainCurve
         if (!(detector > belowKnee) || slope == 0.0f)
             return 1.0f;
 
-        const float db = gainToDecibels(detector);
+        const float db = decibels(detector);
         if (db <= kneeStart)
             return 1.0f;
 
@@ -50,11 +58,133 @@ struct MultibandGainCurve
         const float reduction = db < threshold + kneeDb * 0.5f
             ? slope * (x * x) / (2.0f * kneeDb)
             : (db - threshold) * slope;
-        return decibelsToGain(-reduction);
+        return gain(reduction);
+    }
+
+    // target(|x[i]|) for i < n. Four samples at a time where the target needs
+    // the conversions, lane for lane the arithmetic of target().
+    void targets(const float* x, float* out, int n) const noexcept
+    {
+        int i = 0;
+#if defined(__aarch64__)
+        if (slope != 0.0f)
+        {
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            for (; i + 4 <= n; i += 4)
+            {
+                const float32x4_t detector = vmaxq_f32(vabsq_f32(vld1q_f32(x + i)), vdupq_n_f32(1.0e-5f));
+                const uint32x4_t active = vcgtq_f32(detector, vdupq_n_f32(belowKnee));
+                if (vmaxvq_u32(active) == 0)
+                {
+                    vst1q_f32(out + i, one);
+                    continue;
+                }
+                const float32x4_t db = decibelLanes(detector);
+                const uint32x4_t above = vandq_u32(active, vcgtq_f32(db, vdupq_n_f32(kneeStart)));
+                const float32x4_t x0 = vsubq_f32(db, vdupq_n_f32(kneeStart));
+                const float32x4_t inKnee = vdivq_f32(vmulq_f32(vdupq_n_f32(slope), vmulq_f32(x0, x0)),
+                                                     vdupq_n_f32(2.0f * kneeDb));
+                const float32x4_t pastKnee = vmulq_f32(vsubq_f32(db, vdupq_n_f32(threshold)), vdupq_n_f32(slope));
+                const float32x4_t reduction = vbslq_f32(vcltq_f32(db, vdupq_n_f32(threshold + kneeDb * 0.5f)),
+                                                        inKnee, pastKnee);
+                vst1q_f32(out + i, vbslq_f32(above, gainLanes(reduction), one));
+            }
+        }
+#endif
+        for (; i < n; ++i)
+            out[i] = target(std::abs(x[i]));
+    }
+
+    // 20 log10(detector) for a positive normal or infinite detector (+inf reads as 2^128).
+    static float decibels(float detector) noexcept
+    {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &detector, sizeof(bits));
+        // detector = 2^e m with m in [sqrt(1/2), sqrt(2)), in unsigned arithmetic.
+        const std::int32_t exponent = static_cast<std::int32_t>((bits + kExponentOffset) >> 23) - 127;
+        const std::uint32_t mantissaBits = bits - (static_cast<std::uint32_t>(exponent) << 23);
+        float m = 0.0f;
+        std::memcpy(&m, &mantissaBits, sizeof(m));
+        const float s = (m - 1.0f) / (m + 1.0f);
+        const float s2 = s * s;
+        const float t = s + s;
+        const float ln = t + t * (s2 * (kC3 + s2 * (kC5 + s2 * (kC7 + s2 * kC9))));
+        const float e = static_cast<float>(exponent);
+        return e * kDbPerOctaveHigh + (e * kDbPerOctaveLow + ln * kDbPerNeper);
+    }
+
+    // 10^(-reduction / 20) for a finite reduction >= 0 dB, never below 2^-126.
+    static float gain(float reductionDb) noexcept
+    {
+        // y = n + f with n an integer and |f| <= 1/2. From -126 down every
+        // target is far below audibility; holding it there keeps 2^n normal.
+        const float y = std::max(reductionDb * kNegOctavesPerDb, -126.0f);
+        const float n = std::floor(y + 0.5f);
+        const float g = (y - n) * kLn2;
+        const float p = 1.0f + g * (1.0f + g * (kE2 + g * (kE3 + g * (kE4 + g * (kE5 + g * (kE6 + g * kE7))))));
+        const std::uint32_t scaleBits = static_cast<std::uint32_t>(static_cast<std::int32_t>(n) + 127) << 23;
+        float scale = 0.0f;
+        std::memcpy(&scale, &scaleBits, sizeof(scale));
+        return p * scale;
     }
 
 private:
     static constexpr float kneeDb = 6.0f;
+    // 20 log10(2) in two parts: the exponent (|e| <= 128) times the 13-bit high part is exact, so the dB value
+    // is rounded about once. 20 / ln(10) scales the mantissa's natural logarithm.
+    static constexpr float kDbPerOctaveHigh = 6.0205078125f, kDbPerOctaveLow = 9.21007796e-5f;
+    static constexpr float kDbPerNeper = 8.68588964f;
+    static constexpr float kNegOctavesPerDb = -0.166096404f;  // -log2(10) / 20
+    static constexpr float kLn2 = 0.693147181f;
+    // The bits of 1 less those of sqrt(1/2). Added to a level's bits, it moves each step of the exponent
+    // field down from 2^k to 2^k sqrt(1/2), so the field less 127 is e for m in [sqrt(1/2), sqrt(2)).
+    static constexpr std::uint32_t kExponentOffset = 0x3f800000u - 0x3f3504f3u;
+    // ln m = 2 atanh(s), s = (m - 1) / (m + 1), |s| <= 0.1716 for m in [sqrt(1/2), sqrt(2)): the series to
+    // s^9 leaves 7e-10. 2^f = e^g, g = f ln 2, |g| <= 0.347: the series to g^7 leaves 5e-9 relative.
+    static constexpr float kC3 = 1.0f / 3.0f, kC5 = 1.0f / 5.0f, kC7 = 1.0f / 7.0f, kC9 = 1.0f / 9.0f;
+    static constexpr float kE2 = 1.0f / 2.0f, kE3 = 1.0f / 6.0f, kE4 = 1.0f / 24.0f, kE5 = 1.0f / 120.0f,
+                           kE6 = 1.0f / 720.0f, kE7 = 1.0f / 5040.0f;
+
+#if defined(__aarch64__)
+    // decibels() and gain() on four lanes, operation for operation.
+    static float32x4_t decibelLanes(float32x4_t x) noexcept
+    {
+        const uint32x4_t bits = vreinterpretq_u32_f32(x);
+        const int32x4_t exponent = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vaddq_u32(bits, vdupq_n_u32(kExponentOffset)), 23)),
+                                             vdupq_n_s32(127));
+        const float32x4_t m = vreinterpretq_f32_u32(vsubq_u32(bits, vshlq_n_u32(vreinterpretq_u32_s32(exponent), 23)));
+        const float32x4_t one = vdupq_n_f32(1.0f);
+        const float32x4_t s = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
+        const float32x4_t s2 = vmulq_f32(s, s);
+        const float32x4_t t = vaddq_f32(s, s);
+        float32x4_t series = vmulq_f32(s2, vdupq_n_f32(kC9));
+        series = vmulq_f32(s2, vaddq_f32(vdupq_n_f32(kC7), series));
+        series = vmulq_f32(s2, vaddq_f32(vdupq_n_f32(kC5), series));
+        series = vmulq_f32(s2, vaddq_f32(vdupq_n_f32(kC3), series));
+        const float32x4_t ln = vaddq_f32(t, vmulq_f32(t, series));
+        const float32x4_t e = vcvtq_f32_s32(exponent);
+        return vaddq_f32(vmulq_f32(e, vdupq_n_f32(kDbPerOctaveHigh)),
+                         vaddq_f32(vmulq_f32(e, vdupq_n_f32(kDbPerOctaveLow)), vmulq_f32(ln, vdupq_n_f32(kDbPerNeper))));
+    }
+
+    static float32x4_t gainLanes(float32x4_t reduction) noexcept
+    {
+        const float32x4_t clamped = vmaxq_f32(vmulq_f32(reduction, vdupq_n_f32(kNegOctavesPerDb)), vdupq_n_f32(-126.0f));
+        const float32x4_t n = vrndmq_f32(vaddq_f32(clamped, vdupq_n_f32(0.5f)));
+        const float32x4_t g = vmulq_f32(vsubq_f32(clamped, n), vdupq_n_f32(kLn2));
+        float32x4_t p = vmulq_f32(g, vdupq_n_f32(kE7));
+        p = vmulq_f32(g, vaddq_f32(vdupq_n_f32(kE6), p));
+        p = vmulq_f32(g, vaddq_f32(vdupq_n_f32(kE5), p));
+        p = vmulq_f32(g, vaddq_f32(vdupq_n_f32(kE4), p));
+        p = vmulq_f32(g, vaddq_f32(vdupq_n_f32(kE3), p));
+        p = vmulq_f32(g, vaddq_f32(vdupq_n_f32(kE2), p));
+        p = vmulq_f32(g, vaddq_f32(vdupq_n_f32(1.0f), p));
+        p = vaddq_f32(vdupq_n_f32(1.0f), p);
+        const int32x4_t scaleBits = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+        return vmulq_f32(p, vreinterpretq_f32_s32(scaleBits));
+    }
+#endif
+
     float threshold = 0.0f, kneeStart = 0.0f, slope = 0.0f, belowKnee = 0.0f;
 };
 
@@ -241,9 +371,9 @@ public:
     void reset() noexcept { low.reset(); high.reset(); }
 
     // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
-    // below unity. Keep that response for the calibrated single-band
-    // detectors. Multiband can share a flat key and Studio VCA can idle it.
-    // Neither path may discard a tail from a previous boost or cut.
+    // below unity. A flat key skips that response; otherwise only an exact
+    // identity is skipped. Neither may discard a tail from a previous boost
+    // or cut.
     bool canBypass(bool allowFlatKey) const noexcept
     {
         const auto atRest = [](const auto& section) noexcept {

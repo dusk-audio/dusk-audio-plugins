@@ -455,7 +455,12 @@ protected:
             dsp.processBlockExternal(inputs, sc, outputs, activeChannels, static_cast<int>(frames));
         }
         else dsp.processBlock(inputs, outputs, activeChannels, static_cast<int>(frames));
-        outputVu.process(outputs, activeChannels, static_cast<int>(frames));
+        // The channel ladders read peaks directly. Retire the unused VU
+        // on entry so its previous reading cannot return on a later switch.
+        if (!channelMeters)
+            outputVu.process(outputs, activeChannels, static_cast<int>(frames));
+        else if (mode != needleMode)
+            outputVu.reset();
         const float gainReduction = dsp.getGainReduction();
         if (mode != needleMode)
         {   // a mode switch brings another face's meter into view: it already reads the gain reduction
@@ -466,7 +471,7 @@ protected:
             studioVcaOutputMeter.reset();
             resetChannelLevels();
         }
-        else
+        else if (!channelMeters)
         {
             grNeedle.process(gainReduction, static_cast<int>(frames));
             vcaGrNeedle.process(gainReduction, static_cast<int>(frames));

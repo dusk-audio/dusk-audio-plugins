@@ -720,6 +720,25 @@ public:
         d1 = d2 = 0.0;
     }
 
+    // Borrow a float section for a block of parallel processing. The
+    // double-precision path must keep running in its native representation.
+    template <int Lanes>
+    bool copyToLane(BiquadLanes<2, Lanes>& bank, int stage, int lane) const noexcept
+    {
+        if (precise) return false;
+        bank.setCoeffs(stage, lane, section.coeffs());
+        const auto state = section.state();
+        bank.z1[stage][lane] = state.first;
+        bank.z2[stage][lane] = state.second;
+        return true;
+    }
+
+    template <int Lanes>
+    void restoreLane(const BiquadLanes<2, Lanes>& bank, int stage, int lane) noexcept
+    {
+        section.setState(bank.z1[stage][lane], bank.z2[stage][lane]);
+    }
+
     bool usesDoublePrecision() const noexcept { return precise; }
 
     float process(float x) noexcept
