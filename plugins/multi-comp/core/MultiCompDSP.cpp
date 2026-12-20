@@ -284,6 +284,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& f : sidechainEQ) f.prepare(sampleRate);
     for (auto& band : bands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& band : sidechainBands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    for (auto& v : multibandTargets) v.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : processedSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : modeInput) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : vcaSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
@@ -882,10 +883,21 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         && (mode != MultiCompMode::Multiband || useExternalSidechain);
     // Keep the original EQ path for Listen (including its fade), so
     // switching modes never changes the sound of a shared monitor feed.
-    // Digital and Multiband can use the uncoloured internal key when both
-    // shelves are flat and at rest. The monitor history still advances.
-    const bool allowFlatKey = (mode == MultiCompMode::Digital || mode == MultiCompMode::Multiband
-                               || mode == MultiCompMode::StudioVCA)
+    // Otherwise the internal key skips the shelves while both are flat and at
+    // rest: for some pairs of rate and corner (48 kHz with the default 8 kHz
+    // among them) the 0 dB high shelf rounds one ulp short of unity, so it
+    // would run on every sample and move the key by a few ulps of the signal
+    // level. Opto and FET BLACK's All buttons keep it, so their running output
+    // is unchanged: both detectors read this key (All as a linked stereo pair)
+    // and can turn a change that small into a larger one. Entered from a
+    // setting that skipped, the shelves start from rest. FET below All and
+    // FET Blue run their loops (the shipped dynamics keep both on), which
+    // detect without this key. VCA's tilt path is unchanged. The monitor
+    // history still advances.
+    const bool allowFlatKey = ((mode == MultiCompMode::FET && !isFetBlackAllButtons(blockFetRatio))
+                               || mode == MultiCompMode::Bus || mode == MultiCompMode::FetBlue
+                               || mode == MultiCompMode::StudioVCA || mode == MultiCompMode::Digital
+                               || mode == MultiCompMode::Multiband)
         && !useExternalSidechain && !useTruePeak
         && globalLookaheadMs == 0.0f && !requestedSidechainListen && sidechainListenRamp.arrived();
     if (vcaSidechainTilt && nCh == 2)
@@ -3312,18 +3324,18 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
             && std::none_of(bypassed.begin(), bypassed.end(), [](bool v) { return v; }))
         {
             // Advance the four independent envelopes together. The audio
-            // for this frame is also the key, so read every target first.
+            // is also the key, so take every target before any gain.
             float env[kMultiCompBands];
             for (int b = 0; b < kMultiCompBands; ++b) env[b] = multibandEnvelopes[b * kMaxChannels + ch];
+            for (int b = 0; b < kMultiCompBands; ++b)
+                curves[b].targets(bands[b][ch].data(), multibandTargets[b].data(), nSamples);
             for (int i = 0; i < nSamples; ++i)
             {
-                float target[kMultiCompBands];
-                for (int b = 0; b < kMultiCompBands; ++b)
-                    target[b] = curves[b].target(std::abs(bands[b][ch][i]));
                 for (int b = 0; b < kMultiCompBands; ++b)
                 {
-                    const float c = target[b] < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
-                    env[b] = c * env[b] + (1.0f - c) * target[b];
+                    const float target = multibandTargets[b][i];
+                    const float c = target < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
+                    env[b] = c * env[b] + (1.0f - c) * target;
                     minimumGain[b] = std::min(minimumGain[b], env[b]);
                     bands[b][ch][i] *= env[b] * makeupGains[b];
                 }
@@ -3362,9 +3374,12 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 // still advances the release envelope and contributes to the meter.
                 auto& audio = bands[bandIndex][static_cast<size_t>(ch)];
                 const auto& detector = sidechain ? sidechainBands[bandIndex][static_cast<size_t>(ch)] : audio;
+                // Every target from the band before its gain, as with its own audio as the key.
+                float* bandTargets = multibandTargets[bandIndex].data();
+                curves[bandIndex].targets(detector.data(), bandTargets, nSamples);
                 for (int i = 0; i < nSamples; ++i)
                 {
-                    const float target = curves[bandIndex].target(std::abs(detector[static_cast<size_t>(i)]));
+                    const float target = bandTargets[i];
                     const float c = target < envelope ? attack : release;
                     envelope = c * envelope + (1.0f - c) * target;
                     audio[static_cast<size_t>(i)] *= envelope * makeupGain;
