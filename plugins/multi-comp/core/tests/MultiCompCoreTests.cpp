@@ -9515,7 +9515,7 @@ void testMultibandTargetsBlock()
         }
     }
     std::uint32_t seed = 0x2468ace1u;
-    int checked = 0, laneChecked = 0, swept = 0, mismatches = 0, outOfRange = 0, computed = 0, sweptComputed = 0;
+    int checked = 0, laneChecked = 0, swept = 0, mismatches = 0, outOfRange = 0, computed = 0, laneComputed = 0, sweptComputed = 0;
     const auto check = [&](float x, float got, int& reduced) {
         const float expected = curve.target(std::abs(x));
         if (std::memcmp(&expected, &got, sizeof(float)) != 0) ++mismatches;
@@ -9566,16 +9566,16 @@ void testMultibandTargetsBlock()
                         float out[4] = {};
                         curve.targets(group, out, 4);
                         for (int i = 0; i < 4; ++i, ++laneChecked)
-                            check(group[i], out[i], computed);
+                            check(group[i], out[i], laneComputed);
                     }
             curve.targets(sweep.data(), sweepOut.data(), kSweep);
             for (int i = 0; i < kSweep; ++i, ++swept)
                 check(sweep[static_cast<size_t>(i)], sweepOut[static_cast<size_t>(i)], sweptComputed);
         }
-    std::printf("multiband block targets: %d checked, %d in lane groups, %d reduced; %d swept, %d reduced; %d mismatches, %d out of range\n",
-                checked, laneChecked, computed, swept, sweptComputed, mismatches, outOfRange);
+    std::printf("multiband block targets: %d checked, %d reduced; %d in lane groups, %d reduced; %d swept, %d reduced; %d mismatches, %d out of range\n",
+                checked, computed, laneChecked, laneComputed, swept, sweptComputed, mismatches, outOfRange);
     require(checked == 16 * 8 * 4 * 1035 && laneChecked == 16 * kFixed * 2 * 4 * 4 && swept == 16 * kSweep
-                && computed > (checked + laneChecked) / 8 && sweptComputed > swept / 8,
+                && computed > checked / 8 && laneComputed > laneChecked / 8 && sweptComputed > swept / 8,
             "the block test reaches the reduced branch");
     require(mismatches == 0 && outOfRange == 0, "block targets equal the one-sample targets at every length, alignment and lane");
 }
