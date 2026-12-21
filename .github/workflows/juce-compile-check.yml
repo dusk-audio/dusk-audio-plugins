@@ -66,7 +66,6 @@ on:
       - 'plugins/DuskAmp/**'
       - 'plugins/chord-analyzer/**'
       - 'plugins/spectrum-analyzer/**'
-      - 'plugins/groovemind/**'
       # A root CMake change can break every plugin at once, and so can the
       # shared modules it includes: GlobalSettings, JuceDefaults and
       # ClapDefaults set fleet-wide flags and compile definitions, and
@@ -153,8 +152,8 @@ jobs:
         # Every juce_add_plugin target in the tree, verified against
         # `ninja -t targets` on a full configure rather than read off the
         # add_subdirectory list: chord-analyzer declares TWO plugins, and
-        # spectrum-analyzer and groovemind name theirs through a ${PLUGIN_NAME}
-        # variable, so neither is greppable from juce_add_plugin alone.
+        # spectrum-analyzer names its target through a ${PLUGIN_NAME}
+        # variable, so it is not greppable from juce_add_plugin alone.
         #
         # A plugin added to the root CMakeLists without a row here is silently
         # unbuilt, which is the class of gap this workflow exists to close. The

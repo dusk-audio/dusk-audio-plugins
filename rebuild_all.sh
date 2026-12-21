@@ -176,7 +176,6 @@ get_plugin_target() {
         4k-eq) echo "FourKEQ_All" ;;
         multi-comp) echo "MultiComp_All" ;;
         TapeMachine) echo "TapeMachine_All" ;;
-        groovemind) echo "GrooveMind_All" ;;
         harmonic-generator) echo "HarmonicGeneratorPlugin_All" ;;
         convolution-reverb) echo "ConvolutionReverb_All" ;;
         multi-q) echo "MultiQ_All" ;;

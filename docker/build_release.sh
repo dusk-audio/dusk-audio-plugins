@@ -25,7 +25,6 @@ get_plugin_target() {
         4keq|4k-eq|eq) echo "FourKEQ_All" ;;
         multicomp|multi-comp|compressor|comp) echo "MultiComp_All" ;;
         tape|tapemachine) echo "TapeMachine_All" ;;
-        groovemind|groove) echo "GrooveMind_All" ;;
         harmonic) echo "HarmonicGeneratorPlugin_All" ;;
         convolution|convolution-reverb|impulse|ir) echo "ConvolutionReverb_All" ;;
         multiq|multi-q|meq) echo "MultiQ_All" ;;
@@ -43,7 +42,6 @@ get_plugin_name() {
         4keq|4k-eq|eq) echo "4K EQ" ;;
         multicomp|multi-comp|compressor|comp) echo "Multi-Comp" ;;
         tape|tapemachine) echo "TapeMachine" ;;
-        groovemind|groove) echo "GrooveMind" ;;
         harmonic) echo "Harmonic Generator" ;;
         convolution|convolution-reverb|impulse|ir) echo "Convolution Reverb" ;;
         multiq|multi-q|meq) echo "Multi-Q" ;;
@@ -167,7 +165,6 @@ show_help() {
     echo "  4keq, 4k-eq, eq    4K EQ"
     echo "  multicomp, multi-comp, compressor, comp   Multi-Comp"
     echo "  tape, tapemachine  TapeMachine"
-    echo "  groovemind, groove GrooveMind"
     echo "  harmonic           Harmonic Generator"
     echo "  convolution, convolution-reverb, impulse, ir  Convolution Reverb"
     echo "  multiq, multi-q, meq   Multi-Q (Universal EQ)"
@@ -288,9 +285,6 @@ $CONTAINER_CMD run --rm $SECURITY_OPTS \
 
         # Configure with JUCE path pointing to container mount
         CMAKE_OPTS=\"-DCMAKE_BUILD_TYPE=Release -DJUCE_PATH=/JUCE\"
-        if [ \"$BUILD_TARGET\" = \"GrooveMind_All\" ]; then
-            CMAKE_OPTS=\"\$CMAKE_OPTS -DBUILD_GROOVEMIND=ON\"
-        fi
         cmake .. \$CMAKE_OPTS
 
         # Build (all or specific target)
