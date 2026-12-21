@@ -771,9 +771,13 @@ void hostButton()
     const uint32_t autoMakeup = pid(ParamId::AutoMakeup);
     const float top = multicompp::ui_detail::kCanvasTop, y0 = Row::y0, y1 = Row::y1, y = At::rowY;
     const float x0 = Row::hostButtonX0(3), x1 = Row::hostButtonX1, x = 0.5f * (x0 + x1);
+    const float right = multicompp::ui_detail::kDesignWidth - Row::tabLeft;
+    check((multicompp::ui_detail::kEmbeddedUi ? Row::bypassX1 : Row::settingsX1) == right
+              && Row::autoMakeupX1 + Row::buttonGap == Row::bypassX0 && x1 + Row::buttonGap == Row::autoMakeupX0,
+          "the mode row ends at the right inset with equal gaps between switches");
     check(Row::hostButtonX0(0) == x0 && x0 > Row::tabX0(2) + Row::tabWidth && x1 < Row::autoMakeupX0
               && !Row::hostButtonFits(8),
-          "the host button sits between a strip's three tabs and AUTO MAKEUP, and has no room beside eight");
+          "the host button sits between a strip's three tabs and AUTO MAKEUP, and stays hidden beside eight");
     struct Case { const char* name; bool reachable, set; uint32_t faces; const char* caption; size_t presses; };
     const Case cases[] = {
         {"no button", true, false, 0x07u, "SIDECHAIN", 0},
@@ -876,7 +880,8 @@ void embeddedWindow()
         for (int list = 0; list < drawn->CmdListsCount; ++list)
             for (const ImDrawVert& vertex : drawn->CmdLists[list]->VtxBuffer) highest = std::min(highest, vertex.pos.y);
         check(highest > -1.0f, "the embedded editor draws no header");
-        h.canvasClick(At::settingsX, At::rowY);                           // where SETTINGS is in the plug-in
+        h.canvasClick(At::settingsX, At::rowY);
+        check(h.writes(bypass) == 1, "BYPASS occupies the plug-in's SETTINGS slot in the embedded editor");
         h.canvasClick(At::driveX(At::soft), At::driveY(At::soft));        // where the drawer's DRIVE would be
         h.canvasClick(At::closeX, At::closeY);
         const int drawerWrites = h.writes(distortion);
