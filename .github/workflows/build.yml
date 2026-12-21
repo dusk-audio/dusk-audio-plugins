@@ -10,7 +10,6 @@ on:
       - 'tape-echo-v*'          # Tape Echo only
       - 'multi-q-v*'            # Multi-Q only
       - 'convolution-reverb-v*' # Convolution Reverb only
-      - 'groovemind-v*'         # GrooveMind only
       - 'duskverb-v*'           # DuskVerb only
       - 'duskamp-v*'            # DuskAmp only
       - 'chord-analyzer-v*'    # Chord Analyzer only
@@ -30,7 +29,6 @@ on:
           - 'tape-echo'
           - 'multi-q'
           - 'convolution-reverb'
-          - 'groovemind'
           - 'duskverb'
           - 'duskamp'
           - 'chord-analyzer'
@@ -98,10 +96,6 @@ jobs:
               TARGET="ConvolutionReverb_All"
               NAME="Convolution Reverb"
               RELEASE_NAME="convolution-reverb"
-            elif [[ "$TAG" == groovemind-v* ]]; then
-              TARGET="GrooveMind_All"
-              NAME="GrooveMind"
-              RELEASE_NAME="groovemind"
             elif [[ "$TAG" == duskverb-v* ]]; then
               TARGET="DuskVerb_All"
               NAME="DuskVerb"
@@ -127,7 +121,6 @@ jobs:
               tape-echo) TARGET="TapeEcho_All"; NAME="Tape Echo"; RELEASE_NAME="tape-echo" ;;
               multi-q) TARGET="MultiQ_All"; NAME="Multi-Q"; RELEASE_NAME="multi-q" ;;
               convolution-reverb) TARGET="ConvolutionReverb_All"; NAME="Convolution Reverb"; RELEASE_NAME="convolution-reverb" ;;
-              groovemind) TARGET="GrooveMind_All"; NAME="GrooveMind"; RELEASE_NAME="groovemind" ;;
               duskverb) TARGET="DuskVerb_All"; NAME="DuskVerb"; RELEASE_NAME="duskverb" ;;
               duskamp) TARGET="DuskAmp_All"; NAME="DuskAmp"; RELEASE_NAME="duskamp" ;;
               chord-analyzer) TARGET="ChordAnalyzer_All ChordAnalyzerMIDI_All ChordAnalyzerHeadless_LV2"; NAME="Chord Analyzer"; RELEASE_NAME="chord-analyzer" ;;
@@ -1323,7 +1316,6 @@ jobs:
               echo "- Multi-Q - Universal 8-band EQ"
               echo "- Tape Echo - Vintage tape delay"
               echo "- Convolution Reverb - IR-based reverb"
-              echo "- GrooveMind - ML drum generator"
             fi
 
             # Chord Analyzer ships three plugin variants — give users a quick map

@@ -131,6 +131,7 @@ Feedback eliminator for ringing out stage monitors and PA before soundcheck (DAF
 
 See `plugins/ring-out/README.md` for the engine design and the state model.
 
+<<<<<<< Updated upstream
 ### GrooveMind - IN DEVELOPMENT
 > ⚠️ Early development - not functional yet.
 ML-powered intelligent drum pattern generator:
@@ -140,6 +141,17 @@ ML-powered intelligent drum pattern generator:
 - Style classification
 
 Training data: Groove MIDI Dataset (Google Magenta), CC-BY 4.0. See [DATASETS.md](DATASETS.md).
+=======
+### De-Esser - IN DEVELOPMENT
+Split-band de-esser for vocals and other sibilant sources (DAF):
+- A detector compares the sibilance band (ESS FREQ to HI FREQ) with the body of the signal below 1.2 kHz
+- ESS DEPTH cuts the sibilance band and HI DEPTH the band above HI FREQ, each up to 12 dB, only while the band is louder than the body and above THRESHOLD
+- ATTACK sets how fast the cut follows; LISTEN plays either detector band on its own
+- Band edges drag on the graph, which shows the full-depth cut, the cut at the present gate and the input spectrum
+- Mono and stereo (one detector for both channels), 2x oversampled below 80 kHz with 23 samples of latency
+
+See `plugins/de-esser/README.md` for the engine design and the state model.
+>>>>>>> Stashed changes
 
 ### DuskAmp - IN DEVELOPMENT
 Guitar amp plugin with WDF-modeled preamps, tone stack, power amp, convolution cab, and post-FX:
@@ -182,7 +194,6 @@ For consistent, distributable binaries:
 ./docker/build_release.sh duskverb     # DuskVerb
 ./docker/build_release.sh convolution  # Convolution Reverb
 ./docker/build_release.sh tapeecho     # Tape Echo
-./docker/build_release.sh groovemind   # GrooveMind
 ./docker/build_release.sh duskamp      # DuskAmp
 
 # Show all available shortcuts
@@ -211,7 +222,6 @@ cmake --build . --target SpectrumAnalyzer_All
 cmake --build . --target DuskVerb_All
 cmake --build . --target ConvolutionReverb_All
 cmake --build . --target TapeEcho_All
-cmake --build . --target GrooveMind_All
 cmake --build . --target DuskAmp_All
 ```
 

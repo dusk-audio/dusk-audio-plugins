@@ -30,9 +30,9 @@ import subprocess
 import sys
 
 # Directory prefix -> the juce_add_plugin targets it produces. chord-analyzer
-# declares two; spectrum-analyzer and groovemind name theirs through a CMake
-# variable, so neither is greppable from the source and both are listed here by
-# hand. Keep this in sync with the matrix in juce-compile-check.yml.
+# declares two; spectrum-analyzer names its target through a CMake variable, so
+# it is not greppable from the source and is listed here by hand. Keep this in
+# sync with the matrix in juce-compile-check.yml.
 PLUGIN_DIRS: dict[str, list[str]] = {
     "plugins/4k-eq/": ["FourKEQ"],
     "plugins/multi-comp/": ["MultiComp"],
@@ -44,7 +44,6 @@ PLUGIN_DIRS: dict[str, list[str]] = {
     "plugins/DuskAmp/": ["DuskAmp"],
     "plugins/chord-analyzer/": ["ChordAnalyzer", "ChordAnalyzerMIDI"],
     "plugins/spectrum-analyzer/": ["SpectrumAnalyzer"],
-    "plugins/groovemind/": ["GrooveMind"],
 }
 
 ALL_PLUGINS = [target for targets in PLUGIN_DIRS.values() for target in targets]
