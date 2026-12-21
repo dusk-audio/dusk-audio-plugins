@@ -49,23 +49,24 @@ inline constexpr float kWindowHeight = kDesignHeight - kCanvasTop;        // the
 
 // The mode row under the header: the mode tabs, then AUTO MAKEUP, BYPASS and SETTINGS (16 px captions). A tab's slot
 // is its mode, unless a host narrows the modes on offer (modeTabSlot). A host's button (multiCompSetHostButton) sits
-// left of AUTO MAKEUP: hostButtonWidth wide, or as wide as the room right of the last tab, and not drawn in less
-// room than a tab's width.
+// left of AUTO MAKEUP: hostButtonWidth wide, or as wide as the room right of the last tab, and hidden with all
+// eight tabs or less than a tab's width available.
 struct ModeRowLayout
 {
     static constexpr float y0 = 46.0f, y1 = 70.0f;
     static constexpr float tabLeft = 16.0f, tabWidth = 92.0f, tabGap = 4.0f;
-    static constexpr float autoMakeupX0 = 790.0f, autoMakeupX1 = 912.0f;
-    static constexpr float bypassX0 = 918.0f, bypassX1 = 1004.0f;
-    static constexpr float settingsX0 = 1010.0f, settingsX1 = kDesignWidth - 16.0f;
     static constexpr float buttonGap = 6.0f;
+    static constexpr float settingsX0 = 1010.0f, settingsX1 = kDesignWidth - tabLeft;
+    static constexpr float bypassX1 = kEmbeddedUi ? settingsX1 : settingsX0 - buttonGap;
+    static constexpr float bypassX0 = bypassX1 - 86.0f;
+    static constexpr float autoMakeupX1 = bypassX0 - buttonGap, autoMakeupX0 = autoMakeupX1 - 122.0f;
     static constexpr float hostButtonX1 = autoMakeupX0 - buttonGap, hostButtonWidth = 220.0f;
     static constexpr float tabX0(int slot) noexcept { return tabLeft + static_cast<float>(slot) * (tabWidth + tabGap); }
     static constexpr float hostButtonX0(int tabs) noexcept
     {
         return std::max(tabs > 0 ? tabX0(tabs - 1) + tabWidth + buttonGap : tabLeft, hostButtonX1 - hostButtonWidth);
     }
-    static constexpr bool hostButtonFits(int tabs) noexcept { return hostButtonX1 - hostButtonX0(tabs) >= tabWidth; }
+    static constexpr bool hostButtonFits(int tabs) noexcept { return tabs < 8 && hostButtonX1 - hostButtonX0(tabs) >= tabWidth; }
     static constexpr float centreY = 0.5f * (y0 + y1);
 };
 
