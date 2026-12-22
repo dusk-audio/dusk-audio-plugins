@@ -886,8 +886,8 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // their running output is unchanged: both detectors read this key (All as a
     // linked stereo pair) and can turn a change that small into a larger one.
     // Entered from a setting that skipped, the shelves start from rest. FET
-    // BLACK otherwise and FET Blue run their loops (the shipped dynamics keep
-    // both on), which detect without this key. VCA's tilt path is unchanged.
+    // BLACK otherwise, FET Blue and Studio VCA detect on the audio itself while
+    // both shelves are flat. VCA's tilt path is unchanged.
     // The monitor history still advances.
     const bool allowFlatKey = ((mode == MultiCompMode::FET
                                 && fetBlackArm(blockConfig.fetRatio, blockConfig.fetCurve) != FetBlackArm::AllMeasured)
@@ -2360,7 +2360,7 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
 // alignment delay (above 1x the aligned samples land in vcaFeedScratch[0] and [1]) and
 // every detector feed keeps its history (LazyUpsampler; at 1x there is none to
 // keep, and a stage restarts from rest when a factor steps it again). A mode that takes the key
-// up itself (BUS, and the FETs on an external one) passes idleKeyFeed = false.
+// up itself (BUS, and the FETs while they detect on one) passes idleKeyFeed = false.
 void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
                                      bool midSideDetector, bool idleKeyFeed) noexcept
 {
@@ -2395,8 +2395,8 @@ void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSa
 // Studio VCA mode's share of processRange: the reference is a zero-latency digital compressor with no
 // oversampling, so the mode runs at the host rate (audioFactorForMode() gives 1) and its anti-alias stage only adds
 // the common latency. The host-rate bookkeeping, each channel's detector level (the linked peak:
-// a channel's own peak blended toward the louder channel's by the Stereo Link amount; the audio input, or the
-// external sidechain when one is in use), each channel's gain from MultiCompModes::studioVcaGains() (one for both
+// a channel's own peak blended toward the louder channel's by the Stereo Link amount; the audio input, or the key
+// where one is external or shaped by the sidechain EQ), each channel's gain from MultiCompModes::studioVcaGains() (one for both
 // channels of a fully linked pair), then the audio times the input gain, that gain and the makeup. Every input read
 // happens before the first output write, so `out` may alias `in` or `sidechain`.
 void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* const* sidechain,
@@ -2420,11 +2420,12 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
     modeParams.studioVcaOutput.store(outputDb[nSamples - 1], std::memory_order_relaxed);
     idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector);
     // Each channel's detector level and gain. A fully linked pair whose gain computers agree (from a reset on, they
-    // do) computes one gain for both. In the Mid-Side layout processBlock has encoded the audio, not the external
-    // sidechain: encode it the same way (into the feed scratch, free once idleHostRateFeeds has run).
-    const float* detector0 = external ? sc0 : in[0];
-    const float* detector1 = nCh > 1 ? (external ? sc1 : in[1]) : detector0;
-    if (external && midSideDetector)
+    // do) computes one gain for both. In the Mid-Side layout processBlock has encoded the audio, not the key: encode
+    // it the same way (into the feed scratch, free once idleHostRateFeeds has run).
+    const bool keyed = external || !sidechainEQ[0].isFlat();
+    const float* detector0 = keyed ? sc0 : in[0];
+    const float* detector1 = nCh > 1 ? (keyed ? sc1 : in[1]) : detector0;
+    if (keyed && midSideDetector)
     {
         float* mid = vcaFeedScratch[0].data();
         float* side = vcaFeedScratch[1].data();
@@ -2589,11 +2590,13 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         for (int i = 0; i < nSamples; ++i)
             for (int phase = 0; phase < factor; ++phase) phases[i * factor + phase] *= inputMove[i];
     };
-    // An external key goes up the filters the audio goes through, so it reaches the detector with the audio's own delay.
-    // Taken from the host samples it would run 31 to 33 of them ahead at 2X and 4X.
-    idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector, !external);
+    // The detectors read the driven audio itself unless the key is another signal, or the track's own shaped by the
+    // sidechain EQ. That goes up the filters the audio goes through, so it reaches the detector with the audio's own
+    // delay: taken from the host samples it would run 31 to 33 of them ahead at 2X and 4X.
+    const bool keyed = external || !sidechainEQ[0].isFlat();
+    idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector, !keyed);
     float* key[kMaxChannels] = {keyPhases[0].data(), keyPhases[1].data()};
-    if (external)
+    if (keyed)
     {
         keyOversamplers[0].upsampleOwnBlock(sc0, nSamples, key[0]);
         if (nCh == 2) keyOversamplers[1].upsampleOwnBlock(sc1, nSamples, key[1]);
@@ -2605,8 +2608,8 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     if (modes.fetFeedbackActive(modeParams))
     {
         // Candidate C6 a block at a time (MultiCompModes::processFetC6Block): each channel's audio up the
-        // oversampler, its detector feed (the driven audio itself, or the external key) and linked partner per
-        // oversampled phase, the loop on the lanes, the distortion, and the audio down.
+        // oversampler, its detector feed (the driven audio itself, or the key) and linked partner per oversampled
+        // phase, the loop on the lanes, the distortion, and the audio down.
         const int phases = nSamples * factor;
         float* audio[kMaxChannels] = {audioPhaseBlock[0].data(), audioPhaseBlock[1].data()};
         float* results[kMaxChannels] = {outputPhaseBlock[0].data(), outputPhaseBlock[1].data()};
@@ -2615,7 +2618,7 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
             oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audio[ch]);
             moveInput(audio[ch]);
         }
-        const float* const* detector = external ? key : audio;
+        const float* const* detector = keyed ? key : audio;
         const float* partners[kMaxChannels] = {detector[1], detector[0]};
         if (link && linkAmount != 1.0f)
             for (size_t c = 0; c < 2; ++c)
@@ -2643,8 +2646,8 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
                     if (phase == 0)
                         modeParams.fetOutput.store(outputDb[i], std::memory_order_relaxed);
                     const float driven = inputMove != nullptr ? sample * inputMove[i] : sample;
-                    const float detector = external ? key[ch][i * factor + phase] : driven;
-                    return drive(modes.process(mode, driven, ch, detector, modeParams, 1.0f, external, 0.0f, false), i);
+                    const float detector = keyed ? key[ch][i * factor + phase] : driven;
+                    return drive(modes.process(mode, driven, ch, detector, modeParams, 1.0f, external, 0.0f, keyed), i);
                 });
         return;
     }
@@ -2660,8 +2663,9 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     // control reproduces it without disabling audio oversampling (0.0099 dB
     // worst). The internal control was measured against the audio through the
     // classic FIR, so it reads the aligned host samples; an external key is read
-    // per phase. (Candidate C6 links inside its own loop instead: the block
-    // path above.)
+    // per phase. On the track's own signal only the quieter channel follows the
+    // link control, and the louder one detects its own signal per phase.
+    // (Candidate C6 links inside its own loop instead: the block path above.)
     // At 1x the alignment delay is zero and idleHostRateFeeds skips the scratch writes.
     const float* aligned0 = factor == 1 ? sc0 : vcaFeedScratch[0].data();
     const float* aligned1 = factor == 1 ? sc1 : vcaFeedScratch[1].data();
@@ -2673,6 +2677,8 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     oversamplers[1].upsampleBlock(in[1], nSamples, inputRight);
     moveInput(inputLeft);
     moveInput(inputRight);
+    const float* ownLeft = keyed ? key[0] : inputLeft;
+    const float* ownRight = keyed ? key[1] : inputRight;
     constexpr float fetLinkDetectorGain = 1.0285f;
     for (int i = 0; i < nSamples; ++i)
     {
@@ -2689,14 +2695,14 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
             const float detectorSc0 = external ? key[0][k] : aligned0[i] * move;
             const float detectorSc1 = external ? key[1][k] : aligned1[i] * move;
             const float signedMaximum = std::max(detectorSc0, detectorSc1);
-            const float leftSidechain = detectorSc0
+            const float leftSidechain = !nativeLeftUsesLinkedDetector ? ownLeft[k] : detectorSc0
                 + (fetLinkDetectorGain * signedMaximum - detectorSc0) * linkAmount;
-            const float rightSidechain = detectorSc1
+            const float rightSidechain = !nativeRightUsesLinkedDetector ? ownRight[k] : detectorSc1
                 + (fetLinkDetectorGain * signedMaximum - detectorSc1) * linkAmount;
             outputLeft[k] = drive(modes.process(mode, inputLeft[k], 0, leftSidechain, modeParams,
-                                                1.0f, external, 0.0f, nativeLeftUsesLinkedDetector), i);
+                                                1.0f, external, 0.0f, keyed || nativeLeftUsesLinkedDetector), i);
             outputRight[k] = drive(modes.process(mode, inputRight[k], 1, rightSidechain, modeParams,
-                                                 1.0f, external, 0.0f, nativeRightUsesLinkedDetector), i);
+                                                 1.0f, external, 0.0f, keyed || nativeRightUsesLinkedDetector), i);
         }
     }
     oversamplers[0].downsampleBlock(outputLeft, nSamples, out[0]);

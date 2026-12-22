@@ -279,8 +279,8 @@ private:
     // gain is applied to the wide-FIR audio path pre-gain (feed-forward), so
     // this keeps every OPTO dynamic bit-identical while the audio path is flat.
     // Detector feeds: OPTO reads the first two. The third takes the key up the
-    // audio's own filters, for BUS and for the FETs on an external key. Other
-    // modes leave them idle (LazyUpsampler).
+    // audio's own filters, for BUS and for the FETs while they detect on a key
+    // (processFetRange). Other modes leave them idle (LazyUpsampler).
     LazyUpsampler<MultiCompOversampler> optoLinkedDetectorUpsampler;
     std::array<LazyUpsampler<MultiCompOversampler>, kMaxChannels> optoOwnDetectorUpsamplers;
     std::array<LazyUpsampler<MultiCompAntiAliasing>, kMaxChannels> keyOversamplers;

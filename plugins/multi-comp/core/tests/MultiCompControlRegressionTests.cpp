@@ -753,6 +753,80 @@ void testExternalKeyDetectsWithTheAudio()
         }
     check("an external key equal to the track compresses as the track does", worst < 0.25);
 }
+
+// The sidechain EQ acts on every detector, on the track's own signal as on an external key. FET BLACK, FET BLUE and
+// STUDIO VCA detected on the audio itself, whatever the shelves were set to.
+void testSidechainShelvesReachEveryDetector()
+{
+    Stereo in{std::vector<float>(kBlock * 375), std::vector<float>(kBlock * 375)};
+    for (size_t i = 0; i < in[0].size(); ++i)
+    {
+        const double t = static_cast<double>(i) / kRate;
+        in[0][i] = in[1][i] = static_cast<float>((std::fmod(t, 0.5) < 0.25 ? 1.0 : 0.2)
+                                                 * (0.42 * std::sin(kTau * 60.0 * t) + 0.09 * std::sin(kTau * 7300.0 * t)));
+    }
+    double least = 1.0e9, apart = 0.0, step = 0.0;
+    for (const auto& c : kDetectors)
+        for (int external = 0; external < 2; ++external)
+        {
+            const auto level = [&](float gain) {
+                const auto dsp = detecting(c, [&](MultiCompDSP& d) {
+                    d.setParameter(P::ExternalSidechain, static_cast<float>(external));
+                    d.setParameter(P::ScLowFreq, 500.0f);
+                    d.setParameter(P::ScLowGain, gain);
+                });
+                return levelDb(play(*dsp, in, {}, external != 0 ? &in : nullptr)[0], kRate / 2, in[0].size());
+            };
+            static double own = 0.0;
+            const double flat = level(0.0f), cut = level(-12.0f) - flat, barely = level(0.01f) - flat;
+            std::printf("%-22s %s key: LOW GAIN -12 dB moves the output %+.2f dB, 0.01 dB moves it %+.3f dB\n", c.name,
+                        external != 0 ? "external" : "internal", cut, barely);
+            if (external == 0) own = cut;
+            else apart = std::max(apart, std::abs(cut - own));
+            least = std::min(least, cut);
+            step = std::max(step, std::abs(barely));
+        }
+    check("cutting the bass out of the key eases every detector off a bass-heavy track", least > 1.0);
+    check("the shelves do as much on the track's own signal as on an external key", apart < 0.5);
+    check("a shelf leaves 0 dB without a step", step < 0.05);
+}
+
+// The sidechain EQ and TRUE PEAK move both channels of a fully linked pair alike. FET BLACK's All buttons played them to
+// the quieter channel only.
+void testKeyControlsKeepTheImage()
+{
+    Stereo in{std::vector<float>(kBlock * 375), std::vector<float>(kBlock * 375)};
+    for (size_t i = 0; i < in[0].size(); ++i)
+    {
+        const double t = static_cast<double>(i) / kRate;
+        in[0][i] = static_cast<float>(0.3 * std::sin(kTau * 80.0 * t) + 0.12 * std::sin(kTau * 9000.0 * t));
+        in[1][i] = 0.7079f * in[0][i];
+    }
+    struct Move { const char* name; P control; float value; };
+    double worst = 0.0;
+    for (const auto& c : kDetectors)
+    {
+        double flat = 0.0;
+        for (const auto& m : {Move{"nothing", P::ScLowGain, 0.0f}, Move{"LOW GAIN -12 dB", P::ScLowGain, -12.0f},
+                              Move{"LOW GAIN +12 dB", P::ScLowGain, 12.0f}, Move{"HIGH GAIN +12 dB", P::ScHighGain, 12.0f},
+                              Move{"TRUE PEAK", P::TruePeakEnable, 1.0f}})
+        {
+            const auto dsp = detecting(c, [&](MultiCompDSP& d) {
+                d.setParameter(P::StereoLink, 100.0f);
+                d.setParameter(P::ScLowFreq, 500.0f);
+                d.setParameter(m.control, m.value);
+            });
+            const auto out = play(*dsp, in);
+            const double balance = levelDb(out[0], kRate, in[0].size()) - levelDb(out[1], kRate, in[0].size());
+            if (m.value == 0.0f) { flat = balance; continue; }
+            if (std::abs(balance - flat) > 0.02)
+                std::printf("%-22s %s moves the balance %+.2f dB\n", c.name, m.name, balance - flat);
+            worst = std::max(worst, std::abs(balance - flat));
+        }
+    }
+    std::printf("Key controls at LINK 100: the balance moves by %.3f dB at most\n", worst);
+    check("the key's controls keep the stereo image of a linked pair", worst < 0.05);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -769,6 +843,8 @@ int main(int argc, char** argv)
     if (selected("--high-pass")) testSidechainHighPassStartsFromRest();
     if (selected("--aliased")) testAliasedBuffersPlayAsSeparateOnes();
     if (selected("--key-timing")) testExternalKeyDetectsWithTheAudio();
+    if (selected("--key-shelves")) testSidechainShelvesReachEveryDetector();
+    if (selected("--key-image")) testKeyControlsKeepTheImage();
     std::printf("Control regression failures: %d\n", failures);
     return failures == 0 ? 0 : 1;
 }

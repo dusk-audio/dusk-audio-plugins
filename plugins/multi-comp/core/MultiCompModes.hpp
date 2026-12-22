@@ -1723,8 +1723,8 @@ public:
     }
 
     // processFET's C6 arm (fetFeedbackActive) for the active voice over a block of oversampled samples, for
-    // MultiCompDSP's FET block path: `channelCount` channels (1 or 2), each one's audio, detector feed and linked
-    // partner per oversampled sample k = i * factor + phase (partner null: zero, as unlinked), the Output knob in dB
+    // MultiCompDSP's FET block path: `channelCount` channels (1 or 2), each one's audio, detector feed (`sidechain`, the
+    // audio itself where the track keys itself) and linked partner per oversampled sample k = i * factor + phase (partner null: zero, as unlinked), the Output knob in dB
     // per host sample, the results into `out`. A stereo pair runs in two-lane registers on arm64 (MultiCompLanes.hpp), channel by
     // channel elsewhere. At 4x the filters, rectifiers, peak tracking and colour still see every phase.
     // Each two-phase charge solve fits inside one host sample, including on a one-sample block.
@@ -6065,7 +6065,7 @@ private:
     };
 
     // Detector and gain for one phase. The colour and output stages have no feedback into the detector.
-    // `partnerSample` is the linked partner's driven sample
+    // `sidechain` is the detector's feed (`input` itself where the track keys itself), `partnerSample` is the linked partner's driven sample
     // (MultiCompDSP's link feed, zero when unlinked or mono), `transientDivisor` the transient shaper's
     // divisor of the reduction.
     template <class L, bool paired>
@@ -6103,7 +6103,7 @@ private:
             z2 = Kd(c[2]) * x - Kd(c[4]) * y;
             return y;
         };
-        const D detectorInput = L::toD(k.external ? sidechain * Kf(k.inputGain) : gained);
+        const D detectorInput = L::toD(sidechain * Kf(k.inputGain));
         const D detectorPartner = L::toD(partnerSample * Kf(k.inputGain));
         D own = highPass(detectorInput, s.feedbackHpZ1, s.feedbackHpZ2);
         D partner = skipPartnerFilter ? Kd(0.0) : highPass(detectorPartner, s.partnerHpZ1, s.partnerHpZ2);
@@ -7043,9 +7043,8 @@ private:
                 const auto reversed = L::swap(b);
                 return std::memcmp(&a, &reversed, sizeof a) == 0;
             };
-            const auto* detector = external ? sidechain : audio;
             const auto& z = lanesState;
-            skipPartnerFilter = partner && partner[0] == detector[1] && partner[1] == detector[0]
+            skipPartnerFilter = partner && partner[0] == sidechain[1] && partner[1] == sidechain[0]
                 && same(z.partnerHpZ1, z.feedbackHpZ1) && same(z.partnerHpZ2, z.feedbackHpZ2)
                 && same(z.scFilterPartnerZ1, z.scFilterZ1) && same(z.scFilterPartnerZ2, z.scFilterZ2)
                 && same(z.scFilterPartnerZ3, z.scFilterZ3);
@@ -7167,6 +7166,7 @@ private:
             const float transientDivisor = transientAmount > 0.0f
                 ? transientShaper.processSmoothed(input, ch, transientAmount) : 1.0f;
             const FetC6Knobs knobs = fetC6Knobs(p, external, p.fetOutput.load(std::memory_order_relaxed));
+            const float detector = external ? sidechain : input;
             const bool paired = useFetPhasePairs(osFactor);
             const float controlRate = paired ? knobs.sr * 0.5f : knobs.sr;
             holdCarryUnder<lanes::Lane1>(lanesState, knobs, controlRate);
@@ -7174,9 +7174,9 @@ private:
                                                      knobs.attackPosition, knobs.releasePosition, controlRate);
             if (d.pendingPhase) lanesState.pair = d.partial;
             const auto post = paired
-                ? fetC6Step<lanes::Lane1, true>(lanesState, knobs, terms, input, sidechain, partner,
+                ? fetC6Step<lanes::Lane1, true>(lanesState, knobs, terms, input, detector, partner,
                                                  transientDivisor, !d.pendingPhase)
-                : fetC6Step<lanes::Lane1, false>(lanesState, knobs, terms, input, sidechain, partner,
+                : fetC6Step<lanes::Lane1, false>(lanesState, knobs, terms, input, detector, partner,
                                                   transientDivisor, true);
             const float out = paired
                 ? fetPost<lanes::Lane1, true>(lanesState, knobs, &ch, post, !d.pendingPhase)

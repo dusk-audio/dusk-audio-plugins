@@ -378,6 +378,8 @@ public:
     }
     float process(float input) noexcept { return high.process(low.process(input)); }
     void reset() noexcept { low.reset(); high.reset(); }
+    // Both shelves at 0 dB: the key passes as it is.
+    bool isFlat() const noexcept { return lowGain == 0.0f && highGain == 0.0f; }
 
     // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
     // below unity. A flat key skips that response; otherwise only an exact
@@ -390,7 +392,7 @@ public:
             const auto state = section.state();
             return c.b0 == 1 && c.b1 == c.a1 && c.b2 == c.a2 && state.first == 0 && state.second == 0;
         };
-        if (allowFlatKey && lowGain == 0.0f && highGain == 0.0f)
+        if (allowFlatKey && isFlat())
         {
             const auto lo = low.state();
             const auto hi = high.state();
