@@ -203,6 +203,15 @@ private:
         int oversampling = 0;
         int fetRatio = 0;
         int fetCurve = 0;
+        // How two channels run: 0 linked, 1 Mid-Side, 2 Dual Mono (one channel: 0). Only into or out of Mid-Side is
+        // a switch: between its encoder and its decoder every filter and delay holds the other layout's signals.
+        int linkMode = 0;
+        // Multiband's band buttons as it runs them (multibandButtons): on in bits 0..3, S in 4..7, B in 8..11.
+        unsigned bands = 0;
+        // DRIVE's curve (0 at an amount of 0, where none runs: the first percent bends the peaks already), and its
+        // amount, held with it. The amount on its own moves at once.
+        int drive = 0;
+        float driveAmount = 0.0f;
         // The lookaheads (ms, as their parameters hold them), held with the rest while a switch fades out: a preset
         // or INIT that writes Mode and Lookahead together moves every delay line at the switch, in silence, not at
         // the request. A lookahead change on its own is not a switch (switchChangesAudioPath): it applies at once,
@@ -210,6 +219,8 @@ private:
         float globalLookahead = 0.0f;
         float digitalLookahead = 0.0f;
     };
+    SwitchConfig requestedConfig(int nCh) const noexcept;
+    unsigned multibandButtons() const noexcept;
     bool switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
     void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to, bool externalKey) noexcept;
     // The chain Sidechain Listen hears in a mode (listenChainFor): the switch duck fades the listen path where it
@@ -374,9 +385,10 @@ private:
     // A switch that changes the audio path (switchChangesAudioPath()) is ducked: every mode switch (owner ruling
     // 2026-11-05; until then only those that changed the anti-alias oversampler's factor or brought Opto's output
     // stage in or out, ruling 2026-10-21), an Oversampling change that changes the mode's path, FET BLACK's Ratio
-    // into or out of All, and its Curve at All. Instant, each replayed or skipped part of a delay line, restarted a
-    // filter from rest or swapped a running state for one at rest under the audio. The old configuration is held while
-    // the wet path fades out, the switch happens at silence, the realignment stays muted and the new configuration
+    // into or out of All, and its Curve at All, Mid-Side in or out, Multiband's band buttons and DRIVE's curve.
+    // Instant, each replayed or skipped part of a delay line, restarted a filter from rest, swapped a running state
+    // for one at rest or cut a band or a curve in under the audio. The old configuration is held while the wet path
+    // fades out, the switch happens at silence, the realignment stays muted and the new configuration
     // fades in (processBlockExternal). A switch that also moves a dry path fades it too (switchDuckDryMix and below).
     SwitchConfig switchDuckHeld;   // the old configuration, processed while the fade runs; mode -1: none held
     int switchDuckPosition = 1;    // wet fade position in samples: 0 silent .. switchDuckFadeSamples full
@@ -384,7 +396,7 @@ private:
     int switchDuckFadeSamples = 1;
     // The dry paths a switch moves, faded with the wet path until the duck is idle again, each from full gain where
     // it is armed (a request that retargets a fade can arm one mid-way) and on a position of its own, same scale:
-    // - Mix's dry (switchDuckDryPosition) when Multiband comes in or goes (its dry is the split-band sum), the
+    // - Mix's dry (switchDuckDryPosition) when Multiband comes in, goes or splits anew (its dry is the band sum), the
     //   reported latency moves (a lookahead counts in one mode and not the other, or, without host latency padding,
     //   any two base latencies), or its level does (the modes run different Mix controls, and Auto Makeup's gain,
     //   which goes over the dry too, starts again at unity);

@@ -651,15 +651,9 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // A switch that changes the audio path (switchChangesAudioPath) holds the old configuration while its wet path,
     // and any dry path the switch moves, fades out (switchDuck*). Where the fade reaches silence inside this block,
     // the block runs in two parts: the old configuration up to silence, the new one after it.
-    // The configuration the parameters ask for (SwitchConfig), read once here; each part a switch splits the block
-    // into reads it again (processPart).
-    SwitchConfig requested;
-    requested.mode = std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7);
-    requested.oversampling = std::clamp(params.oversampling.load(std::memory_order_relaxed), 0, 2);
-    requested.fetRatio = params.fetRatio.load(std::memory_order_relaxed);   // read as fetRatioIndex() reads it
-    requested.fetCurve = params.fetCurve.load(std::memory_order_relaxed);
-    requested.globalLookahead = params.globalLookahead.load(std::memory_order_relaxed);
-    requested.digitalLookahead = params.digitalLookahead.load(std::memory_order_relaxed);
+    // The configuration the parameters ask for, read once here; each part a switch splits the block into reads it
+    // again (processPart).
+    const SwitchConfig requested = requestedConfig(nCh);
     // Whether an external key reaches the detector (as useExternalSidechain below): True Peak skips Multiband's
     // internal key only, so it decides which chain Listen hears there (listenChainFor).
     const bool externalKey = params.externalSidechain.load(std::memory_order_relaxed) && sidechain != nullptr;
@@ -813,7 +807,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 fetStartupSilentSamples[static_cast<size_t>(ch)] = 0;
         }
     }
-    const int linkMode = std::clamp(params.stereoLinkMode.load(std::memory_order_relaxed), 0, 2);
+    const int linkMode = blockConfig.linkMode;
     const int settingOversampling = oversamplingFactorForSetting(blockConfig.oversampling);
     const int actualOversampling = audioFactorForMode(mode, settingOversampling, sampleRate);
     modes.setOptoSettingFactor(settingOversampling);
@@ -1101,6 +1095,23 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         // FET BLACK's Ratio into or out of All, or All's Curve, changes the arm or the state it keeps: the entered one
         // starts from rest, as an entered mode does. The switch was ducked to silence first.
         modes.clearModeState(mode);
+    }
+    if (lastConfig.mode >= 0 && (linkMode == 1) != (lastConfig.linkMode == 1))
+    {
+        // Into or out of Mid-Side: whatever runs between its encoder and its decoder holds the other layout's
+        // signals, and starts from rest. What runs on the left and right channels goes on.
+        modes.clearModeState(mode);
+        modes.clearVcaState();
+        for (auto& f : vcaOutputVoicing) f.reset();
+        for (auto& os : oversamplers) os.reset();
+        for (auto& upsampler : optoOwnDetectorUpsamplers) upsampler.reset();
+        previousOversampledSidechainValid = {{false, false}};
+        previousOptoOwnSidechainValid = {{false, false}};
+        if (mode == MultiCompMode::Multiband)
+        {
+            multibandEnvelopes.fill(1.0f);
+            resetCrossovers();
+        }
     }
     lastConfig = blockConfig;
     if (useExternalSidechain != lastExternalSidechain)
@@ -1709,23 +1720,63 @@ MultiCompMode MultiCompDSP::currentMode() const noexcept
     return static_cast<MultiCompMode>(std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7));
 }
 
+// The configuration the parameters ask for, for a block of `nCh` channels.
+MultiCompDSP::SwitchConfig MultiCompDSP::requestedConfig(int nCh) const noexcept
+{
+    SwitchConfig config;
+    config.mode = std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7);
+    config.oversampling = std::clamp(params.oversampling.load(std::memory_order_relaxed), 0, 2);
+    config.fetRatio = params.fetRatio.load(std::memory_order_relaxed);   // read as fetRatioIndex() reads it
+    config.fetCurve = params.fetCurve.load(std::memory_order_relaxed);
+    if (nCh > 1) config.linkMode = std::clamp(params.stereoLinkMode.load(std::memory_order_relaxed), 0, 2);
+    config.bands = multibandButtons();
+    config.driveAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    if (config.driveAmount > 0.0f) config.drive = std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3);
+    config.globalLookahead = params.globalLookahead.load(std::memory_order_relaxed);
+    config.digitalLookahead = params.digitalLookahead.load(std::memory_order_relaxed);
+    return config;
+}
+
+// Multiband's band buttons as it runs them (SwitchConfig::bands). At least two bands run: with fewer on, the lowest
+// of the others stay on. A band that is off is silent already: its S mutes no other, and its B changes nothing.
+unsigned MultiCompDSP::multibandButtons() const noexcept
+{
+    unsigned on = 0, solo = 0, bypassed = 0;
+    int count = 0;
+    for (size_t band = 0; band < kMultiCompBands; ++band)
+    {
+        const unsigned bit = 1u << band;
+        if (params.mbEnabled[band].load(std::memory_order_relaxed)) { on |= bit; ++count; }
+        if (params.mbSolo[band].load(std::memory_order_relaxed)) solo |= bit;
+        if (params.mbBypass[band].load(std::memory_order_relaxed)) bypassed |= bit;
+    }
+    for (unsigned bit = 1u; count < 2; bit <<= 1)
+        if ((on & bit) == 0) { on |= bit; ++count; }
+    return on | (solo & on) << kMultiCompBands | (bypassed & on) << (2 * kMultiCompBands);
+}
+
 // Whether a switch changes the audio path ahead of the output, so that switching instantly would play as a step:
 // - any mode change: the entered mode starts from rest, and its anti-alias factor, Opto's output stage, the wet
 //   padding or Multiband's split path change with it (before 2026-10-26 VCA / FET <-> Opto stepped 6.6-7x the
 //   steady slope at 44.1 / 48 kHz and 12-29x at 88.2-176.4 kHz; entering VCA restarted its anti-alias filters,
 //   leaving Multiband moved the wet padding by the anti-alias latency);
+// - into or out of Mid-Side, where the audio on its way through the oversampler was decoded as the other layout: a
+//   centred signal jumped to the left for up to 600 samples, with a step at either end;
+// - DRIVE's curve, which bends the output from one sample to the next, and in Multiband the band buttons, which cut
+//   a band in or out in one;
 // - in FET BLACK, the Ratio into or out of All and, at All, the Curve, which swap the arm or its laws (FetBlackArm);
 // - an Oversampling change where it changes this mode's audio factor or Opto's output stage: the anti-alias
 //   path's compensation ring would replay or skip the difference in latency. Studio VCA runs at the host rate
 //   and Multiband runs no oversampler, so the setting changes nothing there.
 bool MultiCompDSP::switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept
 {
-    if (from.mode != to.mode) return true;
+    if (from.mode != to.mode || (from.linkMode == 1) != (to.linkMode == 1) || from.drive != to.drive) return true;
     const auto mode = static_cast<MultiCompMode>(std::clamp(from.mode, 0, 7));
+    if (mode == MultiCompMode::Multiband) return from.bands != to.bands;
     if (mode == MultiCompMode::FET
         && fetBlackArm(from.fetRatio, from.fetCurve) != fetBlackArm(to.fetRatio, to.fetCurve))
         return true;
-    if (from.oversampling == to.oversampling || mode == MultiCompMode::Multiband) return false;
+    if (from.oversampling == to.oversampling) return false;
     const int fromFactor = oversamplingFactorForSetting(from.oversampling);
     const int toFactor = oversamplingFactorForSetting(to.oversampling);
     if (audioFactorForMode(mode, fromFactor, sampleRate) != audioFactorForMode(mode, toFactor, sampleRate))
@@ -1754,7 +1805,8 @@ void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchC
     }
     const bool latencyMoves = reportedLatencyFor(from) != reportedLatencyFor(to);
     const auto multiband = static_cast<int>(MultiCompMode::Multiband);
-    const bool multibandDry = (from.mode == multiband) != (to.mode == multiband);
+    const bool multibandDry = (from.mode == multiband) != (to.mode == multiband)
+        || (to.mode == multiband && (from.bands != to.bands || (from.linkMode == 1) != (to.linkMode == 1)));
     const float mix = globalMixSmoother.value();
     const bool dryLevelMoves = from.mode != to.mode
         && (mix != globalMixTarget(static_cast<MultiCompMode>(to.mode))
@@ -2012,8 +2064,8 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
                                 float digitalLookaheadMs)
 {
     const float linkAmount = std::clamp(params.stereoLink.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
-    const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    const auto distortionType = static_cast<DistortionType>(blockConfig.drive);
+    const float distortionAmount = blockConfig.driveAmount;
     const int inputDelay = mode == MultiCompMode::Opto ? OptoBandwidth::delay(sampleRate) : 0;
     for (auto& os : oversamplers) os.setFactor(actualOs, inputDelay);
     optoLinkedDetectorUpsampler.setFactor(actualOs);
@@ -3123,25 +3175,9 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         }
     }
 
-    std::uint8_t desiredMask = 0;
-    int desiredCount = 0;
-    // Snapshot every atomic once per block, then repair that snapshot before
-    // mutating topology so concurrent multi-parameter automation cannot yield
-    // fewer than two active bands.
-    for (int band = 0; band < kMultiCompBands; ++band)
-        if (params.mbEnabled[static_cast<size_t>(band)].load(std::memory_order_relaxed))
-        {
-            desiredMask |= static_cast<std::uint8_t>(1u << band);
-            ++desiredCount;
-        }
-    for (int band = 0; band < kMultiCompBands && desiredCount < 2; ++band)
-        if ((desiredMask & static_cast<std::uint8_t>(1u << band)) == 0)
-        {
-            desiredMask |= static_cast<std::uint8_t>(1u << band);
-            ++desiredCount;
-        }
-    if (desiredMask != activeBandMask)
-        rebuildMultibandTopology(desiredMask);
+    const auto bandMask = static_cast<std::uint8_t>(blockConfig.bands & 0x0fu);
+    if (bandMask != activeBandMask)
+        rebuildMultibandTopology(bandMask);
 
     // Both LR4 banks start together. Compare the actual feeds after EQ
     // and lookahead, since matching knob positions do not imply matching
@@ -3164,8 +3200,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     }
     if (!separateBandDetector) sidechain = nullptr;
 
-    const auto distortionType = static_cast<DistortionType>(std::clamp(params.distortion.load(std::memory_order_relaxed), 0, 3));
-    const float distortionAmount = std::clamp(params.distortionAmount.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    const auto distortionType = static_cast<DistortionType>(blockConfig.drive);
+    const float distortionAmount = blockConfig.driveAmount;
     std::array<float, kMultiCompBands> minimumGain;
     minimumGain.fill(1.0f);
     std::array<bool, kMultiCompBands> solos{};
@@ -3178,8 +3214,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     for (int band = 0; band < kMultiCompBands; ++band)
     {
         const size_t bandIndex = static_cast<size_t>(band);
-        solos[bandIndex] = params.mbSolo[bandIndex].load(std::memory_order_relaxed);
-        bypassed[bandIndex] = params.mbBypass[bandIndex].load(std::memory_order_relaxed);
+        solos[bandIndex] = (blockConfig.bands >> (kMultiCompBands + band) & 1u) != 0;
+        bypassed[bandIndex] = (blockConfig.bands >> (2 * kMultiCompBands + band) & 1u) != 0;
         curves[bandIndex].set(params.mbThreshold[bandIndex].load(std::memory_order_relaxed),
                               params.mbRatio[bandIndex].load(std::memory_order_relaxed));
         const float attack = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
@@ -3187,9 +3223,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         attackCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (attack * sampleRate)));
         releaseCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (release * sampleRate)));
         makeupGains[bandIndex] = decibelsToGain(params.mbMakeup[bandIndex].load(std::memory_order_relaxed));
-        // Restored or automated state can retain Solo on a disabled band. An
-        // inaudible band must not mute every band that is actually present.
-        anySolo = anySolo || (solos[bandIndex] && (activeBandMask & (1u << band)) != 0);
+        anySolo = anySolo || solos[bandIndex];
     }
     const float mbOutputDb = params.mbOutput.load(std::memory_order_relaxed);
     if (manualMakeupScaleRamp.arrived())

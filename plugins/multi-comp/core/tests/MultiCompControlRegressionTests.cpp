@@ -17,6 +17,7 @@ namespace
 using duskaudio::MultiCompDSP;
 using duskaudio::MultiCompMode;
 using P = MultiCompDSP::Parameter;
+using B = MultiCompDSP::MultibandParameter;
 using Setup = std::function<void(MultiCompDSP&)>;
 using Stereo = std::array<std::vector<float>, 2>;
 constexpr int kRate = 48000;
@@ -97,8 +98,8 @@ void compressingModes(MultiCompDSP& dsp)
     dsp.setParameter(P::StudioVcaThreshold, 20.0f);
     for (int band = 0; band < 4; ++band)
     {
-        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -40.0f);
-        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 10.0f);
+        dsp.setMultibandParameter(band, B::Threshold, -40.0f);
+        dsp.setMultibandParameter(band, B::Ratio, 10.0f);
     }
 }
 
@@ -192,6 +193,195 @@ void testSwitchLandsOnTheEnteredMix()
     check("the dry a mode switch removes fades out", worstBend < 10.0);
 }
 
+// Settings at which no mode compresses the tones the switch tests play, so what is left is the switch itself.
+void nearUnity(MultiCompDSP& dsp)
+{
+    dsp.setParameter(P::OptoPeakReduction, 0.0f);
+    dsp.setParameter(P::FetInput, -20.0f);
+    dsp.setParameter(P::VcaThreshold, 0.0f);
+    dsp.setParameter(P::BusThreshold, 15.0f);
+    dsp.setParameter(P::StudioVcaThreshold, 0.0f);
+    dsp.setParameter(P::DigitalThreshold, 0.0f);
+    for (int band = 0; band < 4; ++band)
+    {
+        dsp.setMultibandParameter(band, B::Threshold, 0.0f);
+        dsp.setMultibandParameter(band, B::Ratio, 1.0f);
+    }
+}
+
+struct State { const char* name; Setup set; };
+struct SwitchReport
+{
+    double click = 0.0, settled = 0.0;
+    int switches = 0, missed = 0, needless = 0;
+};
+
+// One instance through `states`, one every 100 ms and mid-block, against each state's own render. A change that moves
+// the audio has to be ducked: it goes quiet, steps no more than the 1 ms fade gives the tone, and completes into the
+// entered state. One that `sameAudio` says moves nothing must not be. `click` is the largest step over that bound.
+void switchThrough(MultiCompMode mode, double rate, int oversampling, const std::vector<State>& states, const Stereo& tones,
+                   const std::function<bool(size_t, size_t)>& sameAudio, SwitchReport& report)
+{
+    const size_t segment = static_cast<size_t>(rate * 0.1) / kBlock * kBlock, total = segment * states.size();
+    const auto start = [&](const State& state) {
+        return playing(mode, [&](MultiCompDSP& d) { nearUnity(d); d.setOversampling(oversampling); state.set(d); }, rate);
+    };
+    const Stereo in{std::vector<float>(tones[0].begin(), tones[0].begin() + static_cast<std::ptrdiff_t>(total)),
+                    std::vector<float>(tones[1].begin(), tones[1].begin() + static_cast<std::ptrdiff_t>(total))};
+    std::vector<Stereo> own;
+    for (const State& state : states) own.push_back(play(*start(state), in));
+    const auto dsp = start(states[0]);
+    const Stereo out = play(*dsp, in, [&](size_t at) { if (at % segment == 0) states[at / segment].set(*dsp); });
+    const double fade = 1.5 / (rate * 0.001);
+    for (size_t k = 1; k < states.size(); ++k)
+        for (size_t ch = 0; ch < 2; ++ch)
+        {
+            const size_t at = k * segment;
+            // From the state's first sample: entered from rest, a compressor plays above its settled level at first.
+            const auto bound = [&](const std::vector<float>& x) {
+                double peak = 0.0;
+                for (const float sample : x) peak = std::max(peak, std::abs(static_cast<double>(sample)));
+                return largestStep(x, 1, total) + fade * peak;
+            };
+            const double click = largestStep(out[ch], at, at + segment) / std::max(bound(own[k - 1][ch]), bound(own[k][ch]));
+            double settled = 0.0, quietest = 1.0;
+            for (size_t i = at + segment * 3 / 4; i < at + segment; ++i)
+                settled = std::max(settled, std::abs(static_cast<double>(out[ch][i]) - own[k][ch][i]));
+            for (size_t from = at; from + 32 <= at + segment / 2; from += 4)
+            {
+                double peak = 0.0;
+                for (size_t i = from; i < from + 32; ++i) peak = std::max(peak, std::abs(static_cast<double>(out[ch][i])));
+                quietest = std::min(quietest, peak);
+            }
+            const bool same = sameAudio(k - 1, k), quiet = quietest < 1.0e-4;
+            if (same ? quiet : !quiet)
+            {
+                ++(same ? report.needless : report.missed);
+                std::printf("%s at %.0f Hz, %s to %s: %s\n", kModeNames[static_cast<int>(mode)], rate, states[k - 1].name,
+                            states[k].name, same ? "ducked, and moves nothing" : "not ducked");
+            }
+            report.click = std::max(report.click, click);
+            report.settled = std::max(report.settled, settled);
+            ++report.switches;
+        }
+}
+
+void report(const char* what, const SwitchReport& r)
+{
+    std::printf("%s: %d switches, largest step %.2fx the fade's own, settled within %.1e, %d not ducked, %d ducked for nothing\n",
+                what, r.switches, r.click, r.settled, r.missed, r.needless);
+}
+
+// Mid-Side comes in and goes through the switch duck in every mode. Instant, the audio inside the oversampler and the
+// latency padding was decoded as the other layout: a centred source jumped to the left at both ends, by 6 dB.
+void testMidSideSwitchIsDucked()
+{
+    const auto layout = [](int mode) { return [mode](MultiCompDSP& d) { d.setParameter(P::StereoLinkMode, static_cast<float>(mode)); }; };
+    const std::vector<State> states{{"Stereo", layout(0)}, {"Mid-Side", layout(1)}, {"Stereo", layout(0)}, {"Dual Mono", layout(2)},
+                                    {"Mid-Side", layout(1)}, {"Dual Mono", layout(2)}, {"Stereo", layout(0)}};
+    const auto midSide = [&](size_t k) { return std::strcmp(states[k].name, "Mid-Side") == 0; };
+    SwitchReport all;
+    struct Host { double rate; int oversampling; };
+    for (const Host& host : {Host{48000.0, 0}, Host{48000.0, 1}, Host{48000.0, 2}, Host{192000.0, 1}})
+    {
+        Stereo in = tone(1000.0, 0.5, static_cast<size_t>(host.rate), host.rate);
+        for (float& x : in[1]) x *= 0.5f;
+        for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+            switchThrough(static_cast<MultiCompMode>(mode), host.rate, host.oversampling, states, in,
+                          [&](size_t a, size_t b) { return midSide(a) == midSide(b); }, all);
+    }
+    report("Link Mode", all);
+    check("Mid-Side is ducked in and out, Stereo and Dual Mono are not between them", all.missed == 0 && all.needless == 0);
+    check("a Link Mode switch does not click", all.click < 1.05);
+    check("a Link Mode switch completes into the entered layout", all.settled < 0.02);
+
+    // Compressing, so that a state left from the other layout would move the image: a centred source stays centred,
+    // and one on the left stays off the right.
+    double worstCentred = 0.0, worstLeft = 0.0;
+    for (const Host& host : {Host{48000.0, 0}, Host{48000.0, 1}, Host{48000.0, 2}, Host{192000.0, 1}})
+        for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+            for (const bool centred : {true, false})
+            {
+                Stereo in = tone(1000.0, 0.25, static_cast<size_t>(host.rate * 0.6), host.rate);
+                if (!centred) std::fill(in[1].begin(), in[1].end(), 0.0f);
+                const auto dsp = playing(static_cast<MultiCompMode>(mode), [&](MultiCompDSP& d) {
+                    d.setOversampling(host.oversampling);
+                    d.setParameter(P::OptoPeakReduction, 60.0f); d.setParameter(P::FetInput, 14.0f);
+                    d.setParameter(P::VcaThreshold, -25.0f); d.setParameter(P::BusThreshold, -10.0f);
+                    d.setParameter(P::StudioVcaThreshold, -25.0f); d.setParameter(P::DigitalThreshold, -25.0f);
+                    d.setParameter(P::DigitalLookahead, 3.0f);
+                }, host.rate);
+                const size_t third = static_cast<size_t>(host.rate * 0.2) / kBlock * kBlock;
+                const Stereo out = play(*dsp, in, [&](size_t at) {
+                    if (at % third == 0) dsp->setParameter(P::StereoLinkMode, at == third ? 1.0f : 0.0f); });
+                double apart = 0.0;
+                for (size_t i = 0; i < out[0].size(); ++i)
+                    apart = std::max(apart, std::abs(static_cast<double>(out[1][i]) - (centred ? out[0][i] : 0.0f)));
+                double& worst = centred ? worstCentred : worstLeft;
+                worst = std::max(worst, apart);
+            }
+    std::printf("Link Mode, compressing: a centred source at most %.2e off centre, a left one %.2e on the right\n",
+                worstCentred, worstLeft);
+    check("a centred source stays centred through every Link Mode switch", worstCentred < 1.0e-5);
+    check("a source on the left stays off the right through every Link Mode switch", worstLeft < 1.0e-5);
+}
+
+// Multiband's band buttons cut a band in or out through the switch duck, and leave alone what they do not change: a
+// band that is off, and the other modes.
+void testBandButtonsAreDucked()
+{
+    const auto button = [](int band, B which, bool down) {
+        return [=](MultiCompDSP& d) {
+            for (int b = 0; b < 4; ++b)
+            {
+                d.setMultibandParameter(b, B::Makeup, b == 0 ? 6.0f : 0.0f);
+                d.setMultibandParameter(b, B::Enabled, b == 3 ? 0.0f : 1.0f);
+                d.setMultibandParameter(b, B::Solo, 0.0f);
+                d.setMultibandParameter(b, B::Bypass, 0.0f);
+            }
+            d.setMultibandParameter(band, which, down ? 1.0f : 0.0f);
+        };
+    };
+    const State up{"none", button(0, B::Bypass, false)};
+    const std::vector<State> states{up, {"LOW B", button(0, B::Bypass, true)}, up, {"LO-MID S", button(1, B::Solo, true)}, up,
+                                    {"LOW off", button(0, B::Enabled, false)}, up, {"LO-MID off", button(1, B::Enabled, false)}, up,
+                                    {"S of a band that is off", button(3, B::Solo, true)}, {"B of a band that is off", button(3, B::Bypass, true)}, up};
+    const auto idle = [&](size_t k) { return k == 9 || k == 10 || std::strcmp(states[k].name, "none") == 0; };
+    SwitchReport all;
+    for (const double rate : {48000.0, 96000.0})
+        switchThrough(MultiCompMode::Multiband, rate, 1, states, tone(100.0, 0.5, static_cast<size_t>(rate * 1.3), rate),
+                      [&](size_t a, size_t b) { return idle(a) && idle(b); }, all);
+    report("band buttons", all);
+    check("a band button that moves the audio is ducked, one that does not is not", all.missed == 0 && all.needless == 0);
+    check("a band button does not click", all.click < 1.05);
+    check("a band button completes into its own state", all.settled < 0.02);
+
+    SwitchReport other;
+    switchThrough(MultiCompMode::Digital, 48000.0, 1, states, tone(100.0, 0.5, 62400), [](size_t, size_t) { return true; }, other);
+    check("the band buttons leave the other modes alone", other.needless == 0 && other.settled == 0.0);
+}
+
+// DRIVE's curve comes in, changes and goes through the switch duck in every mode; at an amount of 0 none runs, and
+// choosing one changes nothing.
+void testDriveSwitchIsDucked()
+{
+    const auto drive = [](int curve, float amount) {
+        return [=](MultiCompDSP& d) { d.setParameter(P::Distortion, static_cast<float>(curve)); d.setParameter(P::DistortionAmount, amount); };
+    };
+    const std::vector<State> states{{"Off", drive(0, 80.0f)}, {"Soft", drive(1, 80.0f)}, {"Hard", drive(2, 80.0f)}, {"Clip", drive(3, 80.0f)},
+                                    {"Off", drive(0, 80.0f)}, {"Off at 0", drive(0, 0.0f)}, {"Soft at 0", drive(1, 0.0f)}, {"Soft at 5", drive(1, 5.0f)},
+                                    {"Soft at 0", drive(1, 0.0f)}, {"Clip at 0", drive(3, 0.0f)}};
+    const auto off = [&](size_t k) { return k == 0 || (k >= 4 && k != 7); };
+    SwitchReport all;
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+        switchThrough(static_cast<MultiCompMode>(mode), 48000.0, 1, states, tone(200.0, mode == 1 || mode == 4 ? 4.0 : 0.9, 50000),
+                      [&](size_t a, size_t b) { return off(a) && off(b); }, all);
+    report("DRIVE", all);
+    check("DRIVE's curves are ducked in and out, and one at an amount of 0 is not", all.missed == 0 && all.needless == 0);
+    check("a DRIVE switch does not click", all.click < 1.05);
+    check("a DRIVE switch completes into the entered curve", all.settled < 0.02);
+}
+
 // Auto Makeup weighs the first window it measures like any other. At a hard start that window holds the attack, before
 // the compressor has reduced anything; taken as the whole average it held the makeup 2 to 11 dB down for seconds.
 void testAutoMakeupStartsOnTheProgramme()
@@ -253,7 +443,7 @@ void testSettingsBeforeTheFirstBlockHoldFromIt()
             d.setParameter(P::OptoPeakReduction, 70.0f); d.setParameter(P::FetInput, 20.0f); d.setParameter(P::BusThreshold, -15.0f);
             d.setParameter(P::DigitalThreshold, -30.0f);
             for (int band = 0; band < 4; ++band)
-                d.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -30.0f);
+                d.setMultibandParameter(band, B::Threshold, -30.0f);
             if (std::strcmp(c.name, "Bypass off") == 0) d.setBypass(true);
         };
         const auto wanted = play(*playing(c.mode, [&](MultiCompDSP& d) { levels(d); c.set(d); }), in);
@@ -383,6 +573,9 @@ int main(int argc, char** argv)
     const auto selected = [&](const char* name) { return argc == 1 || (argc == 2 && std::strcmp(argv[1], name) == 0); };
     if (selected("--switch-makeup")) testSwitchLeavesTheOldMakeup();
     if (selected("--switch-mix")) testSwitchLandsOnTheEnteredMix();
+    if (selected("--mid-side")) testMidSideSwitchIsDucked();
+    if (selected("--bands")) testBandButtonsAreDucked();
+    if (selected("--drive")) testDriveSwitchIsDucked();
     if (selected("--auto-makeup")) testAutoMakeupStartsOnTheProgramme();
     if (selected("--first-block")) testSettingsBeforeTheFirstBlockHoldFromIt();
     if (selected("--high-pass")) testSidechainHighPassStartsFromRest();

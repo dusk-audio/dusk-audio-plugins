@@ -6067,8 +6067,8 @@ float renderHighRateToneDb(duskaudio::MultiCompMode mode, double rate, float& pe
 // the detector phase carried from one callback to the next.
 void testOptoHighRateBandwidth()
 {
-    // Only the first tap has seen the impulse when the route changes. The
-    // delayed main lobe must agree with the destination route from startup.
+    // The route change fades out, mutes and fades in (512 samples at 192 kHz). The impulse right after it must play
+    // as through the destination route from startup: nothing of the old route is left in the path.
     const auto impulse = [](int from, int to) {
         constexpr int block = 128;
         MultiCompDSP dsp;
@@ -6081,10 +6081,12 @@ void testOptoHighRateBandwidth()
         std::array<std::array<float, block>, 2> result{};
         const float* in[]{left.data(), right.data()};
         float* out[]{result[0].data(), result[1].data()};
+        dsp.processBlock(in, out, 2, block);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
+        for (int k = 0; k < 4; ++k) dsp.processBlock(in, out, 2, block);
         left.back() = 0.25f;
         dsp.processBlock(in, out, 2, block);
         left.back() = 0.0f;
-        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
         dsp.processBlock(in, out, 2, block);
         return result;
     };
@@ -6105,7 +6107,7 @@ void testOptoHighRateBandwidth()
         std::printf("Opto route %d -> %d peak %.9g error %.9g\n", 1 - to, to, peak, error);
         routesMatch &= peak > 0.01f && error < 1.0e-5f;
     }
-    require(routesMatch, "Opto retains physical channel history across M/S switches");
+    require(routesMatch, "Opto plays the entered route alone after an M/S switch");
 
     const auto level = [](int rate, int setting, int audioHz, int keyHz) {
         constexpr int block = 127;
@@ -15710,16 +15712,28 @@ void testAtomicControlSnapshotsAreSingleLoad()
                                                  "void MultiCompDSP::syncModeParameters(");
     require(occurrenceCount(prepare, "params.oversampling.load") == 1,
             "prepare snapshots oversampling exactly once");
-    require(occurrenceCount(block, "params.oversampling.load") == 1,
-            "audio block snapshots oversampling exactly once");
-    require(occurrenceCount(block, "params.globalLookahead.load") == 1
-                && occurrenceCount(block, "params.digitalLookahead.load") == 1,
-            "audio block snapshots both lookaheads exactly once");
-    require(occurrenceCount(range, "params.oversampling.load") == 0
-                && occurrenceCount(range, "params.digitalLookahead.load") == 0
-                && occurrenceCount(lookahead, "params.globalLookahead.load") == 0,
-            "processing helpers consume block snapshots without atomic re-reads");
-    std::puts("atomic snapshots: oversampling/global lookahead/Digital lookahead loaded once per block");
+    // What a switch holds while it fades out (SwitchConfig) is read in one place, once a block, and nowhere else: a
+    // stage that read its parameter itself would take the new value under the old audio.
+    const std::string config = sourceSection(source, "MultiCompDSP::SwitchConfig MultiCompDSP::requestedConfig(",
+                                             "unsigned MultiCompDSP::multibandButtons(");
+    const std::string multiband = sourceSection(source, "void MultiCompDSP::processMultiband(",
+                                                "std::array<float, 3> MultiCompDSP::crossoverTargets(");
+    require(occurrenceCount(block, " = requestedConfig(nCh);") == 1, "audio block snapshots its configuration exactly once");
+    bool readOnce = true, readElsewhere = false;
+    for (const char* load : {"params.oversampling.load", "params.globalLookahead.load", "params.digitalLookahead.load",
+                             "params.stereoLinkMode.load", "params.distortion.load", "params.distortionAmount.load",
+                             "params.fetRatio.load", "params.fetCurve.load", "multibandButtons()"})
+    {
+        readOnce = readOnce && occurrenceCount(config, load) == 1;
+        for (const std::string* section : {&block, &range, &lookahead, &multiband})
+            readElsewhere = readElsewhere || occurrenceCount(*section, load) != 0;
+    }
+    for (const char* load : {"params.mbEnabled", "params.mbSolo", "params.mbBypass"})
+        for (const std::string* section : {&block, &range, &lookahead, &multiband})
+            readElsewhere = readElsewhere || occurrenceCount(*section, load) != 0;
+    require(readOnce, "the configuration reads each of its parameters exactly once");
+    require(!readElsewhere, "processing consumes the block's configuration without atomic re-reads");
+    std::puts("atomic snapshots: what a switch holds is loaded once per block, in requestedConfig()");
 }
 
 // Studio VCA against the reference studio VCA compressor's sample-accurate square-wave traces
