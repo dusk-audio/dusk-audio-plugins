@@ -462,46 +462,78 @@ private:
     Biquad high;
 };
 
+// FET BLACK's TRANSIENT: what the reduction (dB) is divided by, at least 1, while a hit stands out over what came before
+// it (a fast envelope over a slow one).
 class MultiCompTransientShaper
 {
 public:
     void prepare(double rate) noexcept
     {
-        sampleRate = rate > 0.0 ? rate : 44100.0;
-        setRate(sampleRate);
+        setRate(rate);
         reset();
     }
 
     void setRate(double rate) noexcept
     {
-        sampleRate = rate > 0.0 ? rate : 44100.0;
-        fastAttack = std::exp(-1.0f / (0.0005f * static_cast<float>(sampleRate)));
-        fastRelease = std::exp(-1.0f / (0.020f * static_cast<float>(sampleRate)));
-        slowAttack = std::exp(-1.0f / (0.010f * static_cast<float>(sampleRate)));
-        slowRelease = std::exp(-1.0f / (0.100f * static_cast<float>(sampleRate)));
+        const float sampleRate = static_cast<float>(rate > 0.0 ? rate : 44100.0);
+        const auto coefficient = [sampleRate](float seconds) noexcept { return std::exp(-1.0f / (seconds * sampleRate)); };
+        fastAttack = coefficient(0.0005f);
+        fastRelease = coefficient(0.020f);
+        slowAttack = coefficient(0.010f);
+        slowRelease = coefficient(0.100f);
+        divisorRelease = coefficient(0.030f);
+        fadeSamples = std::max(1, static_cast<int>(0.050f * sampleRate));
     }
 
-    float process(float input, int channel, float sensitivity) noexcept
+    // The divisor with TRANSIENT at `amount` (0 to 100). It ripples with the cycle of a low tone, so it is for a
+    // reduction that has the gain cell's timing still ahead of it.
+    float process(float input, int channel, float amount) noexcept
     {
-        if (channel < 0 || channel >= 2) return 1.0f;
-        auto& state = channels[static_cast<size_t>(channel)];
+        auto& state = channels[static_cast<size_t>(channel & 1)];
         const float absolute = std::abs(input);
         state.fast = absolute > state.fast ? fastAttack * state.fast + (1.0f - fastAttack) * absolute
                                             : fastRelease * state.fast + (1.0f - fastRelease) * absolute;
         state.slow = absolute > state.slow ? slowAttack * state.slow + (1.0f - slowAttack) * absolute
                                            : slowRelease * state.slow + (1.0f - slowRelease) * absolute;
+        float share = std::clamp(amount / 100.0f, 0.0f, 1.0f);
+        if (state.warmUp > 0)
+        {
+            --state.warmUp;
+            share *= std::max(0.0f, 1.0f - static_cast<float>(state.warmUp) / static_cast<float>(fadeSamples));
+        }
         const float ratio = state.slow > 0.0001f ? state.fast / state.slow : 1.0f;
-        const float amount = std::clamp(sensitivity / 100.0f, 0.0f, 1.0f);
-        return ratio > 1.0f ? 1.0f + std::min((ratio - 1.0f) * 2.0f, 2.0f) * amount : 1.0f;
+        return ratio > 1.0f ? 1.0f + std::min((ratio - 1.0f) * 2.0f, 2.0f) * share : 1.0f;
+    }
+
+    // The same for a reduction that goes straight onto the audio: up in 0.5 ms and down over 30 ms, which holds it over
+    // the cycle of a low note without holding it over the body of a hit. A 50 Hz tone at -12 dBFS and TRANSIENT 100 has
+    // 1.8 % distortion (0.9 % at 0); with the ripple left in, 11.6 %.
+    float processSmoothed(float input, int channel, float amount) noexcept
+    {
+        const float target = process(input, channel, amount);
+        float& divisor = channels[static_cast<size_t>(channel & 1)].divisor;
+        divisor = target + (divisor - target) * (target > divisor ? fastAttack : divisorRelease);
+        return divisor;
     }
 
     void reset() noexcept { for (auto& state : channels) state = Channel{}; }
 
+    // Instead of process() while TRANSIENT is at 0, and where the mode is entered. Envelopes that start from rest in the
+    // middle of the signal read it as a hit: from here they follow it for 50 ms before they act, then fade in over 50.
+    void idle() noexcept
+    {
+        for (auto& state : channels)
+        {
+            state = Channel{};
+            state.warmUp = 2 * fadeSamples;
+        }
+    }
+
 private:
-    struct Channel { float fast = 0.0f, slow = 0.0f; };
-    double sampleRate = 44100.0;
+    struct Channel { float fast = 0.0f, slow = 0.0f, divisor = 1.0f; int warmUp = 0; };
     std::array<Channel, 2> channels{};
-    float fastAttack = 0.0f, fastRelease = 0.0f, slowAttack = 0.0f, slowRelease = 0.0f;
+    float fastAttack = 0.0f, fastRelease = 0.0f, slowAttack = 0.0f, slowRelease = 0.0f, divisorRelease = 0.0f;
+    int fadeSamples = 1;
 };
 
 class MultiCompTruePeakDetector

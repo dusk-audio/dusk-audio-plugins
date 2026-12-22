@@ -11589,6 +11589,177 @@ void testFetAllButtonsHoldTheirLawWithTransient()
     require(windows > 50 && worst < 0.1, "the smallest TRANSIENT keeps FET All's law");
 }
 
+// FET BLACK with TRANSIENT at `amount`, everything else at rest; Curve Measured is the arm off the feedback loop.
+void prepareFetTransient(MultiCompDSP& dsp, int ratio, bool measured, float inputDb, float amount, int blockSize)
+{
+    using P = MultiCompDSP::Parameter;
+    dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FET));
+    dsp.setParameter(P::NoiseEnable, 0.0f);
+    dsp.setParameter(P::FetInput, inputDb);
+    dsp.setParameter(P::FetRatio, static_cast<float>(ratio));
+    dsp.setParameter(P::FetCurve, measured ? 1.0f : 0.0f);
+    dsp.setParameter(P::FetTransient, amount);
+    dsp.prepare(48000.0, blockSize);
+}
+
+// TRANSIENT lets the front of a hit through at every Ratio and does nothing else: the reduction gets no deeper, and the
+// passage after the hit keeps its level. Seen by the feedback loop, the eased reduction read as an overshoot, and the
+// loop charged up to twice as deep (-14.9 to -30.9 dB at 4:1), which pulled the passage after each hit down by 14.6 dB.
+void testFetTransientEasesTheReduction()
+{
+    constexpr double rate = 48000.0, tau = 2.0 * 3.14159265358979323846;
+    constexpr int kBlock = 32, kHit = 24000, kHits = 6;
+    // A kick every half second (the first half second without one) over a quiet 3 kHz tone.
+    std::vector<float> input(static_cast<size_t>(kHit * kHits));
+    for (size_t i = 0; i < input.size(); ++i)
+    {
+        const double t = static_cast<double>(i % kHit) / rate;
+        const double kick = i < kHit ? 0.0 : 0.708 * std::min(1.0, t / 0.001) * std::exp(-t / 0.060)
+            * std::sin(tau * (55.0 * t + 1.74 * (1.0 - std::exp(-t / 0.012))) + 0.6);
+        input[i] = static_cast<float>(kick + 0.0056 * std::sin(tau * 3000.0 * static_cast<double>(i) / rate));
+    }
+    for (int ratio = 0; ratio < 6; ++ratio)   // 5: All on the Measured curve
+    {
+        std::array<double, 2> hit{}, after{}, deepest{};
+        for (size_t on = 0; on < 2; ++on)
+        {
+            MultiCompDSP dsp;
+            prepareFetTransient(dsp, std::min(ratio, 4), ratio == 5, 0.0f, on != 0 ? 100.0f : 0.0f, kBlock);
+            const int from = 4 * kHit + dsp.getLatencySamples();
+            double peak = 0.0, re = 0.0, im = 0.0, reduction = 0.0;
+            std::array<float, kBlock> output{};
+            for (int start = 0; start < kHit * kHits; start += kBlock)
+            {
+                const float* in[] = {input.data() + start};
+                float* out[] = {output.data()};
+                dsp.processBlock(in, out, 1, kBlock);
+                if (start > 2 * kHit) reduction = std::min(reduction, static_cast<double>(dsp.getGainReduction()));
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    const int n = start + i - from;
+                    const double y = output[static_cast<size_t>(i)];
+                    if (n >= 0 && n < 1440) peak = std::max(peak, std::abs(y));
+                    if (n < 10080 || n >= 12000) continue;
+                    re += y * std::cos(tau * 3000.0 * n / rate);
+                    im += y * std::sin(tau * 3000.0 * n / rate);
+                }
+            }
+            hit[on] = 20.0 * std::log10(peak);
+            after[on] = 10.0 * std::log10(re * re + im * im);
+            deepest[on] = reduction;
+        }
+        std::printf("FET TRANSIENT 0 to 100, Ratio %d%s: front of a hit %+.2f dB, 210 ms after it %+.2f dB, deepest "
+                    "reduction %.2f to %.2f dB\n", std::min(ratio, 4), ratio == 5 ? " Measured" : "", hit[1] - hit[0],
+                    after[1] - after[0], deepest[0], deepest[1]);
+        require(hit[1] > hit[0] + 1.0, "FET TRANSIENT lets the front of a hit through");
+        require(deepest[1] > deepest[0] - 0.5, "FET TRANSIENT never deepens the reduction");
+        require(std::abs(after[1] - after[0]) < 0.5, "FET TRANSIENT leaves the passage after a hit alone");
+    }
+}
+
+// TRANSIENT on a held 50 Hz tone: its own two envelopes ripple with the tone, and the ripple must not reach the audio.
+void testFetTransientLeavesALowToneClean()
+{
+    constexpr double rate = 48000.0, hz = 50.0, tau = 2.0 * 3.14159265358979323846;
+    constexpr int kBlock = 256, kFrom = 48128, kCount = 19200;
+    double worst = 0.0;
+    for (const int ratio : {0, 1, 3, 4})
+    {
+        double still = 0.0;
+        for (const float amount : {0.0f, 25.0f, 100.0f})
+        {
+            MultiCompDSP dsp;
+            prepareFetTransient(dsp, ratio, false, 10.0f, amount, kBlock);
+            std::vector<double> settled;
+            std::array<float, kBlock> input{}, output{};
+            for (int start = 0; static_cast<int>(settled.size()) < kCount; start += kBlock)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                    input[static_cast<size_t>(i)] = static_cast<float>(0.2512 * std::sin(tau * hz * (start + i) / rate));
+                const float* in[] = {input.data()};
+                float* out[] = {output.data()};
+                dsp.processBlock(in, out, 1, kBlock);
+                if (start >= kFrom) settled.insert(settled.end(), output.begin(), output.end());
+            }
+            double fundamental = 0.0, harmonics = 0.0;
+            for (int order = 1; order <= 40; ++order)
+            {
+                double re = 0.0, im = 0.0;
+                for (int n = 0; n < kCount; ++n)
+                {
+                    re += settled[static_cast<size_t>(n)] * std::cos(tau * hz * order * n / rate);
+                    im += settled[static_cast<size_t>(n)] * std::sin(tau * hz * order * n / rate);
+                }
+                (order == 1 ? fundamental : harmonics) += re * re + im * im;
+            }
+            const double distortion = 100.0 * std::sqrt(harmonics / fundamental);
+            if (amount == 0.0f) still = distortion;
+            std::printf("FET TRANSIENT %3.0f, Ratio %d, 50 Hz: distortion %.2f %%\n", static_cast<double>(amount), ratio,
+                        distortion);
+            worst = std::isfinite(distortion) ? std::max(worst, distortion - still) : 1.0e9;
+        }
+    }
+    std::printf("FET TRANSIENT on a held 50 Hz tone: adds %.2f %% distortion at most\n", worst);
+    require(worst < 1.5, "FET TRANSIENT leaves a held low tone clean");
+}
+
+// TRANSIENT raised from 0, and FET BLACK entered with it up, while a tone holds: no hit, so the level stays between what
+// it is with TRANSIENT at 0 and with it up all along. Envelopes starting from rest read the tone's level as a hit, by up
+// to 8.7 dB where TRANSIENT was raised and 13.7 dB where the mode was entered.
+void testFetTransientComesInWithoutAFalseHit()
+{
+    constexpr double rate = 48000.0, tau = 2.0 * 3.14159265358979323846;
+    constexpr int kBlock = 240, kMove = 48000, kCount = 72000;
+    // The peak (dB) of each 5 ms from the move on: TRANSIENT from one amount to another, or FET BLACK entered then.
+    const auto peaks = [&](double hz, int ratio, float before, float after, bool enter) {
+        MultiCompDSP dsp;
+        prepareFetTransient(dsp, std::min(ratio, 4), ratio == 5, 6.0f, before, kBlock);
+        if (enter) dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Digital));
+        std::vector<double> result;
+        std::array<float, kBlock> input{}, output{};
+        for (int start = 0; start < kCount; start += kBlock)
+        {
+            if (start == kMove)
+            {
+                dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FET));
+                dsp.setParameter(MultiCompDSP::Parameter::FetTransient, after);
+            }
+            for (int i = 0; i < kBlock; ++i)
+                input[static_cast<size_t>(i)] = static_cast<float>(0.2512 * std::sin(tau * hz * (start + i) / rate));
+            const float* in[] = {input.data()};
+            float* out[] = {output.data()};
+            dsp.processBlock(in, out, 1, kBlock);
+            if (start < kMove) continue;
+            double peak = 0.0;
+            for (const float y : output) peak = std::max(peak, std::abs(static_cast<double>(y)));
+            result.push_back(20.0 * std::log10(peak + 1.0e-9));
+        }
+        return result;
+    };
+    double worst = -100.0;
+    for (const double hz : {200.0, 1000.0})
+        for (const int ratio : {0, 3, 4, 5})   // 5: All on the Measured curve
+            for (const float amount : {25.0f, 100.0f})
+            {
+                const auto off = peaks(hz, ratio, 0.0f, 0.0f, false), up = peaks(hz, ratio, amount, amount, false);
+                for (const bool enter : {false, true})
+                {
+                    const auto without = peaks(hz, ratio, 0.0f, 0.0f, enter);
+                    const auto moved = peaks(hz, ratio, enter ? amount : 0.0f, amount, enter);
+                    double over = -100.0;
+                    // An entered mode is over its settled level for a while as it is: `without` against `off`.
+                    for (size_t i = 0; i < moved.size(); ++i)
+                        over = std::max(over, moved[i] - std::max(without[i], up[i] + without[i] - off[i]));
+                    if (!(over <= 1.0))
+                        std::printf("  %s, Ratio %d%s, TRANSIENT %.0f, %.0f Hz: %+.2f dB\n", enter ? "entered" : "raised",
+                                    std::min(ratio, 4), ratio == 5 ? " Measured" : "", static_cast<double>(amount), hz, over);
+                    worst = std::isfinite(over) ? std::max(worst, over) : 1.0e9;
+                }
+            }
+    std::printf("FET TRANSIENT comes in on a held tone: %+.2f dB over the level without a move at most\n", worst);
+    require(worst < 1.0, "FET TRANSIENT comes in without a false hit");
+}
+
 std::vector<float> renderReferenceFetProgramme(int blockSize, int ratio = 0, double sampleRate = 48000.0)
 {
     const int totalSamples = static_cast<int>(2.0 * sampleRate);
@@ -16873,6 +17044,12 @@ int main(int argc, char** argv)
     { testCleanModesKeepTheirHeadroom(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-sc-filter-rates") == 0)
     { testFetBlueScFilterHoldsAtEveryRate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-transient") == 0)
+    { testFetTransientEasesTheReduction(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-transient-low-tone") == 0)
+    { testFetTransientLeavesALowToneClean(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-transient-comes-in") == 0)
+    { testFetTransientComesInWithoutAFalseHit(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--opto-low-reduction") == 0)
     { testOptoPeakReductionHasNoStep(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-opto") == 0)
@@ -17407,6 +17584,9 @@ static void runFetGates()
     testFetResetClearsProgrammeAndColourState();
     testFetAllButtonsNativeLink();
     testFetAllButtonsHoldTheirLawWithTransient();
+    testFetTransientEasesTheReduction();
+    testFetTransientLeavesALowToneClean();
+    testFetTransientComesInWithoutAFalseHit();
     testFetStereoLinkPhaseLaw();
     testFetLoopStateLifecycle();
     testFetAttackAcceleratesWithDrive();

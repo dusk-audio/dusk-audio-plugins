@@ -2785,6 +2785,7 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     if (nSamples <= 0) return;
     // FET (FET BLACK) and FetBlue run one engine with two voices (MultiCompModes::selectFetVoice).
     modes.selectFetVoice(mode == MultiCompMode::FetBlue ? 1 : 0);
+    modes.idleFetTransient(modeParams);
     const bool link = linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
     const bool midSideDetector = linkMode == 1 && nCh > 1;
     // The OPTO cell links only in OPTO mode.

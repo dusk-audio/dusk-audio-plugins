@@ -1046,7 +1046,7 @@ public:
             case MultiCompMode::FET:
                 for (auto& d : fet) d = FETState{};
                 fetConvolution.reset();
-                transientShaper.reset();
+                transientShaper.idle();
                 for (int ch = 0; ch < kChannels; ++ch)
                 {
                     inputTransformerFet[ch].reset();
@@ -1690,6 +1690,17 @@ public:
         return fetDynamics.fbOn > 0.5f
             && (fetRatioIndex(p) != fetVoice->allButtons || p.fetCurve.load(std::memory_order_relaxed) == 0);
     }
+    // FET BLACK's Transient extension, 0 while it is off; FET BLUE has none.
+    float fetTransientAmount(const MultiCompParameterState& p) const noexcept
+    {
+        const float amount = fetVoiceIndex == 0 ? p.fetTransient.load(std::memory_order_relaxed) : 0.0f;
+        return amount > 0.01f ? amount : 0.0f;
+    }
+    // Before each block of a FET mode: a TRANSIENT that is off does not run (MultiCompTransientShaper::idle).
+    void idleFetTransient(const MultiCompParameterState& p) noexcept
+    {
+        if (fetTransientAmount(p) == 0.0f) transientShaper.idle();
+    }
     // The active voice's Ratio position: FET BLACK's control (4:1, 8:1, 12:1, 20:1, All) or FET BLUE's (FetVoice).
     int fetRatioIndex(const MultiCompParameterState& p) const noexcept
     {
@@ -1960,7 +1971,7 @@ private:
     template <class F>
     struct FetPhasePair
     {
-        F firstMagnitude{}, firstTransient{}, k2{}, k3{}, lowK2{};
+        F firstMagnitude{}, firstDivisor{}, k2{}, k3{}, lowK2{};
     };
     struct FETState
     {
@@ -6073,12 +6084,13 @@ private:
 
     // Detector and gain for one phase. The colour and output stages have no feedback into the detector.
     // `partnerSample` is the linked partner's driven sample
-    // (MultiCompDSP's link feed, zero when unlinked or mono), `transientFactor` the transient shaper's factor.
+    // (MultiCompDSP's link feed, zero when unlinked or mono), `transientDivisor` the transient shaper's
+    // divisor of the reduction.
     template <class L, bool paired>
     MC2_FET_INLINE
     FetPost<L> fetC6Step(FetC6Lanes<L>& s, const FetC6Knobs& k, const FetFeedbackTerms& terms,
                          typename L::F input, typename L::F sidechain, typename L::F partnerSample,
-                         typename L::F transientFactor, bool first, bool skipPartnerFilter = false) noexcept
+                         typename L::F transientDivisor, bool first, bool skipPartnerFilter = false) noexcept
     {
         using F = typename L::F;
         using D = typename L::D;
@@ -6157,14 +6169,14 @@ private:
             {
                 if (!supportsKnee) s.kneeGain = Kf(1.0f);
                 s.pair.firstMagnitude = feedbackMagnitude;
-                s.pair.firstTransient = transientFactor;
+                s.pair.firstDivisor = transientDivisor;
             }
             else
-                advanceFetControl<L, true>(s, k, terms, Kf(0.5f) * (s.pair.firstTransient + transientFactor),
+                advanceFetControl<L, true>(s, k, terms, Kf(0.5f) * (s.pair.firstDivisor + transientDivisor),
                                            s.pair.firstMagnitude, feedbackMagnitude);
         }
         else
-            advanceFetControl<L, false>(s, k, terms, transientFactor, feedbackMagnitude, feedbackMagnitude);
+            advanceFetControl<L, false>(s, k, terms, transientDivisor, feedbackMagnitude, feedbackMagnitude);
 
         // Use the incoming gain on the first phase and 75% of the update on the second.
         // Holding both at the incoming gain overshoots on fast attacks.
@@ -6262,14 +6274,14 @@ private:
     template <class L, bool paired>
     MC2_FET_INLINE
     void advanceFetControl(FetC6Lanes<L>& s, const FetC6Knobs& k, const FetFeedbackTerms& terms,
-                           typename L::F transientFactor, typename L::F magnitude, typename L::F second) const noexcept
+                           typename L::F transientDivisor, typename L::F magnitude, typename L::F second) const noexcept
     {
         using F = typename L::F;
         using lanes::visfinite;
         const auto Kf = [](float x) noexcept { return L::f(x); };
         const auto clampF = [](F v, F lo, F hi) noexcept { return L::sel(v < lo, lo, L::sel(hi < v, hi, v)); };
         const bool supportsKnee = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
-        advanceFetFeedback<L, paired>(s, magnitude, k, terms, transientFactor, second);
+        advanceFetFeedback<L, paired>(s, magnitude, k, terms, transientDivisor, second);
         // Below All-buttons the envelope's ceiling is 1.
         s.envelope = clampF(s.envelope, Kf(0.001f), Kf(1.0f));
         s.envelope = L::sel(visfinite(s.envelope), s.envelope, Kf(1.0f));
@@ -6350,11 +6362,12 @@ private:
     // kFetDynamicsDefaults), on the lanes' channels. `magnitude` is the rectified driven signal BEFORE the
     // envelope (the loop applies it), fastGrDb the charged capacitor, slowGrDb / slowTailGrDb the slow
     // populations; all in dB of reduction. creepGrDb, the creep element's state, is in dB of the threshold's
-    // reading and adds no reduction.
+    // reading and adds no reduction. `transientDivisor` eases the reduction the audio gets, not the one the loop
+    // detects behind: a loop that sees an eased reduction reads an overshoot and charges deeper to make up for it.
     template <class L, bool paired>
     MC2_FET_INLINE
     void advanceFetFeedback(FetC6Lanes<L>& s, typename L::F magnitude, const FetC6Knobs& k,
-                            const FetFeedbackTerms& terms, typename L::F transientFactor,
+                            const FetFeedbackTerms& terms, typename L::F transientDivisor,
                             typename L::F second) const noexcept
     {
         using F = typename L::F;
@@ -6364,9 +6377,6 @@ private:
         const auto Kf = [](float x) noexcept { return L::f(x); };
         const auto Kd = [](double x) noexcept { return L::d(x); };
         const auto all = L::m(true);
-        // Without the transient shaper every lane's factor is exactly 1, and x / 1 is x: the divisions below are
-        // then left out (a block-constant branch).
-        const bool unitTransient = L::all(transientFactor == Kf(1.0f));
         const int ratioIndex = k.ratioIndex;
         const float sr = terms.sr;
         constexpr float dbToNeper = 0.11512925f;
@@ -6589,7 +6599,7 @@ private:
         // starts with infinite slope in c and a finite one in u. `weight` is
         // the turn-on share at that charge and `weightSlope` its derivative.
         // quotient: the ratio without the drive; levelSlope / slowSlope: the exponent's slopes in the charge and the
-        // slow population (no transient shaping), which a carried evaluation extrapolates with.
+        // slow population, which a carried evaluation extrapolates with.
         struct Evaluation { F over, derivative, weight, weightSlope, quotient, levelSlope, slowSlope; };
         const auto overshoot = [&](F u, M active) noexcept {
             Evaluation r;
@@ -6690,10 +6700,9 @@ private:
                 }
                 tipRatio = Kf(1.0f) + x;
             }
-            const F growth = expandedExpT<L>(s.overshootExp, Kf(-dbToNeper)
-                * ((unitTransient ? c + slowNow : (c + slowNow) / transientFactor) + settledLevelDb), active);
+            const F growth = expandedExpT<L>(s.overshootExp, Kf(-dbToNeper) * (c + slowNow + settledLevelDb), active);
             const F ratio = drive * growth * tipRatio;
-            const F bracket = (unitTransient ? Kf(1.0f) + appliedSlope : (Kf(1.0f) + appliedSlope) / transientFactor)
+            const F bracket = Kf(1.0f) + appliedSlope
                 + (creepOn ? Kf(1.0f) + slowSlope + creepSlope : Kf(1.0f) + slowSlope) * levelSlope
                 + floorSlope * (Kf(1.0f) + appliedSlope);
             F effective = ratio;
@@ -6726,12 +6735,10 @@ private:
         // A quiet lane's overshoot is <= 0, so it does not solve and its lag input, weight x max(0, overshoot), is
         // 0 either way. What changes is that its tip cube root, tip cosine and overshoot exp expansions are not
         // refreshed on those steps: results move at the rounding level. The decision is per lane and the
-        // evaluation masks quiet lanes' expansions, so a pair still equals two single channels. Only lanes whose
-        // transient factor is 1 (no transient shaping on this step) are bounded.
-        const M unitLanes = transientFactor == Kf(1.0f);
+        // evaluation masks quiet lanes' expansions, so a pair still equals two single channels.
         // A lane carries its last exact evaluation (FETState::FetCarry) while the state it was taken at has hardly
         // moved: within 0.003 dB of its charge and slow population, the tail reading (and the creep element's state,
-        // fbCreepShare) within 0.0002 dB, the same tail-knee state, no transient shaping and the same knobs
+        // fbCreepShare) within 0.0002 dB, the same tail-knee state and the same knobs
         // (holdCarryUnder). The carried ratio is the evaluation's value without the drive times this step's drive,
         // extrapolated to first order in the charge and the slow population. It does not follow the tip's
         // dependence on the pre-step reduction (leak, release knee, 4:1 depth term), so its error is bounded by the
@@ -6744,12 +6751,12 @@ private:
         const F slowFloat = L::toF(s.slowGrDb);
         M carried = L::m(false);
         if (L::any(s.carryValid))
-            carried = s.carryValid && unitLanes && ((kneeApplied && s.carryKnee) || !(kneeApplied || s.carryKnee))
+            carried = s.carryValid && ((kneeApplied && s.carryKnee) || !(kneeApplied || s.carryKnee))
                 && vabs(charge0 - s.carryCharge) <= Kf(3.0e-3f) && vabs(slowFloat - s.carrySlow) <= Kf(3.0e-3f)
                 && vabs(tailDb - s.carryTail) <= Kf(2.0e-4f);
         if (creepOn && L::any(carried))
             carried = carried && vabs(creepZ - s.carryCreep) <= Kf(2.0e-4f);
-        const M bounded = unitLanes && !carried;
+        const M bounded = !carried;
         M quiet = L::m(false);
         if (L::any(bounded))
         {
@@ -6788,8 +6795,7 @@ private:
                 quiet = quiet || (bounded && Kf(tipFactor) * q / (Kf(1.0f) - q) < room);
             }
         }
-        const auto keepCarry = [&](const Evaluation& e, F at, M lanesOn) noexcept {
-            const M on = lanesOn && unitLanes;
+        const auto keepCarry = [&](const Evaluation& e, F at, M on) noexcept {
             s.carryValid = s.carryValid || on;
             s.carryKnee = L::sel(on, kneeApplied, s.carryKnee);
             s.carryU = L::sel(on, at, s.carryU);
@@ -6921,8 +6927,9 @@ private:
             const F correction = vmin(Kf(0.60f), (charged + slowApplied - Kf(22.0f)) * Kf(0.040f));
             slowApplied = slowApplied + correction * weight;
         }
-        s.envelope = expandedDecibelsToGainT<L>(s.envelopeGain, unitTransient ? -(charged + slowApplied)
-                                                                              : -(charged + slowApplied) / transientFactor, all);
+        const bool eased = !L::all(transientDivisor == Kf(1.0f));
+        s.envelope = expandedDecibelsToGainT<L>(s.envelopeGain, eased ? -(charged + slowApplied) / transientDivisor
+                                                                      : -(charged + slowApplied), all);
         if (allButtons)
         {
             // The memory: its drive follows the detector's peak, and it fills with the drive and empties without.
@@ -7069,8 +7076,7 @@ private:
             skipPartnerFilter = !partner && z.partnerHpZ1 == 0.0 && z.partnerHpZ2 == 0.0
                 && z.scFilterPartnerZ1 == 0.0 && z.scFilterPartnerZ2 == 0.0 && z.scFilterPartnerZ3 == 0.0;
         }
-        // FET BLACK's Transient extension; FET BLUE has none.
-        const float transientAmount = fetVoiceIndex == 0 ? p.fetTransient.load(std::memory_order_relaxed) : 0.0f;
+        const float transientAmount = fetTransientAmount(p);
         // MultiCompDSP snapshots the controls for this run. Only the Output
         // ramp can change within it, and it is downstream of the feedback loop.
         FetC6Knobs knobs = fetC6Knobs(p, external, outputDb[0]);
@@ -7098,19 +7104,18 @@ private:
                     sc[lane] = sidechain[lane][k];
                     partnerSample[lane] = partner != nullptr ? partner[lane][k] : 0.0f;
                 }
-                // The transient shaper's factor, 1 without it (built in a register: a per-lane fill of 1 became a
+                // The transient shaper's divisor, 1 without it (built in a register: a per-lane fill of 1 became a
                 // library call per sample).
-                auto transientFactor = L::f(1.0f);
-                if (transientAmount > 0.01f)
+                auto transientDivisor = L::f(1.0f);
+                if (transientAmount > 0.0f)
                 {
-                    float transient[n];
+                    float divisors[n];
                     for (int lane = 0; lane < n; ++lane)
-                        transient[lane] = std::max(1.0f, transientShaper.process(input[lane], channels[lane],
-                                                                                 transientAmount));
-                    transientFactor = lanesF<L>(transient);
+                        divisors[lane] = transientShaper.processSmoothed(input[lane], channels[lane], transientAmount);
+                    transientDivisor = lanesF<L>(divisors);
                 }
                 const auto post = fetC6Step<L, paired>(lanesState, knobs, terms, lanesF<L>(input), lanesF<L>(sc),
-                                                       lanesF<L>(partnerSample), transientFactor, (phase & 1) == 0, skipPartnerFilter);
+                                                       lanesF<L>(partnerSample), transientDivisor, (phase & 1) == 0, skipPartnerFilter);
                 if constexpr (paired)
                     buffer[k % phasesPerBatch] = post;
                 else
@@ -7176,10 +7181,9 @@ private:
             float& partnerSample = fetLinkPartner[static_cast<size_t>(ch)];
             const float partner = partnerSample;
             partnerSample = 0.0f;
-            // FET BLACK's Transient extension; FET BLUE has none.
-            const float transientAmount = fetVoiceIndex == 0 ? p.fetTransient.load(std::memory_order_relaxed) : 0.0f;
-            const float transientFactor = transientAmount > 0.01f
-                ? std::max(1.0f, transientShaper.process(input, ch, transientAmount)) : 1.0f;
+            const float transientAmount = fetTransientAmount(p);
+            const float transientDivisor = transientAmount > 0.0f
+                ? transientShaper.processSmoothed(input, ch, transientAmount) : 1.0f;
             const FetC6Knobs knobs = fetC6Knobs(p, external, p.fetOutput.load(std::memory_order_relaxed));
             const bool paired = useFetPhasePairs(osFactor);
             const float controlRate = paired ? knobs.sr * 0.5f : knobs.sr;
@@ -7189,9 +7193,9 @@ private:
             if (d.pendingPhase) lanesState.pair = d.partial;
             const auto post = paired
                 ? fetC6Step<lanes::Lane1, true>(lanesState, knobs, terms, input, sidechain, partner,
-                                                 transientFactor, !d.pendingPhase)
+                                                 transientDivisor, !d.pendingPhase)
                 : fetC6Step<lanes::Lane1, false>(lanesState, knobs, terms, input, sidechain, partner,
-                                                  transientFactor, true);
+                                                  transientDivisor, true);
             const float out = paired
                 ? fetPost<lanes::Lane1, true>(lanesState, knobs, &ch, post, !d.pendingPhase)
                 : fetPost<lanes::Lane1, false>(lanesState, knobs, &ch, post, true);
@@ -7564,9 +7568,8 @@ private:
                 if (ratioIndex == 4)
                     reduction += fetAllProcessorCorrectionDb(detectorLevelDb);
             }
-            if (p.fetTransient.load(std::memory_order_relaxed) > 0.01f)
-                reduction /= std::max(1.0f, transientShaper.process(
-                    input, ch, p.fetTransient.load(std::memory_order_relaxed)));
+            if (const float transientAmount = fetTransientAmount(p); transientAmount > 0.0f)
+                reduction /= transientShaper.process(input, ch, transientAmount);
         }
         const float minimumReduction = ratioIndex == 4 ? -1.3f : -1.0f;
         reduction = std::clamp(reduction, minimumReduction, 60.0f);
