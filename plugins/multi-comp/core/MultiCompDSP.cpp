@@ -1714,15 +1714,6 @@ void MultiCompDSP::processSidechainListenHistory(const float* const* sidechain,
     }
 }
 
-float MultiCompDSP::delayHostSidechain(int channel, float value, int delay) noexcept
-{
-    auto& line = hostSidechainHistory[static_cast<size_t>(channel)];
-    line[static_cast<size_t>(hostSidechainWrite)] = value;
-    if (delay <= 0) return value;
-    const int read = wrapRingIndex(hostSidechainWrite - delay, kHostSidechainRing);
-    return line[static_cast<size_t>(read)];
-}
-
 MultiCompMode MultiCompDSP::currentMode() const noexcept
 {
     return static_cast<MultiCompMode>(std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7));
@@ -2133,7 +2124,6 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     else
         for (int i = 0; i < nSamples; ++i)
             outputDbCurve[static_cast<size_t>(i)] = outputKnobRamp.next() * manualMakeupScaleRamp.next();
-    const float* outputDb = outputDbCurve.data();
     const float inputDb = inputKnobDb(mode);
     aim(inputKnobRamp, inputDb);
     const float* inputMove = knobMove(inputKnobRamp, inputDb, inputMoveCurve, nSamples);
@@ -2169,198 +2159,12 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     if (mode == MultiCompMode::Digital)
         processDigitalRange(in, sidechain, out, nCh, nSamples, linkAmount, linkMode, actualOs,
                             hostSidechainDelay, drive);
-    // BUS takes the block path as a linked stereo pair (the default layout).
-    const bool busBlockPath = mode == MultiCompMode::Bus && linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
-    if (busBlockPath)
-        processBusRange(in, sidechain, out, nSamples, external, linkAmount, actualOs, hostSidechainDelay, drive);
-    const bool blockPath = mode == MultiCompMode::VCA || mode == MultiCompMode::Opto
-        || mode == MultiCompMode::FET || mode == MultiCompMode::FetBlue || mode == MultiCompMode::StudioVCA
-        || mode == MultiCompMode::Digital || busBlockPath;
-    for (int i = 0; i < nSamples && !blockPath; ++i)
+    if (mode == MultiCompMode::Bus)
     {
-        const float scaledOutputDb = outputDb[i];
-        switch (mode)
-        {
-            case MultiCompMode::Opto: modeParams.optoGain.store(optoGainDbToKnob(scaledOutputDb), std::memory_order_relaxed); break;
-            case MultiCompMode::FET:
-            case MultiCompMode::FetBlue: modeParams.fetOutput.store(scaledOutputDb, std::memory_order_relaxed); break;
-            case MultiCompMode::VCA: modeParams.vcaOutput.store(scaledOutputDb, std::memory_order_relaxed); break;
-            case MultiCompMode::Bus: modeParams.busMakeup.store(scaledOutputDb, std::memory_order_relaxed); break;
-            case MultiCompMode::StudioVCA: modeParams.studioVcaOutput.store(scaledOutputDb, std::memory_order_relaxed); break;
-            case MultiCompMode::Digital:
-            case MultiCompMode::Multiband: break;
-        }
-        const float localMix = mode == MultiCompMode::Bus ? busMixRamp.next() : 1.0f;
-        const float rawSc0 = sidechain != nullptr ? sidechain[0][i] : in[0][i];
-        const float rawSc1 = sidechain != nullptr ? sidechain[std::min(1, nCh - 1)][i] : in[std::min(1, nCh - 1)][i];
-        // processBlock has already applied the HP and shelf EQ once. Keeping
-        // this path as a pure read avoids doubling the detector filters.
-        const float sc0 = rawSc0;
-        const float sc1 = nCh > 1 ? rawSc1 : sc0;
-        const float scLevel = std::max(std::abs(sc0), std::abs(sc1));
-        // Native-calibrated host-rate controls (the OPTO detector feeds and the
-        // vintage FET link control) read these: delayed by the extra lead of
-        // the wide audio FIR so their measured timing against the audio holds.
-        // Everything else keeps the undelayed host sample: the BUS external
-        // and OPTO linked upsamplers align themselves, the VCA history read
-        // carries the FIR delay, and the generic interpolated detectors keep
-        // their host-sample step timing at every oversampling setting.
-        const float alignedSc0 = delayHostSidechain(0, sc0, hostSidechainDelay);
-        const float alignedSc1 = delayHostSidechain(1, sc1, hostSidechainDelay);
-        hostSidechainWrite = advanceRingIndex(hostSidechainWrite, kHostSidechainRing);
-        const float scSigned = std::abs(alignedSc0) >= std::abs(alignedSc1) ? alignedSc0 : alignedSc1;
-        const bool link = linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
-        // Only a linked stereo pair blends toward the linked detector; Dual
-        // Mono, Mid-Side and mono keep each channel's own feed.
-        const float optoLinkWeight = link ? linkAmount : 0.0f;
-        // OPTO can link inside the cell instead (kOptoLinkAtDriveDefault): the
-        // cell then gets each channel's own detector and the link amount.
-        const bool optoCellLink = link && mode == MultiCompMode::Opto && modes.optoLinksAtDrive();
-        const float optoBlendWeight = optoCellLink ? 0.0f : optoLinkWeight;
-        modes.setOptoLinkWeight(optoCellLink ? optoLinkWeight : 0.0f);
-        // Match the audio FIR delay and native detector phase. Linear
-        // interpolation loses 10.48 dB of external compression at 4x/20 kHz.
-        // Every feed's history advances across linked, unlinked and mono
-        // paths; a feed this mode does not read idles (LazyUpsampler).
-        const bool readsBusFeed = mode == MultiCompMode::Bus;
-        const bool readsOptoOwnFeed = mode == MultiCompMode::Opto && !external;
-        const bool readsOptoLinkedFeed = mode == MultiCompMode::Opto && optoBlendWeight > 0.0f;
-        std::array<std::array<float, 4>, 2> busExternalPhases{};
-        if (readsBusFeed)
-        {
-            busExternalOversamplers[0].upsampleSample(sc0, busExternalPhases[0].data());
-            busExternalOversamplers[1].upsampleSample(sc1, busExternalPhases[1].data());
-        }
+        if (linkMode == 0 && linkAmount > 0.0001f && nCh > 1)
+            processBusRange(in, sidechain, out, nSamples, external, linkAmount, actualOs, hostSidechainDelay, drive);
         else
-        {
-            busExternalOversamplers[0].idle(sc0);
-            busExternalOversamplers[1].idle(sc1);
-        }
-        std::array<float, 4> optoLinkedPhases{};
-        if (readsOptoLinkedFeed)
-            optoLinkedDetectorUpsampler.upsampleSample(scSigned, optoLinkedPhases.data());
-        else
-            optoLinkedDetectorUpsampler.idle(scSigned);
-        std::array<std::array<float, 4>, kMaxChannels> optoOwnPhases{};
-        // The own feed follows the stereo mode: Mid-Side detects on the
-        // encoded sidechain, like the audio it compresses.
-        const bool midSideDetector = linkMode == 1 && nCh > 1;
-        const float optoOwnFeed0 = midSideDetector ? (alignedSc0 + alignedSc1) * 0.5f : alignedSc0;
-        const float optoOwnFeed1 = midSideDetector ? (alignedSc0 - alignedSc1) * 0.5f : alignedSc1;
-        if (readsOptoOwnFeed)
-        {
-            optoOwnDetectorUpsamplers[0].upsampleSample(optoOwnFeed0, optoOwnPhases[0].data());
-            optoOwnDetectorUpsamplers[1].upsampleSample(optoOwnFeed1, optoOwnPhases[1].data());
-        }
-        else
-        {
-            optoOwnDetectorUpsamplers[0].idle(optoOwnFeed0);
-            optoOwnDetectorUpsamplers[1].idle(optoOwnFeed1);
-        }
-        if (optoCellLink)
-        {
-            // The cell ORs the two panel drives sample by sample, so the pair
-            // advances together: channel 0 then channel 1 at every
-            // oversampling phase, each on its own detector.
-            std::array<float, 4> inputLeftPhases{}, inputRightPhases{};
-            std::array<float, 4> outputLeftPhases{}, outputRightPhases{};
-            oversamplers[0].upsampleSample(in[0][i], inputLeftPhases.data());
-            oversamplers[1].upsampleSample(in[1][i], inputRightPhases.data());
-            if (!previousOptoOwnSidechainValid[0] || !previousOptoOwnSidechainValid[1])
-            {
-                previousOptoOwnSidechain = {{sc0, sc1}};
-                previousOptoOwnSidechainValid = {{true, true}};
-            }
-            for (int phase = 0; phase < actualOs; ++phase)
-            {
-                const size_t p = static_cast<size_t>(phase);
-                const float leftDetector = !external ? optoOwnPhases[0][p]
-                    : actualOs == 1 ? sc0 : interpolateOversampledSidechain(
-                        previousOptoOwnSidechain[0], sc0, phase, actualOs);
-                const float rightDetector = !external ? optoOwnPhases[1][p]
-                    : actualOs == 1 ? sc1 : interpolateOversampledSidechain(
-                        previousOptoOwnSidechain[1], sc1, phase, actualOs);
-                const auto pair = modes.processOptoLightPair(
-                    {{inputLeftPhases[p], inputRightPhases[p]}}, {{sc0, sc1}},
-                    modeParams, external, {{leftDetector, rightDetector}});
-                outputLeftPhases[p] = drive(pair[0], i);
-                outputRightPhases[p] = drive(pair[1], i);
-            }
-            out[0][i] = oversamplers[0].downsampleSample(outputLeftPhases.data());
-            out[1][i] = oversamplers[1].downsampleSample(outputRightPhases.data());
-            previousOversampledSidechain = {{
-                std::abs(sc0) * (1.0f - linkAmount) + scLevel * linkAmount,
-                std::abs(sc1) * (1.0f - linkAmount) + scLevel * linkAmount}};
-            previousOversampledSidechainValid = {{true, true}};
-            previousOptoOwnSidechain = {{sc0, sc1}};
-            continue;
-        }
-        for (int ch = 0; ch < nCh; ++ch)
-        {
-            const float input = in[ch][i];
-            const float ownSc = ch == 0 ? sc0 : sc1;
-            const float midSideSc = ch == 0 ? (sc0 + sc1) * 0.5f : (sc0 - sc1) * 0.5f;
-            const float sc = link
-                ? std::abs(ownSc) * (1.0f - linkAmount)
-                    + scLevel * linkAmount
-                : linkMode == 1 ? midSideSc : ownSc;
-            // Interpolate causally from the previous native detector sample to
-            // this one.  The carried endpoint makes the same detector curve
-            // independent of where the host divides blocks.
-            const size_t channelIndex = static_cast<size_t>(ch);
-            if (!previousOversampledSidechainValid[channelIndex])
-            {
-                previousOversampledSidechain[channelIndex] = sc;
-                previousOversampledSidechainValid[channelIndex] = true;
-            }
-            const float previousSc = previousOversampledSidechain[channelIndex];
-            if (!previousOptoOwnSidechainValid[channelIndex])
-            {
-                previousOptoOwnSidechain[channelIndex] = ownSc;
-                previousOptoOwnSidechainValid[channelIndex] = true;
-            }
-            const float previousOptoOwnSc = previousOptoOwnSidechain[channelIndex];
-            // Internal OPTO always takes the explicit detector: the classic-FIR
-            // own feed (or its linked blend), never the wide-FIR audio sample.
-            // External keeps its interpolated sidechain path unchanged.
-            const bool useOptoDetector = link || (mode == MultiCompMode::Opto && !external);
-            if (actualOs == 1)
-            {
-                out[ch][i] = oversamplers[ch].processSample(input, [&](float sample) noexcept {
-                    const float optoOwnDetector = external ? ownSc : optoOwnPhases[channelIndex][0];
-                    const float optoDetector = optoOwnDetector
-                        + (optoLinkedPhases[0] - optoOwnDetector) * optoBlendWeight;
-                    return drive(modes.process(mode, sample, ch, sc, modeParams, localMix, external,
-                                               optoDetector, useOptoDetector), i);
-                });
-            }
-            else
-            {
-                int osPhase = 0;
-                out[ch][i] = oversamplers[ch].processSample(input, [&](float sample) noexcept {
-                    const int phase = osPhase++;
-                    const float osSc = mode == MultiCompMode::Bus
-                        ? (linkMode == 1 ? (busExternalPhases[0][phase] + (ch == 0 ? 1 : -1) * busExternalPhases[1][phase]) * 0.5f : busExternalPhases[ch][phase])
-                        : mode == MultiCompMode::VCA ? sc : interpolateOversampledSidechain(
-                        previousSc, sc, phase, actualOs);
-                    const float optoOwnDetector = external
-                        ? interpolateOversampledSidechain(
-                              previousOptoOwnSc, ownSc, phase, actualOs)
-                        : optoOwnPhases[channelIndex][static_cast<size_t>(phase)];
-                    const float optoDetector = optoOwnDetector
-                        + (optoLinkedPhases[static_cast<size_t>(phase)]
-                           - optoOwnDetector) * optoBlendWeight;
-                    return drive(modes.process(mode, sample, ch, osSc, modeParams, localMix, external,
-                                               optoDetector, useOptoDetector), i);
-                });
-            }
-            previousOversampledSidechain[channelIndex] = sc;
-            previousOptoOwnSidechain[channelIndex] = ownSc;
-        }
-        if (mode == MultiCompMode::Bus)
-            busCompressionMeter.process(bypassSettled ? 0.0f
-                : -std::min(modes.gainReduction(mode, 0),
-                    nCh > 1 ? modes.gainReduction(mode, 1) : modes.gainReduction(mode, 0)));
+            processBusChannels(in, sidechain, out, nCh, nSamples, external, linkMode, actualOs, hostSidechainDelay, drive);
     }
     if (mode == MultiCompMode::VCA)
     {
@@ -2511,10 +2315,9 @@ void MultiCompDSP::processDigitalRange(const float* const* in, const float* cons
 }
 
 // VCA mode's share of processRange, a block at a time. The VCA is feed-forward
-// (its gain follows the detector feed, never its own output), so the per-sample
-// loop splits into three passes with the same arithmetic in the same order:
-// the host-rate bookkeeping every mode keeps, each channel's cell gains, and
-// the audio through the oversampler. Byte-identical to the per-sample loop.
+// (its gain follows the detector feed, never its own output), so it runs in
+// three passes: the host-rate bookkeeping every mode keeps, each channel's cell
+// gains, and the audio through the oversampler.
 void MultiCompDSP::processVcaRange(const float* const* in, const float* const* sidechain,
                                    float* const* out, int nCh, int nSamples, float linkAmount,
                                    int linkMode, int hostSidechainDelay, Drive drive) noexcept
@@ -2582,7 +2385,7 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
     }
 }
 
-// The host-rate bookkeeping of the per-sample loop for a mode that reads none of
+// The host-rate bookkeeping of a mode that reads none of
 // the detector feeds (VCA, FET, Studio VCA): the host sidechain history advances by its
 // alignment delay (above 1x the aligned samples land in vcaFeedScratch[0] and [1]) and
 // every detector feed keeps its history (LazyUpsampler; at 1x there is none to
@@ -2621,7 +2424,7 @@ void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSa
 
 // Studio VCA mode's share of processRange: the reference is a zero-latency digital compressor with no
 // oversampling, so the mode runs at the host rate (audioFactorForMode() gives 1) and its anti-alias stage only adds
-// the common latency. The per-sample loop's bookkeeping as blocks, each channel's detector level (the linked peak:
+// the common latency. The host-rate bookkeeping, each channel's detector level (the linked peak:
 // a channel's own peak blended toward the louder channel's by the Stereo Link amount; the audio input, or the
 // external sidechain when one is in use), each channel's gain from MultiCompModes::studioVcaGains() (one for both
 // channels of a fully linked pair), then the audio times the input gain, that gain and the makeup. Every input read
@@ -2715,12 +2518,11 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
 }
 
 // BUS mode's share of processRange for a linked stereo pair (the default
-// layout), a block at a time: the per-sample loop's bookkeeping as blocks, the
-// audio and the external-detector feed up the oversampler as blocks, the pair
-// sample by sample in between (it feeds back on itself), then the audio down.
-// Dual Mono, Mid-Side, an unlinked pair and mono keep the per-sample loop.
-// Every sidechain read happens before the first output write, so `out` may
-// alias `in` or `sidechain`. Byte-identical to the per-sample loop.
+// layout), a block at a time: the host-rate bookkeeping, the audio and the
+// external-detector feed up the oversampler as blocks, the pair sample by
+// sample in between (it feeds back on itself), then the audio down. Every
+// sidechain read happens before the first output write, so `out` may alias
+// `in` or `sidechain`.
 void MultiCompDSP::processBusRange(const float* const* in, const float* const* sidechain,
                                    float* const* out, int nSamples, bool external, float linkAmount,
                                    int factor, int hostSidechainDelay, Drive drive) noexcept
@@ -2760,23 +2562,66 @@ void MultiCompDSP::processBusRange(const float* const* in, const float* const* s
         busCompressionMeter.process(bypassSettled ? 0.0f
             : -std::min(modes.gainReduction(MultiCompMode::Bus, 0), modes.gainReduction(MultiCompMode::Bus, 1)));
     }
-    // The generic per-channel path's carried endpoints stopped tracking the
-    // input: its next sample re-seeds them instead of interpolating from an
-    // arbitrarily old value when the link is switched off.
+    // The other modes' carried endpoints stopped tracking the input: their next
+    // sample re-seeds them instead of interpolating from an arbitrarily old value.
     previousOversampledSidechainValid = {{false, false}};
     previousOptoOwnSidechainValid = {{false, false}};
     oversamplers[0].downsampleBlock(outputLeft, nSamples, out[0]);
     oversamplers[1].downsampleBlock(outputRight, nSamples, out[1]);
 }
 
-// Vintage FET mode's share of processRange, a block at a time: the per-sample
-// loop's bookkeeping as blocks, the audio up and down the oversampler as blocks,
-// the cell sample by sample in between (it feeds back on itself). Unlinked, each
-// channel on its own (the two cells share only pure knob memos); linked, the
-// pair advances together as in the per-sample loop, each channel reading its
-// partner's upsampled input. Every sidechain read happens before the first
-// output write, so `out` may alias `in` or `sidechain`. Byte-identical to the
-// per-sample loop.
+// BUS in the layouts processBusRange leaves out (Dual Mono, Mid-Side, an unlinked pair, mono): each channel's cell on
+// its own key, sample by sample, because the panel meter reads both after every one. Every sidechain read happens
+// before the first output write, so `out` may alias `in` or `sidechain`.
+void MultiCompDSP::processBusChannels(const float* const* in, const float* const* sidechain,
+                                      float* const* out, int nCh, int nSamples, bool external, int linkMode,
+                                      int factor, int hostSidechainDelay, Drive drive) noexcept
+{
+    if (nSamples <= 0) return;
+    const bool midSide = linkMode == 1 && nCh > 1;
+    // The OPTO cell links only in OPTO mode.
+    modes.setOptoLinkWeight(0.0f);
+    // processBlock has already applied the HP and shelf EQ to the sidechain.
+    const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
+    const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
+    idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSide, false);
+    float* key[kMaxChannels] = {busScPhases[0].data(), busScPhases[1].data()};
+    busExternalOversamplers[0].upsampleOwnBlock(sc0, nSamples, key[0]);
+    busExternalOversamplers[1].upsampleOwnBlock(sc1, nSamples, key[1]);
+    if (midSide)   // processBlock has encoded the audio, not the key
+        for (int k = 0; k < nSamples * factor; ++k)
+        {
+            const float left = key[0][k], right = key[1][k];
+            key[0][k] = (left + right) * 0.5f;
+            key[1][k] = (left - right) * 0.5f;
+        }
+    for (int i = 0; i < nSamples; ++i)
+    {
+        modeParams.busMakeup.store(outputDbCurve[static_cast<size_t>(i)], std::memory_order_relaxed);
+        const float mix = busMixRamp.next();
+        for (int ch = 0; ch < nCh; ++ch)
+        {
+            const float* detector = key[ch] + i * factor;
+            out[ch][i] = oversamplers[static_cast<size_t>(ch)].processSample(in[ch][i], [&](float sample) noexcept {
+                return drive(modes.process(MultiCompMode::Bus, sample, ch, *detector++, modeParams, mix, external), i);
+            });
+        }
+        busCompressionMeter.process(bypassSettled ? 0.0f
+            : -std::min(modes.gainReduction(MultiCompMode::Bus, 0),
+                        modes.gainReduction(MultiCompMode::Bus, nCh > 1 ? 1 : 0)));
+    }
+    // As processBusRange leaves them.
+    previousOversampledSidechainValid = {{false, false}};
+    previousOptoOwnSidechainValid = {{false, false}};
+}
+
+// Vintage FET mode's share of processRange, a block at a time: the host-rate
+// bookkeeping, the audio up and down the oversampler as blocks, the cell sample
+// by sample in between (it feeds back on itself). Unlinked, each channel on its
+// own (the two cells share only pure knob memos); linked, the pair advances
+// together, each channel reading its partner's upsampled input. Every sidechain
+// read happens before the first output write, so `out` may alias `in` or
+// `sidechain`.
 void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, const float* const* sidechain,
                                    float* const* out, int nCh, int nSamples, bool external,
                                    float linkAmount, int linkMode, int factor, int hostSidechainDelay,
@@ -2979,10 +2824,10 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     oversamplers[1].downsampleBlock(outputRight, nSamples, out[1]);
 }
 
-// OPTO mode's share of processRange, a block at a time: the per-sample loop's
-// bookkeeping and detector feeds as blocks, the cell and everything ahead of the
-// output stage sample by sample (it feeds back on itself), then the output stage
-// and the downsampler over the block. Byte-identical to the per-sample loop.
+// OPTO mode's share of processRange, a block at a time: the host-rate
+// bookkeeping and detector feeds, the cell and everything ahead of the output
+// stage sample by sample (it feeds back on itself), then the output stage and
+// the downsampler over the block.
 void MultiCompDSP::processOptoRange(const float* const* in, const float* const* sidechain,
                                     float* const* out, int nCh, int nSamples, bool external,
                                     float linkAmount, int linkMode, int hostSidechainDelay, Drive drive) noexcept

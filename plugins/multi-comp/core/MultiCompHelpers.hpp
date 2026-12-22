@@ -890,7 +890,7 @@ private:
 
 // An upsample-only detector feed whose phases only some modes read (the BUS
 // sidechain, the OPTO detector feeds). While no one reads it, idle() records
-// the host sample instead of filtering it; the next upsampleSample() or factor
+// the host sample instead of filtering it; the next upsampled block or factor
 // change first replays the record, so the filter history, and every phase it
 // hands out afterwards, is byte-identical to one that ran throughout.
 //
@@ -914,34 +914,21 @@ public:
         catchUp();
         upsampler.setFactor(factor);
     }
-    void upsampleSample(float input, float* phases) noexcept
-    {
-        catchUp();
-        upsampler.upsampleSample(input, phases);
-    }
-    // upsampleSample() for n samples (MultiCompOversampler only); room for
-    // `maxBlock` samples is reserved by reserveBlock().
+    // n samples up (MultiCompOversampler only); room for `maxBlock` samples is
+    // reserved by reserveBlock().
     void reserveBlock(int maxBlock) { blockScratch.assign(static_cast<size_t>(Upsampler::blockScratch(std::max(1, maxBlock))), 0.0f); }
     void upsampleBlock(const float* input, int n, float* phases) noexcept
     {
         catchUp();
         upsampler.upsampleBlock(input, n, phases, blockScratch.data());
     }
-    // upsampleSample() for n samples through an upsampler that keeps its own
-    // block scratch (MultiCompAntiAliasing).
+    // n samples up through an upsampler that keeps its own block scratch
+    // (MultiCompAntiAliasing).
     void upsampleOwnBlock(const float* input, int n, float* phases) noexcept
     {
         catchUp();
         upsampler.upsampleBlock(input, n, phases);
     }
-    void idle(float input) noexcept
-    {
-        if (upsampler.getFactor() == 1) return;
-        record[static_cast<size_t>(recordWrite)] = input;
-        recordWrite = (recordWrite + 1) & kRecordMask;
-        if (recorded < kRecord) ++recorded;
-    }
-    // idle() for each of n samples.
     void idleBlock(const float* input, int n) noexcept
     {
         if (upsampler.getFactor() == 1 || n <= 0) return;

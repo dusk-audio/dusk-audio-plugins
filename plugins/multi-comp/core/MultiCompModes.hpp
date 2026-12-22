@@ -1450,9 +1450,6 @@ public:
     bool optoCanPairIndependentChannels() const noexcept { return optoCell.canPairIndependentChannels(); }
     bool optoLinksAtDrive() const noexcept { return optoLinkAtDrive; }
 
-    // One stereo sample of OPTO. With a link amount set the two cells advance together from their linked
-    // light (OptoCell::processLightPair) and each channel's audio takes the gain that call hands back;
-    // without one, each channel runs on its own as before.
     // What processOptoPreStage() hands the output stage for one phase.
     struct OptoStageFeed
     {
@@ -1462,8 +1459,9 @@ public:
         bool muted = false;         // Gain at zero: the stage runs on silence, the output is 0
     };
 
-    // processOptoLightPair() / process(Opto, ...) up to the output stage, for the
-    // DSP's block path: the stage then runs over the block (optoStageBlock()).
+    // One stereo sample of OPTO up to the output stage, which then runs over the block (optoStageBlock()). With a
+    // link amount set the two cells advance together from their linked light (OptoCell::processLightPair) and each
+    // channel's audio takes the gain that call hands back; without one, each channel runs on its own.
     void optoPreStagePair(const std::array<float, 2>& input, const std::array<float, 2>& sidechain,
                           const MultiCompParameterState& p, bool external,
                           const std::array<float, 2>& detector, OptoStageFeed& left, OptoStageFeed& right) noexcept
@@ -1647,21 +1645,6 @@ public:
         else
             for (int k = 0; k < count; ++k)
                 outputs[k] = feeds[k].muted ? 0.0f : outputs[k] * settled[k] * meter[k];
-    }
-
-    std::array<float, 2> processOptoLightPair(const std::array<float, 2>& input,
-                                              const std::array<float, 2>& sidechain,
-                                              const MultiCompParameterState& p, bool external,
-                                              const std::array<float, 2>& detector) noexcept
-    {
-        if (!optoCell.linked())
-            return {{processOpto(input[0], 0, sidechain[0], p, external, detector[0], true),
-                     processOpto(input[1], 1, sidechain[1], p, external, detector[1], true)}};
-        const auto oldGain = optoCell.processLightPair(input, sidechain, external,
-            detector, p.optoLimit.load(std::memory_order_relaxed),
-            p.optoPeakReduction.load(std::memory_order_relaxed));
-        return {{processOpto(input[0], 0, sidechain[0], p, external, detector[0], true, true, oldGain[0]),
-                 processOpto(input[1], 1, sidechain[1], p, external, detector[1], true, true, oldGain[1])}};
     }
 
     void setOptoLinkWeight(float weight) noexcept
@@ -4230,12 +4213,11 @@ private:
 
     float processOpto(float input, int ch, float sidechain,
                       const MultiCompParameterState& p, bool external,
-                      float optoDetector, bool useOptoDetector,
-                      bool cellPreAdvanced = false, float pairGain = 1.0f) noexcept
+                      float optoDetector, bool useOptoDetector) noexcept
     {
         OptoStageFeed feed;
         processOptoPreStage(input, ch, sidechain, p, external, optoDetector, useOptoDetector,
-                            cellPreAdvanced, pairGain, feed);
+                            false, 1.0f, feed);
         return optoStageSample(ch, feed);
     }
 

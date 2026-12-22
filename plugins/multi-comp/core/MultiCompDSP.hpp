@@ -183,6 +183,9 @@ private:
     void processBusRange(const float* const* in, const float* const* sidechain,
                          float* const* out, int nSamples, bool external, float linkAmount, int factor,
                          int hostSidechainDelay, Drive drive) noexcept;
+    void processBusChannels(const float* const* in, const float* const* sidechain,
+                            float* const* out, int nCh, int nSamples, bool external, int linkMode, int factor,
+                            int hostSidechainDelay, Drive drive) noexcept;
     void idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
                            bool midSideDetector, bool idleBusFeed = true) noexcept;
     void syncModeParameters(MultiCompMode mode, float digitalLookaheadMs) noexcept;
@@ -374,7 +377,6 @@ private:
                   "host sidechain ring must cover the alignment delay");
     std::array<std::array<float, kHostSidechainRing>, kMaxChannels> hostSidechainHistory{};
     int hostSidechainWrite = 0;
-    float delayHostSidechain(int channel, float value, int delay) noexcept;
     std::array<double, kMultiCompBands * kMaxChannels> multibandEnvelopes{};
     std::array<float, kMaxChannels> fetStartupInputPeak{{0.0f, 0.0f}};
     std::array<int, kMaxChannels> fetStartupActiveSamples{{0, 0}};
