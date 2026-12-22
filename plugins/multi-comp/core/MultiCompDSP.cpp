@@ -395,7 +395,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     lastAutoMakeup = false; firstBlock = true; lastConfig = {}; autoGainHoldSamples = 0;
     sidechainHPActive = false;
     noiseState = 0x6d2b79f5u;
-    multibandEnvelopes.fill(1.0f);
+    multibandEnvelopes.fill(1.0);
     prepareCrossovers();
     activeBandMask = 0;
     rebuildMultibandTopology(0x0f);
@@ -463,7 +463,7 @@ void MultiCompDSP::reset()
     bypassWrite = 0;
     for (auto& line : sidechainListenDelay) std::fill(line.begin(), line.end(), 0.0f);
     sidechainListenWrite = {{0, 0}};
-    multibandEnvelopes.fill(1.0f);
+    multibandEnvelopes.fill(1.0);
     activeBandMask = 0;
     rebuildMultibandTopology(0x0f);
     globalMixSmoother.snap(globalMixTarget(currentMode()));
@@ -1067,7 +1067,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         knobsStart = true;
         if (mode == MultiCompMode::Multiband)
         {
-            multibandEnvelopes.fill(1.0f);
+            multibandEnvelopes.fill(1.0);
             resetCrossovers();
         }
         if (lastConfig.mode < 0)
@@ -1115,7 +1115,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         previousOptoOwnSidechainValid = {{false, false}};
         if (mode == MultiCompMode::Multiband)
         {
-            multibandEnvelopes.fill(1.0f);
+            multibandEnvelopes.fill(1.0);
             resetCrossovers();
         }
     }
@@ -2406,6 +2406,9 @@ void MultiCompDSP::processDigitalRange(const float* const* in, const float* cons
         modes.delayDigitalBlock(ch, controls.delay, audioPhaseBlock[ch].data(), outputPhaseBlock[ch].data(),
                                 nSamples * factor);
     }
+    // The detector reads the key's level, rectified at the host rate in every
+    // layout: between the samples of a signed key the interpolation falls
+    // through zero, and high frequencies would read low.
     // With a single detector and steady controls, the key, envelope and
     // audio can run as separate passes. Reuse the upsample buffer once the
     // lookahead rings have consumed it.
@@ -2415,13 +2418,13 @@ void MultiCompDSP::processDigitalRange(const float* const* in, const float* cons
     {
         float* gains = audioPhaseBlock[0].data();
         const auto level = [&](int i) {
-            return shared ? std::max(std::abs(left[i]), std::abs(right[i])) : left[i];
+            return shared ? std::max(std::abs(left[i]), std::abs(right[i])) : std::abs(left[i]);
         };
-        float previous = previousOversampledSidechainValid[0] ? previousOversampledSidechain[0] : level(0);
+        float previous = previousOversampledSidechainValid[0] ? std::abs(previousOversampledSidechain[0]) : level(0);
         const int count = nSamples * factor;
         // A linearly interpolated key stays within its endpoint peaks. The
         // existing margin below the knee covers interpolation roundoff.
-        float peak = blockAbsPeak(left, nSamples, std::abs(previous));
+        float peak = blockAbsPeak(left, nSamples, previous);
         if (shared) peak = blockAbsPeak(right, nSamples, peak);
         if (std::max(peak, 1.0e-5f) < controls.belowKnee)
         {
@@ -2438,7 +2441,7 @@ void MultiCompDSP::processDigitalRange(const float* const* in, const float* cons
                     for (int j = 0; j < count; ++j)
                     {
                         const float sc = count == 1 ? current : interpolateOversampledSidechain(previous, current, j, count);
-                        gains[i * count + j] = controls.target(std::abs(sc));
+                        gains[i * count + j] = controls.target(sc);
                     }
                     previous = current;
                 }
@@ -2468,18 +2471,18 @@ void MultiCompDSP::processDigitalRange(const float* const* in, const float* cons
             const float peak = std::max(std::abs(left[i]), std::abs(right[i]));
             for (int ch = 0; ch < (shared ? 1 : nCh); ++ch)
             {
-                const float own = key[ch][i];
-                float current = own;
+                float current = std::abs(key[ch][i]);
                 if (linked)
-                    current = std::abs(own) * (1.0f - linkAmount) + peak * linkAmount;
+                    current = current * (1.0f - linkAmount) + peak * linkAmount;
                 else if (linkMode == 1)
-                    current = (ch == 0 ? left[i] + right[i] : left[i] - right[i]) * 0.5f;
-                const float previous = previousOversampledSidechainValid[ch] ? previousOversampledSidechain[ch] : current;
+                    current = std::abs(ch == 0 ? left[i] + right[i] : left[i] - right[i]) * 0.5f;
+                const float previous = previousOversampledSidechainValid[ch] ? std::abs(previousOversampledSidechain[ch])
+                                                                            : current;
                 for (int phase = 0; phase < factor; ++phase)
                 {
                     const float sc = factor == 1 ? current : interpolateOversampledSidechain(previous, current, phase, factor);
                     const int k = i * factor + phase;
-                    const float gain = modes.advanceDigitalEnvelope(ch, std::abs(sc), controls);
+                    const float gain = modes.advanceDigitalEnvelope(ch, sc, controls);
                     const auto render = [&](int channel) noexcept {
                         auto& sample = outputPhaseBlock[channel][k];
                         sample = drive(modes.renderDigital(sample, gain, mix, outputGain), i);
@@ -3232,8 +3235,10 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
     std::array<bool, kMultiCompBands> solos{};
     std::array<bool, kMultiCompBands> bypassed{};
     std::array<MultibandGainCurve, kMultiCompBands> curves{};
-    std::array<float, kMultiCompBands> attackCoeffs{};
-    std::array<float, kMultiCompBands> releaseCoeffs{};
+    // In double, as the envelopes: one step of a long release falls below the float spacing near unity gain, and
+    // the band would settle short of it for good.
+    std::array<double, kMultiCompBands> attackCoeffs{};
+    std::array<double, kMultiCompBands> releaseCoeffs{};
     std::array<float, kMultiCompBands> makeupGains{};
     std::array<const float*, kMultiCompBands> makeupMoves{};
     bool anySolo = false;
@@ -3246,8 +3251,8 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                               params.mbRatio[bandIndex].load(std::memory_order_relaxed));
         const float attack = std::max(0.0001f, params.mbAttack[bandIndex].load(std::memory_order_relaxed) * 0.001f);
         const float release = std::max(0.001f, params.mbRelease[bandIndex].load(std::memory_order_relaxed) * 0.001f);
-        attackCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (attack * sampleRate)));
-        releaseCoeffs[bandIndex] = static_cast<float>(std::exp(-1.0f / (release * sampleRate)));
+        attackCoeffs[bandIndex] = std::exp(-1.0 / (attack * sampleRate));
+        releaseCoeffs[bandIndex] = std::exp(-1.0 / (release * sampleRate));
         const float makeupDb = params.mbMakeup[bandIndex].load(std::memory_order_relaxed);
         makeupGains[bandIndex] = decibelsToGain(makeupDb);
         if (knobsStart) bandMakeupRamps[bandIndex].snap(makeupDb);
@@ -3281,7 +3286,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
             }
         }
         for (int band = 0; band < kMultiCompBands; ++band)
-            multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + 1)] = 1.0f;
+            multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + 1)] = 1.0;
     }
     rightBandHistory = nCh > 1;
     for (int band = 0; band < kMultiCompBands; ++band)
@@ -3427,7 +3432,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         {
             // Advance the four independent envelopes together. The audio
             // is also the key, so take every target before any gain.
-            float env[kMultiCompBands];
+            double env[kMultiCompBands];
             for (int b = 0; b < kMultiCompBands; ++b) env[b] = multibandEnvelopes[b * kMaxChannels + ch];
             for (int b = 0; b < kMultiCompBands; ++b)
                 curves[b].targets(bands[b][ch].data(), multibandTargets[b].data(), nSamples);
@@ -3436,10 +3441,11 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 for (int b = 0; b < kMultiCompBands; ++b)
                 {
                     const float target = multibandTargets[b][i];
-                    const float c = target < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
-                    env[b] = c * env[b] + (1.0f - c) * target;
-                    minimumGain[b] = std::min(minimumGain[b], env[b]);
-                    bands[b][ch][i] *= env[b] * makeupGains[b];
+                    const double c = target < env[b] ? attackCoeffs[b] : releaseCoeffs[b];
+                    env[b] = c * env[b] + (1.0 - c) * target;
+                    const float gain = static_cast<float>(env[b]);
+                    minimumGain[b] = std::min(minimumGain[b], gain);
+                    bands[b][ch][i] *= gain * makeupGains[b];
                 }
             }
             for (int b = 0; b < kMultiCompBands; ++b)
@@ -3455,26 +3461,26 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 const size_t bandIndex = static_cast<size_t>(band);
                 const bool solo = solos[bandIndex];
                 const bool mutedBySolo = anySolo && !solo;
-                float& envelope = multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + ch)];
+                double& envelope = multibandEnvelopes[static_cast<size_t>(band * kMaxChannels + ch)];
                 if ((activeBandMask & static_cast<std::uint8_t>(1u << band)) == 0)
                 {
-                    envelope = 1.0f;
+                    envelope = 1.0;
                     continue;
                 }
                 if (mutedBySolo)
                 {
                     std::fill(bands[bandIndex][static_cast<size_t>(ch)].begin(),
                               bands[bandIndex][static_cast<size_t>(ch)].begin() + nSamples, 0.0f);
-                    envelope = 1.0f;
+                    envelope = 1.0;
                     continue;
                 }
                 if (bypassed[bandIndex])
                 {
-                    envelope = 1.0f;
+                    envelope = 1.0;
                     continue;
                 }
-                const float attack = attackCoeffs[bandIndex];
-                const float release = releaseCoeffs[bandIndex];
+                const double attack = attackCoeffs[bandIndex];
+                const double release = releaseCoeffs[bandIndex];
                 const float makeupGain = makeupGains[bandIndex];
                 // Each split channel has its own detector. A unity target
                 // still advances the release envelope and contributes to the meter.
@@ -3486,10 +3492,11 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                 for (int i = 0; i < nSamples; ++i)
                 {
                     const float target = bandTargets[i];
-                    const float c = target < envelope ? attack : release;
-                    envelope = c * envelope + (1.0f - c) * target;
-                    audio[static_cast<size_t>(i)] *= envelope * makeupGain;
-                    minimumGain[bandIndex] = std::min(minimumGain[bandIndex], envelope);
+                    const double c = target < envelope ? attack : release;
+                    envelope = c * envelope + (1.0 - c) * target;
+                    const float gain = static_cast<float>(envelope);
+                    audio[static_cast<size_t>(i)] *= gain * makeupGain;
+                    minimumGain[bandIndex] = std::min(minimumGain[bandIndex], gain);
                 }
                 moveMakeup(bandIndex, ch);
             }
@@ -3498,11 +3505,7 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
         {
             float sum = 0.0f;
             for (int band = 0; band < kMultiCompBands; ++band) sum += bands[static_cast<size_t>(band)][static_cast<size_t>(ch)][static_cast<size_t>(i)];
-            sum *= multibandOutputGains[static_cast<size_t>(i)];
-            float limited = sum;
-            if (std::abs(limited) > 1.5f)
-                limited = std::copysign(1.5f + 0.5f * std::tanh((std::abs(limited) - 1.5f) * 2.0f), limited);
-            output[ch][i] = drive(limited, i);
+            output[ch][i] = drive(sum * multibandOutputGains[static_cast<size_t>(i)], i);
         }
     }
     // dB is monotonic, so convert only the lowest gain across frames and channels.

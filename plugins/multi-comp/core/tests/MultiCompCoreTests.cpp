@@ -854,6 +854,44 @@ void prepareOptoDynamicsDsp(MultiCompDSP& dsp, float peakReduction,
     dsp.prepare(48000.0, 256);
 }
 
+// PEAK REDUCTION starts to act without a step: a hot low tone, where the cell reduces most, with the knob moved by a
+// quarter at a time from where the reference leaves the signal alone.
+void testOptoPeakReductionHasNoStep()
+{
+    constexpr int block = 256, read = 38400, count = 48000;
+    constexpr double hz = 100.0;
+    const auto level = [&](float peakReduction) {
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, peakReduction);
+        double power = 0.0;
+        for (int pos = 0; pos < count; pos += block)
+        {
+            float input[block], output[block];
+            for (int i = 0; i < block; ++i)
+                input[i] = static_cast<float>(std::sin(2.0 * kPi * hz * (pos + i) / 48000.0));
+            const float* in[]{input};
+            float* out[]{output};
+            dsp.processBlock(in, out, 1, block);
+            for (int i = 0; i < block; ++i)
+                if (pos + i >= read) power += static_cast<double>(output[i]) * output[i];
+        }
+        return 10.0 * std::log10(2.0 * power / (count - read));
+    };
+    const double untouched = level(0.0f), at10 = level(10.0f);
+    double previous = at10, step = 0.0;
+    float where = 10.0f;
+    for (float peakReduction = 10.25f; peakReduction <= 20.0f; peakReduction += 0.25f)
+    {
+        const double now = level(peakReduction);
+        if (!(std::abs(now - previous) <= step)) { step = std::abs(now - previous); where = peakReduction; }
+        previous = now;
+    }
+    std::printf("opto low PEAK REDUCTION, 100 Hz at 0 dBFS: 10 moves the level by %.4f dB, 20 by %.2f; a quarter turns it "
+                "by %.2f dB at most (at %.2f)\n", at10 - untouched, previous - untouched, step, static_cast<double>(where));
+    require(std::abs(at10 - untouched) < 0.001, "Opto leaves the signal alone at Peak Reduction 10");
+    require(step < 1.0, "Opto's Peak Reduction has no step where it starts to act");
+}
+
 void testOptoLightReductionHarmonics()
 {
     // A 1 kHz tone from rest, read over 100 ms around 0.4 s at the Gain knob's 25: the reference's third harmonic
@@ -3793,6 +3831,35 @@ void testCrossoverFlatness()
     std::puts("LR4 standard magnitude flatness: 44.1/48/96 kHz, two 3-split configurations OK");
 }
 
+// The lowest corners at the highest host rates, where float coefficients put the poles off the corner they were
+// designed for: the split summed up to 0.73 dB off flat.
+void testCrossoverFlatnessAtHighRates()
+{
+    double worst = 0.0;
+    for (const double rate : {96000.0, 176400.0, 192000.0})
+        for (const float corner : {20.0f, 25.0f, 30.0f, 40.0f, 60.0f})
+            for (const double hz : {20.0, 30.0, 60.0})
+            {
+                DuskCrossover split;
+                split.prepare(rate, corner);
+                const int count = static_cast<int>(rate * 2.0), measure = static_cast<int>(rate);
+                double inPower = 0.0, outPower = 0.0;
+                for (int n = 0; n < count; ++n)
+                {
+                    const float x = static_cast<float>(0.25 * std::sin(2.0 * 3.14159265358979323846 * hz * n / rate));
+                    float low, high;
+                    split.processStandard(x, low, high);
+                    if (n < measure) continue;
+                    inPower += static_cast<double>(x) * x;
+                    outPower += static_cast<double>(low + high) * (low + high);
+                }
+                const double error = std::abs(10.0 * std::log10(outPower / inPower));
+                worst = std::isfinite(error) ? std::max(worst, error) : std::numeric_limits<double>::infinity();
+            }
+    std::printf("LR4 magnitude, corners of 20 to 60 Hz at 96 to 192 kHz: worst %.3f dB off flat\n", worst);
+    require(worst < 0.1, "a low crossover sums flat at 96 to 192 kHz");
+}
+
 void testStaticCurves()
 {
     const duskaudio::MultiCompMode modes[] = {
@@ -6242,6 +6309,12 @@ float gainReductionAfterLongRelease(duskaudio::MultiCompMode mode, double sample
     dsp.setParameter(MultiCompDSP::Parameter::DigitalThreshold, -45.0f);
     dsp.setParameter(MultiCompDSP::Parameter::DigitalRatio, 20.0f);
     dsp.setParameter(MultiCompDSP::Parameter::DigitalRelease, 5000.0f);
+    for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+    {
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -30.0f);
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 10.0f);
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Release, 1000.0f);
+    }
     std::array<float, kBlock> left{}, outLeft{}, outRight{};
     const float* input[] = {left.data(), left.data()};
     float* output[] = {outLeft.data(), outRight.data()};
@@ -6269,7 +6342,7 @@ void testLongReleaseSettlesAtHighRates()
 {
     using duskaudio::MultiCompMode;
     for (const MultiCompMode mode : {MultiCompMode::FetBlue, MultiCompMode::StudioVCA,
-                                     MultiCompMode::Digital})
+                                     MultiCompMode::Digital, MultiCompMode::Multiband})
     {
         const float base = gainReductionAfterLongRelease(mode, 48000.0, 0);
         const float high = gainReductionAfterLongRelease(mode, 192000.0, 2);
@@ -8555,6 +8628,47 @@ void testSidechainLowShelfHoldsItsResponse()
     std::printf("sidechain low shelf: worst %.3e dB (bound %.0e); stereo block path bit-identical\n", worst, kBoundDb);
 }
 
+// The sidechain EQ's high shelf against the analogue S = 1 shelf it stands for, up to 20 kHz: a bilinear one is
+// squeezed against Nyquist, 3.6 dB off with its corner at 16 kHz in a 44.1 kHz session.
+void testSidechainHighShelfHoldsItsResponse()
+{
+    constexpr double pi = 3.14159265358979323846, kBoundDb = 1.3;
+    const auto analogueDb = [](double corner, double gainDb, double hz) {
+        const double A = std::pow(10.0, gainDb / 40.0), x = hz / corner, middle = 2.0 * A * x * x;
+        const double top = (1.0 - A * x * x) * (1.0 - A * x * x) + middle, bottom = (A - x * x) * (A - x * x) + middle;
+        return 10.0 * std::log10(A * A * top / bottom);
+    };
+    double worst = 0.0;
+    for (const double rate : {44100.0, 48000.0, 96000.0, 192000.0, 768000.0})
+    {
+        double rateWorst = 0.0;
+        for (const float corner : {2000.0f, 8000.0f, 16000.0f})
+            for (const float gainDb : {12.0f, -12.0f})
+                for (const double hz : {200.0, 2000.0, 5000.0, 10000.0, 15000.0, 20000.0})
+                {
+                    duskaudio::MultiCompSidechainEQ eq;
+                    eq.prepare(rate);
+                    eq.setHighShelf(corner, gainDb);   // the low shelf stays at its 0 dB default
+                    const int settle = static_cast<int>(rate * 0.01), measure = static_cast<int>(rate * 0.1);
+                    double inPower = 0.0, outPower = 0.0;
+                    for (int n = 0; n < settle + measure; ++n)
+                    {
+                        const float x = static_cast<float>(0.25 * std::sin(2.0 * pi * hz * n / rate + 0.3));
+                        const float y = eq.process(x);
+                        if (n < settle) continue;
+                        inPower += static_cast<double>(x) * x;
+                        outPower += static_cast<double>(y) * y;
+                    }
+                    const double error = 10.0 * std::log10(outPower / inPower) - analogueDb(corner, gainDb, hz);
+                    rateWorst = std::isfinite(error) ? std::max(rateWorst, std::abs(error))
+                                                     : std::numeric_limits<double>::infinity();
+                }
+        worst = std::max(worst, rateWorst);
+        std::printf("sidechain high shelf: %6.0f Hz worst %.3f dB off the analogue shelf\n", rate, rateWorst);
+    }
+    require(worst < kBoundDb, "the sidechain EQ's high shelf holds its response up to 20 kHz at every rate");
+}
+
 // Bus's own sidechain shelves run at the mode rate, in its feedback detector. The low shelf's effect on a 30 Hz tone
 // (the output level at +/-12 dB re the same render at 0 dB, where the shelf is bypassed) must not depend on the mode
 // rate it runs at: 48 kHz (48 kHz Off) and 192 / 384 / 768 kHz (192 kHz Off / 2x / 4x). The 0 dB renders themselves
@@ -8563,11 +8677,14 @@ void testSidechainLowShelfHoldsItsResponse()
 // -10.70 at 384 and -4.27 at 768. Bound: 0.02 dB. The spread alone passes a shelf that never runs (every effect 0),
 // so each effect must also move the level the way its gain asks, by at least kShelfActsDb: the shelf moves it by
 // about 10 dB, and only a shelf that does not act falls under 1.
-void testBusSidechainLowShelfAtEveryModeRate()
+// The high shelf's 16 kHz corner on a 20 kHz tone, which moves the level by about 7.5 dB: a bilinear shelf at 48 kHz
+// was up to 2.8 dB off the effect it has at 768 kHz, the matched one 0.9 dB.
+void checkBusSidechainShelfAtEveryModeRate(const char* name, MultiCompDSP::Parameter frequency,
+                                           MultiCompDSP::Parameter gain, float cornerHz, double toneHz, double kBoundDb)
 {
     constexpr double kShelfActsDb = 1.0;
     using Parameter = MultiCompDSP::Parameter;
-    const auto levelDb = [](double rate, int setting, float lowGainDb) {
+    const auto levelDb = [=](double rate, int setting, float shelfGainDb) {
         constexpr int kBlock = 512;
         MultiCompDSP dsp;
         dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Bus));
@@ -8576,8 +8693,8 @@ void testBusSidechainLowShelfAtEveryModeRate()
         dsp.setParameter(Parameter::AutoMakeup, 0.0f);
         dsp.setParameter(Parameter::SidechainHP, 0.0f);
         configureStrongCompression(dsp, static_cast<int>(duskaudio::MultiCompMode::Bus));
-        dsp.setParameter(Parameter::ScLowFreq, 60.0f);
-        dsp.setParameter(Parameter::ScLowGain, lowGainDb);
+        dsp.setParameter(frequency, cornerHz);
+        dsp.setParameter(gain, shelfGainDb);
         dsp.prepare(rate, kBlock);
         const int total = static_cast<int>(rate * 1.5), measureFrom = static_cast<int>(rate);
         std::array<float, kBlock> input{}, output{};
@@ -8589,7 +8706,7 @@ void testBusSidechainLowShelfAtEveryModeRate()
             const int n = std::min(kBlock, total - start);
             for (int i = 0; i < n; ++i)
                 input[static_cast<size_t>(i)] = static_cast<float>(
-                    0.25 * std::sin(2.0 * 3.14159265358979323846 * 30.0 * (start + i) / rate));
+                    0.25 * std::sin(2.0 * 3.14159265358979323846 * toneHz * (start + i) / rate));
             dsp.processBlock(in, out, 1, n);
             for (int i = 0; i < n; ++i)
                 if (start + i >= measureFrom)
@@ -8603,7 +8720,6 @@ void testBusSidechainLowShelfAtEveryModeRate()
     struct ModeRate { double hostRate; int setting; };
     constexpr std::array<ModeRate, 4> modeRates{{{48000.0, kOversamplingOffSetting}, {192000.0, kOversamplingOffSetting},
                                                 {192000.0, kOversampling2xSetting}, {192000.0, kOversampling4xSetting}}};
-    constexpr double kBoundDb = 0.02;
     int idle = 0;
     for (float gainDb : {12.0f, -12.0f})
     {
@@ -8614,20 +8730,32 @@ void testBusSidechainLowShelfAtEveryModeRate()
                 - levelDb(modeRate.hostRate, modeRate.setting, 0.0f);
             const int factor = modeRate.setting == kOversampling4xSetting ? 4
                 : modeRate.setting == kOversampling2xSetting ? 2 : 1;
-            // A boost into the detector compresses the 30 Hz tone harder (the level falls), a cut softer.
+            // A boost into the detector compresses the tone harder (the level falls), a cut softer.
             const bool acts = gainDb > 0.0f ? effect <= -kShelfActsDb : effect >= kShelfActsDb;
             if (!acts) ++idle;
-            std::printf("bus sidechain low shelf %+.0f dB @ 60 Hz: mode rate %6.0f Hz, 30 Hz level %+.4f dB re 0 dB%s\n",
-                        static_cast<double>(gainDb), modeRate.hostRate * factor, effect,
-                        acts ? "" : " (the shelf does not act)");
+            std::printf("bus sidechain %s shelf %+.0f dB @ %.0f Hz: mode rate %6.0f Hz, %.0f Hz level %+.4f dB re 0 dB%s\n",
+                        name, static_cast<double>(gainDb), static_cast<double>(cornerHz), modeRate.hostRate * factor, toneHz,
+                        effect, acts ? "" : " (the shelf does not act)");
             lowest = std::min(lowest, effect);
             highest = std::max(highest, effect);
         }
-        std::printf("bus sidechain low shelf %+.0f dB: spread over the mode rates %.4f dB (bound %.2f)\n",
-                    static_cast<double>(gainDb), highest - lowest, kBoundDb);
-        require(highest - lowest < kBoundDb, "Bus's sidechain low shelf acts the same at every mode rate to 768 kHz");
+        std::printf("bus sidechain %s shelf %+.0f dB: spread over the mode rates %.4f dB (bound %.2f)\n",
+                    name, static_cast<double>(gainDb), highest - lowest, kBoundDb);
+        require(highest - lowest < kBoundDb, "Bus's sidechain shelves act the same at every mode rate to 768 kHz");
     }
-    require(idle == 0, "Bus's sidechain low shelf moves the 30 Hz level the way its gain asks at every mode rate");
+    require(idle == 0, "Bus's sidechain shelves move the level the way their gain asks at every mode rate");
+}
+
+void testBusSidechainLowShelfAtEveryModeRate()
+{
+    checkBusSidechainShelfAtEveryModeRate("low", MultiCompDSP::Parameter::ScLowFreq, MultiCompDSP::Parameter::ScLowGain,
+                                          60.0f, 30.0, 0.02);
+}
+
+void testBusSidechainHighShelfAtEveryModeRate()
+{
+    checkBusSidechainShelfAtEveryModeRate("high", MultiCompDSP::Parameter::ScHighFreq, MultiCompDSP::Parameter::ScHighGain,
+                                          16000.0f, 20000.0, 1.0);
 }
 
 // The host sees one latency in every mode: each block's output is padded to the
@@ -15662,6 +15790,74 @@ void testVcaOutputHeadroom()
     requireParity(worstAbsolute < 0.01, "VCA preserves the reference VCA output headroom at +20 dB gain");
 }
 
+// DRIVE's HARD curve: past full scale its knee fell again, and a peak over it came out quieter than one at it.
+void testHardDriveIsMonotonic()
+{
+    double fall = 0.0;
+    for (int amount = 1; amount <= 100; ++amount)
+        for (const float sign : {1.0f, -1.0f})
+        {
+            float highest = 0.0f;
+            for (int i = 0; i <= 4000; ++i)
+            {
+                const float y = sign * duskaudio::applyCoreDistortion(sign * static_cast<float>(i) * 0.001f,
+                    duskaudio::DistortionType::Hard, static_cast<float>(amount) * 0.01f);
+                fall = std::max(fall, static_cast<double>(highest - y));
+                highest = std::max(highest, y);
+            }
+        }
+    std::printf("DRIVE HARD: the output falls by %.4f at most as the input rises to 4\n", fall);
+    require(fall < 1.0e-6, "DRIVE HARD never falls as its input rises");
+}
+
+// DIGITAL and MULTIBAND with nothing to compress: a gain and no more, on a signal over full scale and on one brought
+// there by OUTPUT. Digital clipped at +6 dBFS and Multiband limited from +3.5 dBFS (23 % distortion here).
+void testCleanModesKeepTheirHeadroom()
+{
+    using P = MultiCompDSP::Parameter;
+    constexpr int kBlock = 256;
+    constexpr double rate = 48000.0, hz = 1000.0, pi = 3.14159265358979323846, outDb = 12.0;
+    for (const auto mode : {duskaudio::MultiCompMode::Digital, duskaudio::MultiCompMode::Multiband})
+        for (const float outputDb : {0.0f, 18.0f})
+        {
+            MultiCompDSP dsp;
+            dsp.setMode(static_cast<int>(mode));
+            dsp.setParameter(P::DigitalRatio, 1.0f);
+            dsp.setParameter(P::DigitalOutput, outputDb);
+            dsp.setParameter(P::MbOutput, outputDb);
+            for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+                dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 1.0f);
+            dsp.prepare(rate, kBlock);
+            const double amplitude = std::pow(10.0, (outDb - outputDb) / 20.0);
+            const int from = 24000, count = 48000;
+            std::array<float, kBlock> input{}, left{}, right{};
+            const float* in[] = {input.data(), input.data()};
+            float* out[] = {left.data(), right.data()};
+            double re = 0.0, im = 0.0, power = 0.0;
+            for (int start = 0; start < from + count; start += kBlock)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                    input[static_cast<size_t>(i)] = static_cast<float>(amplitude * std::sin(2.0 * pi * hz * (start + i) / rate));
+                dsp.processBlock(in, out, 2, kBlock);
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    if (start + i < from || start + i >= from + count) continue;
+                    const double phase = 2.0 * pi * hz * (start + i) / rate, y = left[static_cast<size_t>(i)];
+                    re += y * std::cos(phase);
+                    im += y * std::sin(phase);
+                    power += y * y;
+                }
+            }
+            const double tone = 2.0 * (re * re + im * im) / count;   // the fundamental's share of `power`
+            const double level = 10.0 * std::log10(2.0 * power / count);
+            const double distortion = 100.0 * std::sqrt(std::max(0.0, power - tone) / tone);
+            std::printf("headroom, mode %d at 1:1, OUTPUT %+.0f dB: %+.3f dBFS (want %+.0f), distortion %.3f %%\n",
+                        static_cast<int>(mode), static_cast<double>(outputDb), level, outDb, distortion);
+            require(std::abs(level - outDb) < 0.05 && distortion < 0.1,
+                    "DIGITAL and MULTIBAND leave a signal over full scale clean");
+        }
+}
+
 void testPublishedGainReductionRange()
 {
     MultiCompDSP dsp;
@@ -16552,6 +16748,62 @@ void testFetBlueScFilterTiltsTheDetector()
     }
 }
 
+// The SC Filter's effect on the settled level of a -10 dBFS tone, in minus out (dB): 4:1, Input .5.
+double fetBlueScFilterEffectDb(double rate, int oversampling, double hz)
+{
+    using P = MultiCompDSP::Parameter;
+    constexpr int kBlock = 512;
+    std::array<double, 2> power{};
+    for (const bool on : {false, true})
+    {
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FetBlue));
+        dsp.setOversampling(oversampling);
+        dsp.setParameter(P::FetInput, 10.0f);
+        dsp.setParameter(P::FetBlueRatio, 2.0f);
+        dsp.setParameter(P::FetBlueScFilter, on ? 1.0f : 0.0f);
+        dsp.prepare(rate, kBlock);
+        const int count = static_cast<int>(rate * 1.2), measure = static_cast<int>(rate * 0.9);
+        std::array<float, kBlock> input{}, left{}, right{};
+        const float* in[] = {input.data(), input.data()};
+        float* out[] = {left.data(), right.data()};
+        for (int start = 0; start < count; start += kBlock)
+        {
+            const int n = std::min(kBlock, count - start);
+            for (int i = 0; i < n; ++i)
+                input[static_cast<size_t>(i)] = static_cast<float>(std::pow(10.0, -0.5)
+                    * std::sin(2.0 * kFetBluePi * hz * (start + i) / rate));
+            dsp.processBlock(in, out, 2, n);
+            for (int i = 0; i < n; ++i)
+                if (start + i >= measure)
+                    power[on ? 1 : 0] += static_cast<double>(left[static_cast<size_t>(i)]) * left[static_cast<size_t>(i)];
+        }
+    }
+    return 10.0 * std::log10(power[1] / power[0]);
+}
+
+// The same filter at every rate the voice runs at, against 48 kHz at 2X, where it was measured. Designed at each rate
+// on its own, its top shelf warped with the rate and the reduction moved by up to 2.1 dB.
+void testFetBlueScFilterHoldsAtEveryRate()
+{
+    double worst = 0.0;
+    for (const double hz : {100.0, 1000.0, 4100.0})
+    {
+        const double measured = fetBlueScFilterEffectDb(48000.0, kOversampling2xSetting, hz);
+        for (const double rate : {44100.0, 48000.0, 96000.0})
+            for (const int oversampling : {kOversamplingOffSetting, kOversampling2xSetting, kOversampling4xSetting})
+            {
+                const double effect = fetBlueScFilterEffectDb(rate, oversampling, hz);
+                std::printf("FET BLUE SC Filter %5.0f Hz at %5.0f Hz x%d: in minus out %+.2f dB (48 kHz x2 %+.2f)\n", hz, rate,
+                            1 << oversampling, effect, measured);
+                worst = std::isfinite(effect) ? std::max(worst, std::abs(effect - measured))
+                                              : std::numeric_limits<double>::infinity();
+            }
+    }
+    std::printf("FET BLUE SC Filter: worst %.2f dB off its 48 kHz x2 effect\n", worst);
+    require(worst < 0.5, "FET BLUE's SC Filter does the same at every rate and OVERSAMPLING setting");
+}
+
 static int runCoreTests(int argc, char** argv);
 
 int main(int argc, char** argv)
@@ -16608,6 +16860,21 @@ int main(int argc, char** argv)
     // The second alone, so its proof can show it failing on a core that fails the first before reaching it.
     if (argc == 2 && std::strcmp(argv[1], "--bus-sidechain-low-shelf") == 0)
     { testBusSidechainLowShelfAtEveryModeRate(); return 0; }
+    // Each also in the default run; separately reachable for its break-first proof.
+    if (argc == 2 && std::strcmp(argv[1], "--sidechain-high-shelf") == 0)
+    { testSidechainHighShelfHoldsItsResponse(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--bus-sidechain-high-shelf") == 0)
+    { testBusSidechainHighShelfAtEveryModeRate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--crossover-high-rates") == 0)
+    { testCrossoverFlatnessAtHighRates(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--drive-hard") == 0)
+    { testHardDriveIsMonotonic(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--clean-headroom") == 0)
+    { testCleanModesKeepTheirHeadroom(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-sc-filter-rates") == 0)
+    { testFetBlueScFilterHoldsAtEveryRate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-low-reduction") == 0)
+    { testOptoPeakReductionHasNoStep(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-opto") == 0)
     { testOptoWideDetectorCharge(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-vca") == 0)
@@ -17102,6 +17369,7 @@ int main(int argc, char** argv)
 
 static void runOptoGates()
 {
+    testOptoPeakReductionHasNoStep();
     testOptoDriveApplicability();
     testVcaSidechainTilt();
     testVcaLawParityGates();
@@ -17151,6 +17419,8 @@ static void runFetGates()
 
 static void runSignalGates()
 {
+    testHardDriveIsMonotonic();
+    testCleanModesKeepTheirHeadroom();
     testPublishedGainReductionRange();
     testAllModesAreMonoSafe();
     testOversamplingBlockSizeInvariance();
@@ -17188,6 +17458,7 @@ static void runSignalGates()
     testOptoExternalKeyRouting();
     testPrepareAtDefaultRateAndFactor();
     testCrossoverFlatness();
+    testCrossoverFlatnessAtHighRates();
     testStaticCurves();
     testEnvelopeAndReset();
     testMixBypassAndBlockEdges();
@@ -17218,7 +17489,9 @@ static void runSignalGates()
     testMultibandMixAlignment();
     testSidechainEq();
     testSidechainLowShelfHoldsItsResponse();
+    testSidechainHighShelfHoldsItsResponse();
     testBusSidechainLowShelfAtEveryModeRate();
+    testBusSidechainHighShelfAtEveryModeRate();
     testMultibandBypassAndZeroLatency();
     testHostLatencyIsConstantAcrossModes();
     testMultibandDryPaddedToHostLatency();
@@ -17266,6 +17539,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueAmplifierMatchesReference();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
+    testFetBlueScFilterHoldsAtEveryRate();
     testFetBlueReleasesWithoutDeepening();
 }
 

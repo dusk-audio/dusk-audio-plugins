@@ -375,7 +375,7 @@ private:
     std::array<std::array<float, kHostSidechainRing>, kMaxChannels> hostSidechainHistory{};
     int hostSidechainWrite = 0;
     float delayHostSidechain(int channel, float value, int delay) noexcept;
-    std::array<float, kMultiCompBands * kMaxChannels> multibandEnvelopes{};
+    std::array<double, kMultiCompBands * kMaxChannels> multibandEnvelopes{};
     std::array<float, kMaxChannels> fetStartupInputPeak{{0.0f, 0.0f}};
     std::array<int, kMaxChannels> fetStartupActiveSamples{{0, 0}};
     std::array<int, kMaxChannels> fetStartupSilentSamples{{0, 0}};

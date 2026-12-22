@@ -289,7 +289,7 @@ private:
 // Designed and run in float, the shelf missed its own response by up to 0.03 dB at 48 kHz, 0.17 dB at 192, 0.77 dB at
 // 384 and 8.9 dB at 768; designed in double with the coefficients rounded to float, still 0.56 and 3.98 dB. With double
 // coefficients and state it holds within 2e-7 dB at every rate to 768 kHz. The high shelf's corner (2 kHz and up) is
-// far enough above that its float design stays within 1e-3 dB at all of them. Normalised by division, so at 0 dB the
+// far enough above that float coefficients cost it under 1e-3 dB there. Normalised by division, so at 0 dB the
 // section is the exact identity (b0 = 1, b1 = a1, b2 = a2), as the float design is at the default 100 Hz.
 inline BiquadCoeffsDouble sidechainLowShelfCoeffs(double fs, float frequency, float gainDb) noexcept
 {
@@ -308,6 +308,15 @@ inline BiquadCoeffsDouble sidechainLowShelfCoeffs(double fs, float frequency, fl
     const double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw);
     const double a2 = (A + 1.0) + (A - 1.0) * cosw - sqA2a;
     return {b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
+}
+
+// The sidechain EQ's high shelf, S = 1. Its corner reaches 16 kHz at the host rate, where a bilinear shelf squeezes the
+// rise against Nyquist (3.6 dB off the analogue shelf at 20 kHz at a 44.1 kHz rate): matched to the analogue magnitude
+// instead. At 0 dB the shelf is flat.
+inline BiquadCoeffs sidechainHighShelfCoeffs(double fs, float frequency, float gainDb) noexcept
+{
+    return gainDb != 0.0f ? Biquad::matchedShelf(fs, frequency, gainDb, std::sqrt(0.5), true)
+                          : Biquad::shelfSlope1(fs, frequency, gainDb, true);
 }
 
 // The sidechain EQ's low shelf section: TDF-II in double, DoubleBiquad's arithmetic, with the state exposed so the
@@ -364,7 +373,7 @@ public:
         if (std::abs(f - highFrequency) > 0.001f || std::abs(g - highGain) > 0.001f)
         {
             highFrequency = f; highGain = g;
-            high.setCoeffs(Biquad::shelfSlope1(sampleRate, f, g, true));
+            high.setCoeffs(sidechainHighShelfCoeffs(sampleRate, f, g));
         }
     }
     float process(float input) noexcept { return high.process(low.process(input)); }
@@ -983,8 +992,9 @@ inline float applyCoreDistortion(float input, DistortionType type, float amount)
     {
         float threshold = std::min(0.7f / (0.5f + amount * 0.5f), 0.95f);
         const float negThreshold = threshold * 0.9f;
-        if (wet > threshold) { const float diff = wet - threshold, n = diff / (1.0f - threshold); wet = threshold + diff / (1.0f + n * n); }
-        else if (wet < -negThreshold) { const float diff = std::abs(wet) - negThreshold, n = diff / (1.0f - negThreshold); wet = -negThreshold - diff / (1.0f + n * n); }
+        // The knee tops out at full scale and holds from there: past it, diff / (1 + n * n) falls again.
+        if (wet > threshold) { const float diff = std::min(wet, 1.0f) - threshold, n = diff / (1.0f - threshold); wet = threshold + diff / (1.0f + n * n); }
+        else if (wet < -negThreshold) { const float diff = std::min(std::abs(wet), 1.0f) - negThreshold, n = diff / (1.0f - negThreshold); wet = -negThreshold - diff / (1.0f + n * n); }
     }
     else if (type == DistortionType::Clip)
     {

@@ -1322,7 +1322,7 @@ public:
         if (rate != busSidechainRate || highF != busSidechainHighFrequency
             || highG != busSidechainHighGain)
             for (auto& filter : busSidechainHighShelf)
-                filter.setCoeffs(Biquad::shelfSlope1(rate, highF, highG, true));
+                filter.setCoeffs(sidechainHighShelfCoeffs(rate, highF, highG));
         busSidechainRate = rate;
         busSidechainHighPassFrequency = hp;
         busSidechainLowFrequency = lowF;
@@ -1812,19 +1812,11 @@ private:
             const double pole = (1.0 - k) / (1.0 + k);
             fetTapHighPass = {{0.5 * (1.0 + pole), -0.5 * (1.0 + pole), 0.0, -pole, 0.0}};
         }
-        // The voice's side-chain filter: each shelf (s + wz) / (s + wp), its corners prewarped, bilinear; the
-        // sections a voice leaves out pass the signal through.
+        // The voice's side-chain filter; the sections a voice leaves out pass the signal through.
         fetScFilter.fill({{1.0, 0.0, 0.0}});
         for (int i = 0; i < fetVoice->scFilterSections; ++i)
-        {
-            const auto prewarp = [rate](float hz) noexcept {
-                return 2.0 * rate * std::tan(pi * std::min(static_cast<double>(hz), 0.45 * rate) / rate);
-            };
-            const double wz = prewarp(fetVoice->scFilterZerosHz[static_cast<size_t>(i)]);
-            const double wp = prewarp(fetVoice->scFilterPolesHz[static_cast<size_t>(i)]);
-            const double k = 2.0 * rate;
-            fetScFilter[static_cast<size_t>(i)] = {{(k + wz) / (k + wp), (wz - k) / (k + wp), (wp - k) / (k + wp)}};
-        }
+            fetScFilter[static_cast<size_t>(i)] = fetScFilterShelf(
+                rate, fetVoice->scFilterZerosHz[static_cast<size_t>(i)], fetVoice->scFilterPolesHz[static_cast<size_t>(i)]);
         fetScFilterGain = std::pow(10.0, static_cast<double>(fetVoice->scFilterGainDb) / 20.0);
         fetAmplifierReference = decibelsToGain(fetVoice->amplifierReferenceDb);
         fetAmplifierInverse = 1.0f / fetAmplifierReference;
@@ -1835,6 +1827,33 @@ private:
             fetAnalyticA[i] = (pa - 2.0 * rate) / (pa + 2.0 * rate);
             fetAnalyticB[i] = (pb - 2.0 * rate) / (pb + 2.0 * rate);
         }
+    }
+
+    // One shelf of a voice's side-chain filter, (s + wz) / (s + wp), as b0 b1 a1: its corners prewarped, bilinear, at
+    // 96 kHz, the mode rate the voice was measured at. At any other rate the section keeps that response: the same
+    // pole in time, and the numerator that meets it at DC and at the top of the band. Bilinear at each rate instead,
+    // the top shelf warped with the rate and moved the reduction by up to 2.1 dB.
+    static std::array<double, 3> fetScFilterShelf(double rate, double zeroHz, double poleHz) noexcept
+    {
+        static constexpr double pi = 3.14159265358979323846, measuredRate = 96000.0;   // static: MSVC C3493
+        const auto prewarp = [](double hz) noexcept {
+            return 2.0 * measuredRate * std::tan(pi * std::min(hz, 0.45 * measuredRate) / measuredRate);
+        };
+        const double wz = prewarp(zeroHz), wp = prewarp(poleHz), k = 2.0 * measuredRate;
+        const double b0 = (k + wz) / (k + wp), b1 = (wz - k) / (k + wp), a1 = (wp - k) / (k + wp);
+        if (rate == measuredRate) return {{b0, b1, a1}};
+        // |c0 + c1 e^-jw|^2
+        const auto power = [](double c0, double c1, double w) noexcept {
+            return c0 * c0 + c1 * c1 + 2.0 * c0 * c1 * std::cos(w);
+        };
+        const double topHz = std::min(0.5 * rate, 20000.0);
+        const double w = 2.0 * pi * topHz / rate, measuredW = 2.0 * pi * topHz / measuredRate;
+        const double pole = -std::pow(-a1, measuredRate / rate);
+        const double sum = (b0 + b1) / (1.0 + a1) * (1.0 + pole);
+        const double top = power(b0, b1, measuredW) / power(1.0, a1, measuredW) * power(1.0, pole, w);
+        const double product = (sum * sum - top) / (2.0 * (1.0 - std::cos(w)));
+        const double n0 = 0.5 * (sum + std::sqrt(std::max(0.0, sum * sum - 4.0 * product)));
+        return {{n0, sum - n0, pole}};
     }
 
     // One sample through a first-order all-pass chain; returns the chain output.
@@ -8515,7 +8534,7 @@ public:
 
     static float renderDigital(float delayed, float gain, float mix, float outputGain) noexcept
     {
-        const float wet = std::clamp(delayed * gain * outputGain, -2.0f, 2.0f);
+        const float wet = delayed * gain * outputGain;
         // The dry half of the local mix takes the same delayed sample as the wet
         // half; blending against the undelayed input combs by the lookahead time.
         return wet * mix + delayed * (1.0f - mix);
