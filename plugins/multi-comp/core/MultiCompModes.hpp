@@ -18,6 +18,7 @@
 #include "MultiCompOptoStageOversampler.hpp"
 #include "MultiCompOptoStructuralHarmonics.hpp"
 #include "MultiCompFetAllLaw.hpp"
+#include "MultiCompFetBlueCellLaw.hpp"
 #include "MultiCompHelpers.hpp"
 #include "../../shared-daf/dsp/DuskFastMath.hpp"
 #include "../../shared-daf/dsp/DuskCrossover.hpp"
@@ -615,7 +616,8 @@ struct FetVoice
     bool measuredChain;
     std::array<float, kFetVoiceRatios> reductionSlopes, thresholdsDb, kneeWidthsDb, maximumDetectorLevelsDb;
     std::array<float, kFetVoiceRatios> attackScales, releaseScales;
-    // Each position's linear gain re the 4:1's (the ratio network loads the circuit), applied after the gain element.
+    // Each position's linear gain re the 4:1's (the ratio network loads the circuit). FET BLUE's gain element stands
+    // that much further up its own curve (MultiCompFetBlueCellLaw.hpp).
     std::array<float, kFetVoiceRatios> ratioGainsDb;
     std::array<float, 17> inputRelativeDb, outputRelativeDb;
     float inputTrimDb, outputTrimDb;
@@ -5735,6 +5737,7 @@ private:
         double kneeStep = 0.0;
         float inputGain = 1.0f, thresholdControlDb = 0.0f, attackPosition = 0.0f, releasePosition = 0.0f;
         float staticKnobK3 = 0.0f, outputGain = 1.0f, sr = 0.0f;
+        float elementGain = 1.0f;   // the gain element's at rest, re the 4:1's (FET BLUE)
         int ratioIndex = 0;
         bool external = false;
         bool scFilter = false;   // the voice's side-chain filter switched in (FET BLUE's SC Filter)
@@ -5783,8 +5786,10 @@ private:
                 [](float step) noexcept { return decibelsToGain(4.0f * (step - 3.0f)); });
             k.inputGain *= headroomGain;
             k.outputGain /= headroomGain;
-            k.outputGain *= memoized(fetRatioGainMemo, static_cast<float>(k.ratioIndex), [voice](float position) noexcept {
+            const float ratioGain = memoized(fetRatioGainMemo, static_cast<float>(k.ratioIndex), [voice](float position) noexcept {
                 return decibelsToGain(voice->ratioGainsDb[static_cast<size_t>(position)]); });
+            // Ratio None has the element switched out: its gain is the output's.
+            (k.ratioIndex == voice->noReduction ? k.outputGain : k.elementGain) *= ratioGain;
             k.scFilter = p.fetBlueScFilter.load(std::memory_order_relaxed);
         }
         k.sr = static_cast<float>(fs * osFactor);
@@ -5810,13 +5815,13 @@ private:
         s.carryValid = s.carryValid && lanesM<L>(held);
     }
 
-    // The active voice's amplifier (FetVoice::amplifierPieces) on one sample behind the gain element. Past the
+    // The active voice's amplifier (FetVoice::amplifierPieces) on one sample behind the gain element, `x` in the
+    // amplifier's coordinates. Past the
     // fitted range it holds its end values: the last piece's end tangent turns down (-0.04 at FET BLUE's top), and
     // extended along it the output fell as the drive rose and crossed zero near 4.5 times the edge.
-    float fetAmplifierSample(float y) const noexcept
+    float fetAmplifierSample(float x) const noexcept
     {
         const FetVoice& v = *fetVoice;
-        const float x = y * fetAmplifierInverse;
         const float* breaks = v.amplifierBreaks;
         const int last = v.amplifierPieces;
         if (x <= breaks[0])
@@ -6166,7 +6171,8 @@ private:
         if constexpr (paired)
             if (!first) appliedGain = s.envelope + Kf(0.25f) * (incoming - s.envelope);
         F compressed = gainedAhead * appliedGain;
-        F colourGain = incoming;
+        // FET BLUE's gain element bends the signal by the gain it applies; FET BLACK's colour stage reads the incoming one.
+        F colourGain = fetVoice->measuredChain ? incoming : appliedGain;
         if (terms.allButtons)
         {
             // All buttons play 1.2 dB louder below the threshold; the colour stage reads the whole gain.
@@ -6196,8 +6202,14 @@ private:
         if (fetVoice->measuredChain)
             saturated = fetC6MeasuredColour<L, paired>(s, k, compressed, refresh, post.incoming);
         else if (fetVoice->amplifierPieces > 0)
+        {
+            const bool element = k.ratioIndex != fetVoice->noReduction;
+            const auto& law = fetBlueCell::kTables[static_cast<size_t>(k.ratioIndex)];
+            const F x = compressed * Kf(fetAmplifierInverse * k.elementGain), gain = post.incoming * Kf(k.elementGain);
             saturated = whereF<L>(all, compressed, [&](int lane) noexcept {
-                return fetAmplifierSample(laneF<L>(compressed, lane)); });
+                const float bent = element ? fetBlueCell::bend(laneF<L>(x, lane), laneF<L>(gain, lane), law) : laneF<L>(x, lane);
+                return fetAmplifierSample(bent); });
+        }
 
         // The output stage. The sag gain (All-buttons only) and this arm's recovery gain are 1; the products stay
         // (with denormals flushed, x * 1 is not x for a subnormal x).

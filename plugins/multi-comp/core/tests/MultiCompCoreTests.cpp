@@ -5841,14 +5841,19 @@ void testGoldenVectors(int selectedMode = -1)
     // mode-4 RMS .061227035 -> .059194174, peak unchanged; siblings unchanged, bound unchanged.
     // FET BLUE's creep element and the constants refitted with it (fbCreepShare, refit 8; 2026-10-29, owner's
     // approval): mode-4 RMS .059194174 -> .057669543, peak unchanged; siblings unchanged, bound unchanged.
+    // FET BLUE's gain element bends the signal as the reference's does (MultiCompFetBlueCellLaw.hpp; 2026-12-22):
+    // mode-4 RMS .057669543 -> .057527512, peak .488671184 -> .508806050; siblings unchanged, bound unchanged. The
+    // same signal through the reference: the waveform left over falls from -16.4 to -16.6 dB in the first 4096
+    // samples and from -18.1 to -18.4 dB in the first 8192. The peak is the DC step's first sample, which the
+    // reference band-limits: there it stands 1.4 dB over the reference's, where it stood 1.0 dB over.
     // Internal 4:1 now follows Output on the first crest. For this step the
     // independent onset peak was 0.401740, previously 0.553540 in the core.
     // The 4:1 attack and early gain curve moved this step/burst RMS
     // toward the independent 0.039997 render. Keep the first crest guard.
     constexpr float expectedRms[] = {0.041610885f, 0.021684144f,
-                                     0.057669543f, 0.161433503f, 0.172472671f, 0.213454589f};
+                                     0.057527512f, 0.161433503f, 0.172472671f, 0.213454589f};
     constexpr float expectedPeak[] = {0.366986364f, 0.349883616f,
-                                      0.488671184f, 0.349220395f, 0.349556237f, 0.820877731f};
+                                      0.508806050f, 0.349220395f, 0.349556237f, 0.820877731f};
     std::puts("golden vectors: six JUCE-oracle modes, deterministic step/sine-burst RMS peak");
     for (size_t vectorIndex = 0; vectorIndex < std::size(modes); ++vectorIndex)
     {
@@ -16849,6 +16854,105 @@ void testFetBlueAmplifierMatchesReference()
     }
 }
 
+// The gain element's own distortion, at every Ratio position that has it in circuit: the second and third harmonics it
+// adds change size and sign with the reduction, against the amplifier's. An element that only turned the signal down
+// left 35 of the 50 rows over the bound, the worst by 10 dB.
+void testFetBlueElementColoursAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    const std::vector<float> levels{-32.0f, -24.0f, -16.0f, -8.0f, 0.0f};
+    const std::vector<float> input = fetBlueSteps(5000.0, levels, 0.6);
+    const auto shown = [](double dbc) { return std::max(dbc, static_cast<double>(fx::kElementFloorDbc)); };
+    double worst = 0.0;
+    int over = 0;
+    for (int ratio = 1; ratio <= 10; ++ratio)
+    {
+        FetBlueSetting setting; setting.ratio = ratio; setting.inputPosition = 0.5f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        for (const auto& row : fx::element)
+        {
+            if (row.ratio != ratio) continue;
+            const size_t k = static_cast<size_t>(std::lround((row.levelDbfs + 32.0f) / 8.0f));
+            const size_t end = 24000 + (k + 1) * 28800 - 960, from = end - 14400 + 960;
+            const double h1 = fetBlueLockIn(output, 5000.0, from, end, latency);
+            const double h2 = 20.0 * std::log10(fetBlueLockIn(output, 10000.0, from, end, latency) / h1);
+            const double h3 = 20.0 * std::log10(fetBlueLockIn(output, 15000.0, from, end, latency) / h1);
+            const double off = std::max(std::abs(shown(h2) - shown(row.h2Dbc)), std::abs(shown(h3) - shown(row.h3Dbc)));
+            std::printf("FET BLUE element: ratio position %2d %+5.1f dBFS H2 %6.1f dBc (reference %6.1f), H3 %6.1f dBc "
+                        "(%6.1f), %.2f dB off\n", ratio, row.levelDbfs, h2, row.h2Dbc, h3, row.h3Dbc, off);
+            worst = std::max(worst, off);
+            over += off > fx::kElementBoundDb;
+        }
+    }
+    std::printf("FET BLUE element: %d of %zu rows over %.2f dB, worst %.2f dB\n", over, fx::element.size(),
+                fx::kElementBoundDb, worst);
+    require(over == 0, "FET BLUE's gain element adds the reference's second and third harmonics at every reduction");
+}
+
+// The element's curve at crests far over the settled levels, where the law read off settled tones takes too much away
+// unless its compressing term stops growing: up to 2 dB off at 2:1.
+void testFetBlueElementKeepsLargeCrests()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr std::array<float, 6> peaks{{0.05f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f}};
+    constexpr double pi = 3.14159265358979323846;
+    constexpr int reach = 48, first = 24000, apart = 7200;
+    std::vector<float> input(static_cast<size_t>(first + 12 * apart), 0.0f);
+    for (int k = 0; k < 12; ++k)
+        for (int i = -reach; i <= reach; ++i)
+        {
+            const double t = i / 48000.0, w = t / 1.0e-4;
+            input[static_cast<size_t>(first + k * apart + i)] = static_cast<float>(
+                (k % 2 == 0 ? 1.0 : -1.0) * peaks[static_cast<size_t>(k / 2)] * std::cos(2.0 * pi * 2500.0 * t) * std::exp(-0.5 * w * w));
+        }
+    double worst = 0.0;
+    for (const auto& row : fx::elementCrests)
+    {
+        FetBlueSetting setting; setting.ratio = row.ratio; setting.inputPosition = 0.5f; setting.attackPosition = 0.0f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        std::array<double, 12> crest{};
+        for (int k = 0; k < 12; ++k)
+            for (int i = -4; i <= 4; ++i)
+                crest[static_cast<size_t>(k)] = std::max(crest[static_cast<size_t>(k)], (k % 2 == 0 ? 1.0 : -1.0)
+                    * static_cast<double>(output[static_cast<size_t>(first + k * apart + latency + i)]));
+        for (int k = 2; k < 12; ++k)
+        {
+            const double gain = 20.0 * std::log10(crest[static_cast<size_t>(k)] / crest[static_cast<size_t>(k % 2)]
+                                                  * peaks[0] / peaks[static_cast<size_t>(k / 2)]);
+            const double reference = row.crestsDb[static_cast<size_t>(k - 2)];
+            std::printf("FET BLUE element: ratio position %d crest of %+.2f: %+.2f dB (reference %+.2f), %+.2f\n", row.ratio,
+                        (k % 2 == 0 ? 1.0f : -1.0f) * peaks[static_cast<size_t>(k / 2)], gain, reference, gain - reference);
+            worst = std::max(worst, std::abs(gain - reference));
+        }
+    }
+    std::printf("FET BLUE element's crests: worst %.2f dB off\n", worst);
+    require(worst <= fx::kElementCrestBoundDb, "FET BLUE's gain element passes crests far over the threshold as the reference's does");
+}
+
+// The element's curve never folds back: at every gain and Ratio position a larger input gives a larger output, however
+// far over the settled levels the signal stands.
+void testFetBlueElementNeverFoldsBack()
+{
+    namespace cell = duskaudio::fetBlueCell;
+    int checked = 0, falls = 0;
+    for (const auto& table : cell::kTables)
+        for (float gain = 0.0005f; gain < 1.4f; gain *= 1.01f)
+        {
+            float previous = cell::bend(-24.0f, gain, table);
+            for (int i = -2399; i <= 2400; ++i)
+            {
+                const float y = cell::bend(0.01f * static_cast<float>(i), gain, table);
+                ++checked;
+                falls += !(y > previous);
+                previous = y;
+            }
+        }
+    std::printf("FET BLUE element's curve: %d steps, %d of them down\n", checked, falls);
+    require(checked > 1000000 && falls == 0, "FET BLUE's gain element never turns a rising signal down");
+}
+
 // Past its fitted table the amplifier holds its end values, so driving it harder never takes level away or turns
 // a crest over. Extended along its end pieces' tangents, the positive side turned down past the table and crossed
 // zero. Ratio None (the gain element out), Input fully clockwise, Output 0 dB, Headroom 28 dB (its maximum, the
@@ -17124,15 +17228,22 @@ int main(int argc, char** argv)
         testFetBlueHeadroomMovesTheDrive();
         testFetBlueRatioGainsMatchReference();
         testFetBlueAmplifierMatchesReference();
+        testFetBlueElementColoursAsTheReferenceDoes();
+        testFetBlueElementKeepsLargeCrests();
+        testFetBlueElementNeverFoldsBack();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
         testFetBlueReleasesWithoutDeepening();
         std::puts("Multi-Comp FET BLUE reference tests: PASS");
         return 0;
     }
-    // Also under --fet-blue and in the default run; separately reachable for its break-first proof.
+    // Also under --fet-blue and in the default run; separately reachable for their break-first proofs.
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-amplifier-hold") == 0)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element") == 0)
+    { testFetBlueElementColoursAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element-crests") == 0)
+    { testFetBlueElementKeepsLargeCrests(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--studio-vca") == 0)
     {
         testStudioVcaStaticsMatchReference();
@@ -17717,6 +17828,9 @@ static void runSwitchAndVoiceGates()
     testFetBlueHeadroomMovesTheDrive();
     testFetBlueRatioGainsMatchReference();
     testFetBlueAmplifierMatchesReference();
+    testFetBlueElementColoursAsTheReferenceDoes();
+    testFetBlueElementKeepsLargeCrests();
+    testFetBlueElementNeverFoldsBack();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
     testFetBlueScFilterHoldsAtEveryRate();
