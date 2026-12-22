@@ -85,12 +85,21 @@ inline std::string userPresetFilenameStem(const std::string& name)
     return stem.empty() ? std::string("Preset") : stem;
 }
 
+// One line of a preset file without its line ending. A file written or copied in Windows' text mode ends its lines in
+// CR LF, which no other platform strips.
+inline bool readPresetLine(std::istream& input, std::string& line)
+{
+    if (!std::getline(input, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+}
+
 // Return only the display name. Format-specific readers remain responsible for
 // deciding whether a complete preset is valid and safe to load.
 inline std::string storedUserPresetName(std::istream& input)
 {
     std::string line;
-    while (std::getline(input, line))
+    while (readPresetLine(input, line))
         if (line.compare(0, 5, "name=") == 0)
             return line.substr(5);
     return {};
@@ -359,7 +368,7 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
     }
     if (staged.directory.empty()) return {};
     staged.file = staged.directory / "payload";
-    std::ofstream output(staged.file, std::ios::trunc);
+    std::ofstream output(staged.file, std::ios::trunc | std::ios::binary);
     if (!output)
         return {};
     output.imbue(std::locale::classic());

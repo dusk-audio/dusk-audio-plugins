@@ -522,6 +522,40 @@ static int sidecarsAreNotListed()
     return 0;
 }
 
+// A preset saved on Windows and copied here: its lines end in CR LF, and neither the name nor a value may keep the CR.
+// A preset written here holds none, on any platform.
+int windowsLineEndsAreRead()
+{
+    const TempDirectory temporary;
+    const auto library = temporary.path / "presets";
+    const auto saved = duskdaf::writeUserPreset(
+        library, ".preset", "Warm vocal", [](std::ostream& output) { output << "value=1\n"; });
+    std::string text;
+    if (saved)
+    {
+        std::ifstream input(saved.path, std::ios::binary);
+        std::getline(input, text, '\0');
+    }
+    std::string windows;
+    for (const char c : text) { if (c == '\n') windows += '\r'; windows += c; }
+    { std::ofstream output(saved.path, std::ios::binary | std::ios::trunc); output << windows; }
+    std::string value;
+    {
+        std::ifstream input(saved.path, std::ios::binary);
+        for (std::string line; duskdaf::readPresetLine(input, line);)
+            if (line.compare(0, 6, "value=") == 0) value = line.substr(6);
+    }
+    const std::string name = duskdaf::storedUserPresetName(saved.path);
+    if (!saved || text.empty() || text.find('\r') != std::string::npos || name != "Warm vocal" || value != "1")
+    {
+        std::cerr << "FAIL: a preset with Windows line ends reads as it was saved: name '" << name << "', value '"
+                  << value << "'\n";
+        return 1;
+    }
+    std::cout << "PASS: a preset with Windows line ends reads as it was saved\n";
+    return 0;
+}
+
 int main()
 {
     int status = 0;
@@ -532,5 +566,6 @@ int main()
     status |= failedCopyLeavesNothing();
 #endif
     status |= sidecarsAreNotListed();
+    status |= windowsLineEndsAreRead();
     return status;
 }

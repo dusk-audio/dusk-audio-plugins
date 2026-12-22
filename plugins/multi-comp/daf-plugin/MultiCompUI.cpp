@@ -877,6 +877,7 @@ public:
             trackedEditsOpen[idx] = false;
         }
         editParameter(idx, false);
+        renamePresetAfterEdit();
     }
     void setParam(uint32_t idx, float value) override
     {
@@ -1170,6 +1171,13 @@ private:
         defaultsActive = atDefaults;
     }
 
+    // A finished edit that puts every control back where a preset has it shows that preset again. Only from Custom, so
+    // the name in use is never swapped for that of another preset with the same values.
+    void renamePresetAfterEdit()
+    {
+        if (currentPreset < 0 && currentUserName.empty() && !defaultsActive) syncPresetSelection();
+    }
+
     void clearPresetSelectionForEdit(uint32_t parameterIndex)
     {
         if (multicompp::ui_detail::selectionOwnsParam(
@@ -1277,6 +1285,7 @@ private:
         values[p] = hostValue;
         setParameterValue(p, hostValue);
         editParameter(p, false);
+        renamePresetAfterEdit();
     }
 
     void setHostValue(uint32_t p, float hostValue)
@@ -1287,6 +1296,7 @@ private:
         setParameterValue(p, hostValue);
         editParameter(p, false);
         if (p >= P_X1 && p <= P_X3) refreshCrossoverMirror();
+        renamePresetAfterEdit();
     }
 
     bool headerChevron(ImDrawList* dl, const char* id, float cx, bool left)
@@ -1410,6 +1420,8 @@ private:
         ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, FLT_MAX));
         if (ImGui::BeginCombo("##mc_factory", presetPreview()))
         {
+            // Another editor may have saved, replaced or removed a preset since this one last looked.
+            if (ImGui::IsWindowAppearing()) scanUserPresets();
             for (size_t i = 0; i < multicompp::kFactoryPresets.size(); ++i)
             {
                 const bool selected = static_cast<int>(i) == currentPreset;
@@ -1538,7 +1550,7 @@ private:
         if (!input) return false;
         std::string line;
         std::string encoded;
-        while (std::getline(input, line))
+        while (duskdaf::readPresetLine(input, line))
         {
             if (line.compare(0, 5, "name=") == 0)
                 preset.name = line.substr(5);
@@ -1903,20 +1915,56 @@ private:
             [plain](const multicompp::BandParam& d, int) { return multicompp::plainToHost(d, plain); });
     }
 
+    // The reference's headroom trims: seven positions, read as 4 to 28 dB.
+    static bool isHeadroom(uint32_t p) { return p == P_BUS_HEADROOM || p == P_FET_BLUE_HEADROOM; }
+
     static float knobHostToPlain(float host, uint32_t p, void* context)
     {
         const float plain = static_cast<MultiCompUI*>(context)->plainValueForHost(p, host);
         if (multicompp::usesOptoReferenceDisplay(p))
             return multicompp::optoReferenceDisplayValue(plain);
-        return p == P_BUS_HEADROOM || p == P_FET_BLUE_HEADROOM ? 4.0f + 4.0f * plain : plain;
+        return isHeadroom(p) ? 4.0f + 4.0f * plain : plain;
     }
 
     static float knobPlainToHost(float plain, uint32_t p, void* context)
     {
         if (multicompp::usesOptoReferenceDisplay(p))
             plain = multicompp::optoReferenceHostValue(plain);
-        if (p == P_BUS_HEADROOM || p == P_FET_BLUE_HEADROOM) plain = std::round((plain - 4.0f) / 4.0f);
+        if (isHeadroom(p)) plain = std::round((plain - 4.0f) / 4.0f);
         return static_cast<MultiCompUI*>(context)->hostValueForPlain(p, plain);
+    }
+
+    // Typed text to a host value for a control that shows its plain value: a number and, if typed, the unit its
+    // read-out prints ("-12 dB", "8:1", "10 kHz"), as the host's text entry reads it (multicompp::parseTaperedText),
+    // with a decimal comma as well as a point.
+    static bool knobTextToHost(const char* text, uint32_t p, void* context, float& host)
+    {
+        std::string typed(text);
+        std::replace(typed.begin(), typed.end(), ',', '.');
+        if (isHeadroom(p))
+        {
+            float decibels = 0.0f;
+            const char* end = nullptr;
+            namespace entry = duskdaf::value_text;
+            if (!entry::parseDecimal(typed.c_str(), end, decibels)
+                || !(entry::finish(end, "") || entry::suffix(end, "dB", "db")))
+                return false;
+            host = knobPlainToHost(decibels, p, context);
+            return true;
+        }
+        return multicompp::resolveParameter(static_cast<int>(p),
+            [&](const multicompp::Param& d) { return multicompp::parseTaperedText(d, typed.c_str(), host); },
+            [&](const multicompp::BandParam& d, int) { return multicompp::parseTaperedText(d, typed.c_str(), host); });
+    }
+
+    static bool vcaCompressionTextToHost(const char* text, uint32_t p, void* context, float& host)
+    {
+        std::string typed(text);
+        std::replace(typed.begin(), typed.end(), ',', '.');
+        float position = 0.0f;
+        if (!multicompp::parseVcaCompressionText(typed.c_str(), position)) return false;
+        host = static_cast<MultiCompUI*>(context)->hostValueForPlain(p, position);
+        return true;
     }
 
     static float vcaCompressionHostToRatio(float host, uint32_t p, void* context)
@@ -1955,6 +2003,7 @@ private:
         if (mode != facedMode)
         {
             facedMode = mode;
+            panel.cancelValueEdit();   // the host changed the mode under an open field: its text belongs to the old face
             resetModernFaces();
         }
         // Every face carries its own gain-reduction metering: the hardware
@@ -2804,11 +2853,12 @@ private:
         fetKnobSplitter.Split(dl, 2);
         fetKnobSplitter.SetCurrentChannel(dl, 1);
         beginTrackedControl(p, id, true);
+        const bool steps = isHeadroom(p);
         panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
-                   values[p], hostDefaultValue(p), false, false, format, suffix,
+                   values[p], hostDefaultValue(p), steps, false, format, suffix,
                    0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
                    nullptr, false, 0.0f, 0.0f, false, true, 8.0f, true, false,
-                   &knobHostToPlain, &knobPlainToHost, this, true);
+                   &knobHostToPlain, &knobPlainToHost, this, !steps, &knobTextToHost);
         endTrackedControl();
         fetKnobSplitter.SetCurrentChannel(dl, 0);
 
@@ -3147,10 +3197,13 @@ private:
             std::array<float, 9> majors{};
             for (size_t i = 0; i < ratios.size(); ++i)
                 majors[i] = duskaudio::vcaLaw::compressPosition(ratios[i]);
+            // The host's text: "4.2:1", and INF from where the ring ends.
+            char ratio[16] = {};
+            multicompp::formatVcaCompressionText(plainValueForHost(P_VCA_RATIO, values[P_VCA_RATIO]), ratio, sizeof(ratio));
             vcaKnob(dl, "vca_ratio", P_VCA_RATIO, Layout::compressionX, Layout::knobY, Layout::compressionRadius,
                     "COMPRESSION", "%.1f", ":1", majors.data(), labels.data(),
                     static_cast<int>(majors.size()), nullptr, 0,
-                    &vcaCompressionHostToRatio, &vcaCompressionRatioToHost);
+                    &vcaCompressionHostToRatio, &vcaCompressionRatioToHost, ratio, &vcaCompressionTextToHost);
         }
         {
             constexpr std::array<float, 5> majors{{-20.0f, -10.0f, 0.0f, 10.0f, 20.0f}};
@@ -3233,7 +3286,9 @@ private:
                  const float* majorValues, const char* const* majorLabels,
                  int majorCount, const float* minorValues, int minorCount,
                  float (*toDisplay)(float, uint32_t, void*) = &knobHostToPlain,
-                 float (*fromDisplay)(float, uint32_t, void*) = &knobPlainToHost)
+                 float (*fromDisplay)(float, uint32_t, void*) = &knobPlainToHost,
+                 const char* valueText = nullptr,
+                 bool (*parseText)(const char*, uint32_t, void*, float&) = &knobTextToHost)
     {
         // Shared gesture/readout contract; the reference's silver domed knob
         // on a black serrated skirt is drawn here. Ring marks are placed
@@ -3251,8 +3306,8 @@ private:
             panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
                        values[p], hostDefaultValue(p), false, false, format, suffix,
                        0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
-                       nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
-                       toDisplay, fromDisplay, this, dragInDisplay);
+                       valueText, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
+                       toDisplay, fromDisplay, this, dragInDisplay, parseText);
             endTrackedControl();
         }
         else
@@ -3491,7 +3546,7 @@ private:
                        discrete, false, discrete ? "%.0f" : "%.1f", suffix,
                        0, true, false, nullptr, false, 1.0f, 0.0f, label, !discrete,
                        choiceText, false, 0.0f, 0.0f, false, true, 10.0f, true, false,
-                       &knobHostToPlain, &knobPlainToHost, this, !discrete);
+                       &knobHostToPlain, &knobPlainToHost, this, !discrete, discrete ? nullptr : &knobTextToHost);
             endTrackedControl();
         }
         else
@@ -3501,7 +3556,8 @@ private:
         if (discrete)
         {
             ImGui::PushID(id);
-            if (ImGui::BeginPopupContextItem("bus_switch"))
+            // As in the shared knob: a popup opened during a drag would leave the drag's gesture open.
+            if (!ImGui::IsItemActive() && ImGui::BeginPopupContextItem("bus_switch"))
             {
                 const char* const* choices = p == P_BUS_ATTACK ? multicompp::kBusAttack
                     : p == P_BUS_RELEASE ? multicompp::kBusRelease : multicompp::kBusRatios;
@@ -3603,19 +3659,20 @@ private:
         if (clicked) setValue(p, values[p] >= 0.5f ? 0.0f : 1.0f);
     }
 
-    // The BUS face's HR set screw (once the VCA face's MIX). Same gesture
-    // contract as fetTrimKnob; label optional, under it like the face's knobs.
+    // The BUS face's HR set screw. Same gesture contract as trimScrewKnob;
+    // label optional, under it like the face's knobs.
     void busTrim(ImDrawList* dl, const char* id, uint32_t p, float x, float y, float radius,
                  const char* label, const char* format, const char* suffix)
     {
         busKnobSplitter.Split(dl, 2);
         busKnobSplitter.SetCurrentChannel(dl, 1);
         beginTrackedControl(p, id, true);
+        const bool steps = isHeadroom(p);
         panel.knob(id, p, hostMinimum(p), hostMaximum(p), x, y, radius,
-                   values[p], hostDefaultValue(p), false, false, format, suffix,
+                   values[p], hostDefaultValue(p), steps, false, format, suffix,
                    0, true, false, nullptr, false, 1.0f, 0.0f, label ? label : "MIX", true,
                    nullptr, false, 0.0f, 0.0f, false, true, 8.0f, true, false,
-                   &knobHostToPlain, &knobPlainToHost, this, true);
+                   &knobHostToPlain, &knobPlainToHost, this, !steps, &knobTextToHost);
         endTrackedControl();
         busKnobSplitter.SetCurrentChannel(dl, 0);
         const float hostMinV = hostMinimum(p);
@@ -4631,6 +4688,12 @@ private:
     {
         const float lo = hostMinimum(p), hi = hostMaximum(p);
         const float opacity = applicable ? 1.0f : 0.4f;
+        char text[48];   // the value printed under the knob, which the typed-value field opens with
+        if (valueText != nullptr)
+            std::snprintf(text, sizeof(text), "%s", valueText);
+        else
+            std::snprintf(text, sizeof(text), "%.*f%s", decimals,
+                          static_cast<double>(knobHostToPlain(values[p], p, this)), suffix);
         // Drawn before the widget, so a typed-value editor it opens lands on top.
         drawMetallicKnob(dl, x, y, r, hi > lo ? (values[p] - lo) / (hi - lo) : 0.0f, opacity);
         ImGui::PushID(static_cast<int>(p));
@@ -4638,8 +4701,8 @@ private:
         {
             beginTrackedControl(p, id, true);
             panel.knob(id, p, lo, hi, x, y, r, values[p], hostDefaultValue(p), false, false, "%.2f", suffix, 0, true,
-                       false, nullptr, false, 1.0f, 0.0f, nullptr, false, nullptr, true, 0.0f, 0.0f, false, false, 9.5f,
-                       false, false, &knobHostToPlain, &knobPlainToHost, this);
+                       false, nullptr, false, 1.0f, 0.0f, nullptr, false, text, true, 0.0f, 0.0f, false, false, 9.5f,
+                       false, false, &knobHostToPlain, &knobPlainToHost, this, false, &knobTextToHost);
             endTrackedControl();
         }
         else
@@ -4647,12 +4710,11 @@ private:
         ImGui::PopID();
         textCentred(dl, x, nameCentreY, nameSize, colourWithAlpha(nameColour, opacity * static_cast<float>(
                         (nameColour >> IM_COL32_A_SHIFT) & 0xFFu) / 255.0f), name, true);
-        char text[48];
+        // The value the knob was just left at, not the one `text` was printed from.
         if (valueText == nullptr)
             std::snprintf(text, sizeof(text), "%.*f%s", decimals,
                           static_cast<double>(knobHostToPlain(values[p], p, this)), suffix);
-        textCentred(dl, x, valueCentreY, valueSize, colourWithAlpha(ModernTheme::value, opacity),
-                    valueText != nullptr ? valueText : text, true);
+        textCentred(dl, x, valueCentreY, valueSize, colourWithAlpha(ModernTheme::value, opacity), text, true);
     }
 
     // A Digital or Multiband face's knob: its name at the legend size (16) above its ring of ticks and its value at
@@ -5021,7 +5083,8 @@ private:
                      ModernTheme::pillBottom);
         dl->AddRect(p0, p1, colourWithAlpha(colour, 0.5f), 4.0f * s, 0, 1.0f * s);
         char text[24];
-        std::snprintf(text, sizeof(text), "%.1f dB", static_cast<double>(m.shownDb));
+        // The bar falls back towards 0 from below and never reaches it: no "-0.0".
+        std::snprintf(text, sizeof(text), "%.1f dB", static_cast<double>(m.shownDb > -0.05f ? 0.0f : m.shownDb));
         const float cx = 0.5f * (px0 + px1), cy = 0.5f * (py0 + py1);
         textCentred(dl, cx + 1, cy + 1, 17.0f, ModernTheme::valueShadow, text, true);
         textCentred(dl, cx, cy, 17.0f, ModernTheme::value, text, true);
@@ -5132,7 +5195,11 @@ private:
         int slotCount = 0;
         for (int b = 0; b < 4; ++b)
             if ((shown & (1u << b)) != 0) slots[slotCount++] = b;
-        if ((shown & (1u << selectedBand)) == 0) selectedBand = slots[0];
+        if ((shown & (1u << selectedBand)) == 0)
+        {
+            selectedBand = slots[0];
+            panel.cancelValueEdit();   // the bands share their knobs' ids: an open field would move to the new band
+        }
 
         // Left, the bands. Enable strip: all four bands at fixed quarters, so a hidden band stays reachable; the last
         // two enabled bands are locked on.
