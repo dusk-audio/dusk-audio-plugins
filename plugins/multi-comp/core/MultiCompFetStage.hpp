@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
 // The two FET modes: the feedback loop of MultiCompFetCircuit.hpp between a voice's pots, colour and output stage.
 //
-//     INPUT --high-pass--> gain --colour--> clamp --high-pass--> OUTPUT --line amplifier-->
+//     INPUT --high-pass--> gain --colour--> clamp --> OUTPUT --> line amplifier --high-pass-->
 //
 // A voice says what its stages are; FetStage runs them on one or two channels, at the oversampled rate, a block at a
 // time. On arm64 a stereo pair shares two-lane registers (MultiCompLanes.hpp); elsewhere its channels step in turn. A
@@ -27,8 +27,8 @@ using FetPot = std::array<float, 17>;
 inline float fetPotDb(const FetPot& pot, float position) noexcept
 {
     const float at = std::clamp(position, 0.0f, 1.0f) * 16.0f;
-    const size_t low = std::min(static_cast<size_t>(at), pot.size() - 2);
-    return pot[low] + (at - static_cast<float>(low)) * (pot[low + 1] - pot[low]);
+    const size_t high = std::max(static_cast<size_t>(std::ceil(at)), size_t{1});
+    return pot[high - 1] + (at - static_cast<float>(high - 1)) * (pot[high] - pot[high - 1]);
 }
 
 // What a FET mode's controls ask of its stage. INPUT and OUTPUT are the parameters' dB (-20..40 and -20..20), which stand
@@ -43,17 +43,19 @@ struct FetControls
     bool sideChainFilter = false;  // FET BLUE's
 };
 
-// The line amplifier behind OUTPUT: linear, sample for sample, up to `knee`, then a parabola into a flat ceiling.
+// The line amplifier behind OUTPUT: linear, sample for sample, up to nine tenths of its ceiling, then a parabola into it.
+// Read on both references off one tone at two Outputs: the output coupling stands behind it (its flat tops droop at that
+// coupling's rate), and with that undone every harmonic to the 60th agrees within 0.3 dB, up to 24 dB into the ceiling.
 struct FetLineAmplifier
 {
-    double positiveKnee, positiveCeiling, negativeKnee, negativeCeiling;
+    double positiveCeiling, negativeCeiling;
+    static constexpr double kKnee = 0.9;
     double operator()(double x, double scale) const noexcept
     {
-        const double knee = (x < 0.0 ? negativeKnee : positiveKnee) * scale;
         const double ceiling = (x < 0.0 ? negativeCeiling : positiveCeiling) * scale;
-        const double over = std::abs(x) - knee, corner = 2.0 * (ceiling - knee);
+        const double over = std::abs(x) - kKnee * ceiling, corner = 2.0 * (1.0 - kKnee) * ceiling;
         if (!(over > 0.0)) return x;
-        return std::copysign(over < corner ? knee + over - over * over / (2.0 * corner) : ceiling, x);
+        return std::copysign(over < corner ? kKnee * ceiling + over - over * over / (2.0 * corner) : ceiling, x);
     }
 };
 
@@ -66,7 +68,7 @@ struct FetBlackVoice
     static constexpr int kRatios = 5, kAllButtons = 4;
     static constexpr bool kAttackDetent = false, kSideChainFilter = false;
     static constexpr FetHighPass kAhead{3.0176, 0.6949}, kBehind{7.1905, 0.7186};
-    static constexpr FetLineAmplifier kLine{6.05, 6.63, 6.05, 6.63};
+    static constexpr FetLineAmplifier kLine{6.609, 6.609};
     static constexpr FetPot kInput{{-41.949972f, -40.349972f, -37.919972f, -35.199972f, -27.579973f, -25.519973f,
         -23.209974f, -17.159975f, -13.389977f, -9.519981f, -8.019983f, -6.429985f, -4.549989f, -0.419998f, -0.090000f,
         -0.030000f, 0.000000f}};
@@ -156,124 +158,6 @@ struct FetBlackVoice
     }
 };
 
-// FET BLUE's amplifier, behind the gain element and ahead of the Output pot, read off the reference's waveform with
-// the gain element out (Ratio None; tools fet_ae/preamp_curve.py): 1 kHz staircases at Input .375 / .5 / .625 / .75 /
-// 1, drive -40..+21.3 dB, every step's output against its input, one cubic B-spline (knots log-spaced to 0.005)
-// fitted with a free DC per step (the low section behind it removes the even term's DC, which moves with the
-// level) and every level weighted alike. The sines it predicts: gain change, H2, H3 within 0.01 / 0.1 / 0.1 dB of
-// the reference from -40 to 0 dBFS at Input .375 (-0.00 / -64.6 / -74.6 dBc at -40, -1.43 / -33.3 / -27.6 at 0),
-// H5 within 2.7 dB; its DC step at 0 dBFS (-0.023) is the one the post-burst transient needs (-0.025, below).
-// Memoryless: the reference's H2 / H3 are the same at 50 Hz..5 kHz and sit at a curve's own phase (-179 deg).
-inline constexpr std::array<float, 59> kFetBlueAmplifierBreaks{{
-    -11.6144857f, -8.89057827f, -6.80549955f, -5.20942736f, -3.98767734f, -3.05246019f,
-    -2.33657646f, -1.78858674f, -1.36911523f, -1.04802108f, -0.802232027f, -0.614087164f,
-    -0.470067263f, -0.359823883f, -0.275435567f, -0.210838541f, -0.161391258f, -0.123540685f,
-    -0.0945670828f, -0.0723885745f, -0.0554115139f, -0.0424160287f, -0.0324683338f, -0.0248536393f,
-    -0.0190247949f, -0.0145629719f, -0.0111475652f, -0.00853316206f, -0.00653190725f, 0.0f,
-    0.00653190725f, 0.00853316206f, 0.0111475652f, 0.0145629719f, 0.0190247949f, 0.0248536393f,
-    0.0324683338f, 0.0424160287f, 0.0554115139f, 0.0723885745f, 0.0945670828f, 0.123540685f,
-    0.161391258f, 0.210838541f, 0.275435567f, 0.359823883f, 0.470067263f, 0.614087164f,
-    0.802232027f, 1.04802108f, 1.36911523f, 1.78858674f, 2.33657646f, 3.05246019f,
-    3.98767734f, 5.20942736f, 6.80549955f, 8.89057827f, 11.6144857f}};
-
-// Only Blue uses the piecewise amplifier. Its symmetric knots are more than
-// 25% apart on either side of zero. Four equal bins per octave therefore
-// contain at most one knot each. The two extremes are held by the caller.
-inline int fetBlueAmplifierSegment(float x) noexcept
-{
-    static constexpr int centre = static_cast<int>(kFetBlueAmplifierBreaks.size() / 2);
-    // Index by sign, exponent and the top two mantissa bits. Tiny
-    // magnitudes use the central knot, including both signed zeros.
-    struct Bin { float threshold; int knot; };
-    static constexpr auto segments = [] {
-        std::array<Bin, 2048> table{};
-        float base = 1.0f / 256.0f;
-        int index = 0;
-        for (int bin = 0; bin < 1024; ++bin)
-        {
-            if (bin < 4 * (127 - 8) || bin >= 4 * (127 + 4))
-            {
-                table[bin] = table[1024 + bin] = {0.0f, centre};
-                continue;
-            }
-            const float lower = base * (1.0f + 0.25f * (bin % 4));
-            while (index + 1 < centre && kFetBlueAmplifierBreaks[centre + index + 1] < lower) ++index;
-            const int right = centre + index + 1;
-            const int left = centre - index - 1;
-            table[bin] = {kFetBlueAmplifierBreaks[right], right};
-            table[1024 + bin] = {kFetBlueAmplifierBreaks[left], left};
-            if (bin % 4 == 3) base *= 2.0f;
-        }
-        return table;
-    }();
-
-    static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559);
-    std::uint32_t bits;
-    std::memcpy(&bits, &x, sizeof bits);
-    const Bin bin = segments[bits >> 21];
-    return bin.knot - 1 + (x >= bin.threshold);
-}
-
-inline constexpr std::array<std::array<float, 4>, 58> kFetBlueAmplifierCubics{{
-    {{-1.20368552f, 0.0141279018f, -0.0104253301f, 0.00192192779f}},
-    {{-1.20371187f, 0.000112858092f, 0.00528013334f, -0.00192120764f}},
-    {{-1.19793665f, -0.00292581227f, -0.00673747435f, 0.00396597525f}},
-    {{-1.20364451f, 0.00587651785f, 0.0122524705f, -0.010114219f}},
-    {{-1.19662094f, -0.00947625097f, -0.0248186793f, 0.028182039f}},
-    {{-1.2041384f, 0.0180487018f, 0.0542502962f, -0.0886189789f}},
-    {{-1.19592774f, -0.0405263565f, -0.136072338f, 0.365822673f}},
-    {{-1.19879854f, 0.13990289f, 0.465328932f, -0.0956353694f}},
-    {{-1.06529438f, 0.479804367f, 0.344980001f, -0.253374279f}},
-    {{-0.884052098f, 0.62297672f, 0.100908972f, 0.300038844f}},
-    {{-0.720379949f, 0.726959407f, 0.322147727f, -0.252162099f}},
-    {{-0.573882103f, 0.821401834f, 0.179818675f, 0.169156387f}},
-    {{-0.451348841f, 0.883722544f, 0.252904326f, -0.286554545f}},
-    {{-0.351234555f, 0.929036558f, 0.158132121f, 0.0513582304f}},
-    {{-0.271677703f, 0.956822813f, 0.171134233f, -0.313281536f}},
-    {{-0.209240153f, 0.975010574f, 0.110423073f, -0.0236176327f}},
-    {{-0.160761386f, 0.985757589f, 0.106919587f, -0.350900561f}},
-    {{-0.123315752f, 0.992343366f, 0.0670742244f, -0.0560780987f}},
-    {{-0.0945090503f, 0.996088862f, 0.062199872f, -0.378398508f}},
-    {{-0.0723908097f, 0.998289526f, 0.0370229222f, -0.0753105581f}},
-    {{-0.055432491f, 0.99948144f, 0.0331872664f, -0.418778539f}},
-    {{-0.0424390621f, 1.00013185f, 0.0168605782f, 0.0151019692f}},
-    {{-0.0324883722f, 1.00047183f, 0.0173112676f, -0.78293556f}},
-    {{-0.0248694271f, 1.00059927f, -0.000574176491f, 1.15539646f}},
-    {{-0.0190368798f, 1.00071025f, 0.019629702f, -4.73978949f}},
-    {{-0.0145719172f, 1.00060236f, -0.0438146181f, 16.5043087f}},
-    {{-0.0111543061f, 1.00088072f, 0.125292167f, -42.812088f}},
-    {{-0.00853751041f, 1.00065792f, -0.210491925f, 49.4944534f}},
-    {{-0.0065353848f, 1.00041008f, 0.0866611376f, -10.401165f}},
-    {{0.0f, 1.00021088f, -0.117157191f, -10.6995697f}},
-    {{0.00652530417f, 0.997310877f, -0.326822966f, 51.7204208f}},
-    {{0.00852028374f, 0.996624172f, -0.0163057111f, -43.6103821f}},
-    {{0.0111249695f, 0.995644689f, -0.358350992f, 17.0355816f}},
-    {{0.0145219993f, 0.993793011f, -0.183800668f, -4.50339556f}},
-    {{0.0189520698f, 0.991883874f, -0.244080752f, 1.2887603f}},
-    {{0.0247255694f, 0.989169836f, -0.221544802f, -0.368999153f}},
-    {{0.0322447866f, 0.985731661f, -0.229974255f, 0.0654852986f}},
-    {{0.0420278497f, 0.981175661f, -0.228019968f, 0.0142680453f}},
-    {{0.054740224f, 0.975256443f, -0.227463707f, -0.0501541309f}},
-    {{0.0712314025f, 0.967489719f, -0.230018109f, 0.0423853248f}},
-    {{0.0925762132f, 0.95734936f, -0.22719799f, -0.0406022556f}},
-    {{0.120122351f, 0.944081604f, -0.230727166f, 0.0267055184f}},
-    {{0.155527279f, 0.926730096f, -0.227694705f, -0.0142254457f}},
-    {{0.200793117f, 0.904107988f, -0.229804933f, 0.0147462357f}},
-    {{0.258240849f, 0.874603152f, -0.226947248f, -0.00261329487f}},
-    {{0.330429405f, 0.836243927f, -0.227608845f, 0.026358353f}},
-    {{0.419888794f, 0.787020206f, -0.218891338f, 0.00124553929f}},
-    {{0.528698921f, 0.724048316f, -0.218353197f, 0.041876208f}},
-    {{0.657474399f, 0.64633131f, -0.194716811f, 0.00976541732f}},
-    {{0.804717243f, 0.552382648f, -0.187516108f, 0.0555291027f}},
-    {{0.964589238f, 0.44913739f, -0.134025902f, 0.0185337719f}},
-    {{1.13077486f, 0.346480727f, -0.110702731f, 0.0510140173f}},
-    {{1.29579425f, 0.271110207f, -0.0268372502f, 0.00122115074f}},
-    {{1.4765718f, 0.234562993f, -0.024214644f, -0.037167009f}},
-    {{1.64435875f, 0.0917488337f, -0.128492311f, 0.0449903496f}},
-    {{1.6467036f, -0.0207544584f, 0.0364086069f, -0.0113838399f}},
-    {{1.66004133f, 0.00846791547f, -0.0180996731f, 0.00519200508f}},
-    {{1.6460737f, 0.000706986175f, 0.0143775446f, -0.00535501074f}}}};
-
 // FET BLUE: Ratio None, 2:1, 4:1, 8:1, 20:1 and the two-button pairs 2:1+4:1, 4:1+8:1, 8:1+20:1, 2:1+8:1, 4:1+20:1,
 // 2:1+20:1, in the reference's own order. Input / Output: its pots, linear on the same 17 positions to the 0.01 dB the
 // capture reads.
@@ -283,14 +167,22 @@ struct FetBlueVoice
     static constexpr bool kAttackDetent = true, kSideChainFilter = true;
     static constexpr FetHighPass kAhead{4.19861269, 0.70767647}, kBehind{3.7668848, 1.67501724};
     // Clips one side 5.7 dB earlier than the other.
-    static constexpr FetLineAmplifier kLine{4.5, 5.14, 2.38, 2.656};
+    static constexpr FetLineAmplifier kLine{5.1281, 2.6612};
     static constexpr FetPot kInput{{-36.30f, -34.50f, -30.50f, -28.80f, -26.10f, -22.10f, -21.30f, -16.70f, -13.50f,
         -9.20f, -7.70f, -6.20f, -4.10f, -0.50f, -0.30f, -0.10f, 0.0f}};
     static constexpr FetPot kOutput{{-100.0f, -61.90f, -45.80f, -40.30f, -35.70f, -31.40f, -28.70f, -26.90f, -26.00f,
         -25.20f, -20.80f, -18.10f, -14.80f, -9.00f, -3.40f, -0.01f, 0.0f}};
     static constexpr float kInputTrimDb = 37.940697f, kOutputTrimDb = 4.360566f;
-    // The amplifier's unit: the driven level of a 0 dBFS sine at the reference Input.
+    // The amplifier between the element and the Output pot, in its own unit (the driven level of a 0 dBFS sine at the
+    // reference Input): one polynomial a side between two hard stops. Read off the reference's waveform with the element
+    // out (Ratio None): 100 Hz tones from -48 dBFS to 28 dB into the stops, the coupling behind it undone. Rising and
+    // falling it is one curve to 0.0003, and every harmonic above -100 dBc agrees within about 0.1 dB to the 60th.
     static constexpr float kAmplifierReferenceDb = 16.640697f;
+    static constexpr double kPositiveStop = 3.9215981, kNegativeStop = 1.6878488;
+    static constexpr std::array<double, 7> kPositiveSide{{0.999900895, -0.228754999, -0.00504076561, 0.0118771881,
+        -0.000814471482, -0.00018783501, 1.27441214e-05}};
+    static constexpr std::array<double, 6> kNegativeSide{{0.999900895, 0.0139459106, -0.271412674, 0.139639045,
+        -0.0292747893, 0.00196127423}};
     // Each position's linear gain re the 4:1's: the ratio network loads the circuit, and the gain element stands that
     // much further up its own curve. None has the element switched out, so its gain is the output's.
     static constexpr std::array<float, kRatios> kRatioGainsDb{{-0.1006f, -0.1002f, 0.0f, 0.1003f, -0.3004f, -0.0386f,
@@ -362,18 +254,14 @@ struct FetBlueVoice
         return s;
     }
 
-    // The amplifier on one sample in its own unit. Past the fitted range it holds its end values: the last piece's end
-    // tangent turns down, and extended along it the output fell as the drive rose and crossed zero near 4.5 times the
-    // edge.
-    static float amplifier(float x) noexcept
+    static double amplifier(double x) noexcept
     {
-        constexpr size_t last = kFetBlueAmplifierCubics.size();
-        x = std::min(std::max(x, kFetBlueAmplifierBreaks[0]), kFetBlueAmplifierBreaks[last]);
-        const size_t i = x < kFetBlueAmplifierBreaks[last] && x > kFetBlueAmplifierBreaks[0]
-            ? static_cast<size_t>(fetBlueAmplifierSegment(x)) : (x > 0.0f ? last - 1 : 0);
-        const auto& c = kFetBlueAmplifierCubics[i];
-        const float d = x - kFetBlueAmplifierBreaks[i];
-        return ((c[3] * d + c[2]) * d + c[1]) * d + c[0];
+        const auto side = [](const auto& c, double at) noexcept {
+            double sum = c[c.size() - 1];
+            for (size_t i = c.size() - 1; i-- > 0;) sum = sum * at + c[i];
+            return sum * at;
+        };
+        return x < 0.0 ? -side(kNegativeSide, std::min(-x, kNegativeStop)) : side(kPositiveSide, std::min(x, kPositiveStop));
     }
 
     template <class L>
@@ -383,7 +271,7 @@ struct FetBlueVoice
             float x = static_cast<float>(signal) * s.drive;
             if (s.bend != nullptr)
                 x = std::clamp(fetBlueCell::bend(x, static_cast<float>(at) * s.elementGain, *s.bend), s.negativeStop, s.positiveStop);
-            return static_cast<double>(amplifier(x)) * s.reference;
+            return amplifier(x) * s.reference;
         };
         return L::map(one, y, gain);
     }
@@ -630,7 +518,7 @@ private:
         };
 
         const auto& line = Voice::kLine;
-        const D lowestKnee = K(std::min(line.positiveKnee, line.negativeKnee) * settings.lineScale);
+        const D lowestKnee = K(line.kKnee * std::min(line.positiveCeiling, line.negativeCeiling) * settings.lineScale);
         for (int i = 0; i < b.samples; ++i)
         {
             const D level = K(outputGainFor(b.outputDb[i]));
@@ -672,10 +560,10 @@ private:
                     }
                     d.applied = gain;
                     D y = Voice::template colour<L>(settings, load<L>(b.audio, g, k) * gain, gain, reduction);
-                    y = filtered<L>(behind, y, d.behind1, d.behind2) * level;
+                    y = y * level;
                     if (L::any(lanes::vabs(y) > lowestKnee))
                         y = L::map([&](double v) noexcept { return line(v, settings.lineScale); }, y);
-                    store<L>(b.out, g, k, y);
+                    store<L>(b.out, g, k, filtered<L>(behind, y, d.behind1, d.behind2));
                 }
             }
         }

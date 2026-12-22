@@ -969,47 +969,6 @@ private:
     int recordWrite = 0, recorded = 0;
 };
 
-class MultiCompLookupTables
-{
-public:
-    static constexpr int kAllButtonsSize = 512;
-    void prepare() noexcept
-    {
-        constexpr float points[][2] = {{0.0f,0.0f},{1.0f,0.9f},{2.0f,1.9f},{4.0f,3.85f},{6.0f,5.8f},
-                                       {8.0f,7.8f},{10.0f,9.8f},{15.0f,14.8f},{20.0f,19.7f},{30.0f,29.5f}};
-        for (int i = 0; i < kAllButtonsSize; ++i)
-        {
-            const float over = 30.0f * static_cast<float>(i) / static_cast<float>(kAllButtonsSize - 1);
-            modern[static_cast<size_t>(i)] = over < 1.0f ? over * (0.7f + over * 0.28f) : 0.98f + (over - 1.0f) * 0.99f;
-            modern[static_cast<size_t>(i)] = std::min(modern[static_cast<size_t>(i)], 30.0f);
-            float measuredReduction = 0.0f;
-            for (int p = 0; p < 9; ++p)
-                if (over >= points[p][0] && over <= points[p + 1][0])
-                {
-                    const float t = (over - points[p][0]) / (points[p + 1][0] - points[p][0]);
-                    measuredReduction = points[p][1] + t * (points[p + 1][1] - points[p][1]);
-                    break;
-                }
-            measured[static_cast<size_t>(i)] = over > 30.0f ? 29.5f : measuredReduction;
-        }
-    }
-
-    float getAllButtonsReduction(float overThresholdDb, bool measuredCurve) const noexcept
-    {
-        // std::clamp passes NaN through; this form sends it to 0 dB and is
-        // identical to the clamp for every other value.
-        const float over = overThresholdDb >= 0.0f ? std::min(overThresholdDb, 30.0f) : 0.0f;
-        const float index = over * static_cast<float>(kAllButtonsSize - 1) / 30.0f;
-        const int i0 = static_cast<int>(index), i1 = std::min(i0 + 1, kAllButtonsSize - 1);
-        const float fraction = index - static_cast<float>(i0);
-        const auto& curve = measuredCurve ? measured : modern;
-        return curve[static_cast<size_t>(i0)] + fraction * (curve[static_cast<size_t>(i1)] - curve[static_cast<size_t>(i0)]);
-    }
-
-private:
-    std::array<float, kAllButtonsSize> modern{}, measured{};
-};
-
 inline float applyCoreDistortion(float input, DistortionType type, float amount) noexcept
 {
     if (type == DistortionType::Off || amount <= 0.0f) return input;

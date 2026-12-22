@@ -85,12 +85,12 @@ int audioFactorForMode(MultiCompMode mode, int settingFactor, double hostRate) n
         ? fixedRateModeFactor(settingFactor, hostRate) : settingFactor;
 }
 
-// What FET BLACK's Ratio and Curve run: the loop at 4:1 to 20:1, the same loop with All buttons' own laws, or, for All
-// on the Measured curve, the feed-forward arm (the Ratio read as MultiCompModes::fetRatioIndex() reads it).
+// What FET BLACK's Ratio and Curve run: the circuit at 4:1 to 20:1, the same circuit with All buttons' own values, or,
+// for All on the Measured curve, the feed-forward arm (MultiCompFetMeasuredAll.hpp).
 enum class FetBlackArm { Ratios, All, AllMeasured };
 FetBlackArm fetBlackArm(int ratio, int curve) noexcept
 {
-    if (std::clamp(ratio, 0, kFetBlackVoice.ratioCount - 1) != kFetBlackVoice.allButtons) return FetBlackArm::Ratios;
+    if (ratio < FetBlackVoice::kAllButtons) return FetBlackArm::Ratios;
     return curve == 0 ? FetBlackArm::All : FetBlackArm::AllMeasured;
 }
 
@@ -776,11 +776,10 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         fetStartupInputPeak = {{0.0f, 0.0f}};
         fetStartupActiveSamples = {{0, 0}};
         fetStartupSilentSamples = {{0, 0}};
-        modes.clearFetPostBurstRecovery();
     }
     else
     {
-        if (nCh == 1) modes.clearFetPostBurstRecovery(1);
+        if (nCh == 1) modes.clearFetProgramme(1);
         activeThreshold = decibelsToGain(-60.0f);
         silenceResetSamples = std::max(1, static_cast<int>(std::lround(0.002 * sampleRate)));
         correctionEndSamples = antiAliasLatency
@@ -1187,26 +1186,6 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             + std::max(1, static_cast<int>(std::lround(0.00025 * sampleRate)));
         const float peakRelease = std::exp(
             -1.0f / static_cast<float>(0.010 * sampleRate));
-        // With the internal 4:1 detector, the first crest tracks the Output pot.
-        // The earlier fixed ceiling was measured at Output 0.6259. Keep that
-        // surface for the other ratios and for independent external keys.
-        const bool followsOutput = ratioIndex == 0 && !useExternalSidechain;
-        const float fast = std::clamp((attackPosition - 0.875f) / 0.11f, 0.0f, 1.0f);
-        const float rise = 1.0f / static_cast<float>(0.000045 * sampleRate);
-        const float midAttack = std::min(attackPosition, 0.8f)
-            * std::clamp((1.0f - attackPosition) * 8.0f, 0.0f, 1.0f);
-        const float fastOnset = std::clamp((attackPosition - 0.875f) / 0.025f, 0.0f, 1.0f);
-        // Above 48 kHz the measured crest grows as the sample period falls.
-        // Most of the difference at fast Attack is in the first 80 us.
-        const float rateWeight = std::max(0.0f, 1.0f - static_cast<float>(48000.0 / sampleRate));
-        const float fastKnee = 0.16f + 0.0125f * rateWeight;
-        const float earlyLift = rateWeight * (0.12f * midAttack + 0.37f * fast);
-        const float quietLift = 0.11f * midAttack * (1.0f + 0.28f * rateWeight);
-        const float levelLift = (0.05f + 0.06f * fastOnset) * midAttack * rateWeight;
-        const float stepTrim = 0.16f * midAttack * (1.0f - 0.93f * rateWeight)
-            * std::clamp(2.0f * (attackPosition - 0.25f), 0.0f, 1.0f);
-        const float stepKnee = 0.225f * midAttack * fastOnset;
-        float lastDb = 0.0f, headroom = 1.0f;
         for (int ch = 0; ch < nCh; ++ch)
         {
             int i = 0;
@@ -1285,55 +1264,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 }
                 const float magnitude = std::abs(out[ch][i]);
                 if (startupBlend <= 0.0f || magnitude <= 0.0f) continue;
-                if (followsOutput)
-                {
-                    // Read the same per-frame Output ramp as the audio path,
-                    // including transitions to and from automatic makeup.
-                    const float db = outputDbCurve[static_cast<size_t>(i)];
-                    if (db != lastDb)
-                    {
-                        headroom = MultiCompModes::fetStartupHeadroom(db);
-                        lastDb = db;
-                    }
-                    // Slow attacks have a near-flat ceiling. At the fast stop
-                    // the first cycle bends earlier, with a gentler slope.
-                    const float slowDrop = 0.96f * std::max(magnitude - 1.01f * headroom, 0.0f);
-                    // At high Output the oversampled stage has already bent the
-                    // largest peaks. Ease the fast trim where the two knees overlap.
-                    const float overload = std::clamp((magnitude - 5.0f) * 0.4f, 0.0f, 1.0f);
-                    const float overlap = std::clamp((headroom - 7.0f) * 0.25f, 0.0f, 1.0f);
-                    // The quieter 4 kHz attack loses its first crest if the
-                    // high-drive knee extends all the way down to silence.
-                    const float peak = fetStartupInputPeak[static_cast<size_t>(ch)];
-                    const float kneeLevel = fastKnee + (0.18f - fastKnee) * std::max(0.0f, 1.0f - peak * 12.0f);
-                    const float fastDrop = (0.535f - 0.22f * overload * overlap)
-                        * std::max(magnitude - kneeLevel * headroom, 0.0f);
-                    const float reduction = slowDrop + fast * (fastDrop - slowDrop);
-                    // At intermediate Attack the quieter bursts lose part of
-                    // their first crest. Ramp up over 45 us from the aligned onset.
-                    const float position = static_cast<float>(
-                        fetStartupActiveSamples[static_cast<size_t>(ch)] - antiAliasLatency - 1);
-                    // Keep full lift through 0.15, then taper to zero at -6 dBFS.
-                    const float quiet = std::clamp(std::min(peak * 40.0f, (0.50f - peak) * (1.0f / 0.35f)), 0.0f, 1.0f);
-                    const float early = std::clamp(std::min(position, 1.45f - position * rise * 0.80f), 0.0f, 1.0f);
-                    const float ramp = std::clamp(position * rise, 0.0f, 1.0f);
-                    // The fast stop still lifts a quiet step. Let that contribution
-                    // fall away with the source peak below the measured range.
-                    const float earlyDrive = std::clamp(peak * 3.8f, 0.2f * fast * quiet, 1.0f);
-                    float lift = (quietLift * quiet + levelLift * (1.0f - early) * std::min(peak * 6.0f, 1.0f))
-                        * ramp + earlyLift * early * earlyDrive;
-                    // Without reconstruction filtering an abrupt step can
-                    // peak on the first sample. Fade its trim out as the ramp rises.
-                    if (actualOversampling == 1 && ramp < 1.0f && midAttack > 0.0f)
-                    {
-                        const float knee = std::clamp((magnitude / headroom - 0.65f) * 3.0f, 0.0f, 1.0f);
-                        lift -= (stepTrim * (1.0f - overload * overlap) + stepKnee * knee)
-                            * (1.0f - ramp) * std::min(1.0f, peak * 8.0f);
-                    }
-                    const float change = (magnitude - reduction) * lift - reduction;
-                    out[ch][i] += std::copysign(startupBlend, out[ch][i]) * change;
-                }
-                else if (outputControlBlend > 0.0f)
+                if (outputControlBlend > 0.0f)
                 {
                     const float sourcePeakDbfs = gainToDecibels(std::max(
                         fetStartupInputPeak[static_cast<size_t>(ch)], 1.0e-12f));
@@ -2069,8 +2000,7 @@ float MultiCompDSP::outputKnobDb(MultiCompMode mode) const noexcept
 float MultiCompDSP::inputKnobDb(MultiCompMode mode) const noexcept
 {
     if (mode == MultiCompMode::FET || mode == MultiCompMode::FetBlue)
-        return MultiCompModes::fetInputKnobGainDb(mode == MultiCompMode::FetBlue ? 1 : 0,
-                                                  modeParams.fetInput.load(std::memory_order_relaxed));
+        return MultiCompModes::fetInputKnobGainDb(mode, modeParams.fetInput.load(std::memory_order_relaxed));
     return mode == MultiCompMode::StudioVCA ? modeParams.studioVcaInput.load(std::memory_order_relaxed) : 0.0f;
 }
 
@@ -2576,9 +2506,6 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
                                    const float* inputMove, Drive drive) noexcept
 {
     if (nSamples <= 0) return;
-    // FET (FET BLACK) and FetBlue run one engine with two voices (MultiCompModes::selectFetVoice).
-    modes.selectFetVoice(mode == MultiCompMode::FetBlue ? 1 : 0);
-    modes.idleFetTransient(modeParams);
     const bool link = linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
     const bool midSideDetector = linkMode == 1 && nCh > 1;
     // The OPTO cell links only in OPTO mode.
@@ -2629,16 +2556,16 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         return;
     }
 
+    // FET BLACK's All buttons on the Measured curve.
+    modes.beginFetMeasuredAll(modeParams);
     if (!link)
     {
         for (int ch = 0; ch < nCh; ++ch)
             oversamplers[static_cast<size_t>(ch)].processBlock(in[ch], out[ch], nSamples, audioPhaseBlock[0].data(),
                 [&](int i, int phase, float sample) noexcept {
-                    if (phase == 0)
-                        modeParams.fetOutput.store(outputDb[i], std::memory_order_relaxed);
                     const float driven = inputMove != nullptr ? sample * inputMove[i] : sample;
                     const float detector = keyed ? key[ch][i * factor + phase] : driven;
-                    return drive(modes.process(mode, driven, ch, detector, modeParams, 1.0f, external, 0.0f, keyed), i);
+                    return drive(modes.stepFetMeasuredAll(driven, ch, detector, keyed, outputDb[i]), i);
                 });
         return;
     }
@@ -2656,7 +2583,7 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     // classic FIR, so it reads the aligned host samples; an external key is read
     // per phase. On the track's own signal only the quieter channel follows the
     // link control, and the louder one detects its own signal per phase.
-    // (Candidate C6 links inside its own loop instead: the block path above.)
+    // (The circuit links inside its own loop instead: the block path above.)
     // At 1x the alignment delay is zero and idleHostRateFeeds skips the scratch writes.
     const float* aligned0 = factor == 1 ? sc0 : vcaFeedScratch[0].data();
     const float* aligned1 = factor == 1 ? sc1 : vcaFeedScratch[1].data();
@@ -2673,7 +2600,6 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     constexpr float fetLinkDetectorGain = 1.0285f;
     for (int i = 0; i < nSamples; ++i)
     {
-        modeParams.fetOutput.store(outputDb[i], std::memory_order_relaxed);
         const float move = inputMove != nullptr ? inputMove[i] : 1.0f;
         const float nativeSignedMaximum = std::max(aligned0[i], aligned1[i]);
         const bool nativeLeftUsesLinkedDetector = external
@@ -2690,10 +2616,10 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
                 + (fetLinkDetectorGain * signedMaximum - detectorSc0) * linkAmount;
             const float rightSidechain = !nativeRightUsesLinkedDetector ? ownRight[k] : detectorSc1
                 + (fetLinkDetectorGain * signedMaximum - detectorSc1) * linkAmount;
-            outputLeft[k] = drive(modes.process(mode, inputLeft[k], 0, leftSidechain, modeParams,
-                                                1.0f, external, 0.0f, keyed || nativeLeftUsesLinkedDetector), i);
-            outputRight[k] = drive(modes.process(mode, inputRight[k], 1, rightSidechain, modeParams,
-                                                 1.0f, external, 0.0f, keyed || nativeRightUsesLinkedDetector), i);
+            outputLeft[k] = drive(modes.stepFetMeasuredAll(inputLeft[k], 0, leftSidechain,
+                                                           keyed || nativeLeftUsesLinkedDetector, outputDb[i]), i);
+            outputRight[k] = drive(modes.stepFetMeasuredAll(inputRight[k], 1, rightSidechain,
+                                                            keyed || nativeRightUsesLinkedDetector, outputDb[i]), i);
         }
     }
     oversamplers[0].downsampleBlock(outputLeft, nSamples, out[0]);
