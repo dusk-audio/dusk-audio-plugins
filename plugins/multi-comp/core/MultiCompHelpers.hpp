@@ -624,6 +624,17 @@ inline float interpolateOversampledSidechain(float current, float next,
     return current + (next - current) * position;
 }
 
+// The mid and the side of a left and a right signal, in their place.
+inline void encodeMidSide(float* left, float* right, int n) noexcept
+{
+    for (int i = 0; i < n; ++i)
+    {
+        const float l = left[i], r = right[i];
+        left[i] = (l + r) * 0.5f;
+        right[i] = (l - r) * 0.5f;
+    }
+}
+
 // Ring-buffer index arithmetic without a per-sample integer division. Both
 // take an index in [0, size) and an offset in [0, size), as every delay line
 // here does, and return exactly what `(index + size) % size` and
@@ -888,9 +899,9 @@ private:
     int phaseDelaySamples = 1, phaseWritePosition = 0;
 };
 
-// An upsample-only detector feed whose phases only some modes read (the BUS
-// sidechain, the OPTO detector feeds). While no one reads it, idle() records
-// the host sample instead of filtering it; the next upsampled block or factor
+// An upsample-only detector feed whose phases only some modes read (BUS's and
+// the FETs' key, the OPTO detector feeds). While no one reads it, idleBlock()
+// records the host samples instead of filtering them; the next upsampled block or factor
 // change first replays the record, so the filter history, and every phase it
 // hands out afterwards, is byte-identical to one that ran throughout.
 //

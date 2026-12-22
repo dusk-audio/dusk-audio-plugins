@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
-// What a control leaves in the output when it moves: a mode switch, a button, a knob or a setting made before the
-// first block. Every render runs as the plugin runs the core, with host latency padding on.
+// What a control leaves in the output when it moves (a mode switch, a button, a knob or a setting made before the first
+// block), and what a sidechain key and its controls do to the detectors. Every render runs as the plugin runs the core,
+// with host latency padding on.
 #include "MultiCompDSP.hpp"
 
 #include <algorithm>
@@ -43,8 +44,9 @@ std::unique_ptr<MultiCompDSP> playing(MultiCompMode mode, const Setup& setup = {
     return dsp;
 }
 
-// `in` (whole blocks of it) through `dsp`, with `before` told each block's first sample ahead of it.
-Stereo play(MultiCompDSP& dsp, const Stereo& in, const std::function<void(size_t)>& before = {})
+// `in` (whole blocks of it) through `dsp`, with `before` told each block's first sample ahead of it, and `key` at the
+// sidechain input.
+Stereo play(MultiCompDSP& dsp, const Stereo& in, const std::function<void(size_t)>& before = {}, const Stereo* key = nullptr)
 {
     Stereo out{std::vector<float>(in[0].size()), std::vector<float>(in[0].size())};
     for (size_t at = 0; at + kBlock <= in[0].size(); at += kBlock)
@@ -52,7 +54,13 @@ Stereo play(MultiCompDSP& dsp, const Stereo& in, const std::function<void(size_t
         if (before) before(at);
         const float* from[] = {in[0].data() + at, in[1].data() + at};
         float* to[] = {out[0].data() + at, out[1].data() + at};
-        dsp.processBlock(from, to, 2, kBlock);
+        if (key == nullptr)
+            dsp.processBlock(from, to, 2, kBlock);
+        else
+        {
+            const float* keyed[] = {(*key)[0].data() + at, (*key)[1].data() + at};
+            dsp.processBlockExternal(from, keyed, to, 2, kBlock);
+        }
     }
     return out;
 }
@@ -72,6 +80,13 @@ double levelDb(const std::vector<float>& x, size_t from, size_t to)
     return 10.0 * std::log10(power / static_cast<double>(to - from) + 1.0e-30);
 }
 
+double peakDb(const std::vector<float>& x, size_t from, size_t to)
+{
+    double peak = 0.0;
+    for (size_t i = from; i < to; ++i) peak = std::max(peak, std::abs(static_cast<double>(x[i])));
+    return 20.0 * std::log10(peak + 1.0e-15);
+}
+
 double largestStep(const std::vector<float>& x, size_t from, size_t to)
 {
     double step = 0.0;
@@ -86,6 +101,33 @@ double largestDifference(const Stereo& a, const Stereo& b, size_t from = 0)
         for (size_t i = from; i < a[ch].size(); ++i)
             difference = std::max(difference, std::abs(static_cast<double>(a[ch][i]) - b[ch][i]));
     return difference;
+}
+
+// The settings the sidechain tests run the detectors at: each mode a few dB into its reduction, with a fast attack.
+struct Detector { const char* name; MultiCompMode mode; float fetRatio = 0.0f, fetCurve = 0.0f; };
+constexpr Detector kDetectors[] = {{"OPTO", MultiCompMode::Opto}, {"FET BLACK 4", MultiCompMode::FET},
+    {"FET BLACK 20", MultiCompMode::FET, 3.0f}, {"FET BLACK ALL", MultiCompMode::FET, 4.0f},
+    {"FET BLACK ALL MEASURED", MultiCompMode::FET, 4.0f, 1.0f}, {"VCA", MultiCompMode::VCA}, {"BUS", MultiCompMode::Bus},
+    {"FET BLUE", MultiCompMode::FetBlue}, {"STUDIO VCA", MultiCompMode::StudioVCA}, {"DIGITAL", MultiCompMode::Digital}};
+std::unique_ptr<MultiCompDSP> detecting(const Detector& c, const Setup& setup)
+{
+    return playing(c.mode, [&](MultiCompDSP& d) {
+        d.setParameter(P::OptoPeakReduction, 60.0f);
+        d.setParameter(P::FetInput, 12.0f);
+        d.setParameter(P::FetRatio, c.fetRatio);
+        d.setParameter(P::FetCurve, c.fetCurve);
+        d.setParameter(P::VcaThreshold, -25.0f);
+        d.setParameter(P::VcaRatio, duskaudio::vcaLaw::compressPosition(4.0f));
+        d.setParameter(P::BusThreshold, -12.0f);
+        d.setParameter(P::BusRatio, 1.0f);
+        d.setParameter(P::StudioVcaThreshold, -25.0f);
+        d.setParameter(P::StudioVcaRatio, 4.0f);
+        d.setParameter(P::StudioVcaAttack, 1.0f);
+        d.setParameter(P::DigitalThreshold, -25.0f);
+        d.setParameter(P::DigitalAttack, 1.0f);
+        d.setParameter(P::DigitalRatio, 4.0f);
+        setup(d);
+    });
 }
 
 // Every mode compressing hard enough to give Auto Makeup several dB to do, but the three the switches enter idle.
@@ -671,6 +713,46 @@ void testAliasedBuffersPlayAsSeparateOnes()
         }
     check("aliased buffers play as separate ones", worst == 0.0);
 }
+
+// An external key that carries the track itself compresses as the internal key does, at every oversampling setting. Read
+// from the host samples, it ran 31 to 33 of them ahead of the audio at 2X and 4X in OPTO and the FETs: a lookahead that
+// OFF did not have.
+void testExternalKeyDetectsWithTheAudio()
+{
+    constexpr size_t kHit = kBlock * 94;
+    Stereo in{std::vector<float>(kHit * 5), std::vector<float>(kHit * 5)};
+    std::uint32_t seed = 3;
+    for (size_t i = 0; i < in[0].size(); ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const double noise = static_cast<double>(seed >> 8) / 8388608.0 - 1.0, t = static_cast<double>(i % kHit) / kRate;
+        in[0][i] = in[1][i] = static_cast<float>(0.6 * std::exp(-t / 0.04) * (0.7 * std::sin(kTau * 190.0 * t) + 0.45 * noise)
+                                                 + 0.001 * std::sin(kTau * 500.0 * static_cast<double>(i) / kRate));
+    }
+    double worst = 0.0;
+    for (const auto& c : kDetectors)
+        for (int oversampling = 0; oversampling < 3; ++oversampling)
+        {
+            double front[2] = {0.0, 0.0};
+            for (int external = 0; external < 2; ++external)
+            {
+                const auto dsp = detecting(c, [&](MultiCompDSP& d) {
+                    d.setOversampling(oversampling);
+                    d.setParameter(P::ExternalSidechain, static_cast<float>(external));
+                });
+                const auto out = play(*dsp, in, {}, external != 0 ? &in : nullptr);
+                for (size_t hit = 2; hit < 5; ++hit)
+                {
+                    const size_t at = hit * kHit + static_cast<size_t>(dsp->getHostLatencySamples());
+                    front[external] += peakDb(out[0], at - 2, at + 144) / 3.0;
+                }
+            }
+            std::printf("%-22s setting %d: the front of a hit, external key less internal %+.2f dB\n", c.name, oversampling,
+                        front[1] - front[0]);
+            worst = std::max(worst, std::abs(front[1] - front[0]));
+        }
+    check("an external key equal to the track compresses as the track does", worst < 0.25);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -686,6 +768,7 @@ int main(int argc, char** argv)
     if (selected("--first-block")) testSettingsBeforeTheFirstBlockHoldFromIt();
     if (selected("--high-pass")) testSidechainHighPassStartsFromRest();
     if (selected("--aliased")) testAliasedBuffersPlayAsSeparateOnes();
+    if (selected("--key-timing")) testExternalKeyDetectsWithTheAudio();
     std::printf("Control regression failures: %d\n", failures);
     return failures == 0 ? 0 : 1;
 }

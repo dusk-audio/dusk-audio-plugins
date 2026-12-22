@@ -187,7 +187,7 @@ private:
                             float* const* out, int nCh, int nSamples, bool external, int linkMode, int factor,
                             int hostSidechainDelay, Drive drive) noexcept;
     void idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
-                           bool midSideDetector, bool idleBusFeed = true) noexcept;
+                           bool midSideDetector, bool idleKeyFeed = true) noexcept;
     void syncModeParameters(MultiCompMode mode, float digitalLookaheadMs) noexcept;
     void prepareLookahead(const float* const* in, const float* (&processingIn)[kMaxChannels],
                           int nCh, int nSamples, int delay);
@@ -278,11 +278,12 @@ private:
     // and silence laws were measured through that reconstruction, and its
     // gain is applied to the wide-FIR audio path pre-gain (feed-forward), so
     // this keeps every OPTO dynamic bit-identical while the audio path is flat.
-    // Detector feeds read only in OPTO (the first two) or BUS (the third);
-    // other modes leave them idle (LazyUpsampler).
+    // Detector feeds: OPTO reads the first two. The third takes the key up the
+    // audio's own filters, for BUS and for the FETs on an external key. Other
+    // modes leave them idle (LazyUpsampler).
     LazyUpsampler<MultiCompOversampler> optoLinkedDetectorUpsampler;
     std::array<LazyUpsampler<MultiCompOversampler>, kMaxChannels> optoOwnDetectorUpsamplers;
-    std::array<LazyUpsampler<MultiCompAntiAliasing>, kMaxChannels> busExternalOversamplers;
+    std::array<LazyUpsampler<MultiCompAntiAliasing>, kMaxChannels> keyOversamplers;
     MultiCompTruePeakDetector truePeakDetector;
     bool truePeakActive = false;   // the detector ran last block (an idle one restarts from rest)
     std::array<MultiCompSidechainFilter, kMaxChannels> sidechainFilters;
@@ -338,13 +339,10 @@ private:
     std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
     std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
-    // FET block path (processFetRange): each channel's detector feed, and for
-    // the C6 loop each channel's detector feed and linked partner per
-    // oversampled phase.
-    std::array<std::vector<float>, kMaxChannels> fetSidechain, fetScPhases, fetPartnerPhases;
-    // BUS block path (processBusRange): the external-detector feed per
-    // oversampled phase, and the Mix ramp per host sample.
-    std::array<std::vector<float>, kMaxChannels> busScPhases;
+    // keyOversamplers' output per oversampled phase (BUS and the FETs), the FET
+    // loop's share of the linked partner's feed at a partial LINK, and BUS's Mix
+    // ramp per host sample.
+    std::array<std::vector<float>, kMaxChannels> keyPhases, fetPartnerPhases;
     std::vector<float> busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
     // linear makeup gain shared by both channels.
@@ -365,10 +363,9 @@ private:
     std::array<std::vector<float>, kMaxChannels> delayedInput;
     std::array<std::vector<float>, kMaxChannels> globalLookahead;
     std::array<int, kMaxChannels> globalLookaheadWrite{{0, 0}};
-    std::array<float, kMaxChannels> previousOversampledSidechain{{0.0f, 0.0f}};
-    std::array<bool, kMaxChannels> previousOversampledSidechainValid{{false, false}};
-    std::array<float, kMaxChannels> previousOptoOwnSidechain{{0.0f, 0.0f}};
-    std::array<bool, kMaxChannels> previousOptoOwnSidechainValid{{false, false}};
+    // DIGITAL's detector goes from the key's level at one host sample to the next: the last one of the block before.
+    std::array<float, kMaxChannels> digitalKeyEnd{{0.0f, 0.0f}};
+    std::array<bool, kMaxChannels> digitalKeyEndValid{{false, false}};
     // Host-rate sidechain delay that keeps the calibrated detector-to-audio
     // timing of the OPTO feeds and the FET link control under the wide audio
     // FIR (MultiCompAntiAliasing::kHostSidechainAlignmentSamples).

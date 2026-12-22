@@ -1514,7 +1514,7 @@ public:
         }
     }
 
-    // Only internal keys arrive as a full block of interpolated phases.
+    // optoPreStagePair() over a block, where the cell steps once per two phases; false where it does not.
     bool tryOptoPreStagePairBlock(const float* audioLeft, const float* audioRight,
                                   const float* keyLeft, const float* keyRight,
                                   const MultiCompParameterState& p, const float* gainKnob,
