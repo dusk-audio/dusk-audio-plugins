@@ -257,7 +257,7 @@ private:
     MultiCompTruePeakDetector truePeakDetector;
     bool truePeakActive = false;   // the detector ran last block (an idle one restarts from rest)
     std::array<MultiCompSidechainFilter, kMaxChannels> sidechainFilters;
-    bool lastVcaSidechainTilt = false;   // which sidechain path ran last block: VCA's response, else the high-pass
+    bool sidechainHPActive = false;   // the high-pass ran last block (an idle one restarts from rest)
     std::array<vcaLaw::OutputVoicing, kMaxChannels> vcaOutputVoicing;
     bool vcaVoicingActive = false;
     std::array<vcaLaw::LowFrequencyHighPass, kMaxChannels> vcaAudioCoupling;
@@ -368,15 +368,9 @@ private:
     bool lastExternalSidechain = false;
     bool lastAutoMakeup = false;
     bool firstBlock = true;
-    int lastMode = -1;
-    int lastOversamplingSetting = 0;   // the Oversampling setting the last block ran with
-    int lastFetRatio = 0;              // FET BLACK's Ratio position the last block ran with
-    int lastFetCurve = 0;              // and its Curve
-    float lastGlobalLookahead = 0.0f;  // the lookaheads the last block ran with (ms)
-    float lastDigitalLookahead = 0.0f;
+    SwitchConfig lastConfig;           // what the last block ran in; mode -1: none since prepare() or reset()
+    SwitchConfig blockConfig;          // what this block runs in: the old one while a ducked switch fades it out
     unsigned switchDuckSwitches = 0;   // switches the duck has made (tests: MultiCompDSPTestAccess)
-    int blockFetRatio = 0;             // the Ratio position this block runs FET BLACK with (syncModeParameters)
-    int blockFetCurve = 0;             // and the Curve
     // A switch that changes the audio path (switchChangesAudioPath()) is ducked: every mode switch (owner ruling
     // 2026-11-05; until then only those that changed the anti-alias oversampler's factor or brought Opto's output
     // stage in or out, ruling 2026-10-21), an Oversampling change that changes the mode's path, FET BLACK's Ratio
@@ -390,9 +384,10 @@ private:
     int switchDuckFadeSamples = 1;
     // The dry paths a switch moves, faded with the wet path until the duck is idle again, each from full gain where
     // it is armed (a request that retargets a fade can arm one mid-way) and on a position of its own, same scale:
-    // - Mix's dry (switchDuckDryPosition) when Multiband comes in or goes (its dry is the split-band sum) or the
+    // - Mix's dry (switchDuckDryPosition) when Multiband comes in or goes (its dry is the split-band sum), the
     //   reported latency moves (a lookahead counts in one mode and not the other, or, without host latency padding,
-    //   any two base latencies);
+    //   any two base latencies), or its level does (the modes run different Mix controls, and Auto Makeup's gain,
+    //   which goes over the dry too, starts again at unity);
     // - the bypass and listen paths (switchDuckLatencyPosition) when the latency moves, since their delay lines then
     //   change length;
     // - the key going into the listen delay line (switchDuckListenPosition) when the chain Listen hears changes
@@ -421,6 +416,9 @@ private:
     LatencyPad multibandDryPad;
     int paddingHoldMode = -1;      // the mode whose padding a ducked switch keeps (holdPaddingThroughSwitch)
     int paddingHoldSamples = 0;    // samples it keeps it for
+    // Samples Mix and the Auto Makeup gain still run at the old mode's values after a mode switch, while the wet
+    // padding plays the last of its fade-out; then they start at the entered mode's. -1: no switch pending.
+    int oldGainSamples = -1;
     int autoGainHoldSamples = 0;
     double autoGainInputPower = 0.0;
     double autoGainOutputPower = 0.0;

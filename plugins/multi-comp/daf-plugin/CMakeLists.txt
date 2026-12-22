@@ -80,7 +80,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompCoreTest PRIVATE cxx_std_17)
   dusk_daf_test_groups(MultiCompCore MultiCompCoreTest 4)
-  foreach(regression IN ITEMS DigitalRegression ModernRegression)
+  foreach(regression IN ITEMS DigitalRegression ModernRegression ControlRegression)
     add_executable(MultiComp${regression}Test
       ../core/tests/MultiComp${regression}Tests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
     target_include_directories(MultiComp${regression}Test PRIVATE
@@ -93,7 +93,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   # and reports each failure, but is not a release gate (CI excludes the
   # report-only label). See runParityTests() in MultiCompCoreTests.cpp.
   dusk_daf_test_groups(MultiCompParity MultiCompCoreTest 4 ARGS --parity LABEL report-only)
-  dusk_daf_parallel_tests(MultiCompDigitalRegression MultiCompModernRegression
+  dusk_daf_parallel_tests(MultiCompDigitalRegression MultiCompModernRegression MultiCompControlRegression
     MultiCompBusControl MultiCompBusDynamics MultiCompBusFrequency MultiCompBusProgramme
     MultiCompBusMeter MultiCompBusCompletion MultiCompBusWitness MultiCompBusMix
     MultiCompBusCeiling MultiCompNonFinite)

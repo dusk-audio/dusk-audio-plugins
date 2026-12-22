@@ -1,0 +1,392 @@
+// Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
+// What a control leaves in the output when it moves: a mode switch, a button, a knob or a setting made before the
+// first block. Every render runs as the plugin runs the core, with host latency padding on.
+#include "MultiCompDSP.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace
+{
+using duskaudio::MultiCompDSP;
+using duskaudio::MultiCompMode;
+using P = MultiCompDSP::Parameter;
+using Setup = std::function<void(MultiCompDSP&)>;
+using Stereo = std::array<std::vector<float>, 2>;
+constexpr int kRate = 48000;
+constexpr int kBlock = 256;
+constexpr double kTau = 6.283185307179586476925;
+constexpr const char* kModeNames[] = {"Opto", "FET BLACK", "VCA", "Bus", "FET BLUE", "Studio VCA", "Digital", "Multiband"};
+int failures = 0;
+
+void check(const char* name, bool passed)
+{
+    std::printf("%s: %s\n", passed ? "PASS" : "FAIL", name);
+    if (!passed) ++failures;
+}
+
+std::unique_ptr<MultiCompDSP> playing(MultiCompMode mode, const Setup& setup = {}, double rate = kRate)
+{
+    auto dsp = std::make_unique<MultiCompDSP>();
+    dsp->setHostLatencyPadding(true);
+    dsp->setMode(static_cast<int>(mode));
+    dsp->setParameter(P::NoiseEnable, 0.0f);
+    if (setup) setup(*dsp);
+    dsp->prepare(rate, kBlock);
+    return dsp;
+}
+
+// `in` (whole blocks of it) through `dsp`, with `before` told each block's first sample ahead of it.
+Stereo play(MultiCompDSP& dsp, const Stereo& in, const std::function<void(size_t)>& before = {})
+{
+    Stereo out{std::vector<float>(in[0].size()), std::vector<float>(in[0].size())};
+    for (size_t at = 0; at + kBlock <= in[0].size(); at += kBlock)
+    {
+        if (before) before(at);
+        const float* from[] = {in[0].data() + at, in[1].data() + at};
+        float* to[] = {out[0].data() + at, out[1].data() + at};
+        dsp.processBlock(from, to, 2, kBlock);
+    }
+    return out;
+}
+
+Stereo tone(double frequency, double amplitude, size_t samples, double rate = kRate)
+{
+    Stereo s{std::vector<float>(samples), std::vector<float>(samples)};
+    for (size_t i = 0; i < samples; ++i)
+        s[0][i] = s[1][i] = static_cast<float>(amplitude * std::sin(kTau * frequency * static_cast<double>(i) / rate));
+    return s;
+}
+
+double levelDb(const std::vector<float>& x, size_t from, size_t to)
+{
+    double power = 0.0;
+    for (size_t i = from; i < to; ++i) power += static_cast<double>(x[i]) * x[i];
+    return 10.0 * std::log10(power / static_cast<double>(to - from) + 1.0e-30);
+}
+
+double largestStep(const std::vector<float>& x, size_t from, size_t to)
+{
+    double step = 0.0;
+    for (size_t i = from; i < to; ++i) step = std::max(step, std::abs(static_cast<double>(x[i]) - x[i - 1]));
+    return step;
+}
+
+double largestDifference(const Stereo& a, const Stereo& b, size_t from = 0)
+{
+    double difference = 0.0;
+    for (size_t ch = 0; ch < 2; ++ch)
+        for (size_t i = from; i < a[ch].size(); ++i)
+            difference = std::max(difference, std::abs(static_cast<double>(a[ch][i]) - b[ch][i]));
+    return difference;
+}
+
+// Every mode compressing hard enough to give Auto Makeup several dB to do, but the three the switches enter idle.
+void compressingModes(MultiCompDSP& dsp)
+{
+    dsp.setParameter(P::OptoPeakReduction, 80.0f);
+    dsp.setParameter(P::FetInput, 20.0f);
+    dsp.setParameter(P::DigitalThreshold, 0.0f);
+    dsp.setParameter(P::BusThreshold, 15.0f);
+    dsp.setParameter(P::StudioVcaThreshold, 20.0f);
+    for (int band = 0; band < 4; ++band)
+    {
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -40.0f);
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 10.0f);
+    }
+}
+
+// A mode entered with Auto Makeup on plays at its own level from its first sample: the old mode's makeup neither runs
+// on under it nor lets go before the old mode's last samples are out (the padding plays them after the switch).
+void testSwitchLeavesTheOldMakeup()
+{
+    constexpr size_t kSwitch = kBlock * 750;
+    const Stereo in = tone(200.0, 0.25, kSwitch + 24000);
+    double worst = 0.0, worstStep = 0.0;
+    for (const auto from : {MultiCompMode::Opto, MultiCompMode::Multiband})
+        for (const auto to : {MultiCompMode::Digital, MultiCompMode::Bus, MultiCompMode::StudioVCA})
+        {
+            Stereo out[2];
+            size_t latency = 0;
+            for (int makeup = 0; makeup < 2; ++makeup)
+            {
+                const auto dsp = playing(from, [makeup](MultiCompDSP& d) {
+                    compressingModes(d);
+                    d.setParameter(P::AutoMakeup, static_cast<float>(makeup));
+                });
+                out[makeup] = play(*dsp, in, [&](size_t at) { if (at == kSwitch) dsp->setMode(static_cast<int>(to)); });
+                latency = static_cast<size_t>(dsp->getHostLatencySamples());
+            }
+            const double makeupDb = levelDb(out[1][0], kSwitch - 4800, kSwitch) - levelDb(out[0][0], kSwitch - 4800, kSwitch);
+            double apart = 0.0;
+            for (size_t ms = 5; ms < 50; ++ms)
+            {
+                const size_t at = kSwitch + latency + ms * kRate / 1000;
+                apart = std::max(apart, std::abs(levelDb(out[1][0], at, at + 48) - levelDb(out[0][0], at, at + 48)));
+            }
+            // The fade-out (1 ms), then the mute's 128 samples: the entered mode has not come out yet.
+            const double step = largestStep(out[1][0], kSwitch, kSwitch + kRate / 1000 + 128)
+                / largestStep(out[1][0], kSwitch - 4800, kSwitch);
+            std::printf("%s to %s with %.1f dB of Auto Makeup: %.3f dB apart from none 5 to 50 ms after the switch, "
+                        "the old mode ends in steps of x%.2f its own\n", kModeNames[static_cast<int>(from)], kModeNames[static_cast<int>(to)],
+                        makeupDb, apart, step);
+            check("the old mode has makeup to leave behind", makeupDb > 5.0);
+            worst = std::max(worst, apart);
+            worstStep = std::max(worstStep, step);
+        }
+    check("a mode switch leaves the old mode's Auto Makeup behind", worst < 0.1);
+    check("the old mode's last samples keep its Auto Makeup", worstStep < 3.0);
+}
+
+// Bus and Digital do not read the shared Mix: a switch into them is on their own from its first sample, and the dry
+// that Mix let through until then fades out with the old mode.
+void testSwitchLandsOnTheEnteredMix()
+{
+    constexpr size_t kSwitch = kBlock * 750;
+    const Stereo in = tone(200.0, 0.25, kSwitch + 24000);
+    const auto bend = [](const std::vector<float>& x, size_t from, size_t to) {
+        double most = 0.0;
+        for (size_t i = from; i < to; ++i)
+            most = std::max(most, std::abs(static_cast<double>(x[i + 1]) - 2.0 * x[i] + x[i - 1]));
+        return most;
+    };
+    double worst = 0.0, worstBend = 0.0;
+    for (const auto to : {MultiCompMode::Bus, MultiCompMode::Digital})
+        for (const bool makeup : {false, true})
+        {
+            Stereo out[2];
+            size_t latency = 0;
+            for (int full = 0; full < 2; ++full)   // the second plays the same switch from a Mix already at 100 %
+            {
+                const auto dsp = playing(MultiCompMode::Opto, [&](MultiCompDSP& d) {
+                    d.setParameter(P::OptoPeakReduction, 60.0f);
+                    d.setParameter(P::BusThreshold, -8.0f);
+                    d.setParameter(P::BusRatio, 1.0f);
+                    d.setParameter(P::Mix, full != 0 ? 100.0f : 50.0f);
+                    d.setParameter(P::AutoMakeup, makeup ? 1.0f : 0.0f);
+                });
+                out[full] = play(*dsp, in, [&](size_t at) { if (at == kSwitch) dsp->setMode(static_cast<int>(to)); });
+                latency = static_cast<size_t>(dsp->getHostLatencySamples());
+            }
+            double apart = 0.0;
+            for (size_t ms = 5; ms < 45; ms += 5)
+            {
+                const size_t at = kSwitch + latency + ms * kRate / 1000;
+                apart = std::max(apart, std::abs(levelDb(out[0][0], at, at + 240) - levelDb(out[1][0], at, at + 240)));
+            }
+            const double steady = std::max(bend(out[0][0], kSwitch - 9600, kSwitch - 100),
+                                           bend(out[0][0], kSwitch + 14400, kSwitch + 23500));
+            const double click = bend(out[0][0], kSwitch, kSwitch + 2880) / steady;
+            std::printf("Opto at Mix 50 to %s, Auto Makeup %s: %.3f dB from its own Mix 5 to 50 ms after the switch, "
+                        "bend x%.1f\n", kModeNames[static_cast<int>(to)], makeup ? "on" : "off", apart, click);
+            worst = std::max(worst, apart);
+            worstBend = std::max(worstBend, click);
+        }
+    check("a switch into a mode with its own Mix lands on that Mix", worst < 0.1);
+    check("the dry a mode switch removes fades out", worstBend < 10.0);
+}
+
+// Auto Makeup weighs the first window it measures like any other. At a hard start that window holds the attack, before
+// the compressor has reduced anything; taken as the whole average it held the makeup 2 to 11 dB down for seconds.
+void testAutoMakeupStartsOnTheProgramme()
+{
+    duskaudio::MultiCompAutoGainMatcher matcher;
+    matcher.prepare(kRate);
+    float gain = matcher.update(0.5f, 0.5f, 64);   // a hit the compressor has not caught yet
+    for (int window = 0; window < 2 * kRate / 64; ++window) gain = matcher.update(0.1f, 0.05f, 64);
+    const double matched = 20.0 * std::log10(static_cast<double>(gain));
+    std::printf("Auto Makeup two seconds after an unmatched window: %.3f dB of the 6.021 dB asked\n", matched);
+    check("one unmatched window does not hold Auto Makeup back", std::abs(matched - 6.021) < 0.5);
+
+    std::uint32_t seed = 1;
+    Stereo in{std::vector<float>(kRate * 14), std::vector<float>(kRate * 14)};
+    for (size_t i = 0; i < in[0].size(); ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        in[0][i] = in[1][i] = 0.2f * (static_cast<float>(seed >> 8) / 8388608.0f - 1.0f);
+    }
+    struct Case { MultiCompMode mode; P control; float value; };
+    double worst = 0.0;
+    for (const auto& c : {Case{MultiCompMode::Opto, P::OptoPeakReduction, 60.0f}, Case{MultiCompMode::FET, P::FetInput, 20.0f},
+                          Case{MultiCompMode::VCA, P::VcaThreshold, -30.0f}, Case{MultiCompMode::Digital, P::DigitalThreshold, -35.0f}})
+    {
+        const auto dsp = playing(c.mode, [&](MultiCompDSP& d) {
+            d.setParameter(c.control, c.value);
+            d.setParameter(P::AutoMakeup, 1.0f);
+        });
+        const Stereo out = play(*dsp, in);
+        const double early = levelDb(out[0], kRate, 2 * kRate) - levelDb(out[0], 12 * kRate, 14 * kRate - kBlock);
+        std::printf("%s with Auto Makeup: second 1 to 2 plays %+.2f dB from second 12 to 14\n",
+                    kModeNames[static_cast<int>(c.mode)], early);
+        worst = std::max(worst, std::abs(early));
+    }
+    check("Auto Makeup is near its settled gain after a second", worst < 3.0);
+}
+
+// A setting made after prepare() or reset() and before the first block (a host that activates before it hands over the
+// session's values) is there from the first sample, as one made before them is: nothing has played yet to glide from.
+void testSettingsBeforeTheFirstBlockHoldFromIt()
+{
+    struct Case { const char* name; MultiCompMode mode; Setup set; };
+    const Case cases[] = {
+        {"Bypass", MultiCompMode::Opto, [](MultiCompDSP& d) { d.setBypass(true); }},
+        {"Bypass off", MultiCompMode::Bus, [](MultiCompDSP& d) { d.setBypass(false); }},
+        {"Mix", MultiCompMode::FET, [](MultiCompDSP& d) { d.setParameter(P::Mix, 0.0f); }},
+        {"BUS Mix", MultiCompMode::Bus, [](MultiCompDSP& d) { d.setParameter(P::BusMix, 0.0f); }},
+        {"Digital Mix", MultiCompMode::Digital, [](MultiCompDSP& d) { d.setParameter(P::DigitalMix, 20.0f); }},
+        {"Multiband Mix", MultiCompMode::Multiband, [](MultiCompDSP& d) { d.setParameter(P::MbMix, 0.0f); }},
+        {"crossovers", MultiCompMode::Multiband, [](MultiCompDSP& d) {
+             d.setParameter(P::Crossover1, 90.0f); d.setParameter(P::Crossover2, 700.0f); d.setParameter(P::Crossover3, 9000.0f); }},
+        {"Mode and its Mix", MultiCompMode::Opto, [](MultiCompDSP& d) {
+             d.setMode(static_cast<int>(MultiCompMode::Bus)); d.setParameter(P::BusMix, 30.0f); }}};
+    const Stereo in = tone(330.0, 0.5, 48000);
+    double worst = 0.0;
+    for (const Case& c : cases)
+    {
+        const auto levels = [&](MultiCompDSP& d) {
+            d.setParameter(P::OptoPeakReduction, 70.0f); d.setParameter(P::FetInput, 20.0f); d.setParameter(P::BusThreshold, -15.0f);
+            d.setParameter(P::DigitalThreshold, -30.0f);
+            for (int band = 0; band < 4; ++band)
+                d.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -30.0f);
+            if (std::strcmp(c.name, "Bypass off") == 0) d.setBypass(true);
+        };
+        const auto wanted = play(*playing(c.mode, [&](MultiCompDSP& d) { levels(d); c.set(d); }), in);
+        const auto after = playing(c.mode, levels);
+        c.set(*after);
+        const double prepared = largestDifference(play(*after, in), wanted);
+        const auto restarted = playing(c.mode, levels);
+        play(*restarted, in);
+        restarted->reset();
+        c.set(*restarted);
+        const double reset = largestDifference(play(*restarted, in), wanted);
+        std::printf("%s set after prepare() %.6f, after reset() %.6f from the same set before\n", c.name, prepared, reset);
+        worst = std::max({worst, prepared, reset});
+    }
+    check("a setting made before the first block holds from its first sample", worst == 0.0);
+}
+
+// The sidechain high-pass starts from rest wherever it starts running: a mode without it, or its own control at 0,
+// left the key from before inside it, a burst of bass for the detector that is no longer there.
+void testSidechainHighPassStartsFromRest()
+{
+    constexpr size_t kAway = kBlock * 188, kBack = kAway + kBlock * 282, kEnd = kBack + 24000;
+    double worst = 0.0;
+    for (const auto mode : {MultiCompMode::Opto, MultiCompMode::Digital, MultiCompMode::Bus})
+    {
+        Stereo out[2];
+        for (int bass = 0; bass < 2; ++bass)
+        {
+            Stereo in = tone(1000.0, 0.02, kEnd);
+            for (size_t i = 0; i < kBack; ++i)
+                in[0][i] = in[1][i] = i < kAway && bass != 0
+                    ? static_cast<float>(0.7 * std::sin(kTau * 41.0 * static_cast<double>(i) / kRate)) : 0.0f;
+            const auto dsp = playing(mode, [](MultiCompDSP& d) {
+                d.setParameter(P::SidechainHP, 60.0f);
+                d.setParameter(P::OptoPeakReduction, 70.0f);
+                d.setParameter(P::DigitalThreshold, -40.0f);
+                d.setParameter(P::BusThreshold, -15.0f);
+            });
+            out[bass] = play(*dsp, in, [&](size_t at) {
+                if (at == kAway) dsp->setMode(static_cast<int>(MultiCompMode::FET));
+                if (at == kBack) dsp->setMode(static_cast<int>(mode));
+            });
+        }
+        double apart = 0.0;
+        for (size_t at = kBack + 480; at + 480 <= kEnd - kBlock; at += 480)
+            apart = std::max(apart, std::abs(levelDb(out[1][0], at, at + 480) - levelDb(out[0][0], at, at + 480)));
+        std::printf("%s entered again with SC HP on: %.4f dB between bass and silence before it left\n",
+                    kModeNames[static_cast<int>(mode)], apart);
+        worst = std::max(worst, apart);
+    }
+    check("a mode is entered with its sidechain high-pass at rest", worst < 0.1);
+
+    double loudest = 0.0;
+    for (const auto mode : {MultiCompMode::Opto, MultiCompMode::Digital, MultiCompMode::Bus})
+    {
+        const auto dsp = playing(mode, [](MultiCompDSP& d) {
+            d.setParameter(P::SidechainHP, 60.0f);
+            d.setParameter(P::GlobalSidechainListen, 1.0f);
+        });
+        Stereo in = tone(41.0, 0.7, kBack);
+        for (size_t i = kAway - 4 * kBlock; i < kBack; ++i) in[0][i] = in[1][i] = 0.0f;
+        const Stereo out = play(*dsp, in, [&](size_t at) {
+            if (at == kAway - 5 * kBlock) dsp->setParameter(P::SidechainHP, 0.0f);
+            if (at == kAway + 40 * kBlock) dsp->setParameter(P::SidechainHP, 60.0f);
+        });
+        const double peak = largestStep(out[0], kAway + 40 * kBlock, kBack);
+        std::printf("%s's high-pass switched on in silence: SC Listen steps by up to %.3g\n",
+                    kModeNames[static_cast<int>(mode)], peak);
+        loudest = std::max(loudest, peak);
+    }
+    check("the sidechain high-pass switched on in silence stays silent", loudest < 1.0e-6);
+}
+
+// Buffers may alias, on the same channel or crossed (output 0 on input 1).
+void testAliasedBuffersPlayAsSeparateOnes()
+{
+    constexpr int kBlocks = 40;
+    std::uint32_t seed = 9;
+    const auto noise = [&seed] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>(seed >> 8) / 16777216.0f - 0.5f;
+    };
+    Stereo in{std::vector<float>(kBlock * kBlocks), std::vector<float>(kBlock * kBlocks)};
+    for (size_t i = 0; i < in[0].size(); ++i) { in[0][i] = noise(); in[1][i] = 0.4f * noise(); }
+    double worst = 0.0;
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+        for (int link = 0; link < 3; ++link)
+        {
+            Stereo wanted;
+            for (int crossed = -1; crossed < 2; ++crossed)   // separate buffers, then the same channel's, then the other's
+            {
+                const auto dsp = playing(static_cast<MultiCompMode>(mode), [&](MultiCompDSP& d) {
+                    d.setParameter(P::StereoLinkMode, static_cast<float>(link));
+                    d.setParameter(P::OptoPeakReduction, 50.0f);
+                    d.setParameter(P::FetInput, 10.0f);
+                    d.setParameter(P::FetRatio, 4.0f);
+                    d.setParameter(P::VcaThreshold, -25.0f);
+                    d.setParameter(P::BusThreshold, -10.0f);
+                    d.setParameter(P::StudioVcaThreshold, -25.0f);
+                    d.setParameter(P::DigitalThreshold, -25.0f);
+                });
+                if (crossed < 0) { wanted = play(*dsp, in); continue; }
+                double apart = 0.0;
+                for (size_t at = 0; at < in[0].size(); at += kBlock)
+                {
+                    std::array<std::array<float, kBlock>, 2> buffer;
+                    for (size_t ch = 0; ch < 2; ++ch) std::copy_n(in[ch].data() + at, kBlock, buffer[ch].data());
+                    const float* from[] = {buffer[0].data(), buffer[1].data()};
+                    float* to[] = {buffer[crossed == 0 ? 0 : 1].data(), buffer[crossed == 0 ? 1 : 0].data()};
+                    dsp->processBlock(from, to, 2, kBlock);
+                    for (size_t ch = 0; ch < 2; ++ch)
+                        for (size_t i = 0; i < kBlock; ++i)
+                            apart = std::max(apart, std::abs(static_cast<double>(to[ch][i]) - wanted[ch][at + i]));
+                }
+                if (apart > 0.0)
+                    std::printf("%s, link mode %d: %s buffers play %.3g apart from separate ones\n", kModeNames[mode], link,
+                                crossed == 0 ? "in-place" : "crossed", apart);
+                worst = std::max(worst, apart);
+            }
+        }
+    check("aliased buffers play as separate ones", worst == 0.0);
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    const auto selected = [&](const char* name) { return argc == 1 || (argc == 2 && std::strcmp(argv[1], name) == 0); };
+    if (selected("--switch-makeup")) testSwitchLeavesTheOldMakeup();
+    if (selected("--switch-mix")) testSwitchLandsOnTheEnteredMix();
+    if (selected("--auto-makeup")) testAutoMakeupStartsOnTheProgramme();
+    if (selected("--first-block")) testSettingsBeforeTheFirstBlockHoldFromIt();
+    if (selected("--high-pass")) testSidechainHighPassStartsFromRest();
+    if (selected("--aliased")) testAliasedBuffersPlayAsSeparateOnes();
+    std::printf("Control regression failures: %d\n", failures);
+    return failures == 0 ? 0 : 1;
+}

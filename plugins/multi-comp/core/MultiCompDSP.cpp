@@ -106,6 +106,12 @@ float advanceGlide(SmoothedValue& smoother) noexcept
     return smoother.value();
 }
 
+// A Mix control's percentage as the wet share, 0 to 1.
+float wetShare(const std::atomic<float>& percent) noexcept
+{
+    return std::clamp(percent.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+}
+
 void fillRampCurve(SmoothedValue& smoother, float* curve, int n) noexcept
 {
     for (int i = 0; i < n; ++i)
@@ -371,8 +377,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     autoGainSmoother.prepare(sampleRate, static_cast<float>(kAutoGainTransitionMs) * 0.001f); autoGainSmoother.snap(1.0f);
     manualMakeupScaleRamp.prepare(sampleRate, static_cast<float>(kAutoGainTransitionMs) * 0.001f);
     manualMakeupScaleRamp.snap(params.autoMakeup.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
-    busMixRamp.prepare(sampleRate, 0.020f); busMixRamp.snap(params.busMix.load(std::memory_order_relaxed) * 0.01f);
-    digitalMixRamp.prepare(sampleRate, 0.020f); digitalMixRamp.snap(params.digitalMix.load(std::memory_order_relaxed) * 0.01f);
+    busMixRamp.prepare(sampleRate, 0.020f); busMixRamp.snap(wetShare(params.busMix));
+    digitalMixRamp.prepare(sampleRate, 0.020f); digitalMixRamp.snap(wetShare(params.digitalMix));
     // Bypass starts where its parameter is, as in reset(): an instance activated (or a bounce started) while
     // bypassed emits the aligned dry from its first sample instead of crossfading out of processed audio.
     const bool bypassed = params.bypass.load(std::memory_order_relaxed);
@@ -382,8 +388,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     switchDuckFadeSamples = std::max(1, static_cast<int>(std::lround(sampleRate * kSwitchDuckFadeMs * 0.001)));
     resetSwitchDuck();
     bypassSettled = bypassed; lastBypass = bypassed; lastExternalSidechain = false;
-    lastAutoMakeup = false; firstBlock = true; lastMode = -1; autoGainHoldSamples = 0;
-    lastVcaSidechainTilt = false;
+    lastAutoMakeup = false; firstBlock = true; lastConfig = {}; autoGainHoldSamples = 0;
+    sidechainHPActive = false;
     noiseState = 0x6d2b79f5u;
     multibandEnvelopes.fill(1.0f);
     prepareCrossovers();
@@ -461,8 +467,8 @@ void MultiCompDSP::reset()
     resetAutoGainMeasurement();
     autoGainSmoother.snap(1.0f);
     manualMakeupScaleRamp.snap(params.autoMakeup.load(std::memory_order_relaxed) ? 0.0f : 1.0f);
-    busMixRamp.snap(params.busMix.load(std::memory_order_relaxed) * 0.01f);
-    digitalMixRamp.snap(params.digitalMix.load(std::memory_order_relaxed) * 0.01f);
+    busMixRamp.snap(wetShare(params.busMix));
+    digitalMixRamp.snap(wetShare(params.digitalMix));
     bypassRamp.snap(params.bypass.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
     sidechainListenRamp.snap(params.globalSidechainListen.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
     bypassSettled = params.bypass.load(std::memory_order_relaxed);
@@ -470,9 +476,9 @@ void MultiCompDSP::reset()
     lastExternalSidechain = false;
     lastAutoMakeup = false;
     firstBlock = true;
-    lastMode = -1;
+    lastConfig = {};
     resetSwitchDuck();
-    lastVcaSidechainTilt = false;
+    sidechainHPActive = false;
     autoGainHoldSamples = 0;
     noiseState = 0x6d2b79f5u;
     for (auto& m : bandGR) m.store(0.0f, std::memory_order_relaxed);
@@ -664,22 +670,17 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         else
             armSwitchDuckDryPaths(switchDuckHeld, requested, externalKey);   // retargeted: it may move a dry path
     }
-    else if (!firstBlock && lastMode >= 0)
+    else if (lastConfig.mode >= 0 && switchChangesAudioPath(lastConfig, requested))
     {
-        const SwitchConfig last{lastMode, lastOversamplingSetting, lastFetRatio, lastFetCurve, lastGlobalLookahead,
-                                lastDigitalLookahead};
-        if (switchChangesAudioPath(last, requested))
-        {
-            armSwitchDuckDryPaths(last, requested, externalKey);
-            if (switchDuckSilentAt() > 0)
-                switchDuckHeld = last;                  // audible: fade the old configuration out first
-            else
-            {   // already silent: switch now, mute the realignment. A held switch is made here too: once its fade is
-                // silent, the part after the silence (processPart) finds it again.
-                switchDuckMuted = switchMuteSamples(requested);
-                holdPaddingThroughSwitch(lastMode);
-                ++switchDuckSwitches;
-            }
+        armSwitchDuckDryPaths(lastConfig, requested, externalKey);
+        if (switchDuckSilentAt() > 0)
+            switchDuckHeld = lastConfig;                // audible: fade the old configuration out first
+        else
+        {   // already silent: switch now, mute the realignment. A held switch is made here too: once its fade is
+            // silent, the part after the silence (processPart) finds it again.
+            switchDuckMuted = switchMuteSamples(requested);
+            holdPaddingThroughSwitch(lastConfig.mode);
+            ++switchDuckSwitches;
         }
     }
     const int silentAt = switchDuckSilentAt();
@@ -709,18 +710,23 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const float* sanitizedInputChannels[kMaxChannels] = {nullptr, nullptr};
     const float* sanitizedSidechainChannels[kMaxChannels] = {nullptr, nullptr};
     in = sanitizeChannels(in, sanitizedInput, sanitizedInputChannels, nCh, nSamples);
+    if (nCh > 1 && out[0] == in[1])
+    {
+        // A host that swaps the channels in place hands over the right input as the left output. Each channel is
+        // written before the next is read, so the right one is read from a copy.
+        std::copy_n(in[1], nSamples, sanitizedInput[1].data());
+        sanitizedInputChannels[0] = in[0];
+        sanitizedInputChannels[1] = sanitizedInput[1].data();
+        in = sanitizedInputChannels;
+    }
     if (useExternalSidechain)
         sidechain = sanitizeChannels(sidechain, sanitizedSidechain,
                                      sanitizedSidechainChannels, nCh, nSamples);
     float blockInputPeak = 0.0f;
     for (int ch = 0; ch < nCh; ++ch)
         blockInputPeak = blockAbsPeak(in[ch], nSamples, blockInputPeak);
-    // The configuration this block runs in: the held one while a switch fades it out, else the requested one.
-    const SwitchConfig running = switchDuckHeld.mode >= 0 ? switchDuckHeld : requested;
-    const MultiCompMode mode = static_cast<MultiCompMode>(running.mode);
-    const int oversamplingSetting = running.oversampling;
-    blockFetRatio = running.fetRatio;
-    blockFetCurve = running.fetCurve;
+    blockConfig = switchDuckHeld.mode >= 0 ? switchDuckHeld : requested;
+    const MultiCompMode mode = static_cast<MultiCompMode>(blockConfig.mode);
     // Observe other modes even through settled bypass and Multiband's early
     // return, so the next VCA block cannot reuse stale output-filter history.
     if (vcaLaw::kLifecycleResetEnabled)
@@ -808,11 +814,11 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         }
     }
     const int linkMode = std::clamp(params.stereoLinkMode.load(std::memory_order_relaxed), 0, 2);
-    const int settingOversampling = oversamplingFactorForSetting(oversamplingSetting);
+    const int settingOversampling = oversamplingFactorForSetting(blockConfig.oversampling);
     const int actualOversampling = audioFactorForMode(mode, settingOversampling, sampleRate);
     modes.setOptoSettingFactor(settingOversampling);
-    const float globalLookaheadMs = globalLookaheadForMode(mode, running.globalLookahead);
-    const float digitalLookaheadMs = std::clamp(running.digitalLookahead, 0.0f, 10.0f);
+    const float globalLookaheadMs = globalLookaheadForMode(mode, blockConfig.globalLookahead);
+    const float digitalLookaheadMs = std::clamp(blockConfig.digitalLookahead, 0.0f, 10.0f);
     const int blockLatency = latencySamplesForMode(mode, globalLookaheadMs, digitalLookaheadMs);
     // With host latency padding the dry, bypass and listen paths are delayed
     // straight to the host latency (blockLatency + this), which every mode
@@ -824,7 +830,12 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // Hosts can restore Listen after reset. Only crossfade once audio has run.
     if (firstBlock) sidechainListenRamp.snap(requestedSidechainListen ? 1.0f : 0.0f);
     else sidechainListenRamp.setTarget(requestedSidechainListen ? 1.0f : 0.0f);
-    if (requestedBypass != lastBypass)
+    if (firstBlock)
+    {   // nothing has played yet to fade from: a Bypass set since prepare() or reset() holds from the first sample
+        lastBypass = bypassSettled = requestedBypass;
+        bypassRamp.snap(requestedBypass ? 1.0f : 0.0f);
+    }
+    else if (requestedBypass != lastBypass)
     {
         lastBypass = requestedBypass;
         bypassSettled = false;
@@ -845,16 +856,12 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // at or above 1 Hz engage the reference's measured half-order tilt in
     // place of the high-pass (MultiCompVcaLaw.hpp SidechainResponse).
     const bool vcaSidechainTilt = mode == MultiCompMode::VCA;
-    const bool vcaSidechainPathChanged = vcaSidechainTilt != lastVcaSidechainTilt;
-    if (vcaSidechainPathChanged)
-    {
-        // The high-pass did not run in VCA and holds state from whenever it
-        // last ran; clear it before it takes over so a mode switch does not
-        // start from a stale sidechain. VCA's own response restarts below.
-        if (!vcaSidechainTilt)
-            for (auto& f : sidechainFilters) f.reset();
-        lastVcaSidechainTilt = vcaSidechainTilt;
-    }
+    // An idle high-pass (its control at 0, or a mode without it) still holds the key from before it stopped, which
+    // may have been louder by far; it starts again from rest, not from that.
+    const bool runSidechainHP = !vcaSidechainTilt && sidechainHP >= 1.0f;
+    if (runSidechainHP && !sidechainHPActive)
+        for (auto& f : sidechainFilters) f.reset();
+    sidechainHPActive = runSidechainHP;
     // This section sees the selected raw L/R detector source before SC
     // tilt/EQ, independently of the wet audio pole and M/S routing.
     if (!vcaSidechainTilt)
@@ -899,7 +906,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // both on), which detect without this key. VCA's tilt path is unchanged.
     // The monitor history still advances.
     const bool allowFlatKey = ((mode == MultiCompMode::FET
-                                && fetBlackArm(blockFetRatio, blockFetCurve) != FetBlackArm::AllMeasured)
+                                && fetBlackArm(blockConfig.fetRatio, blockConfig.fetCurve) != FetBlackArm::AllMeasured)
                                || mode == MultiCompMode::Bus || mode == MultiCompMode::FetBlue
                                || mode == MultiCompMode::StudioVCA || mode == MultiCompMode::Digital
                                || mode == MultiCompMode::Multiband)
@@ -925,7 +932,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                                                sidechainHP >= 1.0f);
         MultiCompSidechainEQ::processPair(sidechainEQ[0], sidechainEQ[1], left, right, nSamples);
     }
-    else if (nCh == 2 && !vcaSidechainTilt && !(sidechainHP >= 1.0f))
+    else if (nCh == 2 && !runSidechainHP)
     {
         // Stereo with neither the high-pass nor the VCA's tilt engaged: the per-channel loop below would run the
         // shelf EQ alone, so both channels run it at once (processPair performs process()'s arithmetic).
@@ -948,7 +955,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         sidechainFilters[ch].setFrequency(sidechainHP, mode == MultiCompMode::Bus ? 0.5f : 0.707f);
         sidechainEQ[ch].setLowShelf(params.scLowFreq.load(std::memory_order_relaxed), params.scLowGain.load(std::memory_order_relaxed));
         sidechainEQ[ch].setHighShelf(params.scHighFreq.load(std::memory_order_relaxed), params.scHighGain.load(std::memory_order_relaxed));
-        if (!vcaSidechainTilt && sidechainHP < 1.0f && sidechainEQ[ch].canBypass(allowFlatKey))
+        if (!vcaSidechainTilt && !runSidechainHP && sidechainEQ[ch].canBypass(allowFlatKey))
         {
             std::copy_n(source, nSamples, processedSidechain[ch].data());
             continue;
@@ -961,7 +968,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 sample = vcaDetectorCoupling[ch].process(sample, vcaLaw::kDetectorCouplingStrength);
                 sample = vcaScResponse[ch].process(sample, sidechainHP >= 1.0f);
             }
-            else if (sidechainHP >= 1.0f)
+            else if (runSidechainHP)
                 sample = sidechainFilters[ch].process(sample);
             processedSidechain[ch][static_cast<size_t>(i)] = sidechainEQ[ch].process(sample);
         }
@@ -1014,7 +1021,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const float* modeKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
     if (mode == MultiCompMode::Opto && OptoBandwidth::delay(sampleRate) > 0)
     {
-        if (lastMode >= 0 && lastMode != static_cast<int>(mode))
+        if (lastConfig.mode >= 0 && lastConfig.mode != blockConfig.mode)
             for (auto& filter : optoBandwidth) filter.reset();
         for (int ch = 0; ch < nCh; ++ch)
             optoBandwidth[ch].process(processingIn[ch], filteredSidechain[ch], nSamples,
@@ -1052,22 +1059,29 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         processingIn[0] = modeInput[0].data();
         processingIn[1] = modeInput[1].data();
     }
-    const int modeIndex = static_cast<int>(mode);
-    if (modeIndex != lastMode)
+    if (blockConfig.mode != lastConfig.mode)
     {
-        if (lastMode >= 0)
+        // Entered in silence, or the first block since prepare() or reset(): the mode's own ramps hold their controls
+        // from the first sample, instead of gliding from what those were at when the mode last ran.
+        busMixRamp.snap(wetShare(params.busMix));
+        digitalMixRamp.snap(wetShare(params.digitalMix));
+        if (mode == MultiCompMode::Multiband)
+        {
+            multibandEnvelopes.fill(1.0f);
+            resetCrossovers();
+        }
+        if (lastConfig.mode < 0)
+            globalMixSmoother.snap(globalMixTarget(mode));
+        else
         {
             autoGainHoldSamples = std::max(1, static_cast<int>(sampleRate * kAutoGainTransitionMs * 0.001));
+            // Nor does the entered mode play at the old one's Mix or Auto Makeup gain (oldGainSamples).
+            oldGainSamples = hostLatencyPadding ? getMaximumLatencyPaddingSamples() : 0;
             // The entered mode starts from rest (MultiCompModes::clearModeState).
             modes.clearModeState(mode);
-            if (mode == MultiCompMode::Multiband)
-            {
-                multibandEnvelopes.fill(1.0f);
-                resetCrossovers();
-            }
             // Multiband runs none of the anti-alias stages, the detector feeds or the host sidechain alignment: they
             // still hold the audio from before it, which the entered mode must not start from.
-            if (lastMode == static_cast<int>(MultiCompMode::Multiband))
+            if (lastConfig.mode == static_cast<int>(MultiCompMode::Multiband))
             {
                 for (auto& os : oversamplers) os.reset();
                 optoLinkedDetectorUpsampler.reset();
@@ -1076,23 +1090,19 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 for (auto& line : hostSidechainHistory) line.fill(0.0f);
             }
         }
-        lastMode = modeIndex;
         autoGainMatcher.reset();
         resetAutoGainMeasurement();
         autoGainSmoother.setTarget(1.0f);
     }
     else if (mode == MultiCompMode::FET
-             && fetBlackArm(blockFetRatio, blockFetCurve) != fetBlackArm(lastFetRatio, lastFetCurve))
+             && fetBlackArm(blockConfig.fetRatio, blockConfig.fetCurve)
+                    != fetBlackArm(lastConfig.fetRatio, lastConfig.fetCurve))
     {
         // FET BLACK's Ratio into or out of All, or All's Curve, changes the arm or the state it keeps: the entered one
         // starts from rest, as an entered mode does. The switch was ducked to silence first.
         modes.clearModeState(mode);
     }
-    lastOversamplingSetting = oversamplingSetting;
-    lastFetRatio = blockFetRatio;
-    lastFetCurve = blockFetCurve;
-    lastGlobalLookahead = running.globalLookahead;
-    lastDigitalLookahead = running.digitalLookahead;
+    lastConfig = blockConfig;
     if (useExternalSidechain != lastExternalSidechain)
     {
         lastExternalSidechain = useExternalSidechain;
@@ -1152,7 +1162,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         // overlap with its first attack-shape samples.
         const float attackPosition = fetAttackPositionFromMilliseconds(
             params.fetAttack.load(std::memory_order_relaxed));
-        const int ratioIndex = std::clamp(blockFetRatio, 0, 4);
+        const int ratioIndex = std::clamp(blockConfig.fetRatio, 0, 4);
         const float outputPosition = std::clamp(
             (params.fetOutput.load(std::memory_order_relaxed) + 20.0f) / 40.0f,
             0.0f, 1.0f);
@@ -1411,7 +1421,16 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         && !autoMakeup && autoGainSmoother.value() == 1.0f
         && !requestedSidechainListen && sidechainListenRamp.arrived()
         && !requestedBypass && bypassRamp.arrived();
-    if (!steadyWet) fillRampCurve(globalMixSmoother, mixCurve.data(), nSamples);
+    // A mode switch happens in silence, so neither gain glides across it: gliding, up to 12 dB of the old mode's
+    // makeup faded in with the entered one, and a Mix it does not run (BUS and Digital have their own) let the dry
+    // through for 0.1 s.
+    const auto fillGainCurve = [&](SmoothedValue& gain, float entered, std::vector<float>& curve) noexcept {
+        const int old = std::clamp(oldGainSamples, 0, nSamples);
+        fillRampCurve(gain, curve.data(), old);
+        if (oldGainSamples >= 0 && old < nSamples) gain.snap(entered);
+        fillRampCurve(gain, curve.data() + old, nSamples - old);
+    };
+    if (!steadyWet) fillGainCurve(globalMixSmoother, targetMix, mixCurve);
     const auto applyMix = [&](int ch) noexcept {
         const float* dryChannel = dry.data() + static_cast<size_t>(ch * maxBlock);
         for (int i = 0; i < nSamples; ++i)
@@ -1436,7 +1455,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     if (!measureAutoGain)
     {
         // Without the measurement each sample only advances the smoother and the hold and skip counts.
-        if (!steadyWet) fillRampCurve(autoGainSmoother, autoGainCurve.data(), nSamples);
+        if (!steadyWet) fillGainCurve(autoGainSmoother, 1.0f, autoGainCurve);
         autoGainHoldSamples = std::max(0, autoGainHoldSamples - nSamples);
         autoGainDuckSkip = std::max(0, autoGainDuckSkip - nSamples);
     }
@@ -1473,9 +1492,11 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                 }
             }
         }
+        if (i == oldGainSamples) autoGainSmoother.snap(1.0f);
         autoGainCurve[static_cast<size_t>(i)] = advanceGlide(autoGainSmoother);
         if (autoGainHoldSamples > 0) --autoGainHoldSamples;
     }
+    if (oldGainSamples >= 0) oldGainSamples = oldGainSamples < nSamples ? -1 : oldGainSamples - nSamples;
     const bool addNoise = params.noiseEnable.load(std::memory_order_relaxed)
         && mode != MultiCompMode::Digital && mode != MultiCompMode::Multiband;
     // The fade shapes only the wet path, so it runs before the Listen crossfade.
@@ -1608,7 +1629,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     firstBlock = false;
 }
 
-// Host latency padding of the wet path, ahead of Mix: lastMode is the mode this
+// Host latency padding of the wet path, ahead of Mix: lastConfig's mode is the one this
 // part ran in; a ducked switch's held padding (holdPaddingThroughSwitch) runs
 // first. The dry, bypass and listen paths reach the host latency on their own.
 void MultiCompDSP::padWetPath(float* const* out, int nCh, int nSamples) noexcept
@@ -1734,7 +1755,11 @@ void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchC
     const bool latencyMoves = reportedLatencyFor(from) != reportedLatencyFor(to);
     const auto multiband = static_cast<int>(MultiCompMode::Multiband);
     const bool multibandDry = (from.mode == multiband) != (to.mode == multiband);
-    if (!switchDuckDryMix && (latencyMoves || multibandDry))
+    const float mix = globalMixSmoother.value();
+    const bool dryLevelMoves = from.mode != to.mode
+        && (mix != globalMixTarget(static_cast<MultiCompMode>(to.mode))
+            || (mix != 1.0f && autoGainSmoother.value() != 1.0f));
+    if (!switchDuckDryMix && (latencyMoves || multibandDry || dryLevelMoves))
     {
         switchDuckDryMix = true;
         switchDuckDryPosition = full;
@@ -1797,6 +1822,7 @@ void MultiCompDSP::resetSwitchDuck() noexcept
 {
     paddingHoldMode = -1;
     paddingHoldSamples = 0;
+    oldGainSamples = -1;
     switchDuckHeld.mode = -1;
     switchDuckMuted = 0;
     switchDuckPosition = switchDuckFadeSamples;
@@ -1931,8 +1957,8 @@ void MultiCompDSP::syncModeParameters(MultiCompMode mode, float digitalLookahead
             copyParameter(modeParams.fetAttack, params.fetAttack);
             copyParameter(modeParams.fetRelease, params.fetRelease);
             // The Ratio and Curve this block runs with: a ducked switch of the arm holds the old ones.
-            modeParams.fetRatio.store(blockFetRatio, std::memory_order_relaxed);
-            modeParams.fetCurve.store(blockFetCurve, std::memory_order_relaxed);
+            modeParams.fetRatio.store(blockConfig.fetRatio, std::memory_order_relaxed);
+            modeParams.fetCurve.store(blockConfig.fetCurve, std::memory_order_relaxed);
             copyParameter(modeParams.fetTransient, params.fetTransient);
             copyParameter(modeParams.fetThreshold, params.fetThreshold);
             copyParameter(modeParams.fetBlueRatio, params.fetBlueRatio);
@@ -2026,8 +2052,8 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
         case MultiCompMode::Digital: manualOutputDb = params.digitalOutput.load(std::memory_order_relaxed); break;
         case MultiCompMode::Multiband: break;
     }
-    busMixRamp.setTarget(std::clamp(params.busMix.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f));
-    digitalMixRamp.setTarget(std::clamp(params.digitalMix.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f));
+    busMixRamp.setTarget(wetShare(params.busMix));
+    digitalMixRamp.setTarget(wetShare(params.digitalMix));
     if (mode == MultiCompMode::VCA)
         processVcaRange(in, sidechain, out, nCh, nSamples, linkAmount, linkMode, hostSidechainDelay,
                         manualOutputDb, distortionType, distortionAmount);
@@ -3612,7 +3638,7 @@ int MultiCompDSP::getRequestedHostLatencySamples(double hostRate) const noexcept
 int MultiCompDSP::getLatencyPaddingSamples() const noexcept
 {
     // The mode the last block ran in, which is what the caller is padding.
-    return paddingForMode(lastMode >= 0 ? lastMode : params.mode.load(std::memory_order_relaxed));
+    return paddingForMode(lastConfig.mode >= 0 ? lastConfig.mode : params.mode.load(std::memory_order_relaxed));
 }
 
 } // namespace duskaudio
