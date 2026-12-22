@@ -1712,6 +1712,12 @@ public:
         updateFetDynamicsCoefficients();
     }
     // Gain relative to the Output midpoint, where the first-cycle limits are measured.
+    // The gain in dB ahead of a FET voice (0 BLACK, 1 BLUE) with its Input at `inputDb`.
+    static float fetInputKnobGainDb(int voice, float inputDb) noexcept
+    {
+        return fetInputGainDb(voice == 1 ? kFetBlueVoice : kFetBlackVoice, inputDb);
+    }
+
     static float fetStartupHeadroom(float outputDb) noexcept
     {
         return decibelsToGain(fetOutputGainDb(kFetBlackVoice, outputDb)

@@ -126,6 +126,7 @@ private:
     static constexpr int kAutoGainTransitionMs = 50;
     static constexpr int kAutoGainMeasurementWindow = 64;
     static constexpr int kCrossoverRampMs = 20;
+    static constexpr int kKnobRampMs = 20;   // as the Mix ramps
     static constexpr int kCrossoverCoefficientInterval = 8;
     // The switch duck (switchDuck*): the fades, and the mute that covers the anti-alias path realigning on its
     // new factor (the longest disturbance measured over every factor-changing switch, 88.2-192 kHz, plus margin;
@@ -142,6 +143,22 @@ private:
         std::array<std::vector<float>, kMaxChannels>& scratch,
         const float* (&pointers)[kMaxChannels], int nCh, int nSamples) noexcept;
 
+    // DRIVE over a block: its curve, and its amount per host sample.
+    struct Drive
+    {
+        DistortionType type = DistortionType::Off;
+        const float* amounts = nullptr;
+        float operator()(float sample, int i) const noexcept
+        {
+            return type == DistortionType::Off ? sample : applyCoreDistortion(sample, type, amounts[i]);
+        }
+        void block(float* phases, int nSamples, int factor) const noexcept
+        {
+            if (type == DistortionType::Off) return;
+            for (int i = 0; i < nSamples; ++i)
+                for (int phase = 0; phase < factor; ++phase, ++phases) *phases = applyCoreDistortion(*phases, type, amounts[i]);
+        }
+    };
     void processRange(const float* const* in, const float* const* sidechain,
                       float* const* out, int nCh, int nSamples,
                       bool externalSidechain, bool autoMakeup,
@@ -149,35 +166,33 @@ private:
                       float digitalLookaheadMs);
     void processVcaRange(const float* const* in, const float* const* sidechain,
                          float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
-                         int hostSidechainDelay, float manualOutputDb,
-                         DistortionType distortionType, float distortionAmount) noexcept;
+                         int hostSidechainDelay, Drive drive) noexcept;
     void processOptoRange(const float* const* in, const float* const* sidechain,
                           float* const* out, int nCh, int nSamples, bool external, float linkAmount,
-                          int linkMode, int hostSidechainDelay, float manualOutputDb,
-                          DistortionType distortionType, float distortionAmount) noexcept;
+                          int linkMode, int hostSidechainDelay, Drive drive) noexcept;
     void processFetRange(MultiCompMode mode, const float* const* in, const float* const* sidechain,
                          float* const* out, int nCh, int nSamples, bool external, float linkAmount,
-                         int linkMode, int factor, int hostSidechainDelay, float manualOutputDb,
-                         DistortionType distortionType, float distortionAmount) noexcept;
+                         int linkMode, int factor, int hostSidechainDelay, const float* inputMove,
+                         Drive drive) noexcept;
     void processStudioVcaRange(const float* const* in, const float* const* sidechain,
                                float* const* out, int nCh, int nSamples, bool external, float linkAmount,
-                               int linkMode, int hostSidechainDelay, float manualOutputDb,
-                               DistortionType distortionType, float distortionAmount) noexcept;
+                               int linkMode, int hostSidechainDelay, const float* inputMove, Drive drive) noexcept;
     void processDigitalRange(const float* const* in, const float* const* sidechain,
                              float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
-                             int factor, int hostSidechainDelay, float manualOutputDb,
-                             DistortionType distortionType, float distortionAmount) noexcept;
+                             int factor, int hostSidechainDelay, Drive drive) noexcept;
     void processBusRange(const float* const* in, const float* const* sidechain,
                          float* const* out, int nSamples, bool external, float linkAmount, int factor,
-                         int hostSidechainDelay, float manualOutputDb,
-                         DistortionType distortionType, float distortionAmount) noexcept;
+                         int hostSidechainDelay, Drive drive) noexcept;
     void idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
                            bool midSideDetector, bool idleBusFeed = true) noexcept;
     void syncModeParameters(MultiCompMode mode, float digitalLookaheadMs) noexcept;
     void prepareLookahead(const float* const* in, const float* (&processingIn)[kMaxChannels],
                           int nCh, int nSamples, int delay);
     void processMultiband(const float* const* input, const float* const* sidechain,
-                          float* const* output, int nCh, int nSamples, int linkMode);
+                          float* const* output, int nCh, int nSamples, int linkMode, Drive drive);
+    float outputKnobDb(MultiCompMode mode) const noexcept;
+    float inputKnobDb(MultiCompMode mode) const noexcept;
+    static const float* knobMove(LinearRamp& ramp, float targetDb, std::vector<float>& curve, int nSamples) noexcept;
     std::array<float, 3> crossoverTargets() const noexcept;
     void prepareCrossovers() noexcept;
     void resetCrossovers() noexcept;
@@ -209,7 +224,7 @@ private:
         // Multiband's band buttons as it runs them (multibandButtons): on in bits 0..3, S in 4..7, B in 8..11.
         unsigned bands = 0;
         // DRIVE's curve (0 at an amount of 0, where none runs: the first percent bends the peaks already), and its
-        // amount, held with it. The amount on its own moves at once.
+        // amount, held with it. The amount on its own ramps (driveAmountRamp).
         int drive = 0;
         float driveAmount = 0.0f;
         // The lookaheads (ms, as their parameters hold them), held with the rest while a switch fades out: a preset
@@ -295,12 +310,17 @@ private:
     std::array<std::array<std::vector<float>, kMaxChannels>, kMultiCompBands> bands, sidechainBands;
     std::array<std::vector<float>, kMultiCompBands> multibandTargets;   // one channel's gain targets per band
     std::vector<float> multibandOutputGains;
+    std::array<std::vector<float>, kMultiCompBands> bandMakeupMoves;   // a moving MAKE-UP's knobMove() per band
     std::array<std::vector<float>, kMaxChannels> processedSidechain;
     std::array<std::vector<float>, kMaxChannels> modeInput;
+    // The running mode's output gain in dB per host sample: its own knob, faded out while Auto Makeup is on.
+    // `outputDbSteady`: one value over the block. And DRIVE's amount, and a moving INPUT's knobMove().
+    std::vector<float> outputDbCurve, driveAmountCurve, inputMoveCurve;
+    bool outputDbSteady = true;
     // VCA block path (processVcaRange): each channel's detector feed, the
-    // output knob per host sample, and the cell gain per oversampled phase.
+    // output gain per host sample, and the cell gain per oversampled phase.
     std::array<std::vector<float>, kMaxChannels> vcaSidechain;
-    std::vector<float> vcaOutputDbCurve, vcaEnvelopes, vcaLawScratch, vcaOutputGains, vcaPhases;
+    std::vector<float> vcaEnvelopes, vcaLawScratch, vcaOutputGains, vcaPhases;
     // The block paths' host-rate feeds (VCA, OPTO, FET): the aligned host
     // sidechains, then scratch.
     std::array<std::vector<float>, 3> vcaFeedScratch;
@@ -314,15 +334,14 @@ private:
     std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
     std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
-    // FET block path (processFetRange): each channel's detector feed, the
-    // Output knob per host sample, and for the C6 loop each channel's detector
-    // feed and linked partner per oversampled phase.
+    // FET block path (processFetRange): each channel's detector feed, and for
+    // the C6 loop each channel's detector feed and linked partner per
+    // oversampled phase.
     std::array<std::vector<float>, kMaxChannels> fetSidechain, fetScPhases, fetPartnerPhases;
-    std::vector<float> fetOutputDbCurve;
     // BUS block path (processBusRange): the external-detector feed per
-    // oversampled phase, and the makeup and Mix ramps per host sample.
+    // oversampled phase, and the Mix ramp per host sample.
     std::array<std::vector<float>, kMaxChannels> busScPhases;
-    std::vector<float> busOutputDbCurve, busMixCurve;
+    std::vector<float> busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
     // linear makeup gain shared by both channels.
     std::array<std::vector<float>, kMaxChannels> studioVcaLevels, studioVcaGainCurves;
@@ -372,6 +391,12 @@ private:
     LinearRamp bypassRamp;
     LinearRamp sidechainListenRamp;
     LinearRamp manualMakeupScaleRamp;
+    // The gain knobs in dB and DRIVE's amount (0..1), ramped so that a move within a mode does not play as a step at
+    // the next block: the running mode's output (outputKnobDb()) and input (inputKnobDb()), and Multiband's band
+    // MAKE-UPs. `knobsStart`: a mode was entered, and its knobs start where they are.
+    LinearRamp outputKnobRamp, inputKnobRamp, driveAmountRamp;
+    std::array<LinearRamp, kMultiCompBands> bandMakeupRamps;
+    bool knobsStart = true;
     MultiCompAutoGainMatcher autoGainMatcher;
     SmoothedValue autoGainSmoother;
     bool bypassSettled = false;

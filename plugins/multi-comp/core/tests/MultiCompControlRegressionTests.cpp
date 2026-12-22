@@ -382,6 +382,111 @@ void testDriveSwitchIsDucked()
     check("a DRIVE switch completes into the entered curve", all.settled < 0.02);
 }
 
+// The gain knobs and DRIVE's AMOUNT glide: a jump of one (a typed value, a preset, stepped automation) puts no edge on a
+// low tone, which would show far above its own spectrum, and ends on what the knob's new position plays by itself.
+void testKnobsMoveWithoutAnEdge()
+{
+    constexpr size_t kMove = kBlock * 188, kEnd = kBlock * 563;
+    constexpr double kAmplitude = 0.0631;
+    struct Case { const char* name; MultiCompMode mode; P control; float from, to; Setup set; double amplitude = kAmplitude; };
+    const Setup none = {};
+    const Setup measured = [](MultiCompDSP& d) { d.setParameter(P::FetRatio, 4.0f); d.setParameter(P::FetCurve, 1.0f); };
+    const Setup measuredDual = [measured](MultiCompDSP& d) { measured(d); d.setParameter(P::StereoLinkMode, 2.0f); };
+    const Setup soft = [](MultiCompDSP& d) { d.setParameter(P::Distortion, 1.0f); };
+    const Case cases[] = {
+        {"Opto GAIN", MultiCompMode::Opto, P::OptoGain, duskaudio::kOptoGainUnityKnob, duskaudio::kOptoGainUnityKnob + 10.0f, none},
+        {"FET BLACK OUTPUT", MultiCompMode::FET, P::FetOutput, 0.0f, 4.0f, none},
+        {"FET BLUE OUTPUT", MultiCompMode::FetBlue, P::FetOutput, 0.0f, 4.0f, none},
+        {"VCA OUTPUT", MultiCompMode::VCA, P::VcaOutput, 0.0f, 6.0f, none},
+        {"Bus MAKE-UP", MultiCompMode::Bus, P::BusMakeup, 0.0f, 6.0f, none},
+        {"Bus MAKE-UP, Dual Mono", MultiCompMode::Bus, P::BusMakeup, 0.0f, 6.0f,
+         [](MultiCompDSP& d) { d.setParameter(P::StereoLinkMode, 2.0f); }},
+        {"Studio VCA MAKE UP", MultiCompMode::StudioVCA, P::StudioVcaOutput, 0.0f, 6.0f, none},
+        {"Digital OUTPUT", MultiCompMode::Digital, P::DigitalOutput, 0.0f, 6.0f, none},
+        {"Multiband OUTPUT", MultiCompMode::Multiband, P::MbOutput, 0.0f, 6.0f, none},
+        {"FET BLACK INPUT", MultiCompMode::FET, P::FetInput, -20.0f, -14.0f, none},
+        {"FET BLACK INPUT, All on Measured", MultiCompMode::FET, P::FetInput, -20.0f, -14.0f, measured},
+        {"FET BLACK INPUT, the same in Dual Mono", MultiCompMode::FET, P::FetInput, -20.0f, -14.0f, measuredDual},
+        {"FET BLUE INPUT", MultiCompMode::FetBlue, P::FetInput, -20.0f, -14.0f, none},
+        {"Studio VCA INPUT", MultiCompMode::StudioVCA, P::StudioVcaInput, 0.0f, 6.0f, none},
+        {"DRIVE AMOUNT, Digital", MultiCompMode::Digital, P::DistortionAmount, 20.0f, 80.0f, soft, 0.5},
+        {"DRIVE AMOUNT, Opto", MultiCompMode::Opto, P::DistortionAmount, 20.0f, 80.0f, soft, 0.5},
+        {"DRIVE AMOUNT, Multiband", MultiCompMode::Multiband, P::DistortionAmount, 20.0f, 80.0f, soft, 0.5}};
+    // The peak above 3 kHz (8th-order Butterworth) around the move, in dB from the tone's own peak.
+    const auto edgeDb = [](const std::vector<float>& x, double peak) {
+        double state[4][2] = {}, edge = 0.0;
+        const double w = kTau * 3000.0 / kRate, cosine = std::cos(w);
+        for (size_t i = 0; i < kMove + 4800; ++i)
+        {
+            double y = x[i];
+            for (int s = 0; s < 4; ++s)
+            {
+                constexpr double kQ[] = {0.50979558, 0.60134489, 0.89997622, 2.56291545};
+                const double alpha = std::sin(w) / (2.0 * kQ[s]), n = 1.0 + alpha;
+                const double b0 = (1.0 + cosine) / 2.0 / n, b1 = -(1.0 + cosine) / n, in = y;
+                y = b0 * in + state[s][0];
+                state[s][0] = b1 * in + 2.0 * cosine / n * y + state[s][1];
+                state[s][1] = b0 * in - (1.0 - alpha) / n * y;
+            }
+            if (i >= kMove - 200) edge = std::max(edge, std::abs(y));
+        }
+        return 20.0 * std::log10(edge / peak + 1.0e-15);
+    };
+    double worst = -300.0, worstEnd = 0.0;
+    const auto report = [&](const char* name, double amplitude, const std::function<std::unique_ptr<MultiCompDSP>(bool)>& start,
+                            const Setup& move) {
+        const Stereo in = tone(200.0, amplitude, kEnd);
+        const auto dsp = start(false);
+        const Stereo out = play(*dsp, in, [&](size_t at) { if (at == kMove) move(*dsp); });
+        const Stereo there = play(*start(true), in);
+        double peak = 0.0;
+        for (size_t i = kEnd - 4800; i < kEnd; ++i) peak = std::max(peak, std::abs(static_cast<double>(out[0][i])));
+        const double edge = edgeDb(out[0], peak), end = largestDifference(out, there, kEnd - 4800) / peak;
+        std::printf("%-38s one jump: %.1f dB above 3 kHz, ends %.2g from the new position's own\n", name, edge, end);
+        worst = std::max(worst, edge);
+        worstEnd = std::max(worstEnd, end);
+    };
+    for (const Case& c : cases)
+        report(c.name, c.amplitude, [&](bool moved) {
+            return playing(c.mode, [&](MultiCompDSP& d) {
+                nearUnity(d);
+                if (c.set) c.set(d);
+                d.setParameter(c.control, moved ? c.to : c.from);
+            });
+        }, [&](MultiCompDSP& d) { d.setParameter(c.control, c.to); });
+    for (const bool solo : {false, true})   // S runs the band loop that also serves B, a key and a band that is off
+        report(solo ? "Multiband LOW MAKE-UP, on S" : "Multiband LOW MAKE-UP", kAmplitude, [&](bool moved) {
+            return playing(MultiCompMode::Multiband, [&](MultiCompDSP& d) {
+                nearUnity(d);
+                d.setMultibandParameter(0, B::Solo, solo ? 1.0f : 0.0f);
+                d.setMultibandParameter(0, B::Makeup, moved ? 6.0f : 0.0f);
+            });
+        }, [](MultiCompDSP& d) { d.setMultibandParameter(0, B::Makeup, 6.0f); });
+    check("a gain knob or DRIVE's AMOUNT moves without an edge", worst < -50.0);
+    check("a moved knob ends where it was set", worstEnd < 1.0e-4);
+
+    // A mode is entered at its own knobs, not on the way to them from the last mode's.
+    double entered = 0.0;
+    for (const auto to : {MultiCompMode::Digital, MultiCompMode::StudioVCA, MultiCompMode::Multiband})
+    {
+        const Stereo in = tone(1000.0, kAmplitude, kEnd);
+        const auto dsp = playing(MultiCompMode::VCA, [](MultiCompDSP& d) {
+            nearUnity(d);
+            d.setParameter(P::VcaOutput, 12.0f);
+            d.setParameter(P::DigitalOutput, -12.0f);
+            d.setParameter(P::StudioVcaOutput, -12.0f);
+            d.setParameter(P::StudioVcaInput, -6.0f);
+            d.setParameter(P::MbOutput, -12.0f);
+        });
+        const Stereo out = play(*dsp, in, [&](size_t at) { if (at == kMove) dsp->setMode(static_cast<int>(to)); });
+        const size_t from = kMove + static_cast<size_t>(dsp->getHostLatencySamples()) + 5 * kRate / 1000;
+        for (size_t at = from; at < from + 960; at += 48)
+            entered = std::max(entered, std::abs(levelDb(out[0], at, at + 48) - levelDb(out[0], kEnd - 9600, kEnd - 4800)));
+    }
+    std::printf("VCA at OUTPUT +12 dB to a mode at -12 dB: within %.3f dB of it 5 to 25 ms after the switch\n", entered);
+    check("a mode is entered at its own gain knobs", entered < 0.1);
+}
+
 // Auto Makeup weighs the first window it measures like any other. At a hard start that window holds the attack, before
 // the compressor has reduced anything; taken as the whole average it held the makeup 2 to 11 dB down for seconds.
 void testAutoMakeupStartsOnTheProgramme()
@@ -576,6 +681,7 @@ int main(int argc, char** argv)
     if (selected("--mid-side")) testMidSideSwitchIsDucked();
     if (selected("--bands")) testBandButtonsAreDucked();
     if (selected("--drive")) testDriveSwitchIsDucked();
+    if (selected("--knobs")) testKnobsMoveWithoutAnEdge();
     if (selected("--auto-makeup")) testAutoMakeupStartsOnTheProgramme();
     if (selected("--first-block")) testSettingsBeforeTheFirstBlockHoldFromIt();
     if (selected("--high-pass")) testSidechainHighPassStartsFromRest();

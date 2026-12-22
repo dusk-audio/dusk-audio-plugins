@@ -15691,10 +15691,9 @@ std::string multiCompDspSource()
 
 void requireMultibandOutputSnapshotIsSingleLoad()
 {
+    // Loaded in outputKnobDb() alone, which processRange() calls once, ahead of either channel.
     const std::string source = multiCompDspSource();
-    const std::string multiband = sourceSection(source, "void MultiCompDSP::processMultiband(",
-                                                "std::array<float, 3> MultiCompDSP::crossoverTargets(");
-    require(occurrenceCount(multiband, "params.mbOutput.load") == 1,
+    require(occurrenceCount(source, "params.mbOutput.load") == 1 && occurrenceCount(source, "outputKnobDb(mode)") == 1,
             "multiband output gain is loaded exactly once per block");
 }
 
