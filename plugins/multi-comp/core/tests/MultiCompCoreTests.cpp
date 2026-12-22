@@ -16752,6 +16752,55 @@ void testFetBlueReleasesWithoutDeepening()
     std::printf("FET BLUE release from the slow end: worst %.2f dB (bound %.2f)\n", worst, fx::kReleaseBoundDb);
 }
 
+// The timing of two Ratio buttons pressed together: how far the reduction still grows behind a hit, how it lets go, and
+// an onset out of silence, on a held-out capture (fixtures: pairTiming). Every row's readings lie within the cell bar
+// rms, and where the reference's reduction is still growing 50 ms behind the hit, so is the core's.
+void testFetBluePairsTimeAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr double hz = 2000.0;
+    std::vector<float> input;
+    for (const auto& segment : fx::pairProgramme)
+    {
+        const double amplitude = segment.levelDbfs < -200.0f ? 0.0 : std::pow(10.0, segment.levelDbfs / 20.0);
+        for (long left = std::lround(segment.seconds * 48000.0f); left > 0; --left)
+            input.push_back(static_cast<float>(
+                amplitude * std::sin(2.0 * kFetBluePi * hz * static_cast<double>(input.size()) / 48000.0)));
+    }
+    input.resize(input.size() + 4800, 0.0f);   // room for the latency behind the last frame
+    double worst = 0.0;
+    for (const auto& row : fx::pairTiming)
+    {
+        const auto& knobs = fx::pairKnobs[static_cast<size_t>(row.knobs)];
+        FetBlueSetting setting;
+        setting.ratio = row.ratio; setting.inputPosition = knobs.input;
+        setting.attackPosition = knobs.attack; setting.releasePosition = knobs.release;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        const auto frame = [&](size_t m) {
+            return 20.0 * std::log10(fetBlueLockIn(output, hz, 48 * m, 48 * m + 48, latency)
+                                     / fetBlueLockIn(input, hz, 48 * m, 48 * m + 48));
+        };
+        const double bed = frame(850);
+        double sum = 0.0;
+        std::array<double, fx::pairFramesMs.size()> gains{};
+        std::printf("FET BLUE pair %2d knobs %d:", row.ratio, row.knobs);
+        for (size_t k = 0; k < gains.size(); ++k)
+        {
+            gains[k] = frame(fx::pairFramesMs[k]) - bed;
+            sum += (gains[k] - row.gainsDb[k]) * (gains[k] - row.gainsDb[k]);
+            std::printf(" %+.2f (%+.2f)", gains[k], gains[k] - row.gainsDb[k]);
+        }
+        const double rms = std::sqrt(sum / static_cast<double>(gains.size()));
+        worst = std::max(worst, rms);
+        std::printf(" rms %.2f dB\n", rms);
+        require(rms <= fx::kPairBoundDb, "FET BLUE's button pairs time their reduction as the reference does");
+        require(row.gainsDb[1] > row.gainsDb[0] - 0.5f || gains[1] < gains[0],
+                "a button pair's reduction goes on growing behind a hit at a slow Release");
+    }
+    std::printf("FET BLUE pairs: worst row %.2f dB rms (bound %.2f)\n", worst, fx::kPairBoundDb);
+}
+
 // Headroom: a drive offset (its reduction curve moves 4 dB a step; the reference's rows at 8 and 24 dB).
 void testFetBlueHeadroomMovesTheDrive()
 {
@@ -17234,6 +17283,7 @@ int main(int argc, char** argv)
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
         testFetBlueReleasesWithoutDeepening();
+        testFetBluePairsTimeAsTheReferenceDoes();
         std::puts("Multi-Comp FET BLUE reference tests: PASS");
         return 0;
     }
@@ -17244,6 +17294,8 @@ int main(int argc, char** argv)
     { testFetBlueElementColoursAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element-crests") == 0)
     { testFetBlueElementKeepsLargeCrests(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pairs") == 0)
+    { testFetBluePairsTimeAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--studio-vca") == 0)
     {
         testStudioVcaStaticsMatchReference();
@@ -17835,6 +17887,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueScFilterTiltsTheDetector();
     testFetBlueScFilterHoldsAtEveryRate();
     testFetBlueReleasesWithoutDeepening();
+    testFetBluePairsTimeAsTheReferenceDoes();
 }
 
 static int runCoreTests(int argc, char** argv)

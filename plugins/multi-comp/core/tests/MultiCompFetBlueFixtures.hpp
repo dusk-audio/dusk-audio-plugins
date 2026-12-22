@@ -80,6 +80,46 @@ inline constexpr std::array<ReleaseRow, 4> releaseFromSlowEnd{{
 // The campaign's cell bar: a reading within 1.00 dB of the reference passes.
 inline constexpr float kReleaseBoundDb = 1.0f;
 
+// The timing of two Ratio buttons pressed together (2026-12-22), for the pairs from 4:1+8:1 (6) up: a 2 kHz programme
+// (level in dBFS and seconds; -300 is silence) of a 120 ms and a 20 ms hit, a 0.5 s hold and a rhythm over a -40 dBFS
+// bed, then 2 s and 0.5 s out of silence. Rows are the carrier's gain (dB re the bed, 1 ms frames) at pairFramesMs: the
+// first hit's end and 50 / 150 / 300 ms behind it, 100 ms behind the short hit, 50 ms behind the hold, the rhythm's
+// last hit, 50 ms and 1.9 s into the tone out of silence, and the last tone. No fit has read this capture.
+struct PairSegment { float levelDbfs, seconds; };
+inline constexpr std::array<PairSegment, 24> pairProgramme{{
+    {-300.0f, 0.5f}, {-40.0f, 0.4f}, {-6.0f, 0.12f}, {-40.0f, 1.0f}, {-4.0f, 0.02f}, {-40.0f, 0.8f}, {-12.0f, 0.5f},
+    {-40.0f, 0.8f}, {-8.0f, 0.08f}, {-40.0f, 0.12f}, {-8.0f, 0.08f}, {-40.0f, 0.12f}, {-8.0f, 0.08f}, {-40.0f, 0.12f},
+    {-8.0f, 0.08f}, {-40.0f, 0.12f}, {-8.0f, 0.08f}, {-40.0f, 0.12f}, {-40.0f, 0.5f}, {-300.0f, 1.0f}, {-10.0f, 2.0f},
+    {-300.0f, 0.3f}, {-20.0f, 0.5f}, {-300.0f, 0.5f}}};
+inline constexpr std::array<size_t, 10> pairFramesMs{{1018, 1070, 1170, 1320, 2140, 3390, 5018, 6690, 8540, 9390}};
+struct PairKnobs { float input, attack, release; };
+inline constexpr std::array<PairKnobs, 4> pairKnobs{{
+    {0.4375f, 0.35f, 0.35f}, {0.5f, 0.7f, 0.8f}, {0.5625f, 0.126f, 0.0f}, {0.4375f, 0.0f, 0.6f}}};
+struct PairRow { int ratio, knobs; std::array<float, 10> gainsDb; };
+inline constexpr std::array<PairRow, 20> pairTiming{{
+    {6, 0, {{-20.65f, -20.10f, -18.06f, -14.15f, -20.79f, -14.65f, -19.61f, -16.88f, -17.88f, -8.89f}}},
+    {6, 1, {{-22.64f, -13.36f, -4.20f, -0.21f, -6.80f, -11.26f, -21.74f, -18.31f, -20.18f, -11.21f}}},
+    {6, 2, {{-29.20f, -29.35f, -28.17f, -24.68f, -28.52f, -21.75f, -26.74f, -24.11f, -24.63f, -15.69f}}},
+    {6, 3, {{-18.76f, -16.60f, -12.38f, -7.07f, -14.47f, -11.98f, -18.01f, -14.90f, -16.59f, -8.02f}}},
+    {7, 0, {{-33.54f, -33.59f, -28.31f, -15.22f, -23.34f, -12.00f, -19.36f, -20.84f, -17.49f, -8.07f}}},
+    {7, 1, {{-23.49f, -5.65f, 0.0f, 0.0f, -0.07f, -3.49f, -22.07f, -19.03f, -20.30f, -10.99f}}},
+    {7, 2, {{-45.87f, -47.91f, -45.81f, -36.41f, -30.31f, -19.67f, -26.77f, -28.57f, -24.85f, -15.13f}}},
+    {7, 3, {{-22.21f, -17.61f, -7.49f, -0.05f, -15.77f, -8.89f, -18.43f, -18.02f, -16.58f, -8.09f}}},
+    {8, 0, {{-19.55f, -18.90f, -16.51f, -11.98f, -19.57f, -13.82f, -19.07f, -15.83f, -17.39f, -8.51f}}},
+    {8, 1, {{-21.48f, -10.86f, -1.50f, 0.0f, -3.73f, -9.28f, -20.92f, -17.03f, -19.50f, -10.65f}}},
+    {8, 2, {{-27.31f, -27.20f, -25.68f, -21.86f, -27.55f, -20.96f, -26.01f, -23.05f, -24.28f, -15.16f}}},
+    {8, 3, {{-18.07f, -15.46f, -10.49f, -4.57f, -13.11f, -11.14f, -17.33f, -13.96f, -15.72f, -7.30f}}},
+    {9, 0, {{-42.57f, -42.87f, -35.03f, -14.98f, -24.36f, -10.17f, -19.05f, -23.96f, -17.21f, -7.81f}}},
+    {9, 1, {{-22.76f, -1.31f, 0.0f, 0.0f, 0.0f, -0.32f, -21.45f, -17.94f, -19.82f, -10.63f}}},
+    {9, 2, {{-46.01f, -46.93f, -41.90f, -27.26f, -32.66f, -17.96f, -26.35f, -31.74f, -24.55f, -14.88f}}},
+    {9, 3, {{-22.34f, -15.81f, -3.11f, 0.0f, -16.08f, -5.91f, -17.49f, -18.45f, -15.40f, -7.25f}}},
+    {10, 0, {{-34.69f, -33.40f, -22.71f, -2.31f, -21.49f, -6.73f, -17.31f, -21.98f, -15.51f, -6.20f}}},
+    {10, 1, {{-20.63f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -19.44f, -15.02f, -18.01f, -8.82f}}},
+    {10, 2, {{-38.76f, -38.33f, -31.12f, -13.05f, -30.72f, -14.98f, -24.65f, -29.61f, -22.82f, -13.28f}}},
+    {10, 3, {{-18.20f, -8.70f, 0.0f, 0.0f, -9.43f, -2.02f, -15.20f, -16.12f, -13.47f, -5.42f}}}}};
+// The campaign's cell bar, on the rms of a row.
+inline constexpr float kPairBoundDb = 1.0f;
+
 // The SC Filter: settled gain with the filter in minus out (dB), -10 dBFS tones, 4:1, Input .5.
 struct ScFilterRow { float hz, onMinusOffDb; };
 inline constexpr std::array<ScFilterRow, 4> scFilter{{{100.0f, 3.65f}, {300.0f, -0.23f}, {1000.0f, -4.91f}, {4000.0f, -10.03f}}};
