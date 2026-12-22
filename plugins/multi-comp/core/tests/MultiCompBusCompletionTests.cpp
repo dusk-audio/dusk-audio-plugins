@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 namespace {
 using DSP = duskaudio::MultiCompDSP;
 using P = DSP::Parameter;
@@ -135,6 +136,100 @@ void frequencyParity(bool external) {
     }
     std::printf("BUS %s frequency worst %.6f dB\n", external ? "external" : "internal", worst);
     require(worst < .35, "BUS detector frequency, filter and headroom match native reference");
+}
+// What the 1 kHz rows above cannot see: the charging diode shapes the gain ripple of a low tone, and with it the
+// harmonics to the 21st. An ideal rectifier corner there left H11 and H15 up to 24 dB too strong while H3 stayed
+// within 1 dB.
+void lowToneHarmonics() {
+    // Reference console bus compressor, 100 Hz at -12 dBFS peak after half a second at -15 dBFS, threshold +7.5 dB,
+    // 48 kHz, captured 2026-12-22: Blackman window over 0.29--0.49 s after the step, gain in dB, then H2, H3, H5, H7,
+    // H9, H11, H15 and H21 in dBc.
+    struct Reference { const char* name; int ratio, attack, release; double gain; std::array<double, 8> db; };
+    constexpr Reference references[] = {
+        {"4:1, 0.1 ms, 0.1 s", 1, 0, 0, -4.157, {-69.31, -43.70, -50.39, -55.88, -61.37, -67.23, -80.22, -95.53}},
+        {"4:1, 1 ms, 0.6 s", 1, 2, 2, -4.226, {-78.99, -52.52, -59.48, -65.44, -71.72, -78.98, -101.46, -109.30}},
+        {"2:1, 0.3 ms, 0.3 s", 0, 1, 1, -5.971, {-76.54, -44.73, -53.29, -61.87, -72.26, -85.72, -96.32, -118.28}}
+    };
+    constexpr int harmonics[] = {2, 3, 5, 7, 9, 11, 15, 21};
+    constexpr double carrierHz = 100, audible = -100;    // dBc: weaker ones are printed, not held
+    bool withinBounds = true;
+    for (const auto& ref : references) {
+        DSP dsp;
+        configure(dsp, false, ref.ratio, 1);
+        dsp.setParameter(P::BusThreshold, 7.5f);
+        dsp.setParameter(P::BusAttack, float(ref.attack)); dsp.setParameter(P::BusRelease, float(ref.release));
+        warm(dsp, false, 2);
+        std::vector<float> tone(rate + 4800);
+        for (size_t i = 0; i < tone.size(); ++i)
+            tone[i] = float(std::pow(10.0, (i < rate / 2 ? -15.0 : -12.0) / 20)
+                * std::sin(2 * pi * carrierHz * double(i) / rate));
+        const auto output = render(dsp, tone, tone, false, 2);
+        constexpr int count = rate / 5;                  // 20 cycles
+        const int start = rate / 2 + rate * 29 / 100;
+        const auto level = [&](const std::vector<float>& signal, int offset, int harmonic) {
+            double real = 0, imag = 0, sum = 0;
+            for (int i = 0; i < count; ++i) {
+                const double angle = 2 * pi * i / count, phase = 2 * pi * carrierHz * harmonic * i / rate;
+                const double weight = 0.42 - 0.5 * std::cos(angle) + 0.08 * std::cos(2 * angle);
+                const double sample = weight * signal[size_t(offset + i)];
+                real += sample * std::cos(phase); imag += sample * std::sin(phase); sum += weight;
+            }
+            return 20 * std::log10(2 * std::hypot(real, imag) / sum);
+        };
+        const int delayed = start + dsp.getLatencySamples();
+        const double fundamental = level(output, delayed, 1);
+        const double gain = fundamental - level(tone, start, 1);
+        withinBounds &= std::abs(gain - ref.gain) < 0.05;
+        std::printf("BUS 100 Hz harmonics %s: gain %+.4f dB;", ref.name, gain - ref.gain);
+        for (size_t h = 0; h < ref.db.size(); ++h) {
+            const double error = level(output, delayed, harmonics[h]) - fundamental - ref.db[h];
+            withinBounds &= std::isfinite(error) && (ref.db[h] < audible || std::abs(error) < 1.0);
+            std::printf(" H%d %+.2f", harmonics[h], error);
+        }
+        std::printf(" dB\n");
+    }
+    std::fflush(stdout);
+    require(withinBounds, "BUS harmonics of a 100 Hz tone to the 21st within 1 dB of native");
+}
+// Each channel charges the shared timing capacitor through a diode of its own. A tone on the left alone therefore
+// compresses less than the same tone on both sides, by one diode's drop for twice the current as each ratio passes it
+// on: 0.02 dB at 10:1 up to 0.12 dB at 2:1. Taking the louder channel's level instead misses all of it.
+void oneSidedLink() {
+    // Reference console bus compressor, 1 kHz at -10 dBFS peak on the left, silence on the right, threshold +7.5 dB,
+    // 48 kHz, captured 2026-12-22: gain in dB, 1 to 2 s after the start.
+    struct Reference { const char* name; int ratio, attack, release; double gain; };
+    constexpr Reference references[] = {
+        {"2:1, 0.3 ms, 0.3 s", 0, 1, 1, -6.9299},
+        {"4:1, 0.1 ms, 0.1 s", 1, 0, 0, -5.4690},
+        {"10:1, 30 ms, 1.2 s", 2, 5, 3, -3.5271}
+    };
+    double worst = 0;
+    for (const auto& ref : references) {
+        DSP dsp;
+        configure(dsp, false, ref.ratio, 1);
+        dsp.setParameter(P::BusThreshold, 7.5f); dsp.setStereoLink(100);
+        dsp.setParameter(P::BusAttack, float(ref.attack)); dsp.setParameter(P::BusRelease, float(ref.release));
+        warm(dsp, false, 2);
+        std::vector<float> left(size_t(rate) * 21 / 10), right(left.size()), outLeft(left.size()), outRight(left.size());
+        for (size_t i = 0; i < left.size(); ++i)
+            left[i] = float(std::pow(10.0, -10.0 / 20) * std::sin(2 * pi * 1000 * double(i) / rate));
+        for (size_t pos = 0; pos < left.size(); pos += 256) {
+            const float* in[] = {left.data() + pos, right.data() + pos};
+            float* out[] = {outLeft.data() + pos, outRight.data() + pos};
+            dsp.processBlock(in, out, 2, int(std::min(size_t(256), left.size() - pos)));
+        }
+        double input = 0, output = 0, leak = 0;
+        for (int i = rate; i < 2 * rate; ++i) {
+            const size_t delayed = size_t(i + dsp.getLatencySamples());
+            input += left[size_t(i)] * left[size_t(i)]; output += outLeft[delayed] * outLeft[delayed];
+            leak = std::max(leak, double(std::abs(outRight[delayed])));
+        }
+        const double error = 10 * std::log10(output / input) - ref.gain;
+        std::printf("BUS one-sided link %s: %+.4f dB, silent side %.1e\n", ref.name, error, leak);
+        worst = std::isfinite(error) && leak < 1e-6 ? std::max(worst, std::abs(error)) : std::numeric_limits<double>::infinity();
+    }
+    std::fflush(stdout);
+    require(worst < 0.03, "BUS one-sided tones compress as the reference's two-diode link");
 }
 void levelParity() {
     constexpr double levels[] = {-48,-36,-24,-18,-12,-6};
@@ -374,7 +469,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[1], "--dynamics")) { dynamicsParity(); return 0; }
         return 2;
     }
-    audioControlHarmonics();
+    audioControlHarmonics(); lowToneHarmonics(); oneSidedLink();
     levelParity(); frequencyParity(false); frequencyParity(true); dynamicsParity(); saturationParity(); rateParity(); filterModeSwitch(); externalResetHistory(false); externalResetHistory(true);
     std::puts("Multi-Comp BUS completion: PASS");
 }

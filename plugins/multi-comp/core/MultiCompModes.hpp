@@ -1348,15 +1348,18 @@ public:
     {
         auto& left = bus[0];
         auto& right = bus[1];
-        const float sr = static_cast<float>(fs * osFactor);
-        const float leftLevel = busDetectorLevel(
-            external ? std::abs(left.externalCompressed) : busFeedbackMagnitude(left, 0));
-        const float rightLevel = busDetectorLevel(
-            external ? std::abs(right.externalCompressed) : busFeedbackMagnitude(right, 1));
-        const float linkedLevel = std::max(leftLevel, rightLevel);
-        const float amount = std::clamp(linkAmount, 0.0f, 1.0f);
-        advanceBusEnvelope(left, leftLevel + (linkedLevel - leftLevel) * amount, p, sr);
-        advanceBusEnvelope(right, rightLevel + (linkedLevel - rightLevel) * amount, p, sr);
+        const float leftLevel = external ? busRectified(left.externalCompressed) : busFeedbackMagnitude(left, 0);
+        const float rightLevel = external ? busRectified(right.externalCompressed) : busFeedbackMagnitude(right, 1);
+        const bool due = busDetectorDue(left);
+        right.detectorPhase = left.detectorPhase;       // the pair runs on one clock
+        if (due)
+        {
+            const double leftDrive = busSidechainDrive(leftLevel, p), rightDrive = busSidechainDrive(rightLevel, p);
+            const double linked = busLaw::linkedDrive(leftDrive, rightDrive);
+            const double amount = std::clamp(linkAmount, 0.0f, 1.0f);
+            advanceBusEnvelope(left, leftDrive + (linked - leftDrive) * amount, p);
+            advanceBusEnvelope(right, rightDrive + (linked - rightDrive) * amount, p);
+        }
         const float drive = busDrive(p);
         left.externalCompressed = sidechainLeft * drive * left.detectorEnvelope;
         right.externalCompressed = sidechainRight * drive * right.detectorEnvelope;
@@ -2072,57 +2075,30 @@ private:
     };
     struct BusState
     {
-        // Signed internal control, shared by fixed and Auto release.
-        // Keep dB state directly: gain/dB round trips stall near unity at
-        // high sample rates. BusState{} clears it on prepare/reset; the
-        // external detector shares the same control state.
-        float fixedControlDb = 0;
+        // The side chain's timing capacitors, in dB: their voltage is the control, in double because a gain round trip
+        // or a float store stalls near unity at high sample rates. Shared by the internal and external detectors.
+        busLaw::Capacitors capacitors;
         // Detector-side gain cell: the sidechain sees busDetectorExponent * control.
         float envelope = 1, compressed = 0, detectorEnvelope = 1;
         // Audio-only control after timing; shared across detector handoffs.
-        // BusState{} clears it alongside the timing reservoirs on prepare/reset.
+        // BusState{} clears it alongside the timing capacitors on prepare/reset.
         // smoothControlDb2 is the second cascaded pole's state; BusState{}
         // clears it the same way.
         float smoothControlDb = 0;
         float smoothControlDb2 = 0;
-        // Charged by sustained compression from either detector source;
-        // BusState{} clears it on prepare/reset and fixed release clears it.
-        float autoSlowDb = 0;
         // Independent sidechain through a virtual VCA; BusState{} resets it.
         float externalCompressed = 0;
         // Internal feedback is sampled at the host rate; the audio path stays
         // oversampled. BusState{} clears this clock on prepare/reset.
         int detectorPhase = 0;
     };
-    // Derived host-rate transition coefficients; not signal history.
-    std::array<double, 6> busAutoStep{};
-    // bus-audible-20260911/HYPOTHESES-20260917.md: 164 native sine captures
-    // showed H3/H5/H7 excess +1.9..2.6/+4.6..6.3/+8..10 dB. Trial B's
-    // audio-only dB pole gives median excess -0.35/-0.18/+0.72 dB and passes
-    // every BUS gate; trial A (smoothed feedback) fails attack by 2.36/2.52 dB.
-    // Survey: pass-all 53 -> 110/252, balance median .298 -> .092 dB,
-    // 400/50/10 ms maxima .424/.816/1.964 -> .315/.402/.524 dB.
-    //
-    // Two cascaded poles, not one (H-S2R, two-term-20260917/REPORT.md section 12).
-    // The single 2600 Hz pole was tuned against the 2:1 steady-ripple harmonics;
-    // the survey's largest remaining block was snare tonal balance at the fast
-    // attacks, and 34 of its 35 winnable captures are 4:1 or 10:1. Cascading
-    // 3500 Hz with 12000 Hz takes pass-all 107 -> 121/252 (22 captures won,
-    // 8 lost), snare-balance failures 110 -> 90 captures and the balance maximum
-    // 1.057 -> 0.732 dB. All eight native-reference gates pass, including
-    // Completion's harmonic bounds (4:1 H3 +0.5084 / H5 +1.3420, 10:1 H3
-    // +0.4641 / H5 +1.1818, against 1.0 / 1.5 dB). Seven losses are at
-    // 10:1 / 0.1 ms / 0.1 s with shallow thresholds; the eighth is a marginal
-    // 2:1 / 1 ms / 0.1 s session-balance failure. The fastest 10:1 corner
-    // wants the old 2600 Hz while 2:1 wants about 1200 Hz, and a single gain
-    // cell cannot be both. The unresolved 2:1 control-ripple excess behind that
-    // split is recorded in section 14 of the report; it is NOT the node table
-    // (a C2 spline through the same nodes leaves H5 at +1.27 dB) and not the
-    // output ceiling (frame peaks sit 39..52 dB below it).
-    static constexpr float busAudioControlSmoothingHz = 3500.0f;
-    static constexpr float busAudioControlSmoothingHz2 = 12000.0f;
+    // Between the timing capacitor and the audio gain the reference has a low-pass, read directly from its harmonics
+    // (2026-12-22): -1.5 dB at 2 kHz, -4.5 at 4, -7.5 at 6, -10.4 at 8, -13.1 at 10 and -16.2 dB at 12 kHz, with the
+    // phase of one 3.2 kHz resistor and capacitor, a trapezoidal integrator and a control three quarters of a sample
+    // earlier than this one, which would take one more sample of latency. Two poles without it hold the harmonics of a
+    // 1 kHz tone within 0.27 dB rms (0.16 dB with that exact timing). The detector does not see them.
+    static constexpr float busAudioControlSmoothingHz = 4700.0f;
     float busAudioControlSmoothingStep = 0;
-    float busAudioControlSmoothingStep2 = 0;
     float digitalPeakCoeff = 0, digitalRmsCoeff = 0;
     // The gain envelopes are double for the reason the FET slow populations
     // are: at high processing rates one step of a long release is below the
@@ -2204,12 +2180,12 @@ private:
     int busDrivePosition = -1;
     float busDriveValue = 1.0f;
     float busCeilingScale = busCeilingReference;   // busCeilingReference / busDriveValue
-    // The same for the makeup gain (renderBusOutput) and the control's charge
-    // and discharge coefficients (advanceBusEnvelope): each is recomputed only
-    // when its inputs change, by the same expression, so it is the same float.
+    // The same for the makeup gain (renderBusOutput) and the detector's gain to the
+    // threshold (busSidechainDrive): each is recomputed only when its control moves.
     float busMakeupMemoDb = 0.0f, busMakeupMemoGain = 1.0f;   // decibelsToGain(0) is exactly 1
-    float busChargeMemoAttack = -1.0f, busChargeMemoRate = -1.0f, busChargeMemo = 0.0f;
-    float busDischargeMemoRelease = -1.0f, busDischargeMemoRate = -1.0f, busDischargeMemo = 0.0f;
+    float busThresholdMemoDb = 0.0f;
+    double busThresholdMemoGain = 1.0;                         // busLaw::thresholdGain(0) is exactly 1
+    busLaw::SideChain busSideChain;                            // updateRateCoefficients
     // The compressed feedback signal has its own low-frequency coupling.
     // Reuse the shared filter; prepare/reset clear each channel's history,
     // and runtime oversampling changes refresh its pole without discarding it.
@@ -2313,31 +2289,11 @@ private:
     {
         digitalPeakCoeff = std::exp(-1.0f / (0.1f * sr));
         digitalRmsCoeff = std::exp(-1.0f / (0.3f * sr));
-        // Match trial B's float arithmetic: processing rate divided by OS,
-        // then a host-rate pole. Cache only the coefficient, never its history.
+        // The BUS control runs once per host sample at every oversampling setting.
         const float busControlRate = sr / static_cast<float>(osFactor);
         busAudioControlSmoothingStep = 1.0f - std::exp(
             -6.2831853f * busAudioControlSmoothingHz / busControlRate);
-        busAudioControlSmoothingStep2 = 1.0f - std::exp(
-            -6.2831853f * busAudioControlSmoothingHz2 / busControlRate);
-        // Internal BUS control runs once per host sample, at every audio OS setting.
-        // Exact coupled-state transition with measured 41.659 ms / 4.159 s poles
-        // and 86.82% sustained slow recovery. The -0.33 dB/s control bias also
-        // predicts the independent quiet drift. See the BUS storage report.
-        {
-            const double fastRate = 1.0 / 0.04165904;
-            const double slowRate = 1.0 / 4.1588435;
-            const double slowWeight = 0.8682;
-            const double k = slowRate / (1.0 - slowWeight);
-            const double a = fastRate + slowRate - k;
-            const double gamma = 1.0 - fastRate * slowRate / (a * k);
-            const double ef = std::exp(-fastRate / static_cast<float>(fs)), es = std::exp(-slowRate / static_cast<float>(fs));
-            const double f = (es - ef) / (fastRate - slowRate);
-            const double b = (k - slowRate) / (fastRate - slowRate);
-            const double dc = -0.33 * ((1-b)*(1-ef)/fastRate + b*(1-es)/slowRate);
-            const double ds = -0.33 * k*gamma/(fastRate-slowRate) * ((1-es)/slowRate - (1-ef)/fastRate);
-            busAutoStep = {{es + (slowRate-a)*f, a*f, k*gamma*f, es + (slowRate-k)*f, dc, ds}};
-        }
+        busSideChain.prepare(fs);
         for (auto& filter : busFeedbackCoupling) filter.setSampleRate(sr, 1.6666667f);
         optoInvSampleRate = 1.0f / sr;
         for (auto& shelf : optoShelf) shelf.prepare(sr);
@@ -8283,8 +8239,12 @@ private:
             detector = busSidechainLowShelf[channel].process(detector);
         if (std::abs(busSidechainHighGain) > 0.001f)
             detector = busSidechainHighShelf[channel].process(detector);
-        return std::abs(detector);
+        return busRectified(detector);
     }
+
+    // The reference's rectifier gives a negative half-wave 0.19 % more than a positive one: the even harmonics, in level
+    // and polarity, on the internal and on the external detector.
+    static float busRectified(float x) noexcept { return x >= 0.0f ? x : x * -1.00195f; }
 
     float busDrive(const MultiCompParameterState& p) noexcept
     {
@@ -8326,190 +8286,47 @@ private:
                           -busCeilingClip, busCeilingClip);
     }
 
-    static float busDetectorLevel(float rectified) noexcept
-    {
-        return rectified * 0.70710678f;
-    }
-
-    // Native drive ceiling. 10:1 near-zero-leak sweeps to +210 dBFS plateau at
-    // 128.11 / 126.67 / 129.28 dB for 0.1 ms/0.1 s, 0.3 ms/0.1 s, 0.1 ms/1.2 s:
-    // one ceiling with a soft approach reproduces all three. The old 120 dB bound
-    // was a compensating calibration and is gone.
-    static constexpr float busDriveCeiling = 128.86116f, busDriveCeilingWidth = 0.817485452f;
-    // The detector's gain cell attenuates by this multiple of the control, so
-    // loop gain rises with law slope. Onset-fitted attack RCs then agree with the
-    // ratio-independent RCs measured on saturated (flat-drive) sidechains.
-    static constexpr float busDetectorExponent = 1.02129996f;
-
-    static busLaw::Drive busCappedDrive(float detectorDb, float threshold, int ratio) noexcept
-    {
-        const busLaw::Drive d = busLaw::drive(detectorDb, threshold, ratio);
-        // More than 16 widths below the ceiling the smooth minimum is the drive to < 1e-7 dB.
-        if (d.value < busDriveCeiling - 16.0f * busDriveCeilingWidth) return d;
-        const float lo = std::min(d.value, busDriveCeiling), hi = std::max(d.value, busDriveCeiling);
-        const float value = lo - busDriveCeilingWidth * std::log1p(std::exp((lo - hi) / busDriveCeilingWidth));
-        const float gate = 1.0f / (1.0f + std::exp((d.value - busDriveCeiling) / busDriveCeilingWidth));
-        return {value, d.slope * gate};
-    }
-
-    // The static law is specified on the detector level the audio gain alone
-    // would give; the detector actually sees busDetectorExponent * control, so
-    // solve R = law(y + (k - 1) R). Near-zero-leak steady states stay exactly on
-    // the fitted law; only the loop gain changes. Newton from the k = 1 value
-    // converges in two to four steps (at most four) over the whole drive range.
-    static float busFeedbackDrive(float level, const MultiCompParameterState& p) noexcept
-    {
-        const float y = gainToDecibels(std::max(level, 1.0e-9f));
-        const float threshold = p.busThreshold.load(std::memory_order_relaxed);
-        const int ratio = p.busRatio.load(std::memory_order_relaxed);
-        constexpr float excess = busDetectorExponent - 1.0f;
-        float r = busCappedDrive(y, threshold, ratio).value;
-        if (r <= 0.0f) return 0.0f;          // below the knee: no drive at any exponent
-        for (int i = 0; i < 4; ++i)
-        {
-            const busLaw::Drive f = busCappedDrive(y + excess * r, threshold, ratio);
-            const float step = (r - f.value) / std::max(1.0f - excess * f.slope, 0.05f);
-            r -= step;
-            if (std::abs(step) <= 1.0e-5f * r) break;
-        }
-        return std::max(r, 0.0f);
-    }
-
-    // Release-dependent part of the charge-path diode drop, driven by the leak
-    // current (C + bias) / RC. Zero at the 0.1 s release by construction; tends
-    // to -gamma * ln(RC / RC0) under compression and fades near idle. Identified
-    // on crest-free quadrature sidechains at four releases (pass 2, 2026-09-10).
-    static float busChargeOffset(float control, float bias, float release) noexcept
-    {
-        constexpr float rc0 = 0.08022117f, gamma = 0.377103031f, leakScale = 2.3818202f;
-        const float leak = std::max(0.0f, control + bias) / release;
-        const float leak0 = std::max(0.0f, control + 0.33f * rc0) / rc0;
-        return 0.33f * rc0 + gamma * (std::log1p(leak / leakScale) - std::log1p(leak0 / leakScale));
-    }
-
-    float busChargeCoefficient(float attack, float sr) noexcept
-    {
-        if (attack != busChargeMemoAttack || sr != busChargeMemoRate)
-        {
-            busChargeMemoAttack = attack;
-            busChargeMemoRate = sr;
-            busChargeMemo = 1.0f - std::exp(-1.0f / std::max(1.0f, attack * sr));
-        }
-        return busChargeMemo;
-    }
-
-    float busDischargeCoefficient(float release, float sr) noexcept
-    {
-        if (release != busDischargeMemoRelease || sr != busDischargeMemoRate)
-        {
-            busDischargeMemoRelease = release;
-            busDischargeMemoRate = sr;
-            busDischargeMemo = std::exp(-1.0f / std::max(1.0f, release * sr));
-        }
-        return busDischargeMemo;
-    }
-
-    // advanceBusEnvelope's reset test reads only whether 10^(-control / 20) is
-    // finite: smoothBusAudioGain overwrites the envelope it would give. At or
-    // above -700 dB that is at most 1e35, finite with any libm; lower controls
-    // and NaN evaluate it as before (+inf passes here, as 10^-inf = 0 is finite,
-    // and the caller's own isfinite test of the control resets it).
-    static bool busControlGainFinite(float controlDb) noexcept
-    {
-        return controlDb >= -700.0f || std::isfinite(decibelsToGain(-controlDb));
-    }
+    // The detector's gain cell attenuates by this multiple of the control the audio's does.
+    static constexpr float busDetectorExponent = 1.0216f;
 
     void smoothBusAudioGain(BusState& d) noexcept
     {
         d.smoothControlDb += busAudioControlSmoothingStep
-            * (d.fixedControlDb - d.smoothControlDb);
-        d.smoothControlDb2 += busAudioControlSmoothingStep2
+            * (static_cast<float>(d.capacitors.control) - d.smoothControlDb);
+        d.smoothControlDb2 += busAudioControlSmoothingStep
             * (d.smoothControlDb - d.smoothControlDb2);
         d.envelope = decibelsToGain(-d.smoothControlDb2);
     }
 
-    void advanceBusEnvelope(BusState& d, float level,
-                            const MultiCompParameterState& p,
-                            float sr) noexcept
+    // True on the one phase of a host sample the detector runs on; call it once per sample. Native reference
+    // phase/detune captures identify a host-rate detector. The upsampling FIR delays are 31.5 / 33.25 host samples at
+    // 2x / 4x, and the feedback holds the preceding phase, so phases 0 / 2 read an integer-aligned input sample (BUS
+    // frequency report, 2026-09-09).
+    bool busDetectorDue(BusState& d) const noexcept
     {
         const int phase = d.detectorPhase;
         if (++d.detectorPhase >= osFactor) d.detectorPhase = 0;
+        return phase == (osFactor == 4 ? 2 : 0);
+    }
+
+    // The ratio network's drive for one channel's rectified feedback or key.
+    double busSidechainDrive(float level, const MultiCompParameterState& p) noexcept
+    {
+        const float threshold = p.busThreshold.load(std::memory_order_relaxed);
+        if (threshold != busThresholdMemoDb)
         {
-            // Native reference phase/detune captures identify a host-rate detector.
-            // The upsampling FIR delays are 31.5 / 33.25 host samples at
-            // 2x / 4x with the 127-tap wide stage (the fractional parts equal
-            // the classic 11.5 / 13.25, so the phase choice is unchanged).
-            // Feedback holds the preceding phase, so phases 0 / 2 read an
-            // integer-aligned input sample. See the BUS frequency
-            // report dated 2026-09-09 for the measurements and fault checks.
-            const int nativePhase = osFactor == 4 ? 2 : 0;
-            if (phase != nativePhase) return;
-            sr /= static_cast<float>(osFactor);
+            busThresholdMemoDb = threshold;
+            busThresholdMemoGain = busLaw::thresholdGain(threshold);
         }
-        const float reduction = busFeedbackDrive(level, p);
-        const float releases[5] = {100.0f, 300.0f, 600.0f, 1200.0f, -1.0f};
-        // Measured control RC constants; the feedback loop sets the audible
-        // attack, and its discharge branch remains active while charging.
-        // Reference traces and independent levels/phase holdouts are recorded
-        // in the 2026-09-08 BUS attack measurement report.
-        const int attackIndex = std::clamp(p.busAttack.load(std::memory_order_relaxed), 0, 5);
-        const float internalAttacks[] = {0.000527820201f, 0.00145334529f, 0.00315266824f, 0.01306096f, 0.0385882184f, 0.124117881f};
-        // Recalibrate the 2:1 control response with its measured knee. The old
-        // static bias masked excessive early attack; fresh 997 Hz bursts at
-        // independent levels/threshold validate these effective RC constants.
-        // They describe this model, not recovered UA circuit values.
-        const float twoToOneAttacks[] = {0.000541862973f, 0.00146395736f, 0.00314006675f, 0.0125738038f, 0.0364539362f, 0.117983066f};
-        const float attack = (p.busRatio.load(std::memory_order_relaxed) == 0
-                ? twoToOneAttacks[attackIndex] : internalAttacks[attackIndex]);
-        float release = releases[std::clamp(
-            p.busRelease.load(std::memory_order_relaxed), 0, 4)] * 0.001f;
-        if (release > 0.0f)
-        {
-            const float measured[] = {0.08022117f, 0.11729294f, 0.22496914f, 0.41338287f};
-            release = measured[std::clamp(p.busRelease.load(std::memory_order_relaxed), 0, 3)];
-        }
-        if (p.busRelease.load(std::memory_order_relaxed) == 4)
-        {
-            // Both reservoirs stay coupled through attack and recovery. Switching
-            // the slow reservoir between charge and decay distorts early release.
-            const float current = d.fixedControlDb;
-            const float slow = d.autoSlowDb;
-            const float charge = busChargeCoefficient(attack, sr);
-            d.fixedControlDb = float(busAutoStep[0]*current + busAutoStep[1]*slow + busAutoStep[4])
-                + std::max(0.0f, reduction - std::max(0.0f, current)) * charge;
-            d.autoSlowDb = float(busAutoStep[2]*current + busAutoStep[3]*slow + busAutoStep[5]);
-            // Test the reservoirs, not only the envelope: decibelsToGain(-inf)
-            // is 0, which is finite, so an envelope-only guard would leave a
-            // non-finite reservoir latched at digital silence. The fixed-release
-            // branch below already uses this two-sided form.
-            if (!busControlGainFinite(d.fixedControlDb) || !std::isfinite(d.fixedControlDb)
-                || !std::isfinite(d.autoSlowDb))
-            { d.envelope = 1; d.autoSlowDb = 0; d.fixedControlDb = 0; }
-            d.detectorEnvelope = decibelsToGain(-busDetectorExponent * d.fixedControlDb);
-            smoothBusAudioGain(d);
-            return;
-        }
-        d.autoSlowDb = 0.0f;
-        {
-            // A charging diode and a continuously connected discharge path.
-            // Mutually exclusive attack/release pauses discharge during each
-            // carrier crest and over-compresses with slow attack/fast release.
-            // Native fixed-release recoveries have a positive gain asymptote
-            // proportional to the release RC, also measured below threshold.
-            // This calibrated control bias is shared by all ratios. Rate/level
-            // holdouts are in the 2026-09-09 BUS release measurement report.
-            const float bias = 0.33f * release;
-            const float currentReduction = busChargeOffset(d.fixedControlDb, bias, release) + d.fixedControlDb;
-            const float discharge = busDischargeCoefficient(release, sr);
-            const float charge = busChargeCoefficient(attack, sr);
-            // A lower release setting can leave control below the new bias.
-            // Let it settle through release; it must not trigger fast charge.
-            d.fixedControlDb = d.fixedControlDb * discharge - bias * (1.0f - discharge)
-                + std::max(0.0f, reduction - std::max(0.0f, currentReduction)) * charge;
-        }
-        if (!busControlGainFinite(d.fixedControlDb) || !std::isfinite(d.fixedControlDb))
-        { d.envelope = 1.0f; d.fixedControlDb = 0.0f; }
-        d.detectorEnvelope = decibelsToGain(-busDetectorExponent * d.fixedControlDb);
+        return busLaw::drive(level * busThresholdMemoGain, std::clamp(p.busRatio.load(std::memory_order_relaxed), 0, 2));
+    }
+
+    void advanceBusEnvelope(BusState& d, double driveDb, const MultiCompParameterState& p) noexcept
+    {
+        busSideChain.step(d.capacitors, driveDb,
+                          std::clamp(p.busAttack.load(std::memory_order_relaxed), 0, 5),
+                          std::clamp(p.busRelease.load(std::memory_order_relaxed), 0, busLaw::kAutoRelease));
+        d.detectorEnvelope = decibelsToGain(-busDetectorExponent * static_cast<float>(d.capacitors.control));
         smoothBusAudioGain(d);
     }
 
@@ -8552,10 +8369,8 @@ private:
                      bool external) noexcept
     {
         auto& d = bus[ch];
-        const float sr = static_cast<float>(fs * osFactor);
-        const float level = busDetectorLevel(
-            external ? std::abs(d.externalCompressed) : busFeedbackMagnitude(d, ch));
-        advanceBusEnvelope(d, level, p, sr);
+        const float level = external ? busRectified(d.externalCompressed) : busFeedbackMagnitude(d, ch);
+        if (busDetectorDue(d)) advanceBusEnvelope(d, busSidechainDrive(level, p), p);
         d.externalCompressed = sidechain * busDrive(p) * d.detectorEnvelope;
         return renderBusOutput(input, ch, p, mix);
     }
