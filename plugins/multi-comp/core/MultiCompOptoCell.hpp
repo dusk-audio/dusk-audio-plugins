@@ -307,8 +307,8 @@ inline constexpr std::array<float, 107> kOptoCellDefaults{{
     0.000936036813f, 1.55828697f, 0.301784265f, 0.00367525373f, -1.19515582f, 0.0f,
     0.02f, 875.517212f, 62.0298299f, 3.32803035f, 14.1897856f, 0.896706104f,
     0.0f, 0.0503f, 0.0f, 1.0f, -58.541214f, 0.990164995f,
-    0.082666399f, 0.0f, 0.1f, 0.0f, 0.3125f, 0.015625f,
-    59.1923887f, 0.15f, 0.0f, 67.6368847f, -36.5089119f, 1.00680706f,
+    0.082666399f, 0.0f, 0.1f, 0.0f, 0.09375f, 0.015625f,
+    59.1923887f, 0.1f, 0.0f, 67.6368847f, -36.5089119f, 1.00680706f,
     0.000151601f, 0.00335447044f, 0.882035191f, 0.02f, 40.0f, 0.635185614f,
     1.031764415f, 107.610489f, 0.7941493488f, 6.07100083e-05f, 0.9903732738f, 0.0265073478f,
     27.87475932f, 0.0003f, 0.01f, 0.25f, 0.0005f, 1.0f,
@@ -331,15 +331,17 @@ inline constexpr std::array<float, 2> kOptoCellConductanceTable{{
     0.0f, 0.0f,
 }};
 
-inline constexpr std::array<float, 45> kOptoCellPrGainDb{{
-    -33.9895821f, -33.0647011f, -31.7282295f, -30.5767021f, -29.6676674f, -28.8836613f,
-    -28.1747055f, -27.5470505f, -26.8787422f, -26.1037903f, -25.3618774f, -24.7241745f,
-    -24.0803757f, -23.129549f, -22.2184792f, -21.4799328f, -20.9825573f, -20.4134197f,
-    -19.8114147f, -19.2458191f, -18.5005341f, -17.7552509f, -16.0216465f, -14.4301796f,
-    -12.8165121f, -11.2860289f, -9.74315739f, -8.65912247f, -7.55919933f, -6.66117764f,
-    -6.04502869f, -5.35649109f, -4.63854742f, -3.85050201f, -3.09465241f, -2.24689794f,
-    -1.72590232f, -1.26240313f, -0.875841439f, -0.556340396f, -0.211995497f, 0.0f,
-    0.0f, 0.0f, 0.0f,
+inline constexpr std::array<float, 59> kOptoCellPrGainDb{{
+    -67.79f, -62.45f, -56.04f, -49.15f, -47.08f, -45.44f,
+    -43.45f, -41.96f, -40.48f, -39.08f, -38.08f, -37.00f,
+    -35.98f, -35.06f, -34.168f, -33.208f, -31.832f, -30.655f,
+    -29.729f, -28.935f, -28.217f, -27.582f, -26.907f, -26.126f,
+    -25.380f, -24.739f, -24.093f, -23.139f, -22.226f, -21.487f,
+    -20.989f, -20.419f, -19.816f, -19.250f, -18.504f, -17.758f,
+    -16.023f, -14.431f, -12.817f, -11.2860289f, -9.74315739f, -8.65912247f,
+    -7.55919933f, -6.66117764f, -6.04502869f, -5.35649109f, -4.63854742f, -3.85050201f,
+    -3.09465241f, -2.24689794f, -1.72590232f, -1.26240313f, -0.875841439f, -0.556340396f,
+    -0.211995497f, 0.0f, 0.0f, 0.0f, 0.0f,
 }};
 
 // ---- END GENERATED DEFAULTS (Q) ----
@@ -2539,7 +2541,7 @@ public:
             : (down != 0.0 ? up * over(middle) + down * over(-middle) : up * over(middle));
         state.elementInput[c] = x;
         const float z = cachedElementStrength * gain;
-        const float curvature = elementCurvature<lanes::Lane1>(middle, gain);
+        const float curvature = elementCurvature<lanes::Lane1>(x, gain);
         const float term = static_cast<float>(0.5 * kink) * z / (1.0f + z) + curvature;
         const double meterTerm = cellParams.pAsym == 0.0f ? curvature : term;
         state.elementTaken[c] += elementMeterStep * (x * meterTerm - state.elementTaken[c]);
@@ -2568,7 +2570,7 @@ public:
             const D last = get<P>(0, &CellState::elementInput);
             const D middle = P::d(0.5) * (x + last);
             put<P>(0, &CellState::elementInput, x);
-            F term = elementCurvature<P>(middle, P::f(gain[0], gain[1]));
+            F term = elementCurvature<P>(x, P::f(gain[0], gain[1]));
             // The one-sided hard knee contributes nothing when the whole
             // interval stays below threshold. Curvature and metering still run.
             if (P::any(lanes::vmax(x, last) > threshold))
@@ -2593,18 +2595,24 @@ public:
 #endif
         return {{elementTerm(0, input[0], gain[0], peakReduction), elementTerm(1, input[1], gain[1], peakReduction)}};
     }
-    // Weak symmetric curvature contributes odd harmonics before deep reduction.
-    // Use the same interval as the asymmetric element. Bound the extra loss
-    // to 0.32% at unity gain and let it fall with the cell's transmitted power.
+    // What a lit cell takes off the sample ahead of the gain besides the kink: b y^2 of it, y the sample behind the
+    // gain, bounded by 1 / kCurvatureFold of the sample. Its strength b depends on the cell's gain alone. It fades out
+    // from Peak Reduction 60 to 80: the settled reduction there leaves it below the gain ripple's own harmonics.
     template<class L>
-    typename L::F elementCurvature(typename L::D middle, typename L::F gain) const noexcept
+    typename L::F elementCurvature(typename L::D input, typename L::F gain) const noexcept
     {
+        using D = typename L::D;
         if (cachedCurvature == 0.0)
             return L::f(0.0f);
-        const auto square = middle * middle;
-        const auto power = L::toD(gain) * L::toD(gain);
-        return L::toF(L::d(cachedCurvature) * power * middle * (square / (square + L::d(0.013))));
+        const D g = L::toD(gain);
+        const D y = input * g;
+        const D lit = lanes::vmax(L::d(1.0) - L::d(1.0 + kCurvatureDark) * g, L::d(0.0));
+        const D bend = L::d(cachedCurvature) * g * (L::d(1.0) - L::d(kCurvatureTaper) * g) * lit * y * y;
+        const D rest = (g + L::d(kCurvatureKnee)) * (L::d(1.0) - L::d(1.0 + kCurvatureDark - kCurvatureLight) * g);
+        return L::toF(input * bend / (rest + L::d(kCurvatureFold) * bend));
     }
+    static constexpr double kCurvatureDepth = 0.54975, kCurvatureKnee = 0.52441, kCurvatureTaper = 0.34303,
+        kCurvatureLight = 0.00704, kCurvatureDark = 0.00492, kCurvatureFold = 1.59454;
     void updateElementStrength(float peakReduction) noexcept
     {
         if (peakReduction != cachedElementPr)
@@ -2615,8 +2623,8 @@ public:
             cachedElementStrength = prNorm <= static_cast<double>(cellParams.prGate) ? 0.0f
                 : cellParams.pStrength * optoElementStrength(pr)
                     * (cellParams.pPrExp != 0.0f ? std::pow(pr, cellParams.pPrExp) : 1.0f);
-            cachedCurvature = cachedElementStrength == 0.0f || prNorm <= 0.35 || prNorm >= 0.70
-                ? 0.0 : 0.0032 * std::min({1.0, (prNorm - 0.35) * 10.0, (0.70 - prNorm) * 5.0});
+            cachedCurvature = cachedElementStrength == 0.0f ? 0.0
+                : kCurvatureDepth * std::clamp((0.80 - prNorm) * 5.0, 0.0, 1.0);
         }
     }
     float dynamicGrDb(int ch) const noexcept { return static_cast<float>(state.grDb[static_cast<size_t>(ch)]); }
@@ -2889,12 +2897,6 @@ private:
         {
             const double belowStart = cellParams.prStart - prNorm;
             db = cellParams.prGainDb[0] - cellParams.prSlopeBelow * belowStart;
-            // Fit the low end of the Peak Reduction taper to the reference's
-            // 1 dB crossings in Compress and Limit. The fit covers PR 16–30
-            // and meets the existing gain table at PR 31.25.
-            constexpr double lowTaperSpan = 0.3125 - 0.15;
-            const double distance = belowStart / lowTaperSpan;
-            db += distance * (2.25726186 + distance * (-5.95695884 + distance * 1.94355544));
         }
         else if (position >= cellParams.prGainRows - 1)
             db = cellParams.prGainDb[cellParams.prGainRows - 1];

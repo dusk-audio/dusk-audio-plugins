@@ -854,6 +854,71 @@ void prepareOptoDynamicsDsp(MultiCompDSP& dsp, float peakReduction,
     dsp.prepare(48000.0, 256);
 }
 
+void testOptoLightReductionHarmonics()
+{
+    // A 1 kHz tone from rest, read over 100 ms around 0.4 s at the Gain knob's 25: the reference's third harmonic
+    // at light reduction, where the cell's own curvature makes it and the gain ripple hardly adds to it.
+    struct Row { float peakReduction; bool limit; float inputDbfs; double thirdDbc; };
+    constexpr Row rows[]{
+        {20.0f, false, 0.0f, -30.05}, {25.0f, false, -6.0f, -40.40}, {25.0f, false, 0.0f, -36.78},
+        {30.0f, false, -12.0f, -50.75}, {30.0f, false, -6.0f, -44.35}, {30.0f, false, 0.0f, -43.09},
+        {35.0f, false, -6.0f, -49.97}, {20.0f, true, 0.0f, -30.53}, {25.0f, true, -6.0f, -40.69},
+        {25.0f, true, 0.0f, -37.83}, {30.0f, true, -6.0f, -44.97}, {30.0f, true, 0.0f, -44.69},
+        {35.0f, true, -6.0f, -50.95}};
+    constexpr int block = 256, readStart = 16800, readLength = 4800;
+    const auto render = [&](float peakReduction, bool limit, float inputDbfs)
+    {
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, peakReduction);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoLimit, limit ? 1.0f : 0.0f);
+        const double amplitude = std::pow(10.0, inputDbfs / 20.0);
+        std::array<double, 2> sine{}, cosine{};
+        const int first = readStart + dsp.getLatencySamples();
+        for (int pos = 0; pos < first + readLength; pos += block)
+        {
+            float input[block], output[block];
+            for (int i = 0; i < block; ++i)
+                input[i] = static_cast<float>(amplitude * std::sin(2.0 * kPi * 1000.0 * (pos + i) / 48000.0));
+            const float* in[]{input};
+            float* out[]{output};
+            dsp.processBlock(in, out, 1, block);
+            for (int i = 0; i < block; ++i)
+            {
+                const int t = pos + i - first;
+                if (t < 0 || t >= readLength) continue;
+                const double window = 0.5 - 0.5 * std::cos(2.0 * kPi * (t + 0.5) / readLength);
+                for (size_t h = 0; h < 2; ++h)
+                {
+                    const double phase = 2.0 * kPi * 1000.0 * (h == 0 ? 1.0 : 3.0) * t / 48000.0;
+                    sine[h] += window * output[i] * std::sin(phase);
+                    cosine[h] += window * output[i] * std::cos(phase);
+                }
+            }
+        }
+        const double fundamental = std::hypot(sine[0], cosine[0]);
+        return std::array<double, 2>{20.0 * std::log10(fundamental * 4.0 / readLength) - inputDbfs,
+                                     20.0 * std::log10(std::hypot(sine[1], cosine[1]) / fundamental)};
+    };
+    for (const auto& row : rows)
+    {
+        const double third = render(row.peakReduction, row.limit, row.inputDbfs)[1];
+        std::printf("opto light reduction: limit=%d PR=%.0f input %.0f dBFS third harmonic %.2f dBc reference %.2f\n",
+                    row.limit ? 1 : 0, row.peakReduction, row.inputDbfs, third, row.thirdDbc);
+        require(std::abs(third - row.thirdDbc) < 1.0,
+                "Opto's third harmonic at light reduction follows the reference within 1 dB");
+    }
+    // The reference starts to compress a full-scale tone at Peak Reduction 15 and leaves it alone at 10.
+    for (const bool limit : {false, true})
+    {
+        const double loss = render(0.0f, limit, 0.0f)[0] - render(15.0f, limit, 0.0f)[0];
+        const double reference = limit ? 0.868 : 0.723;
+        std::printf("opto light reduction: limit=%d PR=15 full-scale reduction %.3f dB reference %.3f\n",
+                    limit ? 1 : 0, loss, reference);
+        require(std::abs(loss - reference) < 0.25, "Opto starts to compress at Peak Reduction 15 as the reference does");
+    }
+}
+
 constexpr int kOptoPedestalEventTraceStartMs = -5;
 constexpr int kOptoPedestalEventTraceStopMs = 400;
 constexpr size_t kOptoPedestalEventTracePoints
@@ -15887,6 +15952,7 @@ static void runOptoParity()
     testOptoDenseProgrammeParity();
     testOptoLimitDynamics();
     testOptoMeasuredOnsets();
+    testOptoLightReductionHarmonics();
     testOptoThresholdOnlyCurveCollapse();
     testOptoLimitTopBrickWall();
     testOptoOverloadCompression();
@@ -16385,6 +16451,8 @@ int main(int argc, char** argv)
         reportFetQuietChannelAttack();
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-light-reduction") == 0)
+    { testOptoLightReductionHarmonics(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--hidden-controls") == 0)
     { testHiddenControlsStayOutOfModesWithoutThem(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--global-lookahead-scope") == 0)
