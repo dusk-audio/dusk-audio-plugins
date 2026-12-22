@@ -20,6 +20,7 @@
 #include "MultiCompFetAllLaw.hpp"
 #include "MultiCompFetBlueCellLaw.hpp"
 #include "MultiCompFetBluePairLaw.hpp"
+#include "MultiCompFetStage.hpp"
 #include "MultiCompHelpers.hpp"
 #include "../../shared-daf/dsp/DuskFastMath.hpp"
 #include "../../shared-daf/dsp/DuskCrossover.hpp"
@@ -685,124 +686,6 @@ inline constexpr FetVoice kFetBlackVoice{
     {{}}, {{1.0f, 1.0f, 1.0f, 1.0f, 1.0f}},
     {{}}, {{}}, {{}}, 0.0f, nullptr};
 
-// FET BLUE's amplifier, behind the gain element and ahead of the Output pot, read off the reference's waveform with
-// the gain element out (Ratio None; tools fet_ae/preamp_curve.py): 1 kHz staircases at Input .375 / .5 / .625 / .75 /
-// 1, drive -40..+21.3 dB, every step's output against its input, one cubic B-spline (knots log-spaced to 0.005)
-// fitted with a free DC per step (the low section behind it removes the even term's DC, which moves with the
-// level) and every level weighted alike. The sines it predicts: gain change, H2, H3 within 0.01 / 0.1 / 0.1 dB of
-// the reference from -40 to 0 dBFS at Input .375 (-0.00 / -64.6 / -74.6 dBc at -40, -1.43 / -33.3 / -27.6 at 0),
-// H5 within 2.7 dB; its DC step at 0 dBFS (-0.023) is the one the post-burst transient needs (-0.025, below).
-// Memoryless: the reference's H2 / H3 are the same at 50 Hz..5 kHz and sit at a curve's own phase (-179 deg).
-inline constexpr std::array<float, 59> kFetBlueAmplifierBreaks{{
-    -11.6144857f, -8.89057827f, -6.80549955f, -5.20942736f, -3.98767734f, -3.05246019f,
-    -2.33657646f, -1.78858674f, -1.36911523f, -1.04802108f, -0.802232027f, -0.614087164f,
-    -0.470067263f, -0.359823883f, -0.275435567f, -0.210838541f, -0.161391258f, -0.123540685f,
-    -0.0945670828f, -0.0723885745f, -0.0554115139f, -0.0424160287f, -0.0324683338f, -0.0248536393f,
-    -0.0190247949f, -0.0145629719f, -0.0111475652f, -0.00853316206f, -0.00653190725f, 0.0f,
-    0.00653190725f, 0.00853316206f, 0.0111475652f, 0.0145629719f, 0.0190247949f, 0.0248536393f,
-    0.0324683338f, 0.0424160287f, 0.0554115139f, 0.0723885745f, 0.0945670828f, 0.123540685f,
-    0.161391258f, 0.210838541f, 0.275435567f, 0.359823883f, 0.470067263f, 0.614087164f,
-    0.802232027f, 1.04802108f, 1.36911523f, 1.78858674f, 2.33657646f, 3.05246019f,
-    3.98767734f, 5.20942736f, 6.80549955f, 8.89057827f, 11.6144857f}};
-
-// Only Blue uses the piecewise amplifier. Its symmetric knots are more than
-// 25% apart on either side of zero. Four equal bins per octave therefore
-// contain at most one knot each. The two extremes are held by the caller.
-inline int fetBlueAmplifierSegment(float x) noexcept
-{
-    static constexpr int centre = static_cast<int>(kFetBlueAmplifierBreaks.size() / 2);
-    // Index by sign, exponent and the top two mantissa bits. Tiny
-    // magnitudes use the central knot, including both signed zeros.
-    struct Bin { float threshold; int knot; };
-    static constexpr auto segments = [] {
-        std::array<Bin, 2048> table{};
-        float base = 1.0f / 256.0f;
-        int index = 0;
-        for (int bin = 0; bin < 1024; ++bin)
-        {
-            if (bin < 4 * (127 - 8) || bin >= 4 * (127 + 4))
-            {
-                table[bin] = table[1024 + bin] = {0.0f, centre};
-                continue;
-            }
-            const float lower = base * (1.0f + 0.25f * (bin % 4));
-            while (index + 1 < centre && kFetBlueAmplifierBreaks[centre + index + 1] < lower) ++index;
-            const int right = centre + index + 1;
-            const int left = centre - index - 1;
-            table[bin] = {kFetBlueAmplifierBreaks[right], right};
-            table[1024 + bin] = {kFetBlueAmplifierBreaks[left], left};
-            if (bin % 4 == 3) base *= 2.0f;
-        }
-        return table;
-    }();
-
-    static_assert(sizeof(float) == sizeof(std::uint32_t) && std::numeric_limits<float>::is_iec559);
-    std::uint32_t bits;
-    std::memcpy(&bits, &x, sizeof bits);
-    const Bin bin = segments[bits >> 21];
-    return bin.knot - 1 + (x >= bin.threshold);
-}
-
-inline constexpr std::array<std::array<float, 4>, 58> kFetBlueAmplifierCubics{{
-    {{-1.20368552f, 0.0141279018f, -0.0104253301f, 0.00192192779f}},
-    {{-1.20371187f, 0.000112858092f, 0.00528013334f, -0.00192120764f}},
-    {{-1.19793665f, -0.00292581227f, -0.00673747435f, 0.00396597525f}},
-    {{-1.20364451f, 0.00587651785f, 0.0122524705f, -0.010114219f}},
-    {{-1.19662094f, -0.00947625097f, -0.0248186793f, 0.028182039f}},
-    {{-1.2041384f, 0.0180487018f, 0.0542502962f, -0.0886189789f}},
-    {{-1.19592774f, -0.0405263565f, -0.136072338f, 0.365822673f}},
-    {{-1.19879854f, 0.13990289f, 0.465328932f, -0.0956353694f}},
-    {{-1.06529438f, 0.479804367f, 0.344980001f, -0.253374279f}},
-    {{-0.884052098f, 0.62297672f, 0.100908972f, 0.300038844f}},
-    {{-0.720379949f, 0.726959407f, 0.322147727f, -0.252162099f}},
-    {{-0.573882103f, 0.821401834f, 0.179818675f, 0.169156387f}},
-    {{-0.451348841f, 0.883722544f, 0.252904326f, -0.286554545f}},
-    {{-0.351234555f, 0.929036558f, 0.158132121f, 0.0513582304f}},
-    {{-0.271677703f, 0.956822813f, 0.171134233f, -0.313281536f}},
-    {{-0.209240153f, 0.975010574f, 0.110423073f, -0.0236176327f}},
-    {{-0.160761386f, 0.985757589f, 0.106919587f, -0.350900561f}},
-    {{-0.123315752f, 0.992343366f, 0.0670742244f, -0.0560780987f}},
-    {{-0.0945090503f, 0.996088862f, 0.062199872f, -0.378398508f}},
-    {{-0.0723908097f, 0.998289526f, 0.0370229222f, -0.0753105581f}},
-    {{-0.055432491f, 0.99948144f, 0.0331872664f, -0.418778539f}},
-    {{-0.0424390621f, 1.00013185f, 0.0168605782f, 0.0151019692f}},
-    {{-0.0324883722f, 1.00047183f, 0.0173112676f, -0.78293556f}},
-    {{-0.0248694271f, 1.00059927f, -0.000574176491f, 1.15539646f}},
-    {{-0.0190368798f, 1.00071025f, 0.019629702f, -4.73978949f}},
-    {{-0.0145719172f, 1.00060236f, -0.0438146181f, 16.5043087f}},
-    {{-0.0111543061f, 1.00088072f, 0.125292167f, -42.812088f}},
-    {{-0.00853751041f, 1.00065792f, -0.210491925f, 49.4944534f}},
-    {{-0.0065353848f, 1.00041008f, 0.0866611376f, -10.401165f}},
-    {{0.0f, 1.00021088f, -0.117157191f, -10.6995697f}},
-    {{0.00652530417f, 0.997310877f, -0.326822966f, 51.7204208f}},
-    {{0.00852028374f, 0.996624172f, -0.0163057111f, -43.6103821f}},
-    {{0.0111249695f, 0.995644689f, -0.358350992f, 17.0355816f}},
-    {{0.0145219993f, 0.993793011f, -0.183800668f, -4.50339556f}},
-    {{0.0189520698f, 0.991883874f, -0.244080752f, 1.2887603f}},
-    {{0.0247255694f, 0.989169836f, -0.221544802f, -0.368999153f}},
-    {{0.0322447866f, 0.985731661f, -0.229974255f, 0.0654852986f}},
-    {{0.0420278497f, 0.981175661f, -0.228019968f, 0.0142680453f}},
-    {{0.054740224f, 0.975256443f, -0.227463707f, -0.0501541309f}},
-    {{0.0712314025f, 0.967489719f, -0.230018109f, 0.0423853248f}},
-    {{0.0925762132f, 0.95734936f, -0.22719799f, -0.0406022556f}},
-    {{0.120122351f, 0.944081604f, -0.230727166f, 0.0267055184f}},
-    {{0.155527279f, 0.926730096f, -0.227694705f, -0.0142254457f}},
-    {{0.200793117f, 0.904107988f, -0.229804933f, 0.0147462357f}},
-    {{0.258240849f, 0.874603152f, -0.226947248f, -0.00261329487f}},
-    {{0.330429405f, 0.836243927f, -0.227608845f, 0.026358353f}},
-    {{0.419888794f, 0.787020206f, -0.218891338f, 0.00124553929f}},
-    {{0.528698921f, 0.724048316f, -0.218353197f, 0.041876208f}},
-    {{0.657474399f, 0.64633131f, -0.194716811f, 0.00976541732f}},
-    {{0.804717243f, 0.552382648f, -0.187516108f, 0.0555291027f}},
-    {{0.964589238f, 0.44913739f, -0.134025902f, 0.0185337719f}},
-    {{1.13077486f, 0.346480727f, -0.110702731f, 0.0510140173f}},
-    {{1.29579425f, 0.271110207f, -0.0268372502f, 0.00122115074f}},
-    {{1.4765718f, 0.234562993f, -0.024214644f, -0.037167009f}},
-    {{1.64435875f, 0.0917488337f, -0.128492311f, 0.0449903496f}},
-    {{1.6467036f, -0.0207544584f, 0.0364086069f, -0.0113838399f}},
-    {{1.66004133f, 0.00846791547f, -0.0180996731f, 0.00519200508f}},
-    {{1.6460737f, 0.000706986175f, 0.0143775446f, -0.00535501074f}}}};
-
 // FET BLUE: Ratio None, 2:1, 4:1, 8:1, 20:1 and the two-button pairs 2:1+4:1, 4:1+8:1, 8:1+20:1, 2:1+8:1,
 // 4:1+20:1, 2:1+20:1, in the reference's own order. Its staircases at Input .25 / .375 / .5 / .625 fall on one curve
 // per position in the driven level within 0.02 dB (the knee onsets of 20:1 and 2:1+20:1 within 0.4 dB, the
@@ -931,10 +814,13 @@ public:
         for (auto& filter : optoPostHighPass) filter.reset();
         for (auto& d : fet) d = FETState{};
         updateFetDynamicsCoefficients();
+        fetBlackStage.setRate(modeRate);
+        fetBlackStage.reset();
+        fetBlueStage.setRate(modeRate);
+        fetBlueStage.reset();
         for (auto& d : vca) d = VCAState{};
         for (auto& d : bus) d = BusState{};
         for (auto& filter : busFeedbackCoupling) filter.reset();
-        for (auto& d : fetBlue) d = FETState{};
         for (auto& d : studioVca) d = studioVcaLaw::GainComputer{};
         for (auto& d : digital) d = DigitalState{};
         for (auto& filter : busSidechainHighPass) filter.reset();
@@ -969,13 +855,13 @@ public:
         // A new rate starts at the first phase of a host sample. Keep the
         // control envelope, but realign its sampling clock.
         for (auto& d : fet) d.pendingPhase = false;
-        for (auto& d : fetBlue) d.pendingPhase = false;
         for (auto& d : bus) d.detectorPhase = 0;
         for (auto& d : vca) d.phase = 0;
         transientShaper.setRate(sr);
         updateRateCoefficients(sr);
-        // The FET loop's high-passes are designed per rate as well.
         updateFetDynamicsCoefficients();
+        fetBlackStage.setRate(sr);
+        fetBlueStage.setRate(sr);
         // The Opto fields below store elapsed or remaining samples. Preserve
         // their physical time when runtime oversampling changes the rate.
         const double counterScale = static_cast<double>(sr) / oldModeRate;
@@ -1053,6 +939,7 @@ public:
                 for (auto& filter : optoPostHighPass) filter.reset();
                 break;
             case MultiCompMode::FET:
+                fetBlackStage.reset();
                 for (auto& d : fet) d = FETState{};
                 fetConvolution.reset();
                 transientShaper.idle();
@@ -1066,7 +953,7 @@ public:
                 clearBusState();
                 break;
             case MultiCompMode::FetBlue:
-                for (auto& d : fetBlue) d = FETState{};
+                fetBlueStage.reset();
                 break;
             case MultiCompMode::StudioVCA:
                 for (auto& d : studioVca) d = studioVcaLaw::GainComputer{};
@@ -1093,9 +980,10 @@ public:
         for (auto& filter : optoPostHighPass) filter.reset();
         for (auto& d : fet) d = FETState{};
         fetFeedbackTerms = {};
+        fetBlackStage.reset();
+        fetBlueStage.reset();
         for (auto& d : vca) d = VCAState{};
         clearBusState();
-        for (auto& d : fetBlue) d = FETState{};
         for (auto& d : studioVca) d = studioVcaLaw::GainComputer{};
         for (auto& d : digital) d = DigitalState{};
         for (auto& filter : busSidechainHighPass) filter.reset();
@@ -1248,12 +1136,12 @@ public:
         {
             case MultiCompMode::Opto: return gainToDecibels(optoCell.meterGain(ch))
                 - opto[static_cast<size_t>(ch)].meterCorrectionDb;
+            // The arm that is not running is at rest.
             case MultiCompMode::FET: return gainToDecibels(
-                fet[ch].envelope * fet[ch].kneeGain
-                    * fet[ch].recoveryGain) + static_cast<float>(fet[ch].kneeTrimDb);
+                fetBlackStage.gain(ch) * fet[ch].envelope * fet[ch].kneeGain * fet[ch].recoveryGain);
             case MultiCompMode::VCA: return gainToDecibels(vca[ch].envelope);
             case MultiCompMode::Bus: return gainToDecibels(bus[ch].envelope);
-            case MultiCompMode::FetBlue: return gainToDecibels(fetBlue[ch].envelope);
+            case MultiCompMode::FetBlue: return gainToDecibels(fetBlueStage.gain(ch));
             case MultiCompMode::StudioVCA: return static_cast<float>(studioVca[ch].attack);
             case MultiCompMode::Digital: return gainToDecibels(static_cast<float>(digital[ch].envelope));
             case MultiCompMode::Multiband: break;
@@ -1673,6 +1561,49 @@ public:
         optoCell.setParams(optoCellParamsFrom(values));
     }
 #endif
+
+    // Whether a FET mode runs the circuit of MultiCompFetStage.hpp: always, but for FET BLACK's All buttons on the
+    // Measured curve, which keep the feed-forward arm that process() steps.
+    static bool fetCircuitRuns(MultiCompMode mode, const MultiCompParameterState& p) noexcept
+    {
+        return mode == MultiCompMode::FetBlue || p.fetCurve.load(std::memory_order_relaxed) == 0
+            || p.fetRatio.load(std::memory_order_relaxed) < FetBlackVoice::kAllButtons;
+    }
+
+    // A block of a FET mode on the circuit: `samples` host samples of `factor` phases on one or two channels. `audio`,
+    // `key` (the detectors' own signal; null: the audio) and `easing` (room for a block of phases) are taken as scratch.
+    // `link` is the share of the other channel's level each detector reads, `outputDb` the Output knob per host sample.
+    void processFetBlock(MultiCompMode mode, int channelCount, const MultiCompParameterState& p, float link, int samples,
+                         int factor, const float* outputDb, float* const* audio, float* const* key,
+                         float* const* easing, float* const* out) noexcept
+    {
+        constexpr auto relaxed = std::memory_order_relaxed;
+        FetControls controls;
+        controls.inputDb = p.fetInput.load(relaxed);
+        controls.attack = fetAttackPosition(p.fetAttack.load(relaxed));
+        controls.release = fetReleasePosition(p.fetRelease.load(relaxed));
+        if (mode == MultiCompMode::FetBlue)
+        {
+            controls.ratio = p.fetBlueRatio.load(relaxed);
+            controls.headroomStep = p.fetBlueHeadroom.load(relaxed);
+            controls.sideChainFilter = p.fetBlueScFilter.load(relaxed);
+            fetBlueStage.process(channelCount, controls, link, samples, factor, outputDb, audio, key, nullptr, out);
+            return;
+        }
+        controls.ratio = p.fetRatio.load(relaxed);
+        controls.thresholdDb = p.fetThreshold.load(relaxed);
+        // FET BLACK's Transient extension eases the reduction the audio gets while a hit lasts.
+        const float transient = p.fetTransient.load(relaxed);
+        const bool eased = transient > 0.01f;
+        if (eased)
+            for (int ch = 0; ch < channelCount; ++ch)
+                for (int k = 0; k < samples * factor; ++k)
+                    easing[ch][k] = transientShaper.processSmoothed(audio[ch][k], ch, transient);
+        else
+            transientShaper.idle();
+        fetBlackStage.process(channelCount, controls, link, samples, factor, outputDb, audio, key,
+                              eased ? easing : nullptr, out);
+    }
 
     // Candidate C6's stereo link (see kFetDynamicsDefaults). When the loop
     // runs, a caller that steps process() sample by sample hands each channel
@@ -2161,6 +2092,8 @@ private:
     std::array<VCAState, 2> vca{};
     std::array<BusState, 2> bus{};
     std::array<FETState, 2> fetBlue{};
+    FetStage<FetBlackVoice> fetBlackStage;
+    FetStage<FetBlueVoice> fetBlueStage;
     std::array<studioVcaLaw::GainComputer, 2> studioVca{};
     // studioVcaGains()'s static law, coefficients and input gain, recomputed only when their inputs change.
     studioVcaLaw::StaticLaw studioVcaStaticLaw{};

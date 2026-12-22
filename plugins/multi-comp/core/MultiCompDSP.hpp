@@ -342,7 +342,7 @@ private:
     // keyOversamplers' output per oversampled phase (BUS and the FETs), the FET
     // loop's share of the linked partner's feed at a partial LINK, and BUS's Mix
     // ramp per host sample.
-    std::array<std::vector<float>, kMaxChannels> keyPhases, fetPartnerPhases;
+    std::array<std::vector<float>, kMaxChannels> keyPhases, fetEasingPhases;
     std::vector<float> busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
     // linear makeup gain shared by both channels.

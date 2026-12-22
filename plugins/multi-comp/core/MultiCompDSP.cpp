@@ -310,7 +310,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& v : optoOwnPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : outputPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : keyPhases) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
-    for (auto& v : fetPartnerPhases) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
+    for (auto& v : fetEasingPhases) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     busMixCurve.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaLevels) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaGainCurves) v.assign(static_cast<size_t>(maxBlock), 1.0f);
@@ -765,10 +765,13 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         busCompressionMeter.reset();
         busMeterReading.store(0.0f, std::memory_order_relaxed);
     }
+    // The feed-forward arm's onset correction and output ceiling: the circuit (MultiCompFetStage.hpp) has its own.
+    const bool fetMeasuredAll = mode == MultiCompMode::FET
+        && fetBlackArm(blockConfig.fetRatio, blockConfig.fetCurve) == FetBlackArm::AllMeasured;
     bool trackFetStartup = false;
     int silenceResetSamples = 0, correctionEndSamples = 0;
     float activeThreshold = 0.0f;
-    if (mode != MultiCompMode::FET)
+    if (!fetMeasuredAll)
     {
         fetStartupInputPeak = {{0.0f, 0.0f}};
         fetStartupActiveSamples = {{0, 0}};
@@ -1346,7 +1349,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             }
         }
     }
-    if (mode == MultiCompMode::FET)
+    if (fetMeasuredAll)
     {
         // The reference's base-rate output stage compresses only the largest
         // reconstructed startup peaks. Its steady ceiling sweep stays below
@@ -2605,31 +2608,19 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         for (int ch = 0; ch < nCh; ++ch) moveInput(key[ch]);
     }
 
-    if (modes.fetFeedbackActive(modeParams))
+    if (MultiCompModes::fetCircuitRuns(mode, modeParams))
     {
-        // Candidate C6 a block at a time (MultiCompModes::processFetC6Block): each channel's audio up the
-        // oversampler, its detector feed (the driven audio itself, or the key) and linked partner per oversampled
-        // phase, the loop on the lanes, the distortion, and the audio down.
-        const int phases = nSamples * factor;
+        // The circuit a block at a time: each channel's audio up the oversampler, the loop, the distortion, and down.
         float* audio[kMaxChannels] = {audioPhaseBlock[0].data(), audioPhaseBlock[1].data()};
         float* results[kMaxChannels] = {outputPhaseBlock[0].data(), outputPhaseBlock[1].data()};
+        float* easing[kMaxChannels] = {fetEasingPhases[0].data(), fetEasingPhases[1].data()};
         for (int ch = 0; ch < nCh; ++ch)
         {
             oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audio[ch]);
             moveInput(audio[ch]);
         }
-        const float* const* detector = keyed ? key : audio;
-        const float* partners[kMaxChannels] = {detector[1], detector[0]};
-        if (link && linkAmount != 1.0f)
-            for (size_t c = 0; c < 2; ++c)
-            {
-                float* share = fetPartnerPhases[c].data();
-                for (int k = 0; k < phases; ++k) share[k] = linkAmount * partners[c][k];
-                partners[c] = share;
-            }
-        modes.processFetC6Block(nCh, modeParams, external, nSamples, factor, outputDb, audio, detector,
-                                link ? partners : nullptr, results);
-        modeParams.fetOutput.store(outputDb[nSamples - 1], std::memory_order_relaxed);
+        modes.processFetBlock(mode, nCh, modeParams, link ? linkAmount : 0.0f, nSamples, factor, outputDb, audio,
+                              keyed ? key : nullptr, easing, results);
         for (int ch = 0; ch < nCh; ++ch)
         {
             drive.block(results[ch], nSamples, factor);
