@@ -271,6 +271,10 @@ if(NOT CMAKE_CROSSCOMPILING)
            COMMAND MultiCompSessionRestoreTest --vst3 "$<TARGET_FILE:multi-comp-2-vst3>")
   add_test(NAME MultiCompClapSessionRestore
            COMMAND MultiCompSessionRestoreTest --clap "$<TARGET_FILE:multi-comp-2-clap>")
+  add_test(NAME MultiCompVst3QuitWithoutShutdown
+           COMMAND MultiCompSessionRestoreTest --vst3-quit "$<TARGET_FILE:multi-comp-2-vst3>")
+  add_test(NAME MultiCompClapQuitWithoutShutdown
+           COMMAND MultiCompSessionRestoreTest --clap-quit "$<TARGET_FILE:multi-comp-2-clap>")
   if(APPLE)
     target_link_libraries(MultiCompSessionRestoreTest PRIVATE
       "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreFoundation")

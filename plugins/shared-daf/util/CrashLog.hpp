@@ -291,10 +291,12 @@ namespace DuskCrashLog
     #endif
 
         // Guards install/uninstall against each other. NEVER taken in the
-        // handler.
+        // handler. Never destroyed: a wrapper's static plugin object uninstalls
+        // from its destructor, which at exit() can run after this file's own
+        // statics are gone.
         inline std::mutex& installLock()
         {
-            static std::mutex instance;
+            static std::mutex& instance = *new std::mutex;
             return instance;
         }
 

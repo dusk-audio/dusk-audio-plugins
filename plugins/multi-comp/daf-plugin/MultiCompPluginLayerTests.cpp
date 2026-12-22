@@ -1711,6 +1711,9 @@ void testFetTimingHostText()
     };
     require(std::string_view(attackDescriptor.unit).empty() && std::string_view(releaseDescriptor.unit).empty(),
             "FET Attack and FET Release carry no unit: their values place the dials, they are not times");
+    for (const auto id : {multicompp::ParamId::FetInput, multicompp::ParamId::FetOutput})
+        require(std::string_view(multicompp::kParams[static_cast<size_t>(id)].unit).empty(),
+                "FET Input and FET Output carry no unit: their values place the knobs, they are not gains");
     require(releaseDescriptor.min == duskaudio::kFetReleaseMinMs && releaseDescriptor.max == duskaudio::kFetReleaseMaxMs
                 && releaseDescriptor.min == 50.0f && releaseDescriptor.max == 1100.0f
                 && !multicompp::hasSkew(releaseDescriptor),

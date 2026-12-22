@@ -20,11 +20,12 @@
 //   [5] a program selected through the programs extension plays, and keeps its
 //       sound once its ports are saved and reloaded;
 //   [6] LV2 state saved from one instance and restored into another, fresh or
-//       already set otherwise, plays the saved settings;
-//   [7] the units the TTL gives the FET timing ports: none. Their values place
-//       the 1-7 dials on the legacy ranges, they are not times, and LV2 has no
-//       custom text, so a host shows the raw number (Release 50..1100, Attack
-//       its 0..1 knob position).
+//       already set otherwise, plays the saved settings, and its one message to
+//       the editor fits an event port of exactly the size the TTL asks for;
+//   [7] the units the TTL gives the FET Input, Output, Attack and Release ports:
+//       none. Their values place the knobs, they are not gains or times, and LV2
+//       has no custom text, so a host shows the raw number (Release 50..1100,
+//       Attack its 0..1 knob position).
 //
 // The comparison is bit for bit: the plugin and this test compile the same DSP
 // with the same flags (no FMA contraction, see CMakeLists.txt), and the TTL
@@ -44,9 +45,12 @@
 
 #include <lilv/lilv.h>
 #include <lv2/atom/atom.h>
+#include <lv2/atom/util.h>
 #include <lv2/buf-size/buf-size.h>
 #include <lv2/options/options.h>
 #include <lv2/parameters/parameters.h>
+#include <lv2/patch/patch.h>
+#include <lv2/resize-port/resize-port.h>
 #include <lv2/units/units.h>
 #include <lv2/urid/urid.h>
 #include <lv2/worker/worker.h>
@@ -323,7 +327,11 @@ public:
             if (lilv_port_is_a(plugin, port, audio))
                 (isInput ? audioIn : audioOut).push_back(i);
             else if (lilv_port_is_a(plugin, port, atom))
+            {
                 (isInput ? atomIn : atomOut) = i;
+                if (!isInput)
+                    eventsOut.assign(minimumSize(world, port) / sizeof(uint64_t), 0);
+            }
             else if (lilv_port_is_a(plugin, port, control))
             {
                 controls[i] = std::isnan(portDefaults[i]) ? 0.0f : portDefaults[i];
@@ -334,7 +342,8 @@ public:
         lilv_node_free(atom);
         lilv_node_free(control);
         lilv_node_free(input);
-        if (audioIn.size() != 4 || audioOut.size() != 2 || atomIn == UINT32_MAX || atomOut == UINT32_MAX)
+        if (audioIn.size() != 4 || audioOut.size() != 2 || atomIn == UINT32_MAX || atomOut == UINT32_MAX
+            || eventsOut.size() * sizeof(uint64_t) < sizeof(LV2_Atom_Sequence))
         {
             std::fprintf(stderr, "FAIL: unexpected port layout (%zu audio in, %zu out)\n", audioIn.size(), audioOut.size());
             std::exit(1);
@@ -384,6 +393,8 @@ public:
     LilvInstance* handle() const { return instance; }
     const LV2_Feature* const* featureList() const { return features.data(); }
     float get(const std::string& symbol) const { return controls[bySymbol.at(symbol)]; }
+    // The messages render() has seen that carry the "parameters" state to the editor.
+    int stateMessages() const { return stateMessageCount; }
 
     void set(const std::string& symbol, float value)
     {
@@ -451,6 +462,7 @@ public:
             std::memcpy(audioBuffers[3].data(), in.scR.data() + offset, n * sizeof(float));
             prepareEvents();
             lilv_instance_run(instance, n);
+            countStateMessages();
             runWorker();
             out.l.insert(out.l.end(), audioBuffers[4].begin(), audioBuffers[4].begin() + n);
             out.r.insert(out.r.end(), audioBuffers[5].begin(), audioBuffers[5].begin() + n);
@@ -462,6 +474,38 @@ public:
     }
 
 private:
+    // The bytes the TTL asks a host to give an event port, 0 without a request.
+    size_t minimumSize(LilvWorld* world, const LilvPort* port) const
+    {
+        LilvNode* predicate = lilv_new_uri(world, LV2_RESIZE_PORT__minimumSize);
+        LilvNode* value = lilv_port_get(plugin, port, predicate);
+        lilv_node_free(predicate);
+        const int bytes = value != nullptr ? lilv_node_as_int(value) : 0;
+        lilv_node_free(value);
+        return static_cast<size_t>(std::max(0, bytes));
+    }
+
+    // The state goes out as a patch:Set whose patch:property names it.
+    void countStateMessages()
+    {
+        const auto* sequence = reinterpret_cast<const LV2_Atom_Sequence*>(eventsOut.data());
+        if (sequence->atom.type != mapUri(nullptr, LV2_ATOM__Sequence))
+            return;
+        LV2_ATOM_SEQUENCE_FOREACH(sequence, event)
+        {
+            const auto* object = reinterpret_cast<const LV2_Atom_Object*>(&event->body);
+            const LV2_Atom* property = nullptr;
+            if (event->body.type == mapUri(nullptr, LV2_ATOM__Object)
+                && object->body.otype == mapUri(nullptr, LV2_PATCH__Set))
+                lv2_atom_object_get(object, mapUri(nullptr, LV2_PATCH__property), &property, 0);
+            if (property != nullptr && property->type == mapUri(nullptr, LV2_ATOM__URID))
+            {
+                const std::string& uri = gUris[reinterpret_cast<const LV2_Atom_URID*>(property)->body - 1];
+                stateMessageCount += uri.size() > 11 && uri.compare(uri.size() - 11, 11, "#parameters") == 0;
+            }
+        }
+    }
+
     // An empty input sequence, and an output sequence with room to write in.
     void prepareEvents()
     {
@@ -516,7 +560,9 @@ private:
     bool active = false;
     std::vector<float> controls;
     std::array<std::vector<float>, 6> audioBuffers;
-    std::array<uint64_t, 1024> eventsIn{}, eventsOut{};
+    std::array<uint64_t, 1024> eventsIn{};
+    std::vector<uint64_t> eventsOut;   // as many bytes as the TTL asks for
+    int stateMessageCount = 0;
     std::vector<uint32_t> audioIn, audioOut;
     uint32_t atomIn = UINT32_MAX, atomOut = UINT32_MAX;
     std::map<std::string, uint32_t> bySymbol;
@@ -830,6 +876,8 @@ void testStateRoundTrip(LilvWorld* world, const LilvPlugin* plugin, const Signal
             char what[64];
             std::snprintf(what, sizeof(what), "%s state, fresh instance", modeName(mode));
             checkRender(what, a, b);
+            CHECK(restored.stateMessages() == 1, "%s: the restored state reached the editor %d times", modeName(mode),
+                  restored.stateMessages());
             fresh = maxDiff(a, b);
         }
         {
@@ -871,16 +919,15 @@ std::string portUnit(LilvWorld* world, const LilvPlugin* plugin, const char* sym
     return unit;
 }
 
-void testFetTimingPortUnits(LilvWorld* world, const LilvPlugin* plugin)
+void testFetPortUnits(LilvWorld* world, const LilvPlugin* plugin)
 {
-    const std::string attack = portUnit(world, plugin, "fet_attack");
-    const std::string release = portUnit(world, plugin, "fet_release");
-    const std::string input = portUnit(world, plugin, "fet_input");   // the control: a unit the query must find
-    CHECK(attack.empty(), "fet_attack carries the unit %s", attack.c_str());
-    CHECK(release.empty(), "fet_release carries the unit %s", release.c_str());
-    CHECK(input == LV2_UNITS__db, "fet_input carries \"%s\", not %s", input.c_str(), LV2_UNITS__db);
-    std::printf("  port units: fet_attack \"%s\", fet_release \"%s\", fet_input \"%s\"\n", attack.c_str(),
-                release.c_str(), input.c_str());
+    for (const char* symbol : {"fet_input", "fet_output", "fet_attack", "fet_release"})
+    {
+        const std::string unit = portUnit(world, plugin, symbol);
+        CHECK(unit.empty(), "%s carries the unit %s", symbol, unit.c_str());
+    }
+    const std::string control = portUnit(world, plugin, "vca_threshold");   // a unit the query must find
+    CHECK(control == LV2_UNITS__db, "vca_threshold carries \"%s\", not %s", control.c_str(), LV2_UNITS__db);
 }
 } // namespace
 
@@ -918,8 +965,8 @@ int main(int argc, char** argv)
     testSelectedPrograms(world, plugin, in);
     std::printf("[6] LV2 state saved and restored\n");
     testStateRoundTrip(world, plugin, in);
-    std::printf("[7] the FET timing ports' units\n");
-    testFetTimingPortUnits(world, plugin);
+    std::printf("[7] the FET ports' units\n");
+    testFetPortUnits(world, plugin);
 
     lilv_node_free(pluginUri);
     lilv_node_free(bundleUri);

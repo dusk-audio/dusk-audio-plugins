@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -64,14 +63,24 @@ inline std::filesystem::path userPresetDirectory(std::string_view productDirecto
     return base / "DuskAudio" / productDirectory / "presets";
 }
 
+// The <cctype> tests follow the host's locale: under a UTF-8 one, macOS calls single bytes of a letter outside ASCII
+// alphanumeric, and a file name built from them is refused.
+inline constexpr bool isAsciiSpace(char character) noexcept
+{
+    return character == ' ' || (character >= '\t' && character <= '\r');
+}
+inline constexpr bool isAsciiAlnum(char character) noexcept
+{
+    return (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z')
+        || (character >= 'a' && character <= 'z');
+}
+
 inline std::string normaliseUserPresetName(const char* rawName)
 {
     std::string name(rawName != nullptr ? rawName : "");
-    while (!name.empty()
-           && std::isspace(static_cast<unsigned char>(name.front())) != 0)
+    while (!name.empty() && isAsciiSpace(name.front()))
         name.erase(name.begin());
-    while (!name.empty()
-           && std::isspace(static_cast<unsigned char>(name.back())) != 0)
+    while (!name.empty() && isAsciiSpace(name.back()))
         name.pop_back();
     return name;
 }
@@ -80,8 +89,8 @@ inline std::string userPresetFilenameStem(const std::string& name)
 {
     std::string stem;
     stem.reserve(name.size());
-    for (const unsigned char character : name)
-        stem += std::isalnum(character) != 0 ? static_cast<char>(character) : '_';
+    for (const char character : name)
+        stem += isAsciiAlnum(character) ? character : '_';
     return stem.empty() ? std::string("Preset") : stem;
 }
 

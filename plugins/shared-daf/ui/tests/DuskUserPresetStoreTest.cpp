@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -556,6 +557,32 @@ int windowsLineEndsAreRead()
     return 0;
 }
 
+// A host may have set a UTF-8 character locale: a name saves the same way under every one, to an ASCII file name.
+int namesOutsideAsciiAreSaved()
+{
+    const std::string restore = std::setlocale(LC_CTYPE, nullptr);
+    int failures = 0;
+    for (const char* const locale : {"C", "UTF-8", "en_US.UTF-8", "C.UTF-8"})
+    {
+        if (std::setlocale(LC_CTYPE, locale) == nullptr) continue;
+        const TempDirectory temporary;
+        for (const std::string name : {"Caf\xC3\xA9 Bus", "Gr\xC3\xB6\xC3\x9F" "e", "Voil\xC3\xA0",
+                                       "\xE6\x97\xA5\xE6\x9C\xAC", "\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82"})
+        {
+            const auto saved = duskdaf::writeUserPreset(temporary.path / "presets", ".preset", name.c_str(),
+                [](std::ostream& output) { output << "value=1\n"; });
+            const bool ascii = std::all_of(saved.path.begin(), saved.path.end(),
+                [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+            if (saved && saved.name == name && ascii) continue;
+            std::cerr << "FAIL: \"" << name << "\" saves under its own name with LC_CTYPE " << locale << '\n';
+            ++failures;
+        }
+    }
+    std::setlocale(LC_CTYPE, restore.c_str());
+    if (failures == 0) std::cout << "PASS: names outside ASCII save under every character locale\n";
+    return failures != 0;
+}
+
 int main()
 {
     int status = 0;
@@ -567,5 +594,6 @@ int main()
 #endif
     status |= sidecarsAreNotListed();
     status |= windowsLineEndsAreRead();
+    status |= namesOutsideAsciiAreSaved();
     return status;
 }
