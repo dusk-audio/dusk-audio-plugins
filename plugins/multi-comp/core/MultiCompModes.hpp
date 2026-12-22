@@ -17,6 +17,7 @@
 #include "MultiCompOptoOutputStage.hpp"
 #include "MultiCompOptoStageOversampler.hpp"
 #include "MultiCompOptoStructuralHarmonics.hpp"
+#include "MultiCompFetAllLaw.hpp"
 #include "MultiCompHelpers.hpp"
 #include "../../shared-daf/dsp/DuskFastMath.hpp"
 #include "../../shared-daf/dsp/DuskCrossover.hpp"
@@ -101,8 +102,9 @@ inline constexpr bool kOptoLinkAtDriveDefault = true;
 // [36] detAnalyticOn (candidate C5, used only inside C2): the detector charges
 // from the analytic-signal magnitude |x + jH(x)| instead of |x|, which reads a
 // sine's amplitude without ripple at any frequency and needs no peak hold.
-// [37..70] feedback gain computer (candidate C6, off at fbOn = 0; ratios 4-20
-// only, All-buttons keeps the feed-forward arm). One capacitor c, in dB of
+// [37..70] feedback gain computer (candidate C6, off at fbOn = 0; ratios 4-20,
+// and All-buttons on the Modern curve with its own laws, MultiCompFetAllLaw.hpp;
+// All on the Measured curve keeps the feed-forward arm). One capacitor c, in dB of
 // reduction, integrates the OUTPUT's overshoot above the level the static law
 // settles at, and leaks through the release:
 //   dc/dt = max(0, |out| / M(c + Q(c) + T(c)) - 1) / attack - c / release
@@ -606,7 +608,7 @@ struct FetVoice
     // The 4:1 position: the depth and tail laws read every ratio relative to it, and the 4:1-only terms (the
     // release depth extra, the knee release, the knee correction) run there.
     int unitRatio;
-    int allButtons;      // the All-buttons position, which keeps the feed-forward arm (-1: none)
+    int allButtons;      // the All-buttons position, which has its own laws (MultiCompFetAllLaw.hpp; -1: none)
     int noReduction;     // the position that takes the gain element out (-1: none)
     // FET BLACK's measured chain: the C6 campaign's colour stage, its 4:1 knee correction and the output stage's
     // convolution and hardware gain. FET BLUE's are not these.
@@ -1682,9 +1684,11 @@ public:
     // its partner's driven sample, already scaled by the link amount, before
     // the call; one per sample, consumed by processFET. MultiCompDSP passes
     // the partners to processFetC6Block instead.
+    // The loop runs every Ratio but FET BLACK's All on the Measured curve, which keeps the feed-forward arm.
     bool fetFeedbackActive(const MultiCompParameterState& p) const noexcept
     {
-        return fetDynamics.fbOn > 0.5f && fetRatioIndex(p) != fetVoice->allButtons;
+        return fetDynamics.fbOn > 0.5f
+            && (fetRatioIndex(p) != fetVoice->allButtons || p.fetCurve.load(std::memory_order_relaxed) == 0);
     }
     // The active voice's Ratio position: FET BLACK's control (4:1, 8:1, 12:1, 20:1, All) or FET BLUE's (FetVoice).
     int fetRatioIndex(const MultiCompParameterState& p) const noexcept
@@ -1988,6 +1992,10 @@ private:
         // fbCreepShare's state z, in dB of the threshold's reading: nothing
         // applied. In double, as the populations.
         double creepGrDb = 0.0;
+        // All buttons (MultiCompFetAllLaw.hpp): the memory and its drive, 0..1, in double as the populations; the
+        // share of the dead time the overshoot has been through, 0..1.
+        double allDrive = 0.0, allMemory = 0.0;
+        float allOnset = 0.0f;
         float programmeExposureSeconds = 0, programmeMaximumGrDb = 0;
         float tailInputPeak = 0;   // detector peak for tail charging and the output knee
         double kneeInputEnergy = 0.0, kneeLowEnergy = 0.0, kneeWindowSamples = 0.0;
@@ -2124,6 +2132,7 @@ private:
                                                        FetDynamicsParams::fromArray(kFetBlueDynamicsDefaults)}};
     int fetVoiceIndex = 0;
     const FetVoice* fetVoice = &kFetBlackVoice;
+    const fetAllLaw::SettledLaw* fetAllSettled = &fetAllSettledLaw();   // held here, so no block builds it
     FetDynamicsParams fetDynamics = fetVoiceDynamics[0];
     std::array<float, 2> fetLinkPartner{};
     bool optoLinkAtDrive = kOptoLinkAtDriveDefault;
@@ -2185,7 +2194,7 @@ private:
     std::array<int, 2> digitalWrite{{0, 0}};
 
     std::array<HardwareEmulation::TransformerEmulation, 2> inputTransformerFet, outputTransformerFet;
-    // The vintage input transformer feeds only the arms off the C6 loop (All-buttons; the loop switched off), so
+    // The vintage input transformer feeds only the arms off the C6 loop (All on Measured; the loop switched off), so
     // the loop leaves it unstepped (owner, 2026-10-20) and marks it resting: the next sample off the loop resets
     // it first, so it starts from rest rather than from a stale history.
     std::array<bool, 2> fetInputTransformerResting{};
@@ -3424,6 +3433,23 @@ private:
         return level;
     }
 
+    // All buttons' settled law for the loop. Built once, when the first instance is constructed.
+    static const fetAllLaw::SettledLaw& fetAllSettledLaw() noexcept
+    {
+        static const fetAllLaw::SettledLaw law;
+        return law;
+    }
+    // Its level at sqrt(reduction) `root` and its slope, over a lane policy.
+    template <class L>
+    typename L::F fetAllLevelDbT(typename L::F root, float thresholdControlDb, float kneeLiftDb,
+                                 typename L::F& slope) const noexcept
+    {
+        float level[L::kLanes], slopes[L::kLanes];
+        for (int k = 0; k < L::kLanes; ++k) level[k] = fetAllSettled->at(laneF<L>(root, k), kneeLiftDb, slopes[k]);
+        slope = lanesF<L>(slopes);
+        return lanesF<L>(level) + L::f(thresholdControlDb + 10.0f);
+    }
+
     static float fetReferenceKneeOnsetDb(float inputLevelDb,
                                          float thresholdControlDb) noexcept
     {
@@ -3589,69 +3615,6 @@ private:
                     + fraction * (memoryDb[i] - memoryDb[i - 1]);
             }
         return memoryDb.back();
-    }
-
-    struct FetAllCharge
-    {
-        float weight = 0.0f;
-        float settledReductionDb = 0.0f;
-        float slowChargeDb = 0.0f;
-        float minimumReductionDb = -1.3f;
-        float maximumReductionDb = 60.0f;
-    };
-
-    static FetAllCharge fetAllCharge(float drivenLevelDb, float thresholdDb,
-                                    float releasePosition) noexcept
-    {
-        // Fifteen-second 1 kHz renders of the 1176 at Release .5 and .66595
-        // resolved the steady transfer and the roughly 2 s charge separately.
-        // The fitted knee predicts the held-out -6.5 and -6 dB drives. The
-        // overload model also holds the hard ceiling at the clockwise Input
-        // stop. Outside the measured Release interval, fade to the existing
-        // law at the pot ends, which have separate programme recovery checks.
-        const auto smooth = [](float x) noexcept {
-            x = std::clamp(x, 0.0f, 1.0f);
-            return x * x * (3.0f - 2.0f * x);
-        };
-        const float shiftedDrive = drivenLevelDb - (thresholdDb + 10.0f);
-        // The long-tone sweep resolves the bottom of the knee and the
-        // overload region. Blend back to the existing law in the middle.
-        const float kneeWeight = smooth(-shiftedDrive * 0.2f);
-        const float overloadWeight = smooth((shiftedDrive - 26.0f) / 3.0f);
-        const float releaseWeight = smooth(releasePosition * 2.0f)
-            * smooth((1.0f - releasePosition) / (1.0f - 0.66595459f));
-        const float pot = std::clamp((releasePosition - 0.5f)
-            / (0.66595459f - 0.5f), 0.0f, 1.0f);
-        if (kneeWeight > 0.0f)
-        {
-            const float expansion = fetAllProcessorCorrectionDb(
-                std::min(drivenLevelDb, -8.145f));
-            const float over = std::max(0.0f, shiftedDrive + 8.034f
-                + 0.420f * pot);
-            const float kneeReduction = 0.8992f * over * over
-                / (over + 1.1747f);
-            const float charge = (4.10f - 0.45f * pot)
-                * smooth(over * 4.0f);
-            return {kneeWeight * releaseWeight, expansion + kneeReduction,
-                    charge, expansion, 60.0f};
-        }
-
-        if (overloadWeight > 0.0f)
-        {
-            constexpr size_t all = 4;
-            const float threshold = kFetBlackVoice.thresholdsDb[all]
-                + thresholdDb + 10.0f;
-            const float slope = kFetBlackVoice.reductionSlopes[all];
-            constexpr float capLevel = kFetBlackVoice.maximumDetectorLevelsDb[all];
-            const float cap = slope * (capLevel - threshold)
-                + fetAllProcessorCorrectionDb(capLevel);
-            const float settled = slope * (drivenLevelDb - threshold)
-                + fetAllProcessorCorrectionDb(drivenLevelDb)
-                + 0.035f + 0.291f * pot;
-            return {overloadWeight * releaseWeight,
-                    std::min(60.0f, settled), 5.0f, -1.3f, cap};
-        }
-        return {};
     }
 
     static float fetRatioAttackScale(const FetVoice& voice, int ratioIndex) noexcept
@@ -4949,6 +4912,13 @@ private:
         float kneeSupportFloor = 0.0f, kneeSupportInvWidth = 1.0f, kneeHandoffGrDb = 0.0f;
         float slowReleaseKnob = 0.0f;   // the slow population's release knob factor
         float slowChargeStep = 0.0f;
+        // All buttons (MultiCompFetAllLaw.hpp): the memory's drive, its range and its steps; the dead time's steps.
+        bool allButtons = false;
+        float allDriveLow = 0.0f, allDriveInverseRange = 0.0f;
+        double allDriveRise = 0.0, allDriveFall = 0.0, allMemoryFill = 0.0, allMemoryEmpty = 0.0;
+        float allOnsetFill = 0.0f, allOnsetEmpty = 0.0f;
+        float allKneeLiftDb = 0.0f, allKneeLift = 1.0f;   // in dB, and as a gain
+        float allRestK2 = 0.0f, allRestK3 = 0.0f;   // what its colour has at no reduction over the tables' first row
     };
     mutable FetFeedbackTerms fetFeedbackTerms;   // advanceFetFeedback's knob terms (fetFeedbackKnobTerms)
 
@@ -4980,10 +4950,14 @@ private:
     {
         auto& t = fetFeedbackTerms;
         t = fetFeedbackKnobTermsAt(ratioIndex, thresholdControlDb, attackPosition, releasePosition, sr);
-        t.tipShare = fetDynamics.fbTipReferenceShare;
+        // All buttons' static law was read at the nominal Attack and Release: its tips refer to the nominal Release in
+        // full, less where the attack is slower than at the nominal Attack.
+        t.tipShare = t.allButtons
+            ? std::min(1.0f, fetAllLaw::attackSeconds(0.5f) / fetAllLaw::attackSeconds(attackPosition))
+            : fetDynamics.fbTipReferenceShare;
         // fbTipReferenceShare: the release laws at the nominal position too, by the same code, so that the two
         // leaks agree bit for bit there.
-        if (fetDynamics.fbTipReferenceShare > 0.0f)
+        if (t.tipShare > 0.0f)
         {
             const FetFeedbackTerms nominal
                 = fetFeedbackKnobTermsAt(ratioIndex, thresholdControlDb, attackPosition, fetNominalRelease, sr);
@@ -4991,7 +4965,7 @@ private:
             t.invReleaseDepthDbNominal = nominal.invReleaseDepthDb;
             // The Release knob's load toward its fast end (FetVoice::fastReleaseLoadDb, fastReleaseTipShares).
             const float faster = nominal.releaseDecades - t.releaseDecades;
-            if (faster > 0.0f)
+            if (faster > 0.0f && !t.allButtons)
             {
                 const auto position = static_cast<size_t>(std::clamp(ratioIndex, 0, fetVoice->ratioCount - 1));
                 t.attackLoadDb += fetVoice->fastReleaseLoadDb[position] * faster;
@@ -5048,10 +5022,12 @@ private:
                 attackDecades = std::max(stop, attackDecades - 32.0f * fast * fast);
             }
         }
-        float attackSeconds = fetDynamics.fbAttackSeconds
-            * std::exp(decade * attackDecades)
-            * std::pow(fetRatioAttackScale(*fetVoice, ratioIndex),
-                       fetDynamics.fbRatioExponent);
+        t.allButtons = ratioIndex == fetVoice->allButtons;
+        float attackSeconds = t.allButtons ? fetAllLaw::attackSeconds(attackPosition)
+            : fetDynamics.fbAttackSeconds
+                * std::exp(decade * attackDecades)
+                * std::pow(fetRatioAttackScale(*fetVoice, ratioIndex),
+                           fetDynamics.fbRatioExponent);
         // The Attack knob's SLO detent at its counter-clockwise stop (FET BLUE): its attack scale and threshold raise
         // per Ratio position (FetVoice::sloAttackScales, sloLoadDb; a 0 scale is no detent).
         const auto voicePosition = static_cast<size_t>(std::clamp(ratioIndex, 0, fetVoice->ratioCount - 1));
@@ -5185,12 +5161,45 @@ private:
         t.slowReleaseKnob = std::exp(decade * releaseKnobDecades
             * (fetDynamics.fbSlowReleaseKnobExponent - 1.0f));
         t.slowChargeStep = std::exp(-1.0f / (std::max(fetDynamics.fbSlowChargeSeconds, 1.0e-4f) * sr));
+        if (t.allButtons)
+            fetAllKnobTerms(t);
         return t;
+    }
+    // All buttons' own terms (MultiCompFetAllLaw.hpp): its release and settled law's ceiling in place of the ratios',
+    // no tail population, its memory and its dead time.
+    void fetAllKnobTerms(FetFeedbackTerms& t) const noexcept
+    {
+        const double rate = t.sr;
+        const float travel = std::clamp((fetDynamics.fbReleasePotEnd - t.releasePosition)
+            / std::max(1.0e-3f, fetDynamics.fbReleasePotEnd - fetDynamics.fbReleasePotStart), 0.0f, 1.0f);
+        t.releaseScale = fetAllLaw::kReleaseSeconds * (fetAllLaw::kReleaseStop + travel);
+        t.invReleaseDepthDb = 1.0 / static_cast<double>(fetAllLaw::kReleaseDepthDb);
+        t.tailShare = 0.0f;
+        t.attackLoadDb = fetAllLaw::loadDb(t.attackPosition, t.releasePosition);
+        t.allKneeLiftDb = fetAllLaw::kneeLiftDb(t.attackPosition, t.releasePosition);
+        t.allKneeLift = decibelsToGain(t.allKneeLiftDb);
+        t.allRestK2 = kFetFeedbackK2Coefficients.front()
+            * (decibelsToGain(fetAllLaw::restEvenDb(t.attackPosition, t.releasePosition)) - 1.0f);
+        t.allRestK3 = kFetFeedbackK3Coefficients.front()
+            * (decibelsToGain(fetAllLaw::restOddDb(t.attackPosition, t.releasePosition)) - 1.0f);
+        t.maximumReductionDb = fetAllSettled->maximumReductionDb;
+        const auto step = [rate](double seconds) noexcept { return 1.0 - std::exp(-1.0 / (seconds * rate)); };
+        t.tailInputDecay = std::exp(-1.0f / (fetAllLaw::kDrivePeakSeconds * t.sr));
+        t.phaseInputDecay = std::exp(-0.5f / (fetAllLaw::kDrivePeakSeconds * t.sr));
+        t.allDriveRise = step(fetAllLaw::kDriveRiseSeconds);
+        t.allDriveFall = step(fetAllLaw::kDriveFallSeconds * (fetAllLaw::kDriveFallStop + travel));
+        t.allMemoryFill = step(fetAllLaw::kMemoryFillSeconds);
+        t.allMemoryEmpty = step(fetAllLaw::kMemoryEmptySeconds);
+        t.allDriveLow = decibelsToGain(fetAllLaw::kDriveLowDb + t.thresholdControlDb + 10.0f);
+        t.allDriveInverseRange
+            = 1.0f / (decibelsToGain(fetAllLaw::kDriveHighDb + t.thresholdControlDb + 10.0f) - t.allDriveLow);
+        t.allOnsetFill = fetAllLaw::onsetFillPerSecond(t.attackPosition) / t.sr;
+        t.allOnsetEmpty = 1.0f / (fetAllLaw::kOnsetEmptySeconds * (fetAllLaw::kReleaseStop + travel) * t.sr);
     }
 
     // ---------------------------------------------------------------------------------------------------------
     // Candidate C6 over a lane policy (MultiCompLanes.hpp; CPU-parity campaign 2026-10-20). processFET's vintage
-    // arm with the loop on (fbOn, ratios 4-20) is written once, as fetC6Step<L>: Lane1 steps one channel, Lane2
+    // arm with the loop on (fetFeedbackActive) is written once, as fetC6Step<L>: Lane1 steps one channel, Lane2
     // the two channels of a stereo pair at once (arm64). Every lane performs exactly the single-channel
     // arithmetic in the same order, with the same library calls per lane; a branch the scalar arm takes per
     // channel is a per-lane select, and work the scalar arm skips on a channel (an expansion's exact
@@ -5521,7 +5530,8 @@ private:
         typename L::F colourLowPeak, colourLowDc, colourLowPrevSq, colourLowHarmonicDc, kneeCorrectionDb, kneeGain;
         typename L::F subBassHpState;
         typename L::D slowGrDb, slowTailGrDb, lfAheadZ1, lfAheadZ2, feedbackHpZ1, feedbackHpZ2, partnerHpZ1;
-        typename L::D partnerHpZ2, lfHpZ1, lfHpZ2, creepGrDb;
+        typename L::D partnerHpZ2, lfHpZ1, lfHpZ2, creepGrDb, allDrive, allMemory;
+        typename L::F allOnset;
         typename L::D scFilterZ1, scFilterZ2, scFilterZ3, scFilterPartnerZ1, scFilterPartnerZ2, scFilterPartnerZ3;
         FetExpansionLanes<L> slowShape, tipCbrt, tipCos, overshootExp, envelopeGain, colourGrDb, creepShape;
         FetExpansionDLanes<L> kneeExp;
@@ -5582,6 +5592,8 @@ private:
         s.kneeGain = f(&FETState::kneeGain); s.subBassHpState = f(&FETState::subBassHpState);
         s.slowGrDb = g(&FETState::slowGrDb); s.slowTailGrDb = g(&FETState::slowTailGrDb);
         s.creepGrDb = g(&FETState::creepGrDb);
+        s.allDrive = g(&FETState::allDrive); s.allMemory = g(&FETState::allMemory);
+        s.allOnset = f(&FETState::allOnset);
         s.lfAheadZ1 = g(&FETState::lfAheadZ1); s.lfAheadZ2 = g(&FETState::lfAheadZ2);
         s.feedbackHpZ1 = g(&FETState::feedbackHpZ1); s.feedbackHpZ2 = g(&FETState::feedbackHpZ2);
         s.partnerHpZ1 = g(&FETState::partnerHpZ1); s.partnerHpZ2 = g(&FETState::partnerHpZ2);
@@ -5664,6 +5676,8 @@ private:
         f(&FETState::kneeGain, s.kneeGain); f(&FETState::subBassHpState, s.subBassHpState);
         g(&FETState::slowGrDb, s.slowGrDb); g(&FETState::slowTailGrDb, s.slowTailGrDb);
         g(&FETState::creepGrDb, s.creepGrDb);
+        g(&FETState::allDrive, s.allDrive); g(&FETState::allMemory, s.allMemory);
+        f(&FETState::allOnset, s.allOnset);
         g(&FETState::lfAheadZ1, s.lfAheadZ1); g(&FETState::lfAheadZ2, s.lfAheadZ2);
         g(&FETState::feedbackHpZ1, s.feedbackHpZ1); g(&FETState::feedbackHpZ2, s.feedbackHpZ2);
         g(&FETState::partnerHpZ1, s.partnerHpZ1); g(&FETState::partnerHpZ2, s.partnerHpZ2);
@@ -5819,6 +5833,14 @@ private:
             const F grDb = -expandedGainToDecibelsT<L>(s.colourGrDb, incoming + Kf(0.001f), all);
             oddGain = fetFeedbackColourT<L, paired>(grDb, s.pair, s.colourRow,
                                                      k.ratioIndex == fetVoice->unitRatio, k.releasePosition);
+            if (const FetFeedbackTerms& terms = fetFeedbackTerms; terms.allButtons)
+            {
+                // (`incoming` carries All's extra gain, so its reduction starts that far below 0.)
+                const F fade = clampF(Kf(1.0f) - (grDb + Kf(fetAllLaw::kLinearGainDb))
+                    * Kf(1.0f / fetAllLaw::kRestColourFadeDb), Kf(0.0f), Kf(1.0f));
+                s.pair.k2 = s.pair.k2 + Kf(terms.allRestK2) * fade * fade;
+                s.pair.k3 = s.pair.k3 + Kf(terms.allRestK3) * fade * fade;
+            }
         }
         const F k2 = s.pair.k2, k3 = s.pair.k3, lowFrequencyK2 = s.pair.lowK2;
         constexpr float kFetBroadbandK3SourceLimit = 8.0f;
@@ -6099,7 +6121,7 @@ private:
         const D ownMagnitude = rectify(own);
         const D partnerMagnitude = rectify(partner);
         const F feedbackMagnitude = L::toF(vmax(ownMagnitude, partnerMagnitude));
-        // The tilt keeps running for the All-buttons arm, which reads it.
+        // The tilt keeps running for the feed-forward arm (All on the Measured curve), which reads it.
         s.tilt = s.tilt + Kf(fetTilt) * (feedbackMagnitude - s.tilt);
         const bool supportsKnee = fetVoice->measuredChain && k.ratioIndex == fetVoice->unitRatio;
         if (fetVoice->measuredChain || fetDynamics.fbTailInputLimit > 0.5f)
@@ -6124,9 +6146,16 @@ private:
         F appliedGain = incoming;
         if constexpr (paired)
             if (!first) appliedGain = s.envelope + Kf(0.25f) * (incoming - s.envelope);
-        const F compressed = gainedAhead * appliedGain;
+        F compressed = gainedAhead * appliedGain;
+        F colourGain = incoming;
+        if (terms.allButtons)
+        {
+            // All buttons play 1.2 dB louder below the threshold; the colour stage reads the whole gain.
+            compressed = compressed * Kf(fetAllLaw::kLinearGain);
+            colourGain = colourGain * Kf(fetAllLaw::kLinearGain);
+        }
         const auto usePartner = partnerMagnitude > ownMagnitude;
-        return {compressed, s.kneeGain, incoming, L::sel(usePartner, detectorPartner, detectorInput),
+        return {compressed, s.kneeGain, colourGain, L::sel(usePartner, detectorPartner, detectorInput),
                 L::sel(usePartner, partner, own), k.outputGain};
     }
 
@@ -6363,8 +6392,12 @@ private:
                 + (s.slowGrDb + L::toD(tailAppliedDb)) * Kd(terms.heldDepthScale);
             depthRatio = vmin(depthRatio, weighted);
         }
-        const F releaseSeconds = L::toF(Kd(static_cast<double>(terms.releaseScale))
-            * ((Kd(1.0) + depthRatio) + extraDepth));
+        const bool allButtons = terms.allButtons;
+        D releaseFactor = (Kd(1.0) + depthRatio) + extraDepth;
+        // All buttons: the memory slows the release as it fills.
+        const D memorySlowing = Kd(1.0) + s.allMemory * Kd(fetAllLaw::kMemoryReleaseSlowing);
+        if (allButtons) releaseFactor = releaseFactor * memorySlowing;
+        const F releaseSeconds = L::toF(Kd(static_cast<double>(terms.releaseScale)) * releaseFactor);
         // dB charged per sample per unit of relative overshoot.
         const float fullCharge = terms.fullCharge;
         // The lag pole (fbAttackLagRatio): this sample's overshoot enters with
@@ -6378,7 +6411,16 @@ private:
         const float riseOnly = std::clamp(fetDynamics.fbChargeRiseOnly, 0.0f, 1.0f);
         const M driveFalling = magnitude < s.riseOnlyPreviousMagnitude;
         s.riseOnlyPreviousMagnitude = second;
-        const F charge = !paired && riseOnly > 0.0f
+        if (allButtons)
+        {
+            // The threshold stands higher, in amplitude, by what the memory lacks: the drive is taken against it.
+            const F share = L::toF(Kd(1.0) / (Kd(1.0) + Kd(fetAllLaw::kMemoryDepth) * (Kd(1.0) - s.allMemory)));
+            magnitude = magnitude * share;
+            second = second * share;
+        }
+        const F attackSlowing = allButtons
+            ? L::toF(Kd(1.0) + s.allMemory * Kd(fetAllLaw::kMemoryAttackSlowing)) : Kf(1.0f);
+        F charge = !paired && riseOnly > 0.0f
             ? L::sel(driveFalling, Kf(fullCharge * lagStep * (1.0f - riseOnly)), Kf(fullCharge * lagStep))
             : Kf(fullCharge * lagStep);
         // Bound and solve on the stronger peak. Keep the direction of each
@@ -6456,15 +6498,22 @@ private:
         F tipLeak = Kf(1.0f) - leak;
         if (terms.tipShare > 0.0f)
         {
-            const F nominalSeconds = L::toF(Kd(static_cast<double>(terms.releaseScaleNominal))
-                * ((Kd(1.0) + reductionSum * Kd(terms.invReleaseDepthDbNominal))
-                   + extraDepth));
+            D nominalFactor = (Kd(1.0) + reductionSum * Kd(terms.invReleaseDepthDbNominal)) + extraDepth;
+            if (allButtons) nominalFactor = nominalFactor * memorySlowing;
+            const F nominalSeconds = L::toF(Kd(static_cast<double>(terms.releaseScaleNominal)) * nominalFactor);
             const F nominalLeak = smallExpT<L>(
                 Kf(-1.0f) / (vmax(nominalSeconds * kneeReleaseFactor, Kf(1.0e-4f)) * Kf(sr)));
             tipLeak = tipLeak + Kf(terms.tipShare) * (leak - nominalLeak);
         }
-        const F tipBalance = Kf(1.57079633f) * tipLeak * Kf(1.0f / terms.tipDenominator);
-        const float slowShare = std::max(fetDynamics.fbSlowShare, 0.0f);
+        F tipBalance = Kf(1.57079633f) * tipLeak * Kf(1.0f / terms.tipDenominator);
+        if (allButtons)
+        {
+            charge = charge / attackSlowing;
+            tipBalance = tipBalance * attackSlowing;
+        }
+        // All buttons have neither slow population (nor a turn-on law, below): the memory takes their place. Their
+        // states rest at 0 there, as MultiCompDSP enters and leaves All from rest.
+        const float slowShare = allButtons ? 0.0f : std::max(fetDynamics.fbSlowShare, 0.0f);
         const float slowCeilingDb = std::max(fetDynamics.fbSlowCeilingDb, 1.0e-3f);
         // The tail population's settled size, scaled by the ratio coordinate
         // the release depth uses (1 at 4:1).
@@ -6497,7 +6546,8 @@ private:
         // sum keeps the loop's 60 dB bound.
         constexpr float maximumChargeDb = 60.0f;
         const F released = vmin(Kf(maximumChargeDb), s.fastGrDb * leak
-            + Kf(fullCharge * (1.0f - lagStep)) * s.feedbackLag);
+            + (allButtons ? Kf(fullCharge * (1.0f - lagStep)) / attackSlowing : Kf(fullCharge * (1.0f - lagStep)))
+                * s.feedbackLag);
         // Turn-on (fbTurnOnDb, fbTurnOnBiasDb): the share of the overshoot that
         // charges, the square root of the present reduction plus the Attack
         // position's bias over the turn-on width, 1 above it. The floor keeps
@@ -6505,7 +6555,7 @@ private:
         // (linearly in u) instead of staying at the root u = 0.
         const bool floorOnApplied = fetDynamics.fbFloorOnApplied > 0.5f;
         const float maximumReductionDb = terms.maximumReductionDb;
-        const float turnOnDb = fetDynamics.fbTurnOnDb;
+        const float turnOnDb = allButtons ? 0.0f : fetDynamics.fbTurnOnDb;
         const float turnOnBiasDb = terms.turnOnBiasDb;
         // Relative overshoot of the output above the threshold at charge c,
         // and its derivative with respect to u = sqrt(c) (the tip term's own
@@ -6544,8 +6594,8 @@ private:
                                            r.weightSlope);
                 }
             }
-            F slowSlope, levelSlope;
-            F settledSlowDb = settledSlow(c, slowSlope, active);
+            F slowSlope = Kf(0.0f), levelSlope;
+            F settledSlowDb = allButtons ? Kf(0.0f) : settledSlow(c, slowSlope, active);
             if (kneeDb > 0.0f && tailShare > 0.0f)
             {
                 // The settled tail, a control value here, adds through the
@@ -6570,8 +6620,10 @@ private:
                 creepSlope = L::sel(shortOf, Kf(creepShare) * (Kf(1.0f) - shape * shape), Kf(0.0f));
             }
             const F settledReductionDb = creepOn ? c + settledSlowDb + creepDeficitDb : c + settledSlowDb;
-            F settledLevelDb = Kf(attackLoadDb) + fetStaticOutputLevelDbT<L>(
-                *fetVoice, settledReductionDb, ratioIndex, k.thresholdControlDb, levelSlope, !floorOnApplied);
+            F settledLevelDb = Kf(attackLoadDb) + (allButtons
+                ? fetAllLevelDbT<L>(u, k.thresholdControlDb, terms.allKneeLiftDb, levelSlope)
+                : fetStaticOutputLevelDbT<L>(*fetVoice, settledReductionDb, ratioIndex, k.thresholdControlDb,
+                                             levelSlope, !floorOnApplied));
             // The gain element's floor belongs to the reduction applied,
             // not to the settled one the threshold is read at.
             F floorSlope = Kf(0.0f);
@@ -6687,9 +6739,11 @@ private:
             const F settledAdd = kneeDb > 0.0f && tailShare > 0.0f
                 ? L::sel(c + settledLow >= Kf(kneeDb), tailLow, Kf(0.0f)) : tailLow;
             F unusedSlope;
-            const F levelLow = c + slowNowLow + Kf(attackLoadDb)
-                + fetStaticOutputLevelDbT<L>(*fetVoice, c + settledLow + settledAdd, ratioIndex, k.thresholdControlDb,
-                                             unusedSlope, !floorOnApplied);
+            // (All buttons: no populations, so the level at the charge itself.)
+            const F levelLow = c + slowNowLow + Kf(attackLoadDb) + (allButtons
+                ? fetAllLevelDbT<L>(u, k.thresholdControlDb, terms.allKneeLiftDb, unusedSlope)
+                : fetStaticOutputLevelDbT<L>(*fetVoice, c + settledLow + settledAdd, ratioIndex, k.thresholdControlDb,
+                                             unusedSlope, !floorOnApplied));
             const F room = levelLow * Kf(1.0f / 6.02059991f) - Kf(0.002f) - lanes::vlog2Above(drive);
             quiet = bounded && Kf(1.3840f) < room;
             if (!L::all(quiet) && L::any(bounded && room > Kf(0.0f)))
@@ -6751,6 +6805,23 @@ private:
             first.weightSlope = L::sel(carried, s.carryWeightSlope, first.weightSlope);
             first.derivative = L::sel(carried, Kf(-2.0f) * u * effective * Kf(dbToNeper) * s.carryLevelSlope,
                                       first.derivative);
+        }
+        if (allButtons)
+        {
+            // The dead time: nothing charges until the overshoot has gone through it, taken against the threshold
+            // without the knee's lift. The step that completes it charges for the part that is left.
+            const F fill = L::sel(first.over > Kf(0.0f),
+                vmax(first.over * Kf(terms.allKneeLift) + Kf(terms.allKneeLift - 1.0f), Kf(0.0f)), Kf(0.0f))
+                * Kf(terms.allOnsetFill);
+            const F filled = s.allOnset + fill;
+            const F open = L::sel(s.allOnset >= Kf(1.0f), Kf(1.0f), L::sel(filled > Kf(1.0f),
+                (filled - Kf(1.0f)) / vmax(fill, Kf(1.0e-20f)), Kf(0.0f)));
+            // It stays gone through while there is reduction, and comes back once that has let go.
+            s.allOnset = L::sel(fill > Kf(0.0f), vmin(Kf(1.0f), filled),
+                L::sel(s.fastGrDb > Kf(fetAllLaw::kOnsetHoldDb), s.allOnset,
+                       vmax(Kf(0.0f), s.allOnset - Kf(terms.allOnsetEmpty))));
+            charge = charge * open;
+            first.over = L::sel(open > Kf(0.0f), first.over, Kf(-1.0f));
         }
         const F initial = first.over;
         F solvedOvershoot = initial;
@@ -6827,6 +6898,18 @@ private:
         }
         s.envelope = expandedDecibelsToGainT<L>(s.envelopeGain, unitTransient ? -(charged + slowApplied)
                                                                               : -(charged + slowApplied) / transientFactor, all);
+        if (allButtons)
+        {
+            // The memory: its drive follows the detector's peak, and it fills with the drive and empties without.
+            const D target = L::toD(vmin(Kf(1.0f), vmax(Kf(0.0f),
+                (s.tailInputPeak - Kf(terms.allDriveLow)) * Kf(terms.allDriveInverseRange))));
+            s.allDrive = s.allDrive + (target - s.allDrive)
+                * L::sel(target > s.allDrive, Kd(terms.allDriveRise), Kd(terms.allDriveFall));
+            s.allMemory = s.allMemory
+                + s.allDrive * (Kd(1.0) - s.allMemory) * Kd(terms.allMemoryFill)
+                - (Kd(1.0) - s.allDrive) * s.allMemory * Kd(terms.allMemoryEmpty);
+            return;
+        }
         F unusedSlope;
         // The tail population follows its own settled size in its own times,
         // whatever the Release knob says; the other one as before.
@@ -7049,8 +7132,8 @@ private:
     }
 
     // One sample of the active FET voice (selectFetVoice) on channel `ch`. Both voices run candidate C6 (see
-    // kFetDynamicsDefaults); FET BLACK's All-buttons, and FET BLACK with the loop switched off, keep the vintage
-    // arm below.
+    // kFetDynamicsDefaults); FET BLACK's All-buttons on the Measured curve, and FET BLACK with the loop switched off,
+    // keep the vintage arm below.
     float processFET(float input, int ch, float sidechain,
                      const MultiCompParameterState& p,
                      bool external, bool linked) noexcept
@@ -7403,7 +7486,6 @@ private:
         float reduction = 0.0f;
         float kneeTargetReduction = 0.0f;
         float kneeHandoff = 1.0f;
-        FetAllCharge allCharge;
         {
             const float detectorLevelDb = gainToDecibels(
                 std::max(detect, 1.0e-12f));
@@ -7455,12 +7537,7 @@ private:
                     reduction = fetReferenceReductionDb(
                         kFetBlackVoice, detectorLevelDb, ratioIndex, thresholdControlDb);
                 if (ratioIndex == 4)
-                {
                     reduction += fetAllProcessorCorrectionDb(detectorLevelDb);
-                    if (!external && p.fetTransient.load(std::memory_order_relaxed) <= 0.01f)
-                        allCharge = fetAllCharge(detectorLevelDb, thresholdControlDb,
-                                                fetReleasePositionOf(p));
-                }
             }
             if (p.fetTransient.load(std::memory_order_relaxed) > 0.01f)
                 reduction /= std::max(1.0f, transientShaper.process(
@@ -7501,7 +7578,7 @@ private:
                         + ratioSlowOffset
                         + 0.8f * attackPosition2 * attackPosition2)
                 : 0.0f;
-            float fastTarget
+            const float fastTarget
                 = reduction - slowTarget - allOverloadMemory;
             // At the three deep 4:1 drive points, the installed unit's 40--60
             // ms plateau exceeds ours by 0.567 / 0.545 / 0.684 dB while the
@@ -7517,11 +7594,11 @@ private:
             const float intermediateDepth = std::clamp(
                 (positiveReduction - 4.2865f) / (9.1406f - 4.2865f),
                 0.0f, 1.0f);
-            float intermediateTarget = ratioIndex == 4
+            const float intermediateTarget = ratioIndex == 4
                 ? allOverloadMemory
                 : std::min(slowTarget,
                     intermediateTargetCeilingDb * intermediateDepth);
-            float longSlowTarget = ratioIndex == 4
+            const float longSlowTarget = ratioIndex == 4
                 ? slowTarget : slowTarget - intermediateTarget;
             const float ratioAttackScale = fetRatioAttackScale(kFetBlackVoice, ratioIndex);
             const float baseFastAttackSeconds
@@ -7573,19 +7650,9 @@ private:
             const float allOverloadDepth = std::clamp(
                 (basePositiveReduction - 40.50f) / (41.75f - 40.50f),
                 0.0f, 1.0f);
-            float slowAttackSeconds = ratioIndex == 4
+            const float slowAttackSeconds = ratioIndex == 4
                 ? 1.50f - 1.05f * allOverloadDepth
                 : 0.95f + 0.55f * attackPosition2 * attackPosition2;
-            if (allCharge.weight > 0.0f)
-            {
-                fastTarget += allCharge.weight
-                    * (allCharge.settledReductionDb - allCharge.slowChargeDb - fastTarget);
-                longSlowTarget += allCharge.weight * (allCharge.slowChargeDb - longSlowTarget);
-                intermediateTarget *= 1.0f - allCharge.weight;
-                // The same slow charge explains the knee delay and the
-                // approach to the overload ceiling.
-                slowAttackSeconds += allCharge.weight * (2.04f - slowAttackSeconds);
-            }
             const float intermediateAttackSeconds = ratioIndex == 4
                 ? 5.0f : 0.010f;
             // Splitting a fixed target makes the practical 3--5 s "settled"
@@ -7688,17 +7755,7 @@ private:
                 = fetProgrammeFastReleaseSeconds(releasePosition)
                     * ratioReleaseScale * exposureReleaseScale;
             constexpr float allExpansionDb = 1.20005f;
-            float allReleaseSeconds = 0.020f;
-            if (ratioIndex == 4 && fetVoiceIndex == 0 && reduction < 0.0f
-                && releasePosition > 0.5f)
-            {
-                // Below the All-buttons knee, discharge towards the measured
-                // 3.5 ms time at the fast end of the Release pot (0.85 to 1).
-                const float releaseTravel = std::clamp(
-                    (releasePosition - 0.5f) / (0.85f - 0.5f), 0.0f, 1.0f);
-                const float expansion = std::clamp(-reduction / allExpansionDb, 0.0f, 1.0f);
-                allReleaseSeconds += releaseTravel * expansion * (0.0035f - 0.020f);
-            }
+            constexpr float allReleaseSeconds = 0.020f;
             const float fastReleaseSeconds = ratioIndex == 4
                 ? allReleaseSeconds
                 : legacyFastReleaseSeconds
@@ -7723,7 +7780,6 @@ private:
                     -1.0f / (std::max(1.0e-6f, time) * sr));
                 return target + (state - target) * coefficient;
             };
-            const float previousReduction = d.fastGrDb + d.intermediateGrDb + d.slowGrDb;
             d.fastGrDb = advance(
                 d.fastGrDb, fastTarget, fastAttackSeconds, fastReleaseSeconds);
             d.intermediateGrDb = advance(
@@ -7736,24 +7792,6 @@ private:
             d.slowGrDb = longSlowTarget
                 + (d.slowGrDb - longSlowTarget) * slowCoefficient;
             float appliedReduction = d.fastGrDb + d.intermediateGrDb + d.slowGrDb;
-            if (allCharge.weight > 0.0f)
-            {
-                // The overload limit bleeds the fast cell. Dropping to a
-                // quieter detector level must not reveal charge above the
-                // limit while that cell is releasing.
-                float cap = allCharge.maximumReductionDb;
-                // A Threshold move can lower the ceiling in one sample.
-                // Let charge already held above it follow the fast release.
-                if (previousReduction > cap)
-                    cap = advance(previousReduction, cap, fastAttackSeconds, fastReleaseSeconds);
-                const float clippedCharge = allCharge.weight
-                    * std::max(0.0f, appliedReduction - cap);
-                d.fastGrDb -= clippedCharge;
-                appliedReduction -= clippedCharge;
-
-                appliedReduction += allCharge.weight
-                    * std::max(0.0f, allCharge.minimumReductionDb - appliedReduction);
-            }
             if (ratioIndex == 4)
                 appliedReduction = std::max(-allExpansionDb, appliedReduction);
             d.envelope = decibelsToGain(-appliedReduction);

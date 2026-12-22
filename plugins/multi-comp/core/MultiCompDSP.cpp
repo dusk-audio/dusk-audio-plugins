@@ -85,11 +85,13 @@ int audioFactorForMode(MultiCompMode mode, int settingFactor, double hostRate) n
         ? fixedRateModeFactor(settingFactor, hostRate) : settingFactor;
 }
 
-// Whether FET BLACK's Ratio position is its All buttons, which run the feed-forward arm instead of the loop (read
-// as MultiCompModes::fetRatioIndex() reads it).
-bool isFetBlackAllButtons(int ratio) noexcept
+// What FET BLACK's Ratio and Curve run: the loop at 4:1 to 20:1, the same loop with All buttons' own laws, or, for All
+// on the Measured curve, the feed-forward arm (the Ratio read as MultiCompModes::fetRatioIndex() reads it).
+enum class FetBlackArm { Ratios, All, AllMeasured };
+FetBlackArm fetBlackArm(int ratio, int curve) noexcept
 {
-    return std::clamp(ratio, 0, kFetBlackVoice.ratioCount - 1) == kFetBlackVoice.allButtons;
+    if (std::clamp(ratio, 0, kFetBlackVoice.ratioCount - 1) != kFetBlackVoice.allButtons) return FetBlackArm::Ratios;
+    return curve == 0 ? FetBlackArm::All : FetBlackArm::AllMeasured;
 }
 
 // At long time constants a float step can round away before the target
@@ -649,6 +651,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     requested.mode = std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7);
     requested.oversampling = std::clamp(params.oversampling.load(std::memory_order_relaxed), 0, 2);
     requested.fetRatio = params.fetRatio.load(std::memory_order_relaxed);   // read as fetRatioIndex() reads it
+    requested.fetCurve = params.fetCurve.load(std::memory_order_relaxed);
     requested.globalLookahead = params.globalLookahead.load(std::memory_order_relaxed);
     requested.digitalLookahead = params.digitalLookahead.load(std::memory_order_relaxed);
     // Whether an external key reaches the detector (as useExternalSidechain below): True Peak skips Multiband's
@@ -663,7 +666,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     }
     else if (!firstBlock && lastMode >= 0)
     {
-        const SwitchConfig last{lastMode, lastOversamplingSetting, lastFetRatio, lastGlobalLookahead,
+        const SwitchConfig last{lastMode, lastOversamplingSetting, lastFetRatio, lastFetCurve, lastGlobalLookahead,
                                 lastDigitalLookahead};
         if (switchChangesAudioPath(last, requested))
         {
@@ -717,6 +720,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     const MultiCompMode mode = static_cast<MultiCompMode>(running.mode);
     const int oversamplingSetting = running.oversampling;
     blockFetRatio = running.fetRatio;
+    blockFetCurve = running.fetCurve;
     // Observe other modes even through settled bypass and Multiband's early
     // return, so the next VCA block cannot reuse stale output-filter history.
     if (vcaLaw::kLifecycleResetEnabled)
@@ -887,14 +891,15 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // rest: for some pairs of rate and corner (48 kHz with the default 8 kHz
     // among them) the 0 dB high shelf rounds one ulp short of unity, so it
     // would run on every sample and move the key by a few ulps of the signal
-    // level. Opto and FET BLACK's All buttons keep it, so their running output
-    // is unchanged: both detectors read this key (All as a linked stereo pair)
-    // and can turn a change that small into a larger one. Entered from a
-    // setting that skipped, the shelves start from rest. FET below All and
-    // FET Blue run their loops (the shipped dynamics keep both on), which
-    // detect without this key. VCA's tilt path is unchanged. The monitor
-    // history still advances.
-    const bool allowFlatKey = ((mode == MultiCompMode::FET && !isFetBlackAllButtons(blockFetRatio))
+    // level. Opto and FET BLACK's All buttons on the Measured curve keep it, so
+    // their running output is unchanged: both detectors read this key (All as a
+    // linked stereo pair) and can turn a change that small into a larger one.
+    // Entered from a setting that skipped, the shelves start from rest. FET
+    // BLACK otherwise and FET Blue run their loops (the shipped dynamics keep
+    // both on), which detect without this key. VCA's tilt path is unchanged.
+    // The monitor history still advances.
+    const bool allowFlatKey = ((mode == MultiCompMode::FET
+                                && fetBlackArm(blockFetRatio, blockFetCurve) != FetBlackArm::AllMeasured)
                                || mode == MultiCompMode::Bus || mode == MultiCompMode::FetBlue
                                || mode == MultiCompMode::StudioVCA || mode == MultiCompMode::Digital
                                || mode == MultiCompMode::Multiband)
@@ -1076,14 +1081,16 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         resetAutoGainMeasurement();
         autoGainSmoother.setTarget(1.0f);
     }
-    else if (mode == MultiCompMode::FET && isFetBlackAllButtons(blockFetRatio) != isFetBlackAllButtons(lastFetRatio))
+    else if (mode == MultiCompMode::FET
+             && fetBlackArm(blockFetRatio, blockFetCurve) != fetBlackArm(lastFetRatio, lastFetCurve))
     {
-        // FET BLACK's Ratio into or out of All swaps the loop for the feed-forward arm (or back): the entered arm
+        // FET BLACK's Ratio into or out of All, or All's Curve, changes the arm or the state it keeps: the entered one
         // starts from rest, as an entered mode does. The switch was ducked to silence first.
         modes.clearModeState(mode);
     }
     lastOversamplingSetting = oversamplingSetting;
     lastFetRatio = blockFetRatio;
+    lastFetCurve = blockFetCurve;
     lastGlobalLookahead = running.globalLookahead;
     lastDigitalLookahead = running.digitalLookahead;
     if (useExternalSidechain != lastExternalSidechain)
@@ -1686,7 +1693,7 @@ MultiCompMode MultiCompDSP::currentMode() const noexcept
 //   padding or Multiband's split path change with it (before 2026-10-26 VCA / FET <-> Opto stepped 6.6-7x the
 //   steady slope at 44.1 / 48 kHz and 12-29x at 88.2-176.4 kHz; entering VCA restarted its anti-alias filters,
 //   leaving Multiband moved the wet padding by the anti-alias latency);
-// - in FET BLACK, the Ratio into or out of All, which swaps the loop for the feed-forward arm;
+// - in FET BLACK, the Ratio into or out of All and, at All, the Curve, which swap the arm or its laws (FetBlackArm);
 // - an Oversampling change where it changes this mode's audio factor or Opto's output stage: the anti-alias
 //   path's compensation ring would replay or skip the difference in latency. Studio VCA runs at the host rate
 //   and Multiband runs no oversampler, so the setting changes nothing there.
@@ -1694,7 +1701,8 @@ bool MultiCompDSP::switchChangesAudioPath(const SwitchConfig& from, const Switch
 {
     if (from.mode != to.mode) return true;
     const auto mode = static_cast<MultiCompMode>(std::clamp(from.mode, 0, 7));
-    if (mode == MultiCompMode::FET && isFetBlackAllButtons(from.fetRatio) != isFetBlackAllButtons(to.fetRatio))
+    if (mode == MultiCompMode::FET
+        && fetBlackArm(from.fetRatio, from.fetCurve) != fetBlackArm(to.fetRatio, to.fetCurve))
         return true;
     if (from.oversampling == to.oversampling || mode == MultiCompMode::Multiband) return false;
     const int fromFactor = oversamplingFactorForSetting(from.oversampling);
@@ -1922,9 +1930,9 @@ void MultiCompDSP::syncModeParameters(MultiCompMode mode, float digitalLookahead
             copyParameter(modeParams.fetOutput, params.fetOutput);
             copyParameter(modeParams.fetAttack, params.fetAttack);
             copyParameter(modeParams.fetRelease, params.fetRelease);
-            // The Ratio this block runs with: a ducked switch into or out of All holds the old one (blockFetRatio).
+            // The Ratio and Curve this block runs with: a ducked switch of the arm holds the old ones.
             modeParams.fetRatio.store(blockFetRatio, std::memory_order_relaxed);
-            copyParameter(modeParams.fetCurve, params.fetCurve);
+            modeParams.fetCurve.store(blockFetCurve, std::memory_order_relaxed);
             copyParameter(modeParams.fetTransient, params.fetTransient);
             copyParameter(modeParams.fetThreshold, params.fetThreshold);
             copyParameter(modeParams.fetBlueRatio, params.fetBlueRatio);

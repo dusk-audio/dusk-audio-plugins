@@ -7277,22 +7277,27 @@ void testOversamplingChangeIsDucked()
                 pathChanges);
 }
 
-// FET BLACK's All buttons run the feed-forward arm and every other Ratio the loop, so a Ratio change into or out of
-// All swapped a running state for another under the audio: a jump (alpha 3 known issue). It is ducked like a mode
-// switch, and the entered arm starts from rest (owner ruling 2026-11-05). At 48 and 96 kHz, 2x, blocks 32 and 256,
-// a tone into gain reduction (Input +10 dB) through 4:1 > All > 8:1 > All > 20:1 > 12:1 > All > 4:1: every change
-// into or out of All goes quiet and steps at most kModeSwitchClickBound times the larger of the two Ratios' own
-// largest steps; 20:1 > 12:1, loop to loop, stays instant (it never goes quiet); each change completes into the
-// entered Ratio's own render.
+// FET BLACK's All buttons run laws of their own, and on the Measured curve an arm of their own, so a Ratio change into
+// or out of All, or All's Curve, swapped a running state for another under the audio: a jump (alpha 3 known issue). It
+// is ducked like a mode switch, and the entered one starts from rest (owner ruling 2026-11-05). At 48 and 96 kHz, 2x,
+// blocks 32 and 256, a tone into gain reduction (Input +10 dB) through 4:1 > All > 8:1 > All > 20:1 > 12:1 > All > All
+// Measured > All > 4:1 > 4:1 Measured: every change into or out of All, or of its Curve, goes quiet and steps at most
+// kModeSwitchClickBound times the larger of the two positions' own largest steps; 20:1 > 12:1 and the Curve at 4:1,
+// which plays no part there, stay instant (they never go quiet); each change completes into the entered position's own
+// render.
 void testFetAllButtonsSwitchIsDucked()
 {
     using duskaudio::MultiCompMode;
-    constexpr int kAll = 4;
+    constexpr int kAll = 4, kAllMeasured = 5, kFourToOneMeasured = 6;   // the positions past the Ratio's own
     constexpr float kFetInputDb = 10.0f;
-    const std::array<int, 8> ratios{{0, kAll, 1, kAll, 3, 2, kAll, 0}};
-    const auto setRatio = [](int ratio) {
-        return std::function<void(MultiCompDSP&)>([ratio](MultiCompDSP& dsp) {
+    const std::array<int, 11> positions{{0, kAll, 1, kAll, 3, 2, kAll, kAllMeasured, kAll, 0, kFourToOneMeasured}};
+    const auto armOf = [](int position) { return position == kAll || position == kAllMeasured ? position : 0; };
+    const auto setPosition = [](int position) {
+        return std::function<void(MultiCompDSP&)>([position](MultiCompDSP& dsp) {
+            const bool measured = position >= kAllMeasured;
+            const int ratio = position == kAllMeasured ? kAll : position == kFourToOneMeasured ? 0 : position;
             dsp.setParameter(MultiCompDSP::Parameter::FetRatio, static_cast<float>(ratio));
+            dsp.setParameter(MultiCompDSP::Parameter::FetCurve, measured ? 1.0f : 0.0f);
         });
     };
     float worstClick = 0.0f, worstSettled = 0.0f;
@@ -7300,33 +7305,34 @@ void testFetAllButtonsSwitchIsDucked()
     for (const double sampleRate : {48000.0, 96000.0})
     {
         const int segment = switchTestSegment(sampleRate);
-        const int total = segment * static_cast<int>(ratios.size());
+        const int total = segment * static_cast<int>(positions.size());
         const std::vector<float> input = modeSwitchTone(sampleRate, total);
-        std::array<std::vector<float>, 5> alone;
-        std::array<float, 5> ownStep{};
-        for (int ratio = 0; ratio < 5; ++ratio)
+        std::array<std::vector<float>, 7> alone;
+        std::array<float, 7> ownStep{};
+        for (int position = 0; position < 7; ++position)
         {
-            alone[static_cast<size_t>(ratio)] = renderParameterRequests(
+            alone[static_cast<size_t>(position)] = renderParameterRequests(
                 sampleRate, kOversampling2xSetting, 256, MultiCompMode::FET, {}, input, kFetInputDb,
-                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setRatio(ratio));
-            ownStep[static_cast<size_t>(ratio)] = largestStepBetween(alone[static_cast<size_t>(ratio)], 1, total);
+                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setPosition(position));
+            ownStep[static_cast<size_t>(position)]
+                = largestStepBetween(alone[static_cast<size_t>(position)], 1, total);
         }
         std::vector<ParameterRequest> requests;
-        for (size_t k = 1; k < ratios.size(); ++k)
-            requests.push_back({static_cast<int>(k) * segment, setRatio(ratios[k])});
+        for (size_t k = 1; k < positions.size(); ++k)
+            requests.push_back({static_cast<int>(k) * segment, setPosition(positions[k])});
         for (const int block : {32, 256})
         {
             const std::vector<float> out = renderParameterRequests(
                 sampleRate, kOversampling2xSetting, block, MultiCompMode::FET, requests, input, kFetInputDb,
-                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setRatio(ratios.front()));
+                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setPosition(positions.front()));
             float chainClick = 0.0f, chainSettled = 0.0f;
-            for (size_t k = 1; k < ratios.size(); ++k)
+            for (size_t k = 1; k < positions.size(); ++k)
             {
-                const size_t from = static_cast<size_t>(ratios[k - 1]), to = static_cast<size_t>(ratios[k]);
+                const size_t from = static_cast<size_t>(positions[k - 1]), to = static_cast<size_t>(positions[k]);
                 const int request = static_cast<int>(k) * segment;
-                const bool throughAll = (ratios[k - 1] == kAll) != (ratios[k] == kAll);
+                const bool changesArm = armOf(positions[k - 1]) != armOf(positions[k]);
                 const bool quiet = wentQuietBetween(out, request, request + segment / 2);
-                if (throughAll)
+                if (changesArm)
                 {
                     ++allChanges;
                     if (!quiet) ++unducked;
@@ -7337,22 +7343,22 @@ void testFetAllButtonsSwitchIsDucked()
                     ++needlesslyDucked;
                 const float settled = largestDifferenceBetween(out, alone[to], request + segment / 2,
                                                                request + segment);
-                std::printf("FET All switch: %3.0f kHz block %3d ratio %zu>%zu: settled %.1e%s\n",
+                std::printf("FET All switch: %3.0f kHz block %3d position %zu>%zu: settled %.1e%s\n",
                             sampleRate / 1000.0, block, from, to, static_cast<double>(settled),
-                            throughAll ? (quiet ? " (ducked)" : " (NOT ducked)") : (quiet ? " (ducked!)" : ""));
+                            changesArm ? (quiet ? " (ducked)" : " (NOT ducked)") : (quiet ? " (ducked!)" : ""));
                 chainSettled = std::max(chainSettled, settled);
             }
-            std::printf("FET All switch: %3.0f kHz block %3d: changes into or out of All step at most %.2fx, "
+            std::printf("FET All switch: %3.0f kHz block %3d: changes into, out of or within All step at most %.2fx, "
                         "settled %.1e\n", sampleRate / 1000.0, block, chainClick, chainSettled);
             worstClick = std::max(worstClick, chainClick);
             worstSettled = std::max(worstSettled, chainSettled);
         }
     }
-    require(unducked == 0, "a FET BLACK Ratio change into or out of All is ducked");
-    require(needlesslyDucked == 0, "a FET BLACK Ratio change between loop ratios stays instant");
+    require(unducked == 0, "a FET BLACK Ratio change into or out of All, or of All's Curve, is ducked");
+    require(needlesslyDucked == 0, "a FET BLACK Ratio or Curve change between loop ratios stays instant");
     require(worstClick < kModeSwitchClickBound, "a FET BLACK Ratio change into or out of All does not click");
     require(worstSettled < kModeSwitchSettledTolerance, "a FET BLACK Ratio change completes into the entered Ratio");
-    std::printf("FET All switch: %d changes into or out of All ducked, worst step %.2fx, settled within %.1e\n",
+    std::printf("FET All switch: %d changes into, out of or within All ducked, worst step %.2fx, settled within %.1e\n",
                 allChanges, worstClick, worstSettled);
 }
 
@@ -9778,10 +9784,10 @@ FlatShelfCorners flatHighShelfCorners(double rate)
     return corners;
 }
 
-// The internal key skips its shelves while both are flat and at rest, except in Opto and at FET's Ratio All (whose
-// running outputs are unchanged) and on VCA's tilt path (which is unchanged). A 0 dB high shelf can round
-// a0 * (1 / a0) one ulp short of unity (the default 8 kHz one usually does at 48 kHz), so it matches a 0 dB shelf
-// whose coefficients are exactly unity only where the flat key is skipped. In their default settings FET, Bus and
+// The internal key skips its shelves while both are flat and at rest, except in Opto and at FET's Ratio All on the
+// Measured curve (whose running outputs are unchanged) and on VCA's tilt path (which is unchanged). A 0 dB high shelf
+// can round a0 * (1 / a0) one ulp short of unity (the default 8 kHz one usually does at 48 kHz), so it matches a 0 dB
+// shelf whose coefficients are exactly unity only where the flat key is skipped. In their default settings FET, Bus and
 // FET Blue detect without this key, so each mode then hands over to Digital, which reads it: a mode that ran the
 // inexact shelf leaves a tail that Digital cannot skip. Each case runs in stereo (both channels' shelves at once)
 // and in mono (the per-channel path). Only the internal key is skipped: the modes this skip newly covers keep both
@@ -9795,25 +9801,27 @@ void testFlatKeySkipsInexactShelf()
     constexpr int handover = 64;
     const FlatShelfCorners corners = flatHighShelfCorners(rate);
     enum class Gate { None, ExternalKey, TruePeak };
-    struct Case { MultiCompMode mode; const char* name; bool ratioAll; Gate gate; bool skipsFlatKey; };
+    enum class All { Off, Modern, Measured };   // FET BLACK's Ratio All, and its Curve
+    struct Case { MultiCompMode mode; const char* name; All all; Gate gate; bool skipsFlatKey; };
     const Case cases[]{
-        {MultiCompMode::Opto, "Opto", false, Gate::None, false},
-        {MultiCompMode::FET, "FET", false, Gate::None, true},
-        {MultiCompMode::VCA, "VCA", false, Gate::None, false},
-        {MultiCompMode::Bus, "Bus", false, Gate::None, true},
-        {MultiCompMode::FetBlue, "FET Blue", false, Gate::None, true},
-        {MultiCompMode::StudioVCA, "Studio VCA", false, Gate::None, true},
-        {MultiCompMode::Digital, "Digital", false, Gate::None, true},
-        {MultiCompMode::Multiband, "Multiband", false, Gate::None, true},
-        {MultiCompMode::FET, "FET All", true, Gate::None, false},
-        {MultiCompMode::FET, "FET external key", false, Gate::ExternalKey, false},
-        {MultiCompMode::Bus, "Bus external key", false, Gate::ExternalKey, false},
-        {MultiCompMode::FetBlue, "FET Blue external key", false, Gate::ExternalKey, false},
-        {MultiCompMode::FET, "FET True Peak", false, Gate::TruePeak, false},
-        {MultiCompMode::Bus, "Bus True Peak", false, Gate::TruePeak, false},
-        {MultiCompMode::FetBlue, "FET Blue True Peak", false, Gate::TruePeak, false}};
-    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 7,
-                  "every mode, then FET at Ratio All and both gates in each mode the skip newly covers");
+        {MultiCompMode::Opto, "Opto", All::Off, Gate::None, false},
+        {MultiCompMode::FET, "FET", All::Off, Gate::None, true},
+        {MultiCompMode::VCA, "VCA", All::Off, Gate::None, false},
+        {MultiCompMode::Bus, "Bus", All::Off, Gate::None, true},
+        {MultiCompMode::FetBlue, "FET Blue", All::Off, Gate::None, true},
+        {MultiCompMode::StudioVCA, "Studio VCA", All::Off, Gate::None, true},
+        {MultiCompMode::Digital, "Digital", All::Off, Gate::None, true},
+        {MultiCompMode::Multiband, "Multiband", All::Off, Gate::None, true},
+        {MultiCompMode::FET, "FET All", All::Modern, Gate::None, true},
+        {MultiCompMode::FET, "FET All, Measured", All::Measured, Gate::None, false},
+        {MultiCompMode::FET, "FET external key", All::Off, Gate::ExternalKey, false},
+        {MultiCompMode::Bus, "Bus external key", All::Off, Gate::ExternalKey, false},
+        {MultiCompMode::FetBlue, "FET Blue external key", All::Off, Gate::ExternalKey, false},
+        {MultiCompMode::FET, "FET True Peak", All::Off, Gate::TruePeak, false},
+        {MultiCompMode::Bus, "Bus True Peak", All::Off, Gate::TruePeak, false},
+        {MultiCompMode::FetBlue, "FET Blue True Peak", All::Off, Gate::TruePeak, false}};
+    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 8,
+                  "every mode, then FET at Ratio All on both curves and both gates in each mode the skip newly covers");
     const auto compress = [](MultiCompDSP& dsp, MultiCompMode mode) {
         switch (mode)
         {
@@ -9830,7 +9838,7 @@ void testFlatKeySkipsInexactShelf()
             case MultiCompMode::VCA: break;
         }
     };
-    for (const auto& [mode, name, ratioAll, gate, skipsFlatKey] : cases)
+    for (const auto& [mode, name, all, gate, skipsFlatKey] : cases)
         for (const int channels : {2, 1})
         {
             MultiCompDSP shelved, identity;
@@ -9838,9 +9846,10 @@ void testFlatKeySkipsInexactShelf()
             {
                 compress(*dsp, MultiCompMode::Digital);
                 compress(*dsp, mode);
-                if (ratioAll)
+                if (all != All::Off)
                 {
                     dsp->setParameter(P::FetRatio, 4.0f);
+                    dsp->setParameter(P::FetCurve, all == All::Measured ? 1.0f : 0.0f);
                     dsp->setParameter(P::StereoLink, 100.0f);
                     dsp->setParameter(P::StereoLinkMode, 0.0f);
                 }
@@ -9890,7 +9899,8 @@ void testFlatKeySkipsInexactShelf()
                     "the flat-key comparison compresses before and after the handover");
             require(equal == skipsFlatKey, skipsFlatKey
                         ? "a skipped flat internal key gives the same output whatever its shelf frequency"
-                        : "Opto, VCA, FET at Ratio All, an external key and True Peak keep the flat shelves' response");
+                        : "Opto, VCA, FET at Ratio All on the Measured curve, an external key and True Peak keep the "
+                          "flat shelves' response");
         }
 }
 
@@ -11207,28 +11217,24 @@ void testFetAllButtonsKneeTransition()
     // The All-buttons knee, against the reference unit's own 0.5 dB sweep at
     // Input 0.4 with Curve = Modern. `testFetAbsoluteGainAnchors` pins the
     // plateau far below the knee and `testFetMeasuredStaticSurface` pins one
-    // point far above it; between them sat the whole transition, sampled by
-    // nothing. The campaign's own All-buttons sweep steps 2 dB, which is
-    // exactly the knot spacing `fetAllProcessorCorrectionDb` used there, so it
-    // read one knot per row and could not see the segment interiors either: it
-    // reported 0.167 dB of error where a 0.5 dB sweep of the same operating
-    // point found 0.334 dB.
+    // point far above it; between them sits the whole transition. The
+    // campaign's own All-buttons sweep steps 2 dB, which once was exactly the
+    // knot spacing of the law, so it read one knot per row and could not see
+    // the segment interiors either: it reported 0.167 dB of error where a
+    // 0.5 dB sweep of the same operating point found 0.334 dB. The law is now
+    // fetAllLaw::SettledLaw, run by the feedback loop.
     //
     // Levels are the internal level the Input 0.4 law produces under the
     // pre-Wave-5 40.0 dB absolute input constant, which is the campaign's
     // labelling convention; the sources are what that convention implies.
     //
-    // The three `inNewSegment` rows are the only in-process guard on the
-    // [-8.145, -7.224] plateau extension. At Input 0.4 the detector sits
-    // 0.149329 dB below the label, so the campaign's 2 dB All-buttons sweep
-    // lands 0.0043 dB BELOW a knot on every row and samples no segment
-    // interior at all -- it cannot regress-detect a fault in the segment this
-    // table added. `probe_all_knee.py`'s 0.5 dB grid (and its --extra-levels,
-    // which measured the -7.7 and -7.3 reference points below) is the
-    // VST3-level guard for the same region; these are its in-process mirror,
-    // at detector fractions 0.32 / 0.54 / 0.76 of the segment.
+    // The three `justBelowKnee` rows are the only in-process guard on the
+    // last dB before the knee, which the campaign's 2 dB sweep steps over.
+    // `probe_all_knee.py`'s 0.5 dB grid (and its --extra-levels, which
+    // measured the -7.7 and -7.3 reference points below) is the VST3-level
+    // guard for the same region; these are its in-process mirror.
     constexpr float kInputGainDb = 40.0f - 20.790574f;
-    struct Point { float internalDb; float referenceOutputDbfs; bool inNewSegment; };
+    struct Point { float internalDb; float referenceOutputDbfs; bool justBelowKnee; };
     // referenceOutputDbfs and kReferenceSubKneeStepDb below: the reference unit at Release .5, the Release
     // renderReferenceFetRmsDb drives, captured 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the
     // Release .666 capture.
@@ -11239,55 +11245,200 @@ void testFetAllButtonsKneeTransition()
         {-6.0f, -16.816740f, false}}};
     std::array<float, 7> measured{};
     float worstError = 0.0f;
-    float worstSegmentError = 0.0f;
+    float worstBelowKneeError = 0.0f;
     for (size_t index = 0; index < points.size(); ++index)
     {
         measured[index] = renderReferenceFetRmsDb(
             points[index].internalDb - kInputGainDb, 0.4f, 0.625915527f, 4);
         const float error = measured[index] - points[index].referenceOutputDbfs;
         worstError = std::max(worstError, std::abs(error));
-        if (points[index].inNewSegment)
-            worstSegmentError = std::max(worstSegmentError, std::abs(error));
+        if (points[index].justBelowKnee)
+            worstBelowKneeError = std::max(worstBelowKneeError, std::abs(error));
         std::printf("FET All-buttons knee: internal %+.1f reference %.6f measured %.6f error %+.6f dB%s\n",
                     points[index].internalDb, points[index].referenceOutputDbfs,
                     measured[index], error,
-                    points[index].inNewSegment ? "  [plateau-extension interior]" : "");
+                    points[index].justBelowKnee ? "  [just below the knee]" : "");
     }
 
     // The sub-knee step is the mechanism itself, and it is scalar-immune: the
     // reference generates no reduction at all up to -7.5 dB internal, so a
     // 0.5 dB source step must come back as 0.499496 dB (0.499412 at Release
-    // .666). A correction table
-    // whose plateau ends at -8.145 instead of at the measured knee start
-    // returns 0.313541 here -- 0.186 dB of compression the reference does not
-    // produce -- while every absolute level in the row stays plausible, which
-    // is how it survived. Both bounds are set by that defect: 3.7x under it on
-    // the step and 4.2x under the 0.334 dB absolute error it caused.
+    // .666). A law whose knee starts at -8.145 instead of at the measured
+    // start returned 0.313541 here -- 0.186 dB of compression the reference
+    // does not produce -- while every absolute level in the row stayed
+    // plausible, which is how it survived. Both bounds are set by that defect:
+    // 3.7x under it on the step and 4.2x under the 0.334 dB absolute error it
+    // caused.
     constexpr float kReferenceSubKneeStepDb = 0.499496f;
     const float subKneeStep = measured[2] - measured[0];
     std::printf("FET All-buttons sub-knee 0.5 dB step: reference %+.6f measured %+.6f error %+.6f dB\n",
                 kReferenceSubKneeStepDb, subKneeStep,
                 subKneeStep - kReferenceSubKneeStepDb);
-    std::printf("FET All-buttons plateau-extension interior: worst %+.6f dB over 3 points\n",
-                worstSegmentError);
+    std::printf("FET All-buttons just below the knee: worst %+.6f dB over 3 points\n", worstBelowKneeError);
 
     // Checked first, and on a tighter bound than the transition as a whole, so
-    // that a fault in the plateau extension fails on the rows that sample it
-    // rather than on the higher-leverage rows above the knot.
-    require(worstSegmentError < 0.05f,
-            "vintage FET All-buttons plateau extension holds inside the segment no campaign sweep samples");
+    // that a knee that starts early fails on the rows that sample its start
+    // rather than on the higher-leverage rows above it.
+    require(worstBelowKneeError < 0.05f,
+            "vintage FET All-buttons reduces nothing just below the knee, where no campaign sweep samples");
     require(worstError < 0.08f,
             "vintage FET All-buttons knee transition matches the measured reference");
     require(std::abs(subKneeStep - kReferenceSubKneeStepDb) < 0.05f,
             "vintage FET All-buttons generates no reduction below the reference's knee start");
 }
 
-std::vector<float> renderReferenceFetProgramme(int blockSize)
+// FET BLACK's All buttons over time, against the reference unit (Curve = Modern, 1 kHz, Input .5, Output .626, from
+// rest; captured 2026-12-22 at 48 kHz): the gain over 5 ms from each of these times. Four 250 ms bursts at -6 dBFS over
+// a -36 dBFS floor, half a second apart, and a 3 s hold at -6 dBFS let go to -36 dBFS, at the nominal Attack and
+// Release and with each at its ends. The reduction lets go within milliseconds of a short burst at fast Release, and
+// ever more slowly the longer the level stays up; the arm All ran before the loop carried its laws stood 5 to 15 dB
+// lower 10 ms after the first burst. The gain moves by up to 0.7 dB a millisecond where it lets go, so those windows
+// have the wider bound.
+void testFetAllButtonsTimeCourse()
 {
-    constexpr int totalSamples = 96000;
+    constexpr double rate = 48000.0;
+    constexpr int blockSize = 256, windowSamples = 240;
+    constexpr std::array<float, 10> burstTimes{{0.02f, 0.2f, 0.26f, 0.28f, 0.4f, 1.52f, 1.7f, 1.76f, 1.78f, 1.9f}};
+    constexpr std::array<float, 7> holdTimes{{0.02f, 0.5f, 2.9f, 3.01f, 3.03f, 3.07f, 3.15f}};
+    struct Setting
+    {
+        float attack, release;
+        std::array<float, 10> bursts;   // at burstTimes
+        std::array<float, 7> hold;      // at holdTimes
+    };
+    constexpr std::array<Setting, 5> settings{{
+        {0.5f, 0.66595459f, {{-2.29f, -2.65f, 3.74f, 12.52f, 19.16f, -4.40f, -4.62f, 0.27f, 7.85f, 19.16f}},
+            {{-2.30f, -3.25f, -5.94f, -1.91f, 4.45f, 14.14f, 19.16f}}},
+        {0.5f, 0.0f, {{-1.91f, -2.26f, -0.39f, 2.72f, 16.35f, -4.25f, -4.43f, -3.03f, -0.73f, 11.55f}},
+            {{-1.93f, -2.86f, -5.52f, -4.33f, -2.38f, 1.47f, 8.65f}}},
+        {0.5f, 1.0f, {{-2.06f, -2.43f, 18.58f, 19.16f, 19.16f, -4.05f, -4.29f, 15.82f, 19.16f, 19.16f}},
+            {{-2.06f, -3.04f, -5.80f, 12.16f, 19.12f, 19.11f, 19.10f}}},
+        {0.0f, 0.66595459f, {{-1.91f, -2.27f, 4.15f, 12.79f, 19.16f, -4.04f, -4.27f, 0.65f, 8.18f, 19.16f}},
+            {{-1.92f, -2.88f, -5.57f, -1.53f, 4.82f, 14.36f, 19.16f}}},
+        {1.0f, 0.66595459f, {{-1.29f, -1.63f, 4.71f, 13.15f, 19.16f, -3.37f, -3.57f, 1.28f, 8.72f, 19.16f}},
+            {{-1.29f, -2.21f, -4.90f, -0.91f, 5.42f, 14.70f, 19.16f}}},
+    }};
+    const auto isBurst = [](int sample) { return sample % 24000 < 12000; };
+    const auto isHold = [](int sample) { return sample < 3 * 48000; };
+    const auto gains = [&](const Setting& setting, double seconds, const auto& isHigh, const auto& times) {
+        MultiCompDSP dsp;
+        prepareReferenceFet(dsp, rate, blockSize, 0.5f, 0.625915527f, 4);
+        dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(setting.attack));
+        dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(setting.release));
+        const int total = static_cast<int>(seconds * rate) / blockSize * blockSize;
+        std::vector<float> input(static_cast<size_t>(total)), output(input.size());
+        const float high = duskaudio::decibelsToGain(-6.0f), low = duskaudio::decibelsToGain(-36.0f);
+        for (int n = 0; n < total; ++n)
+            input[static_cast<size_t>(n)] = (isHigh(n) ? high : low)
+                * static_cast<float>(std::sin(2.0 * duskaudio::kDuskPi * 1000.0 * (n % 48) / rate));
+        for (int offset = 0; offset < total; offset += blockSize)
+        {
+            const float* inputs[] = {input.data() + offset};
+            float* outputs[] = {output.data() + offset};
+            dsp.processBlock(inputs, outputs, 1, blockSize);
+        }
+        const auto power = [](const std::vector<float>& x, int from) {
+            double re = 0.0, im = 0.0;
+            for (int n = from; n < from + windowSamples; ++n)
+            {
+                const double phase = 2.0 * duskaudio::kDuskPi * (n % 48) / 48.0;
+                re += x[static_cast<size_t>(n)] * std::cos(phase);
+                im += x[static_cast<size_t>(n)] * std::sin(phase);
+            }
+            return re * re + im * im;
+        };
+        std::vector<float> result;
+        for (const float time : times)
+        {
+            const int from = static_cast<int>(std::lround(time * rate));
+            result.push_back(static_cast<float>(
+                10.0 * std::log10(power(output, from + dsp.getLatencySamples()) / power(input, from))));
+        }
+        return result;
+    };
+    float worstHeld = 0.0f, worstReleasing = 0.0f;
+    for (const Setting& setting : settings)
+    {
+        const std::vector<float> bursts = gains(setting, 2.0, isBurst, burstTimes);
+        const std::vector<float> hold = gains(setting, 3.2, isHold, holdTimes);
+        const auto compare = [&](const char* name, const auto& times, const std::vector<float>& measured,
+                                 const auto& reference, const auto& isHigh) {
+            std::printf("FET All over time, Attack %.2f Release %.2f, %s:", static_cast<double>(setting.attack),
+                        static_cast<double>(setting.release), name);
+            for (size_t i = 0; i < times.size(); ++i)
+            {
+                const float error = measured[i] - reference[i];
+                float& worst = isHigh(static_cast<int>(std::lround(times[i] * rate))) ? worstHeld : worstReleasing;
+                worst = std::max(worst, std::abs(error));
+                std::printf(" %.2f s %+.2f", static_cast<double>(times[i]), static_cast<double>(error));
+            }
+            std::printf(" dB off\n");
+        };
+        compare("bursts", burstTimes, bursts, setting.bursts, isBurst);
+        compare("hold", holdTimes, hold, setting.hold, isHold);
+    }
+    std::printf("FET All over time: worst %.2f dB while the level is up, %.2f dB while the reduction lets go\n",
+                static_cast<double>(worstHeld), static_cast<double>(worstReleasing));
+    require(worstHeld < 0.5f, "FET All buttons follow the reference through bursts and a hold");
+    require(worstReleasing < 1.0f, "FET All buttons let go as the reference does, after a burst and after a hold");
+}
+
+// All's law is one law, whatever TRANSIENT's first step: until the loop carried it, any TRANSIENT above 0 switched the
+// measured release off, and with it several dB of level. A kick and a noise burst every half second, 10 s, Input 20 dB.
+void testFetAllButtonsHoldTheirLawWithTransient()
+{
+    constexpr double rate = 48000.0;
+    constexpr int blockSize = 256, windowSamples = 4800, total = 480000 / blockSize * blockSize;
+    std::vector<float> loop(static_cast<size_t>(total));
+    std::uint32_t seed = 1;
+    for (int i = 0; i < total; ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const double t = i / rate, kick = std::fmod(t, 0.5), burst = std::fmod(t + 0.25, 0.5);
+        const double noise = static_cast<double>(seed >> 8) / 8388608.0 - 1.0;
+        const double phase = 2.0 * duskaudio::kDuskPi * (48.0 * kick + 2.2 * (1.0 - std::exp(-kick / 0.03)));
+        loop[static_cast<size_t>(i)] = static_cast<float>(
+            0.55 * (std::exp(-kick / 0.1) * std::sin(phase) + 0.45 * std::exp(-burst / 0.06) * noise));
+    }
+    std::array<std::vector<float>, 2> renders;
+    for (size_t on = 0; on < renders.size(); ++on)
+    {
+        MultiCompDSP dsp;
+        prepareReferenceFet(dsp, rate, blockSize, 2.0f / 3.0f, 0.625915527f, 4);
+        dsp.setParameter(MultiCompDSP::Parameter::FetTransient, on == 1 ? 0.02f : 0.0f);
+        renders[on].resize(static_cast<size_t>(total));
+        for (int offset = 0; offset < total; offset += blockSize)
+        {
+            const float* inputs[] = {loop.data() + offset};
+            float* outputs[] = {renders[on].data() + offset};
+            dsp.processBlock(inputs, outputs, 1, blockSize);
+        }
+    }
+    const auto levelDb = [](const std::vector<float>& x, int from) {
+        double power = 0.0;
+        for (int i = from; i < from + windowSamples; ++i)
+            power += static_cast<double>(x[static_cast<size_t>(i)]) * x[static_cast<size_t>(i)];
+        return 10.0 * std::log10(std::max(power / windowSamples, 1.0e-30));
+    };
+    double worst = 0.0;
+    int windows = 0;
+    for (int from = 0; from + windowSamples <= total; from += windowSamples)
+        if (levelDb(renders[0], from) > -60.0)
+        {
+            worst = std::max(worst, std::abs(levelDb(renders[1], from) - levelDb(renders[0], from)));
+            ++windows;
+        }
+    std::printf("FET All, TRANSIENT 0 against 0.02 %%: largest change of a 100 ms level %.3f dB over %d windows\n",
+                worst, windows);
+    require(windows > 50 && worst < 0.1, "the smallest TRANSIENT keeps FET All's law");
+}
+
+std::vector<float> renderReferenceFetProgramme(int blockSize, int ratio = 0, double sampleRate = 48000.0)
+{
+    const int totalSamples = static_cast<int>(2.0 * sampleRate);
     MultiCompDSP dsp;
-    prepareReferenceFet(dsp, 48000.0, blockSize);
-    std::vector<float> result(totalSamples);
+    prepareReferenceFet(dsp, sampleRate, blockSize, 0.8f, 0.625915527f, ratio);
+    std::vector<float> result(static_cast<size_t>(totalSamples));
     std::vector<float> input(static_cast<size_t>(blockSize));
     std::vector<float> output(static_cast<size_t>(blockSize));
     for (int offset = 0; offset < totalSamples; offset += blockSize)
@@ -11296,12 +11447,10 @@ std::vector<float> renderReferenceFetProgramme(int blockSize)
         for (int sample = 0; sample < count; ++sample)
         {
             const int absolute = offset + sample;
-            const float amplitude = absolute < 24000
-                ? duskaudio::decibelsToGain(-30.0f)
-                : absolute < 72000 ? duskaudio::decibelsToGain(-6.0f)
-                                   : duskaudio::decibelsToGain(-30.0f);
+            const double seconds = absolute / sampleRate;
+            const float amplitude = duskaudio::decibelsToGain(seconds >= 0.5 && seconds < 1.5 ? -6.0f : -30.0f);
             input[static_cast<size_t>(sample)] = amplitude * std::sin(
-                2.0f * kPi * 997.0f * static_cast<float>(absolute) / 48000.0f);
+                2.0f * kPi * 997.0f * static_cast<float>(absolute) / static_cast<float>(sampleRate));
         }
         const float* inputs[] = {input.data()};
         float* outputs[] = {output.data()};
@@ -11437,67 +11586,73 @@ void testFetFourPhaseFoldback()
 
 void testFetBlockSizeInvariance()
 {
-    const auto small = renderReferenceFetProgramme(64);
-    const auto large = renderReferenceFetProgramme(512);
-    float signalPeak = 0.0f;
-    float maximumDelta = 0.0f;
-    for (size_t sample = 0; sample < small.size(); ++sample)
+    for (const int ratio : {0, 4})
     {
-        signalPeak = std::max(signalPeak, std::abs(small[sample]));
-        maximumDelta = std::max(maximumDelta,
-                                std::abs(small[sample] - large[sample]));
+        const auto small = renderReferenceFetProgramme(64, ratio);
+        const auto large = renderReferenceFetProgramme(512, ratio);
+        float signalPeak = 0.0f;
+        float maximumDelta = 0.0f;
+        for (size_t sample = 0; sample < small.size(); ++sample)
+        {
+            signalPeak = std::max(signalPeak, std::abs(small[sample]));
+            maximumDelta = std::max(maximumDelta,
+                                    std::abs(small[sample] - large[sample]));
+        }
+        std::printf("FET block invariance, Ratio position %d: signal peak %.9g max delta %.9g\n",
+                    ratio, signalPeak, maximumDelta);
+        require(signalPeak > 0.01f && maximumDelta < 1.0e-6f,
+                "vintage FET programme timing is invariant between 64- and 512-sample blocks");
     }
-    std::printf("FET block invariance: signal peak %.9g max delta %.9g\n",
-                signalPeak, maximumDelta);
-    require(signalPeak > 0.01f && maximumDelta < 1.0e-6f,
-            "vintage FET programme timing is invariant between 64- and 512-sample blocks");
 }
 
 void testFetResetClearsProgrammeAndColourState()
 {
     constexpr int blockSize = 128;
-    MultiCompDSP reused;
-    MultiCompDSP fresh;
-    prepareReferenceFet(reused, 48000.0, blockSize);
-    prepareReferenceFet(fresh, 48000.0, blockSize);
-    std::array<float, blockSize> hot{}, scratch{}, reusedOut{}, freshOut{};
-    for (int block = 0; block < 500; ++block)
+    for (const int ratio : {0, 4})
     {
-        for (int sample = 0; sample < blockSize; ++sample)
-            hot[static_cast<size_t>(sample)] = 0.9f * std::sin(
-                2.0f * kPi * 100.0f * static_cast<float>(block * blockSize + sample)
-                / 48000.0f);
-        const float* inputs[] = {hot.data()};
-        float* outputs[] = {scratch.data()};
-        reused.processBlock(inputs, outputs, 1, blockSize);
-    }
-    reused.reset();
-    float maximumDelta = 0.0f;
-    float signalPeak = 0.0f;
-    for (int block = 0; block < 40; ++block)
-    {
-        for (int sample = 0; sample < blockSize; ++sample)
-            hot[static_cast<size_t>(sample)] = 0.2f * std::sin(
-                2.0f * kPi * 997.0f * static_cast<float>(block * blockSize + sample)
-                / 48000.0f);
-        const float* inputs[] = {hot.data()};
-        float* reusedOutputs[] = {reusedOut.data()};
-        float* freshOutputs[] = {freshOut.data()};
-        reused.processBlock(inputs, reusedOutputs, 1, blockSize);
-        fresh.processBlock(inputs, freshOutputs, 1, blockSize);
-        for (int sample = 0; sample < blockSize; ++sample)
+        MultiCompDSP reused;
+        MultiCompDSP fresh;
+        prepareReferenceFet(reused, 48000.0, blockSize, 0.8f, 0.625915527f, ratio);
+        prepareReferenceFet(fresh, 48000.0, blockSize, 0.8f, 0.625915527f, ratio);
+        std::array<float, blockSize> hot{}, scratch{}, reusedOut{}, freshOut{};
+        for (int block = 0; block < 500; ++block)
         {
-            signalPeak = std::max(signalPeak,
-                                  std::abs(freshOut[static_cast<size_t>(sample)]));
-            maximumDelta = std::max(maximumDelta, std::abs(
-                reusedOut[static_cast<size_t>(sample)]
-                - freshOut[static_cast<size_t>(sample)]));
+            for (int sample = 0; sample < blockSize; ++sample)
+                hot[static_cast<size_t>(sample)] = 0.9f * std::sin(
+                    2.0f * kPi * 100.0f * static_cast<float>(block * blockSize + sample)
+                    / 48000.0f);
+            const float* inputs[] = {hot.data()};
+            float* outputs[] = {scratch.data()};
+            reused.processBlock(inputs, outputs, 1, blockSize);
         }
+        reused.reset();
+        float maximumDelta = 0.0f;
+        float signalPeak = 0.0f;
+        for (int block = 0; block < 40; ++block)
+        {
+            for (int sample = 0; sample < blockSize; ++sample)
+                hot[static_cast<size_t>(sample)] = 0.2f * std::sin(
+                    2.0f * kPi * 997.0f * static_cast<float>(block * blockSize + sample)
+                    / 48000.0f);
+            const float* inputs[] = {hot.data()};
+            float* reusedOutputs[] = {reusedOut.data()};
+            float* freshOutputs[] = {freshOut.data()};
+            reused.processBlock(inputs, reusedOutputs, 1, blockSize);
+            fresh.processBlock(inputs, freshOutputs, 1, blockSize);
+            for (int sample = 0; sample < blockSize; ++sample)
+            {
+                signalPeak = std::max(signalPeak,
+                                      std::abs(freshOut[static_cast<size_t>(sample)]));
+                maximumDelta = std::max(maximumDelta, std::abs(
+                    reusedOut[static_cast<size_t>(sample)]
+                    - freshOut[static_cast<size_t>(sample)]));
+            }
+        }
+        std::printf("FET reset determinism, Ratio position %d: signal peak %.9g max delta %.9g\n",
+                    ratio, signalPeak, maximumDelta);
+        require(signalPeak > 0.01f && maximumDelta < 1.0e-7f,
+                "vintage FET reset clears programme, detector, and coloration state");
     }
-    std::printf("FET reset determinism: signal peak %.9g max delta %.9g\n",
-                signalPeak, maximumDelta);
-    require(signalPeak > 0.01f && maximumDelta < 1.0e-7f,
-            "vintage FET reset clears programme, detector, and coloration state");
 }
 
 void testFetInternalStereoLinkReference()
@@ -15975,6 +16130,7 @@ static void runFetParity()
     testFetAllButtonsSettlingWindows();
     testFetAbsoluteGainAnchors();
     testFetAllButtonsKneeTransition();
+    testFetAllButtonsTimeCourse();
     testFetInternalStereoLinkReference();
     testFetDenseStereoPhaseParity();
     testFetDenseStartupRecoveryParity();
@@ -16604,6 +16760,18 @@ int main(int argc, char** argv)
         std::puts("Multi-Comp FET All-buttons knee test: PASS");
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-all-time") == 0)
+    {
+        testFetAllButtonsTimeCourse();
+        std::puts("Multi-Comp FET All-buttons time-course test: PASS");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-all-transient") == 0)
+    {
+        testFetAllButtonsHoldTheirLawWithTransient();
+        std::puts("Multi-Comp FET All-buttons TRANSIENT test: PASS");
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--fet-block") == 0)
     {
         testFetFourPhaseFoldback();
@@ -16931,6 +17099,7 @@ static void runFetGates()
     testFetBlockOutputRamp();
     testFetResetClearsProgrammeAndColourState();
     testFetAllButtonsNativeLink();
+    testFetAllButtonsHoldTheirLawWithTransient();
     testFetStereoLinkPhaseLaw();
     testFetLoopStateLifecycle();
     testFetAttackAcceleratesWithDrive();

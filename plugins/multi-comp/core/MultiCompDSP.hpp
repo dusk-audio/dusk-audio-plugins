@@ -196,12 +196,13 @@ private:
     MultiCompMode currentMode() const noexcept;
     float globalMixTarget(MultiCompMode mode) const noexcept;
     // What a block runs in, as far as a switch is concerned: the mode, the Oversampling setting (0..2) and FET
-    // BLACK's Ratio position (its All position runs the feed-forward arm, every other one the loop).
+    // BLACK's Ratio position and Curve (All buttons have their own laws, and on the Measured curve their own arm).
     struct SwitchConfig
     {
         int mode = -1;
         int oversampling = 0;
         int fetRatio = 0;
+        int fetCurve = 0;
         // The lookaheads (ms, as their parameters hold them), held with the rest while a switch fades out: a preset
         // or INIT that writes Mode and Lookahead together moves every delay line at the switch, in silence, not at
         // the request. A lookahead change on its own is not a switch (switchChangesAudioPath): it applies at once,
@@ -370,17 +371,19 @@ private:
     int lastMode = -1;
     int lastOversamplingSetting = 0;   // the Oversampling setting the last block ran with
     int lastFetRatio = 0;              // FET BLACK's Ratio position the last block ran with
+    int lastFetCurve = 0;              // and its Curve
     float lastGlobalLookahead = 0.0f;  // the lookaheads the last block ran with (ms)
     float lastDigitalLookahead = 0.0f;
     unsigned switchDuckSwitches = 0;   // switches the duck has made (tests: MultiCompDSPTestAccess)
     int blockFetRatio = 0;             // the Ratio position this block runs FET BLACK with (syncModeParameters)
+    int blockFetCurve = 0;             // and the Curve
     // A switch that changes the audio path (switchChangesAudioPath()) is ducked: every mode switch (owner ruling
     // 2026-11-05; until then only those that changed the anti-alias oversampler's factor or brought Opto's output
-    // stage in or out, ruling 2026-10-21), an Oversampling change that changes the mode's path, and FET BLACK's
-    // Ratio into or out of All. Instant, each replayed or skipped part of a delay line, restarted a filter from rest
-    // or swapped a running state for one at rest under the audio. The old configuration is held while the wet
-    // path fades out, the switch happens at silence, the realignment stays muted and the new configuration fades
-    // in (processBlockExternal). A switch that also moves a dry path fades it too (switchDuckDryMix and below).
+    // stage in or out, ruling 2026-10-21), an Oversampling change that changes the mode's path, FET BLACK's Ratio
+    // into or out of All, and its Curve at All. Instant, each replayed or skipped part of a delay line, restarted a
+    // filter from rest or swapped a running state for one at rest under the audio. The old configuration is held while
+    // the wet path fades out, the switch happens at silence, the realignment stays muted and the new configuration
+    // fades in (processBlockExternal). A switch that also moves a dry path fades it too (switchDuckDryMix and below).
     SwitchConfig switchDuckHeld;   // the old configuration, processed while the fade runs; mode -1: none held
     int switchDuckPosition = 1;    // wet fade position in samples: 0 silent .. switchDuckFadeSamples full
     int switchDuckMuted = 0;       // samples still muted after the switch (switchMuteSamples)
