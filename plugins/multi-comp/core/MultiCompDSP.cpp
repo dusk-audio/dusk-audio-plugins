@@ -294,6 +294,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& band : sidechainBands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : multibandTargets) v.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : processedSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    for (auto& v : truePeakKey) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : modeInput) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : vcaSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto* curve : {&outputDbCurve, &driveAmountCurve, &inputMoveCurve}) curve->assign(static_cast<size_t>(maxBlock), 0.0f);
@@ -657,19 +658,16 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     // The configuration the parameters ask for, read once here; each part a switch splits the block into reads it
     // again (processPart).
     const SwitchConfig requested = requestedConfig(nCh);
-    // Whether an external key reaches the detector (as useExternalSidechain below): True Peak skips Multiband's
-    // internal key only, so it decides which chain Listen hears there (listenChainFor).
-    const bool externalKey = params.externalSidechain.load(std::memory_order_relaxed) && sidechain != nullptr;
     if (switchDuckHeld.mode >= 0)
     {
         if (!switchChangesAudioPath(switchDuckHeld, requested))
             switchDuckHeld.mode = -1;   // switched back before silence: no switch, the fade turns round
         else
-            armSwitchDuckDryPaths(switchDuckHeld, requested, externalKey);   // retargeted: it may move a dry path
+            armSwitchDuckDryPaths(switchDuckHeld, requested);   // retargeted: it may move a dry path
     }
     else if (lastConfig.mode >= 0 && switchChangesAudioPath(lastConfig, requested))
     {
-        armSwitchDuckDryPaths(lastConfig, requested, externalKey);
+        armSwitchDuckDryPaths(lastConfig, requested);
         if (switchDuckSilentAt() > 0)
             switchDuckHeld = lastConfig;                // audible: fade the old configuration out first
         else
@@ -884,11 +882,8 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         if (nCh == 1)
             vcaScResponse[1].reset();
     }
-    // Multiband splits its key into bands after this point. On its internal key True Peak's copysign(peak, x)
-    // waveform would put the high band's peaks into every lower band's detector (cymbals pumping the bass), so
-    // that key stays as filtered, as the band audio was; an external key keeps it, as the JUCE version does.
     const bool useTruePeak = params.truePeakEnable.load(std::memory_order_relaxed)
-        && (mode != MultiCompMode::Multiband || useExternalSidechain);
+        && truePeakApplies(mode, useExternalSidechain);
     // Keep the original EQ path for Listen (including its fade), so
     // switching modes never changes the sound of a shared monitor feed.
     // Otherwise the internal key skips the shelves while both are flat and at
@@ -973,21 +968,28 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     truePeakDetector.setQuality(params.truePeakQuality.load(std::memory_order_relaxed) == 1
                                     ? MultiCompTruePeakDetector::Quality::High8x
                                     : MultiCompTruePeakDetector::Quality::Standard4x);
-    // An idle detector (True Peak off, or Multiband's internal key) still holds the audio from before it stopped;
+    // An idle detector (True Peak off, or a key it does not act on) still holds the audio from before it stopped;
     // it starts again from rest, not from that.
     if (useTruePeak && !truePeakActive) truePeakDetector.reset();
     truePeakActive = useTruePeak;
+    // The mode detects on the reading, with the sample's sign: a waveform with a step at every zero crossing. SC
+    // Listen plays the key itself.
+    const float* detectorKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
     if (useTruePeak)
     {
         for (int ch = 0; ch < nCh; ++ch)
+        {
+            float* reading = truePeakKey[static_cast<size_t>(ch)].data();
             for (int i = 0; i < nSamples; ++i)
-            {
-                const float sample = processedSidechain[ch][static_cast<size_t>(i)];
-                processedSidechain[ch][static_cast<size_t>(i)] =
-                    std::copysign(truePeakDetector.processSample(sample, ch), sample);
-            }
+                reading[i] = std::copysign(truePeakDetector.processSample(filteredSidechain[ch][i], ch), filteredSidechain[ch][i]);
+            detectorKey[ch] = reading;
+        }
     }
-    if (nCh == 1) filteredSidechain[1] = filteredSidechain[0];
+    if (nCh == 1)
+    {
+        filteredSidechain[1] = filteredSidechain[0];
+        detectorKey[1] = detectorKey[0];
+    }
     // Capture the latency-aligned dry, but never emit it here: `out` may alias
     // `in`, and every stage below still has to read the untouched input. The
     // settled-bypass output is written from `bypassDry` at the end instead.
@@ -1015,13 +1017,13 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         multibandDryPad.feed(processingIn, nCh, nSamples);
     // Keep both Opto FIR histories in physical channels across routing changes.
     // Only the wet path uses the filtered key. Listen keeps its original timing.
-    const float* modeKey[kMaxChannels] = {filteredSidechain[0], filteredSidechain[1]};
+    const float* modeKey[kMaxChannels] = {detectorKey[0], detectorKey[1]};
     if (mode == MultiCompMode::Opto && OptoBandwidth::delay(sampleRate) > 0)
     {
         if (lastConfig.mode >= 0 && lastConfig.mode != blockConfig.mode)
             for (auto& filter : optoBandwidth) filter.reset();
         for (int ch = 0; ch < nCh; ++ch)
-            optoBandwidth[ch].process(processingIn[ch], filteredSidechain[ch], nSamples,
+            optoBandwidth[ch].process(processingIn[ch], detectorKey[ch], nSamples,
                                       processingIn[ch], modeKey[ch]);
         if (nCh == 1) optoBandwidth[1].reset();
     }
@@ -1793,7 +1795,7 @@ bool MultiCompDSP::switchChangesAudioPath(const SwitchConfig& from, const Switch
 // Which dry paths a switch from `from` to `to` moves (switchDuckDryMix, switchDuckDryLatency, switchDuckListenChain),
 // armed until the duck is idle again. Each path armed here that was not yet fading starts from full gain on its own
 // position, wherever the others are: a request that retargets a fade part-way arms it there.
-void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to, bool externalKey) noexcept
+void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept
 {
     const int full = switchDuckFadeSamples;
     // Flags left by a duck that has finished, but not yet been released by an idle block, belong to that switch.
@@ -1804,7 +1806,7 @@ void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchC
         switchDuckDryLatency = false;
         switchDuckListenChain = false;
     }
-    if (!switchDuckListenChain && listenChainFor(from.mode, externalKey) != listenChainFor(to.mode, externalKey))
+    if (!switchDuckListenChain && listenChainFor(from.mode) != listenChainFor(to.mode))
     {
         switchDuckListenChain = true;
         switchDuckListenPosition = full;
@@ -1831,18 +1833,14 @@ void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchC
 
 // The chain the sidechain takes before Listen's delay line in `mode`: VCA's own (its detector coupling and PULL/SC
 // response), the SC HP where the mode applies it and it is on (Opto and Digital at one Q, BUS at its own), or none
-// (the shelf EQ alone, which every mode runs in one state); True Peak on top but on Multiband's internal key. Two
-// modes with one chain hand Listen one signal: a switch between them leaves it running. The SC HP, True Peak and the
-// key are not held through a switch: both sides read them as they are.
-int MultiCompDSP::listenChainFor(int mode, bool externalKey) const noexcept
+// (the shelf EQ alone, which every mode runs in one state). Two modes with one chain hand Listen one signal: a switch
+// between them leaves it running. The SC HP and the key are not held through a switch: both sides read them as they are.
+int MultiCompDSP::listenChainFor(int mode) const noexcept
 {
     const auto m = static_cast<MultiCompMode>(std::clamp(mode, 0, 7));
     const bool highPass = (m == MultiCompMode::Opto || m == MultiCompMode::Bus || m == MultiCompMode::Digital)
         && params.sidechainHP.load(std::memory_order_relaxed) >= 1.0f;
-    const int chain = m == MultiCompMode::VCA ? 1 : !highPass ? 0 : m == MultiCompMode::Bus ? 3 : 2;
-    const bool truePeak = params.truePeakEnable.load(std::memory_order_relaxed)
-        && (m != MultiCompMode::Multiband || externalKey);
-    return chain * 2 + (truePeak ? 1 : 0);
+    return m == MultiCompMode::VCA ? 1 : !highPass ? 0 : m == MultiCompMode::Bus ? 3 : 2;
 }
 
 int MultiCompDSP::switchDuckSilentAt() const noexcept

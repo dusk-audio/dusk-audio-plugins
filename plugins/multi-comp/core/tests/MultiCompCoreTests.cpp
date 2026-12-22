@@ -4442,6 +4442,29 @@ void testTruePeakOversampledPhaseInterpolation()
     require(spread > 0.5f, "fast true-peak transient changes across oversampled detector phases");
 }
 
+// The interpolated points of a steady signal lie on it: none reads above its peak, at DC or up to 15 kHz.
+void testTruePeakReadsASteadyToneAtItsPeak()
+{
+    using Quality = duskaudio::MultiCompTruePeakDetector::Quality;
+    for (const auto quality : {Quality::Standard4x, Quality::High8x})
+        for (const double hz : {0.0, 100.0, 1000.0, 3000.0, 6000.0, 10000.0, 15000.0})
+        {
+            duskaudio::MultiCompTruePeakDetector detector;
+            detector.prepare();
+            detector.setQuality(quality);
+            const double step = 2.0 * 3.14159265358979323846 * hz / 48000.0, start = hz > 0.0 ? 0.31 : 1.5707963267948966;
+            float peak = 0.0f;
+            for (int i = 0; i < 24000; ++i)
+            {
+                const float reading = detector.processSample(static_cast<float>(0.5 * std::sin(step * i + start)), 0);
+                if (i >= 32) peak = std::max(peak, reading);
+            }
+            const double error = 20.0 * std::log10(static_cast<double>(peak) / 0.5);
+            std::printf("true peak %s, %5.0f Hz: %+.3f dB\n", quality == Quality::High8x ? "8X" : "4X", hz, error);
+            require(std::abs(error) < 0.2, "the true-peak detector reads a steady tone at its peak");
+        }
+}
+
 int detectorGainReductionOnset(int oversampling)
 {
     MultiCompDSP dsp;
@@ -9792,8 +9815,9 @@ FlatShelfCorners flatHighShelfCorners(double rate)
 // shelf whose coefficients are exactly unity only where the flat key is skipped. In their default settings FET, Bus and
 // FET Blue detect without this key, so each mode then hands over to Digital, which reads it: a mode that ran the
 // inexact shelf leaves a tail that Digital cannot skip. Each case runs in stereo (both channels' shelves at once)
-// and in mono (the per-channel path). Only the internal key is skipped: the modes this skip newly covers keep both
-// shelves with an external key or True Peak, which each case turns off at the handover.
+// and in mono (the per-channel path). Only the internal key is skipped: with an external key every mode keeps both
+// shelves, and with True Peak those it acts in (Digital, but not FET, Bus and FET Blue, which detect the track without
+// it); each case turns either off at the handover.
 void testFlatKeySkipsInexactShelf()
 {
     using duskaudio::MultiCompMode;
@@ -9819,11 +9843,13 @@ void testFlatKeySkipsInexactShelf()
         {MultiCompMode::FET, "FET external key", All::Off, Gate::ExternalKey, false},
         {MultiCompMode::Bus, "Bus external key", All::Off, Gate::ExternalKey, false},
         {MultiCompMode::FetBlue, "FET Blue external key", All::Off, Gate::ExternalKey, false},
-        {MultiCompMode::FET, "FET True Peak", All::Off, Gate::TruePeak, false},
-        {MultiCompMode::Bus, "Bus True Peak", All::Off, Gate::TruePeak, false},
-        {MultiCompMode::FetBlue, "FET Blue True Peak", All::Off, Gate::TruePeak, false}};
-    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 8,
-                  "every mode, then FET at Ratio All on both curves and both gates in each mode the skip newly covers");
+        {MultiCompMode::FET, "FET True Peak", All::Off, Gate::TruePeak, true},
+        {MultiCompMode::Bus, "Bus True Peak", All::Off, Gate::TruePeak, true},
+        {MultiCompMode::FetBlue, "FET Blue True Peak", All::Off, Gate::TruePeak, true},
+        {MultiCompMode::Digital, "Digital True Peak", All::Off, Gate::TruePeak, false}};
+    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 9,
+                  "every mode, then FET at Ratio All on both curves, both gates in FET, Bus and FET Blue, and True Peak "
+                  "where the key reaches it");
     const auto compress = [](MultiCompDSP& dsp, MultiCompMode mode) {
         switch (mode)
         {
@@ -9901,8 +9927,8 @@ void testFlatKeySkipsInexactShelf()
                     "the flat-key comparison compresses before and after the handover");
             require(equal == skipsFlatKey, skipsFlatKey
                         ? "a skipped flat internal key gives the same output whatever its shelf frequency"
-                        : "Opto, VCA, FET at Ratio All on the Measured curve, an external key and True Peak keep the "
-                          "flat shelves' response");
+                        : "Opto, VCA, FET at Ratio All on the Measured curve, an external key and Digital's True Peak keep "
+                          "the flat shelves' response");
         }
 }
 
@@ -17143,6 +17169,7 @@ static void runSignalGates()
     testMultibandAutomationUsesOneStereoSnapshot();
     testOversampledDetectorHasNativeRateStepTiming();
     testTruePeakOversampledPhaseInterpolation();
+    testTruePeakReadsASteadyToneAtItsPeak();
     testCrossoverAutomationContinuity();
     testFourTimesHighFrequencyMixCoherence();
     testMultibandEnabledTopology();

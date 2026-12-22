@@ -537,20 +537,45 @@ private:
     int oversamplingFactor = 4;
     std::array<std::array<float, TAPS_PER_PHASE>, 4> coefficients4{};
     std::array<std::array<float, TAPS_PER_PHASE>, 8> coefficients8{};
+    // Each phase is a 12-tap Kaiser-windowed sinc (beta 6) that reads phase / phases of a sample after tap 5, scaled to
+    // unity gain at DC: with any other gain a steady level would read as another one.
+    static double bessel0(double x) noexcept
+    {
+        double sum = 1.0, term = 1.0;
+        for (int k = 1; k < 32; ++k)
+        {
+            term *= (x * 0.5 / k) * (x * 0.5 / k);
+            sum += term;
+        }
+        return sum;
+    }
+    template <size_t phases>
+    static std::array<std::array<float, TAPS_PER_PHASE>, phases> interpolator() noexcept
+    {
+        constexpr double pi = 3.14159265358979323846, beta = 6.0, half = TAPS_PER_PHASE * 0.5;
+        std::array<std::array<float, TAPS_PER_PHASE>, phases> table{};
+        for (size_t phase = 0; phase < phases; ++phase)
+        {
+            std::array<double, TAPS_PER_PHASE> taps{};
+            double sum = 0.0;
+            for (size_t i = 0; i < taps.size(); ++i)
+            {
+                const double t = static_cast<double>(i) - (half - 1.0)
+                    - static_cast<double>(phase) / static_cast<double>(phases);
+                const double window = bessel0(beta * std::sqrt(std::max(0.0, 1.0 - (t / half) * (t / half)))) / bessel0(beta);
+                taps[i] = (std::abs(t) < 1.0e-12 ? 1.0 : std::sin(pi * t) / (pi * t)) * window;
+                sum += taps[i];
+            }
+            for (size_t i = 0; i < taps.size(); ++i) table[phase][i] = static_cast<float>(taps[i] / sum);
+        }
+        return table;
+    }
     void initialize() noexcept
     {
-        coefficients4[0] = {{0.0000f,-0.0015f,0.0076f,-0.0251f,0.0700f,-0.3045f,0.9722f,0.3045f,-0.0700f,0.0251f,-0.0076f,0.0015f}};
-        coefficients4[1] = {{-0.0005f,0.0027f,-0.0105f,0.0330f,-0.1125f,0.7265f,0.7265f,-0.1125f,0.0330f,-0.0105f,0.0027f,-0.0005f}};
-        coefficients4[2] = {{0.0015f,-0.0076f,0.0251f,-0.0700f,0.3045f,0.9722f,-0.3045f,0.0700f,-0.0251f,0.0076f,-0.0015f,0.0000f}};
-        coefficients4[3] = {{-0.0010f,0.0055f,-0.0178f,0.0514f,-0.1755f,0.8940f,0.5260f,-0.0900f,0.0280f,-0.0092f,0.0023f,-0.0003f}};
-        coefficients8[0] = {{0.0000f,-0.0008f,0.0038f,-0.0126f,0.0350f,-0.1523f,0.9861f,0.1523f,-0.0350f,0.0126f,-0.0038f,0.0008f}};
-        coefficients8[1] = {{-0.0002f,0.0011f,-0.0045f,0.0147f,-0.0503f,0.3245f,0.9352f,0.0650f,-0.0175f,0.0063f,-0.0019f,0.0003f}};
-        coefficients8[2] = {{-0.0004f,0.0020f,-0.0078f,0.0245f,-0.0837f,0.5405f,0.8415f,-0.0180f,0.0030f,0.0000f,-0.0005f,0.0000f}};
-        coefficients8[3] = coefficients4[1];
-        coefficients8[4] = {{0.0000f,-0.0005f,0.0000f,0.0030f,-0.0180f,0.8415f,0.5405f,-0.0837f,0.0245f,-0.0078f,0.0020f,-0.0004f}};
-        coefficients8[5] = {{0.0003f,-0.0019f,0.0063f,-0.0175f,0.0650f,0.9352f,0.3245f,-0.0503f,0.0147f,-0.0045f,0.0011f,-0.0002f}};
-        coefficients8[6] = {{0.0008f,-0.0038f,0.0126f,-0.0350f,0.1523f,0.9861f,0.1523f,-0.0350f,0.0126f,-0.0038f,0.0008f,0.0000f}};
-        coefficients8[7] = {{0.0005f,-0.0028f,0.0095f,-0.0270f,0.1050f,0.9650f,0.2380f,-0.0420f,0.0137f,-0.0042f,0.0010f,-0.0001f}};
+        static const auto four = interpolator<4>();   // built once, by the first prepare()
+        static const auto eight = interpolator<8>();
+        coefficients4 = four;
+        coefficients8 = eight;
     }
 };
 

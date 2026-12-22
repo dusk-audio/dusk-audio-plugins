@@ -1824,8 +1824,8 @@ private:
         static constexpr const char* kOversamplingShort[3] = {"OFF", "2X", "4X"};
         drawerSegments(dl, "##set_os", pid(ParamId::Oversampling), L::processingSegmentsX, row1,
                        L::processingSegmentW, kOversamplingShort, 3, false, mode != 5 && mode != 7);
-        // Multiband reads True Peak only on an external key it actually has (MultiCompDSP: the detector feed).
-        const bool truePeakApplies = mode != 7 || externalKeyInUse();
+        // On an external key the plugin actually has, or on the track where the mode detects it as host samples.
+        const bool truePeakApplies = duskaudio::truePeakApplies(static_cast<duskaudio::MultiCompMode>(mode), externalKeyInUse());
         illuminatedToggle(dl, "##set_tp", pid(ParamId::TruePeakEnable), L::processingToggleX0, row2,
                           L::processingToggleX1, row2 + L::buttonH, "TRUE PEAK", L::legendSize, truePeakApplies);
         static constexpr const char* kTruePeakShort[2] = {"4X", "8X"};

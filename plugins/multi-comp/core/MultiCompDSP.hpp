@@ -237,10 +237,10 @@ private:
     SwitchConfig requestedConfig(int nCh) const noexcept;
     unsigned multibandButtons() const noexcept;
     bool switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
-    void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to, bool externalKey) noexcept;
+    void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept;
     // The chain Sidechain Listen hears in a mode (listenChainFor): the switch duck fades the listen path where it
     // changes (switchDuckListenChain).
-    int listenChainFor(int mode, bool externalKey) const noexcept;
+    int listenChainFor(int mode) const noexcept;
     // The furthest any path the duck fades is from silence: the wet path's position, and each armed dry path's.
     int switchDuckSilentAt() const noexcept;
     int reportedLatencyFor(const SwitchConfig& config) const noexcept;
@@ -312,6 +312,7 @@ private:
     std::vector<float> multibandOutputGains;
     std::array<std::vector<float>, kMultiCompBands> bandMakeupMoves;   // a moving MAKE-UP's knobMove() per band
     std::array<std::vector<float>, kMaxChannels> processedSidechain;
+    std::array<std::vector<float>, kMaxChannels> truePeakKey;   // processedSidechain as True Peak hands it to a detector
     std::array<std::vector<float>, kMaxChannels> modeInput;
     // The running mode's output gain in dB per host sample: its own knob, faded out while Auto Makeup is on.
     // `outputDbSteady`: one value over the block. And DRIVE's amount, and a moving INPUT's knobMove().

@@ -545,62 +545,62 @@ double toneLevel(const std::vector<float>& samples, float hz, int start, int end
     return 2.0 * std::hypot(real, imag) / (end - start);
 }
 
-// True Peak reshapes a key the host supplies; Multiband's internal key is its own band split, which True Peak
-// leaves alone. Through the True Peak transform a 15 kHz tone at -6 dBFS reads as a square at its peak level whose
-// aliases land in the low bands, so with the 100 Hz tone below every threshold any change in it is the
-// transform's. Internal key: True Peak on renders the True Peak off audio. External key: the transform still acts.
-void testMultibandTruePeakKey()
+// True Peak's reading of a key has a step at every zero crossing. Multiband splits its key into bands after it, and
+// there those steps opened the bands above the key's own (a 1 kHz key held HIGH down by 6 dB), so Multiband detects
+// without it, on the track and on a key the host supplies. The other modes react to it on any external key, and on the
+// track in Opto, VCA and Digital: truePeakApplies(), which the editor greys the button by. SC Listen plays the key
+// itself, not its reading, in every mode. A 12 kHz tone at -6 dBFS whose samples all miss its peaks by 3 dB, over a
+// 100 Hz one.
+void testTruePeakActsWhereItSays()
 {
-    constexpr int count = kRate, start = kRate / 2;
+    constexpr int count = kRate / 2;
     const float crest = static_cast<float>(std::pow(10.0, -6.0 / 20.0));
-    double largestInternalDelta = 0.0, smallestExternalDelta = 1.0, largestInternalLowDb = 0.0;
-    double smallestExternalLowDb = 1000.0, smallestLowLevel = 1.0;
+    bool reacts = true, listens = true;
     float weakestCompression = -100.0f;
-    for (int channels : {1, 2})
-        for (float quality : {0.0f, 1.0f})
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+        for (int channels : {1, 2})
             for (bool external : {false, true})
             {
-                std::array<Render, 2> results;
-                for (int truePeak = 0; truePeak < 2; ++truePeak)
-                {
+                const auto renderWith = [&](bool truePeak, float quality, bool listen) {
                     MultiCompDSP dsp;
-                    configure(dsp, MultiCompMode::Multiband, true);
-                    dsp.setParameter(P::TruePeakEnable, static_cast<float>(truePeak));
+                    configure(dsp, static_cast<MultiCompMode>(mode), true);
+                    dsp.setParameter(P::OptoPeakReduction, 80.0f);
+                    dsp.setParameter(P::FetInput, 20.0f);
+                    dsp.setParameter(P::VcaThreshold, -30.0f);
+                    dsp.setParameter(P::BusThreshold, -20.0f);
+                    dsp.setParameter(P::StudioVcaThreshold, -30.0f);
+                    dsp.setParameter(P::TruePeakEnable, truePeak ? 1.0f : 0.0f);
                     dsp.setParameter(P::TruePeakQuality, quality);
+                    dsp.setParameter(P::GlobalSidechainListen, listen ? 1.0f : 0.0f);
                     dsp.setExternalSidechain(external);
                     dsp.prepare(kRate, kBlock);
-                    results[static_cast<size_t>(truePeak)] = renderPrepared(dsp, count, channels, external,
-                        [crest](int sample, int, float& input, float& key)
-                        { input = tone(sample, 15000.0f, crest) + tone(sample, 100.0f, 0.01f); key = input; });
-                }
-                double renderDelta = 0.0, lowChangeDb = 0.0;
-                for (int ch = 0; ch < channels; ++ch)
+                    return renderPrepared(dsp, count, channels, external, [crest](int sample, int, float& input, float& key)
+                        { input = tone(2 * sample + 1, 6000.0f, crest) + tone(sample, 100.0f, 0.01f); key = input; });
+                };
+                const auto difference = [channels](const Render& a, const Render& b) {
+                    double most = 0.0;
+                    for (int ch = 0; ch < channels; ++ch)
+                        most = std::max(most, delta(a.audio[static_cast<size_t>(ch)], b.audio[static_cast<size_t>(ch)]));
+                    return most;
+                };
+                const bool applies = duskaudio::truePeakApplies(static_cast<MultiCompMode>(mode), external);
+                const Render off = renderWith(false, 0.0f, false), heard = renderWith(false, 0.0f, true);
+                weakestCompression = std::max(weakestCompression, off.reduction);
+                for (float quality : {0.0f, 1.0f})
                 {
-                    const auto& off = results[0].audio[static_cast<size_t>(ch)];
-                    const auto& on = results[1].audio[static_cast<size_t>(ch)];
-                    renderDelta = std::max(renderDelta, delta(off, on));
-                    const double offLow = toneLevel(off, 100.0f, start, count);
-                    smallestLowLevel = std::min(smallestLowLevel, offLow);
-                    lowChangeDb = std::max(lowChangeDb, std::abs(20.0 * std::log10(toneLevel(on, 100.0f, start, count) / offLow)));
+                    const double change = difference(off, renderWith(true, quality, false));
+                    const double listenChange = difference(heard, renderWith(true, quality, true));
+                    if ((applies ? change < 1.0e-3 : change != 0.0) || listenChange != 0.0)
+                        std::printf("True Peak %dX, mode=%d channels=%d external=%d: output changes by %.3g (%s), SC Listen by %.3g (wanted 0)\n",
+                                    quality > 0.0f ? 8 : 4, mode, channels, external, change, applies ? "wanted more" : "wanted 0", listenChange);
+                    reacts = reacts && (applies ? change > 1.0e-3 : change == 0.0);
+                    listens = listens && listenChange == 0.0;
                 }
-                weakestCompression = std::max(weakestCompression, results[0].reduction);
-                if (external)
-                {
-                    smallestExternalDelta = std::min(smallestExternalDelta, renderDelta);
-                    smallestExternalLowDb = std::min(smallestExternalLowDb, lowChangeDb);
-                }
-                else
-                {
-                    largestInternalDelta = std::max(largestInternalDelta, renderDelta);
-                    largestInternalLowDb = std::max(largestInternalLowDb, lowChangeDb);
-                }
-                std::printf("Multiband True Peak key: channels=%d quality=%d external=%d onVsOffDelta=%.9g lowToneChange=%.9g dB offGR=%.9g dB\n",
-                            channels, static_cast<int>(quality), external, renderDelta, lowChangeDb, results[0].reduction);
             }
-    std::printf("Multiband True Peak key: internal delta=%.9g lowChange=%.9g dB; external delta=%.9g lowChange=%.9g dB; weakestGR=%.9g dB lowTone=%.9g\n",
-                largestInternalDelta, largestInternalLowDb, smallestExternalDelta, smallestExternalLowDb, weakestCompression, smallestLowLevel);
-    check("True Peak leaves Multiband's internal key alone and still shapes an external key", largestInternalDelta < 1.0e-7
-          && smallestExternalDelta > 1.0e-3 && smallestExternalLowDb > 1.0 && weakestCompression < -6.0f && smallestLowLevel > 0.005);
+    std::printf("True Peak in 8 modes, mono and stereo, on the track and an external key: weakest reduction %.2f dB\n",
+                static_cast<double>(weakestCompression));
+    check("True Peak acts on every detector it applies to and on no other", reacts && weakestCompression < -3.0f);
+    check("SC Listen plays the key itself with True Peak on", listens);
 }
 
 // RMS of `samples` over [start, start + length), in dB.
@@ -684,6 +684,9 @@ Render renderPhases(const std::vector<Phase>& phases, bool restart)
     dsp.setParameter(P::DigitalAttack, 0.01f);
     for (int band = 0; band < 4; ++band) dsp.setMultibandParameter(band, B::Attack, 0.1f);
     dsp.setParameter(P::OptoPeakReduction, 80.0f);
+    dsp.setParameter(P::StudioVcaThreshold, -30.0f);
+    dsp.setParameter(P::StudioVcaAutoRelease, 0.0f);
+    dsp.setParameter(P::StudioVcaRelease, 100.0f);
     dsp.prepare(kRate, kBlock);
     Render result;
     int start = 0;
@@ -716,8 +719,8 @@ double windowError(const Render& a, const Render& b, int windows)
     return error;
 }
 
-// True Peak's detector reads a 16-sample history per channel, and nothing reads it while Multiband keys from its own
-// band split or while True Peak is off. When it is read again it must start from rest, not from the audio before
+// True Peak's detector reads a 16-sample history per channel, and nothing reads it in a mode it does not apply to or
+// while True Peak is off. When it is read again it must start from rest, not from the audio before
 // that idle stretch, which its first samples read as peaks: a loud programme played before Multiband pulled the next
 // mode down by as much as 18 dB over its first 10 ms. A 1 kHz tone throughout, True Peak on unless stated.
 //   [a] Digital, then Opto: the mode with the tone at -0.9 dBFS, Multiband on its internal key at -40 dBFS, then the
@@ -726,8 +729,8 @@ double windowError(const Render& a, const Render& b, int windows)
 //       bound is the larger of 0.01 dB and ten times the two controls' own disagreement.
 //   [b] Digital with True Peak switched off after the loud tone and on again at -40 dBFS: the render must equal,
 //       sample for sample, the same render given a fresh detector where True Peak comes back.
-//   [c] Multiband on its external key (the loud tone), then its internal key, then its external key again at
-//       -40 dBFS: the same, where the external key comes back.
+//   [c] Studio VCA on an external key (the loud tone), then on the track, which it does not read through True Peak,
+//       then on the external key again at -40 dBFS: the same, where the external key comes back.
 void testTruePeakRestart()
 {
     static constexpr int loud = 12288, idle = 24576, after = 6144, windows = 12;
@@ -772,11 +775,11 @@ void testTruePeakRestart()
                        {{MultiCompMode::Digital, true, false, loudLevel, loud},
                         {MultiCompMode::Digital, false, false, quietLevel, idle},
                         {MultiCompMode::Digital, true, false, quietLevel, after}}));
-    check("Multiband's external key after its internal key restarts the True Peak detector",
-          exactRestart("on Multiband's external key after its internal key",
-                       {{MultiCompMode::Multiband, true, true, loudLevel, loud},
-                        {MultiCompMode::Multiband, true, false, quietLevel, idle},
-                        {MultiCompMode::Multiband, true, true, quietLevel, after}}));
+    check("Studio VCA's external key after the track restarts the True Peak detector",
+          exactRestart("on Studio VCA's external key after the track",
+                       {{MultiCompMode::StudioVCA, true, true, loudLevel, loud},
+                        {MultiCompMode::StudioVCA, true, false, quietLevel, idle},
+                        {MultiCompMode::StudioVCA, true, true, quietLevel, after}}));
 }
 }
 
@@ -792,7 +795,7 @@ int main(int argc, char** argv)
     if (selected("--disabled-solo")) testDisabledSolo();
     if (selected("--mix-alignment")) testMixAlignment();
     if (selected("--crossover-lifecycle")) testCrossoverLifecycle();
-    if (selected("--true-peak-key")) testMultibandTruePeakKey();
+    if (selected("--true-peak-key")) testTruePeakActsWhereItSays();
     if (selected("--mono-resume")) testMultibandMonoResume();
     if (selected("--true-peak-restart")) testTruePeakRestart();
     std::printf("Modern compressor regression failures: %d\n", failures);

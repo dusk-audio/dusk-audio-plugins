@@ -19,6 +19,16 @@ enum class MultiCompMode : int { Opto = 0, FET, VCA, Bus, FetBlue, StudioVCA, Di
 enum class DistortionType : int { Off = 0, Soft, Hard, Clip };
 
 constexpr int kMultiCompModes = 8;
+
+// Whether True Peak acts in a mode. It reads the key between the host's samples ahead of a detector that sees only
+// those: any external key, and the track in Opto, VCA and Digital. The FETs, Bus and Studio VCA detect the track
+// inside their own loops, and Multiband detects each band of its split, where the reading of the whole key, with its
+// steps, would open the bands above it.
+constexpr bool truePeakApplies(MultiCompMode mode, bool externalKey) noexcept
+{
+    return mode != MultiCompMode::Multiband
+        && (externalKey || mode == MultiCompMode::Opto || mode == MultiCompMode::VCA || mode == MultiCompMode::Digital);
+}
 constexpr int kMultiCompBands = 4;
 
 inline float clampFinite(float value, float lo, float hi, float fallback) noexcept

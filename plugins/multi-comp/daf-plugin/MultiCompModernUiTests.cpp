@@ -646,8 +646,8 @@ void settingsDrawer()
 
 // The drawer against Escape, the external key and the resize grip, in canvas coordinates. With keyboard navigation
 // on, as DAF runs ImGui, Escape that cancels a held knob or closes the preset list is ImGui's: it used to close the
-// drawer too, since ImGui takes the press inside NewFrame, before the drawer sees it. TRUE PEAK in Multiband follows
-// the key the plugin has, not the one requested (the DSP ignores it without one). The resize grip works with the
+// drawer too, since ImGui takes the press inside NewFrame, before the drawer sees it. TRUE PEAK answers where the DSP
+// reads it, by the key the plugin has, not the one requested. The resize grip works with the
 // drawer open, whose window covers the grip's corner.
 void drawerKeysAndCorner()
 {
@@ -693,20 +693,26 @@ void drawerKeysAndCorner()
     check(listOpened && listClosed && openAfterList, "Escape that closes the preset list leaves the drawer open");
     check(closedByEscape, "Escape on its own closes the drawer");
 
-    Host key(7);
-    key.ui.instance = &key.ui.state;
-    key.ui.state.externalActive = false;
-    key.ui.parameter(externalKey, 1.0f);
-    key.canvasClick(At::settingsX, At::rowY);
-    key.canvasClick(At::truePeakX, At::truePeakY);                // key requested, none connected
-    const int requestedOnly = key.writes(truePeak);
-    key.ui.state.externalActive = true;
-    key.canvas();
-    key.canvasClick(At::truePeakX, At::truePeakY);                // key connected
-    const int connected = key.writes(truePeak);
-    std::printf("drawer TRUE PEAK in Multiband: key requested only -> %d writes, key connected -> %d\n",
-                requestedOnly, connected);
-    check(requestedOnly == 0 && connected > 0, "Multiband's TRUE PEAK follows the key the plugin has");
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+    {
+        Host key(mode);
+        key.ui.instance = &key.ui.state;
+        key.ui.state.externalActive = false;
+        key.ui.parameter(externalKey, 1.0f);
+        key.canvasClick(At::settingsX, At::rowY);
+        key.canvasClick(At::truePeakX, At::truePeakY);            // key requested, none connected
+        const int requestedOnly = key.writes(truePeak);
+        key.ui.state.externalActive = true;
+        key.canvas();
+        key.canvasClick(At::truePeakX, At::truePeakY);            // key connected
+        const int connected = key.writes(truePeak) - requestedOnly;
+        const auto engine = static_cast<duskaudio::MultiCompMode>(mode);
+        std::printf("drawer TRUE PEAK in mode %d: key requested only -> %d writes, key connected -> %d\n", mode,
+                    requestedOnly, connected);
+        check((requestedOnly > 0) == duskaudio::truePeakApplies(engine, false)
+                  && (connected > 0) == duskaudio::truePeakApplies(engine, true),
+              "TRUE PEAK answers where the detector reads it, by the key the plugin has");
+    }
 
     Host grip(0);
     grip.canvasClick(At::settingsX, At::rowY);
