@@ -479,7 +479,6 @@ public:
         fastRelease = std::exp(-1.0f / (0.020f * static_cast<float>(sampleRate)));
         slowAttack = std::exp(-1.0f / (0.010f * static_cast<float>(sampleRate)));
         slowRelease = std::exp(-1.0f / (0.100f * static_cast<float>(sampleRate)));
-        holdSamples = static_cast<int>(0.005f * static_cast<float>(sampleRate));
     }
 
     float process(float input, int channel, float sensitivity) noexcept
@@ -491,9 +490,6 @@ public:
                                             : fastRelease * state.fast + (1.0f - fastRelease) * absolute;
         state.slow = absolute > state.slow ? slowAttack * state.slow + (1.0f - slowAttack) * absolute
                                            : slowRelease * state.slow + (1.0f - slowRelease) * absolute;
-        if (absolute > state.peak) { state.peak = absolute; state.hold = holdSamples; }
-        else if (state.hold > 0) --state.hold;
-        else state.peak *= 0.9995f;
         const float ratio = state.slow > 0.0001f ? state.fast / state.slow : 1.0f;
         const float amount = std::clamp(sensitivity / 100.0f, 0.0f, 1.0f);
         return ratio > 1.0f ? 1.0f + std::min((ratio - 1.0f) * 2.0f, 2.0f) * amount : 1.0f;
@@ -502,11 +498,10 @@ public:
     void reset() noexcept { for (auto& state : channels) state = Channel{}; }
 
 private:
-    struct Channel { float fast = 0.0f, slow = 0.0f, peak = 0.0f; int hold = 0; };
+    struct Channel { float fast = 0.0f, slow = 0.0f; };
     double sampleRate = 44100.0;
     std::array<Channel, 2> channels{};
     float fastAttack = 0.0f, fastRelease = 0.0f, slowAttack = 0.0f, slowRelease = 0.0f;
-    int holdSamples = 0;
 };
 
 class MultiCompTruePeakDetector
