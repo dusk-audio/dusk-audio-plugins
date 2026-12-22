@@ -54,7 +54,8 @@ inline constexpr float kWindowHeight = kDesignHeight - kCanvasTop;        // the
 struct ModeRowLayout
 {
     static constexpr float y0 = 46.0f, y1 = 70.0f;
-    static constexpr float tabLeft = 16.0f, tabWidth = 92.0f, tabGap = 4.0f;
+    // A host's editor has no header to line up with: its row runs from edge to edge of the faceplate.
+    static constexpr float tabLeft = kEmbeddedUi ? 0.0f : 16.0f, tabWidth = 92.0f, tabGap = 4.0f;
     static constexpr float buttonGap = 6.0f;
     static constexpr float settingsX0 = 1010.0f, settingsX1 = kDesignWidth - tabLeft;
     static constexpr float bypassX1 = kEmbeddedUi ? settingsX1 : settingsX0 - buttonGap;

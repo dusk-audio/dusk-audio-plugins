@@ -861,6 +861,8 @@ void embeddedWindow()
           "the embedded window is the canvas without its header");
     check(DAF_UI_DEFAULT_WIDTH == 1120 && DAF_UI_DEFAULT_HEIGHT == 336 && ui::kWindowHeight == 336.0f,
           "DafPluginInfo.h opens the embedded editor at 1120 x 336");
+    check(At::Row::tabX0(0) == 0.0f && At::Row::bypassX1 == ui::kDesignWidth,
+          "the embedded mode row runs from the faceplate's left edge to its right edge");
     {
         Host h(0);
         const bool atTop = At::Row::y0 - top >= 0.0f && At::Row::y0 - top < 4.0f;
