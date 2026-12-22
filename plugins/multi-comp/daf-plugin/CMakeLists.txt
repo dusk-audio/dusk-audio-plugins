@@ -151,7 +151,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME MultiCompNonFinite COMMAND MultiCompNonFiniteTest)
 
   add_executable(MultiCompPluginLayerTest
-    MultiCompPluginLayerTests.cpp)
+    MultiCompPluginLayerTests.cpp $<TARGET_OBJECTS:MultiCompTestDSP>)
   target_include_directories(MultiCompPluginLayerTest PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core"
