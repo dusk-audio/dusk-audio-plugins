@@ -296,8 +296,17 @@ inline float optoElementStrength(float prNormalised) noexcept
 // Both modes retained their limits on 54 held-out bass and 42 subsonic tones.
 // 2026-12-16 (#502): refit the element threshold (49) and emission rise gain (100) with Z(PR).
 // In the six core cases the worst harmonic and even/odd errors fell to 0.96 and 0.94 dB.
-// kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn, photoRateBoost
-inline constexpr std::array<float, 107> kOptoCellDefaults{{
+// 2026-12-22, a low and a high tone together (indices 107..115; see prepareLight (H)). Single tones agreed with the
+// native unit (288 cells, rms 0.18 dB), but a low tone with one of 3 kHz or more on top read 1 to 2.8 dB too shallow:
+// the unit adds the two nearly as amplitudes, this cell as powers. Part of the panel's light (0.33) holds between the
+// drive's peaks (0.23 ms), behind a tilt of the drive (+3.4 dB low, -1.95 dB high, 1180 Hz); what a lone sine would
+// gain from that is divided out, so a single tone keeps its law. The extra charge Compress takes on a burst used to
+// follow each crest of the waveform, a partial stand-in for this that dense programme set off all the time; it now
+// follows the envelope's rise alone. Fitted together on a sixth of the 1536 two-tone cells (rms 0.36 dB), the white
+// noise law (0.17) and the burst rates (0.27), with the mean gain of eight programme clips at four settings; checked on
+// the other cells and clips, and on 24 settings the fit never saw.
+// kOptoCellDefaults order: elTauSeconds, lightCeiling, fastRelease, fastBimolecular, slowCharge, slowRelease, slowBimolecular, memoryCharge, memoryRelease, limitOutputMix, limitInputMix, compressInputMix, timeScaleLight, timeScaleExponent, depthWeighting, lowFrequencyFloor, lfTermGainDb, lfTermFrequency, lfTermGrSpan, conductanceTableOn, flashCharge, flashRelease, flashBimolecular, lfShelfDb, hFloor, lfLitTauAttack, lfLitTauRelease, lfLitLevelDb, lfLitSpanDb, lfLitFloor, lfLitLog, hChargeOnly, attackRateDbPerS, attackRatePower, attackRateTau, elFreqExponent, elFreqTau, hfPeakDb, lfPeakDb, midPeakDb, hf10kPeakDb, elRevHysteresis, elRevRelease, elFreqCorner, trapCapture, trapEmit, trapCapacity, pStrength, pPrExp, pThresh, pKnee, pAsym, lightTableStartDb, lightTableStepDb, lightSlopeAbove, conductanceTableStartDb, conductanceTableStepDb, conductanceSlopeAbove, prStart, prStep, prSlopeBelow, prGate, lfCutDb, lfCutFrequency, lfCutStartDb, lfCutSpanDb, lfCutTauAttack, lfCutTauSlow, lfCutTransSpanDb, lfCutHoldSeconds, lfCutMaxGapDb, lfCutCompWeight, elPolCap, elPolLeak, elPolKnee, elPolRefill, elPolCredit, elPolCapExp, darkRateCeiling, darkTau, darkLight, darkFloorTau, darkHoldSeconds, inputCouplingOn, darkHistoryStrength, darkHistoryBase, darkHistoryMemory, darkHistoryShoulder, darkHistoryShoulderMemory, darkHistoryLow, darkHistoryLowMemory, darkHistoryDensity, darkTrapFillPower, elSatBoost, elSatMargin, elSatSpanDb, elSatKneeDb, elSatFadeLoKHz, elSatFadeHiKHz, emitPeakExp, emitRiseGain, emitFadeLoKHz, emitFadeHiKHz, emitFadeTopLoKHz, emitFadeTopHiKHz, emitConserveOn, photoRateBoost, holdSeconds, holdLowDb, holdHighDb, holdTiltHz, holdCharge, holdShare, burstCrest, burstSpan, burstTau
+inline constexpr std::array<float, 116> kOptoCellDefaults{{
     2.11744767e-06f, 0.0f, 8.05137539f, 2.89539862f, 4.60660553f, 23.5234127f,
     0.586750925f, 0.00118519559f, 0.999977779f, 0.990760822f, 0.0365957224f, 2.38673383e-05f,
     19.8983517f, 0.326484203f, 1.0f, 1.0f, -1.20699251f, 379.874676f,
@@ -314,7 +323,8 @@ inline constexpr std::array<float, 107> kOptoCellDefaults{{
     27.87475932f, 0.0003f, 0.01f, 0.25f, 0.0005f, 1.0f,
     1.0f, 0.1630389988f, 16.31156673f, 0.1077029333f, 17.38801884f, 0.2356715649f,
     5.404491238e-18f, 5.0f, 1.734882487f, 1.2f, 0.05f, 2.5f,
-    -33.3f, 6.0f, 7.5f, 3.0f, 1.64f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f, 0.15f
+    -33.3f, 6.0f, 7.5f, 3.0f, 1.64f, 0.55f, 0.85f, 2.0f, 3.0f, 1.0f, 0.15f,
+    0.00023f, 3.4f, -1.95f, 1180.0f, 1.8f, 0.33f, 4.5f, 4.0f, 0.002f
 }};
 
 inline constexpr std::array<float, 37> kOptoCellLightTable{{
@@ -402,6 +412,13 @@ struct OptoCellParams
     // conductanceTableOn, hChargeOnly).
     float emitConserveOn;
     float photoRateBoost;
+    // The panel's hold between the drive's peaks: see prepareLight(). The time the hold falls by (seconds; 0 = off)
+    // and the tilt of the drive it follows (gain below and above the corner).
+    float holdSeconds, holdLowDb, holdHighDb, holdTiltHz;
+    float holdShare, holdCharge;   // the part of the light that holds; how much of what it adds the charge stores hold too
+    // Compress charges faster on a burst out of silence: how far the drive's mean power over burstTau (seconds) must be
+    // above half its 50 ms mean before that starts, and over what span it comes in.
+    float burstCrest, burstSpan, burstTau;
     const float* lightTable;
     int lightTableSize;
     float lightTableStartDb, lightTableStepDb, lightSlopeAbove;
@@ -486,6 +503,9 @@ inline constexpr OptoCellParams optoCellParamsFrom(
     p.emitFadeTopLoKHz = values[103]; p.emitFadeTopHiKHz = values[104];
     p.emitConserveOn = values[105];
     p.photoRateBoost = values[106];
+    p.holdSeconds = values[107]; p.holdLowDb = values[108]; p.holdHighDb = values[109]; p.holdTiltHz = values[110];
+    p.holdCharge = values[111]; p.holdShare = values[112];
+    p.burstCrest = values[113]; p.burstSpan = values[114]; p.burstTau = values[115];
     return p;
 }
 
@@ -546,6 +566,7 @@ public:
         freqPower.setExponent(0.5 * cellParams.elFreqExponent);
         clockPower.setExponent(static_cast<double>(cellParams.timeScaleExponent));
         buildEmitPrior();
+        buildHoldSines();
         buildTableQuiet();
     }
 
@@ -677,6 +698,8 @@ public:
             state.darkHold[c] = std::min(state.darkHold[c], darkHoldSamples);
             state.floorInputHold[c] = std::min(state.floorInputHold[c], darkHoldSamples);
         }
+        burstStep = static_cast<float>(1.0 - std::exp(-dt / std::max(static_cast<double>(cellParams.burstTau), 1.0e-6)));
+        updateHoldPrior();
         // Production LF floor energy path (exact coefficients).
         updateFloorBand();
         floorBandStep = 1.0f - std::exp(-6.283185307f * 1000.0f / sr);
@@ -758,6 +781,7 @@ public:
         D emitWeight = L::d(1.0), emitPrior = L::d(1.0), emitFade = L::d(0.0), clockLight = L::d(0.0);
         // Rate weight of the panel whose light reaches the populations.
         D photoRateWeight = L::d(0.0);
+        D holdStoreGain = L::d(1.0);   // what the hold between peaks adds to the light, as the charge stores see it (1: a lone sine)
         D residualChargeRate = L::d(0.0);
         D refillCredit = L::d(0.0);
         D negativeOnset = L::d(0.0), reversalPower = L::d(0.0);
@@ -1119,10 +1143,15 @@ public:
                 correction = correction - high * band * Kf(compressCurve.deep);
             }
 
-            // Peaks above twice the local mean power deliver extra charge
-            // once the panel has held light. Measure each key before linking.
-            const F crest = base * base * inversePower;
-            const F excess = unit((crest - Kf(2.1f)) * Kf(0.5f));
+            // A burst out of silence delivers extra charge once the panel has held light. The mean over a cycle or two
+            // tells it from a waveform's own crests, which the hold between peaks answers for (prepareLight (H)).
+            // Measure each key before linking.
+            F burstPower = get<L>(ch, &CellState::burstPower);
+            burstPower = burstPower + Kf(burstStep) * (base * base - burstPower);
+            burstPower = L::sel(burstPower >= Kf(1.0e-30f) && visfinite(burstPower), burstPower, Kf(0.0f));
+            put<L>(ch, &CellState::burstPower, burstPower);
+            const F rise = vmin(base * base, Kf(2.0f) * burstPower) * inversePower;
+            const F excess = unit((rise - Kf(cellParams.burstCrest)) * Kf(invBurstSpan));
             const F boost = vmin(priorReduction * Kf(0.006f) + Kf(0.085f), Kf(0.18f));
             const F filled = unit((trapLevel - Kf(2.0f)) * Kf(0.50f));
             loop = loop * (Kf(1.0f) + held * (correction + boost * excess * filled));
@@ -1452,11 +1481,111 @@ public:
                 }
             }
         }
+        D holdStoreGain = Kd(1.0);
+        if (holdOn)
+        {
+            // (H) The panel's light holds between the drive's peaks. On a lone sine that is part of the law's own
+            // calibration; a low tone's slopes filled in by the peaks of a higher one it is not, and there the panel
+            // reads the sum of the two as amplitudes, not as powers. The light of the held drive over the light of
+            // the drive as it is, relative to the same ratio on a lone sine of this level and rate (holdPrior): 1 there,
+            // and never a loss. All four averages span a low tone's half-cycle (kHoldAverageSeconds): shorter ones
+            // follow its slopes, and a lone 60 Hz tone then reads 0.3 dB too deep.
+            D low = get<L>(ch, &CellState::holdLow);
+            low = low + Kd(holdTiltStep) * (s - low);
+            const D tilted = vabs(Kd(holdHighGain) * s + Kd(holdLowGain - holdHighGain) * low);
+            // Only the drive's peak and the law's sum are taken per sample; the rest moves once in holdBlock samples.
+            // A dark panel's block (0 samples left) waits for the first light, so that a hit reads the same wherever it
+            // lands; the second channel of a linked pair joins the block the first one is in.
+            I left = get<L>(ch, &CellState::holdLeft);
+            if (L::any(left == L::i(0)))
+            {
+                int first = holdBlock;
+                if constexpr (L::kLanes == 2)
+                    if (const int running = std::max(L::laneI(left, 0), L::laneI(left, 1)); running > 0) first = running;
+                left = L::sel(left == L::i(0) && lawLight > Kd(0.0), L::i(first), left);
+            }
+            const auto running = left > L::i(0);
+            left = L::sel(running, left - L::i(1), left);
+            D peak = L::sel(running, vmax(get<L>(ch, &CellState::holdPeak), tilted), Kd(0.0));
+            D sum = get<L>(ch, &CellState::holdSum) + lawLight;
+            // The gains the last block ended with: this sample's block serves the samples after it, so nothing here waits.
+            const D holdGain = get<L>(ch, &CellState::holdGain);
+            holdStoreGain = get<L>(ch, &CellState::holdStoreGain);
+            const auto due = running && left == L::i(0);
+            if (L::any(due))
+            {
+                const auto average = [&](OptoPair<double> CellState::*member, double step, D value) noexcept {
+                    const D last = get<L>(ch, member);
+                    return last + Kd(step) * (value - last);
+                };
+                const auto keep = [&](OptoPair<double> CellState::*member, D value) noexcept {
+                    put<L>(ch, member, L::sel(due, value, get<L>(ch, member)));
+                };
+                // The reference moves with averages this slow, so it is read once in kHoldPriorBlocks blocks.
+                I turn = get<L>(ch, &CellState::holdTurn);
+                if (L::any(due && turn == L::i(0)))
+                {
+                    const auto now = due && turn == L::i(0);
+                    D power = average(&CellState::holdPower, holdPriorStep, get<L>(ch, &CellState::emitDrivePower));
+                    D slew = average(&CellState::holdSlew, holdPriorStep, get<L>(ch, &CellState::emitSlewPower));
+                    power = L::sel(power >= Kd(1.0e-30) && visfinite(power), power, Kd(1.0e-30));
+                    slew = L::sel(slew >= Kd(1.0e-30) && visfinite(slew), slew, Kd(1.0e-30));
+                    const D powerLog = lanes::lanemath::log(power);
+                    const D prior = L::map([this](double level, double rate) noexcept { return holdPriorAt(level, rate); },
+                                           powerLog, lanes::lanemath::log(slew) - powerLog);
+                    put<L>(ch, &CellState::holdPower, L::sel(now, power, get<L>(ch, &CellState::holdPower)));
+                    put<L>(ch, &CellState::holdSlew, L::sel(now, slew, get<L>(ch, &CellState::holdSlew)));
+                    put<L>(ch, &CellState::holdReference, L::sel(now, prior, get<L>(ch, &CellState::holdReference)));
+                    turn = L::sel(now, L::i(kHoldPriorBlocks), turn);
+                }
+                turn = L::sel(due, turn - L::i(1), turn);
+                low = L::sel(visfinite(low) && vabs(low) >= Kd(1.0e-30), low, Kd(0.0));
+                const D peakDb = Kd(8.685889638065035) * lanes::lanemath::log(vclamp(peak, Kd(1.0e-12), Kd(1.0e6)));
+                const D fallen = get<L>(ch, &CellState::holdDb) - Kd(holdFallDb);
+                const D heldDb = L::sel(fallen > peakDb, fallen, L::sel(peakDb >= Kd(-240.0), peakDb, Kd(-240.0)));
+                const D blockLight = sum * Kd(invHoldBlock);
+                D fill = average(&CellState::holdFill, holdAverageStep, Kd(1.0));
+                D held = average(&CellState::holdLight, holdAverageStep, lightAtT<L>(Kd(1.0), heldDb));
+                D plain = average(&CellState::holdPlain, holdAverageStep, blockLight);
+                held = L::sel(held >= Kd(kHoldDark) && visfinite(held), held, Kd(0.0));
+                plain = L::sel(plain >= Kd(kHoldDark) && visfinite(plain), plain, Kd(0.0));
+                const auto lit = plain > Kd(0.0);
+                const D inversePlain = Kd(1.0) / vmax(plain, Kd(kHoldDark));
+                const D gained = held * inversePlain * get<L>(ch, &CellState::holdReference);
+                // Out of the dark the averages say nothing until they fill: a tone's first cycle is no pair of tones.
+                const D gain = Kd(1.0) + Kd(static_cast<double>(cellParams.holdShare)) * fill
+                    * L::sel(lit && gained > Kd(1.0), vmin(gained, Kd(kHoldMost)) - Kd(1.0), Kd(0.0));
+                // The charge stores take the gain's mean over the light: at a low tone's zero crossing, where a store
+                // opens, the gain of the moment is that of next to no light.
+                D extra = average(&CellState::holdExtra, holdAverageStep, blockLight * (gain - Kd(1.0)));
+                extra = L::sel(lit && extra >= Kd(1.0e-30) && visfinite(extra), extra, Kd(0.0));
+                const auto dark = !lit && held == Kd(0.0);
+                fill = L::sel(dark, Kd(0.0), fill);
+                turn = L::sel(due && dark, L::i(0), turn);
+                keep(&CellState::holdDb, heldDb);
+                keep(&CellState::holdLight, held);
+                keep(&CellState::holdPlain, plain);
+                keep(&CellState::holdExtra, extra);
+                keep(&CellState::holdFill, fill);
+                put<L>(ch, &CellState::holdTurn, turn);
+                keep(&CellState::holdGain, gain);
+                keep(&CellState::holdStoreGain, Kd(1.0) + extra * inversePlain);
+                peak = L::sel(due, Kd(0.0), peak);
+                sum = L::sel(due, Kd(0.0), sum);
+                left = L::sel(due && !dark, L::i(holdBlock), left);
+            }
+            put<L>(ch, &CellState::holdLow, low);
+            put<L>(ch, &CellState::holdPeak, peak);
+            put<L>(ch, &CellState::holdSum, sum);
+            put<L>(ch, &CellState::holdLeft, left);
+            light = light * holdGain;
+        }
         put<L>(ch, &CellState::estimatedFrequencyHz, estimatedFrequencyHz);
         FrameT<L> frame{light, lawLight, s, floorDrive, floorPower, inputPower, inert};
         frame.ownInputPower = ownInputPower;
         frame.ownInputLowPower = vmin(ownInputLowPower, ownInputPower);
         frame.photoRateWeight = photoRateWeight;
+        frame.holdStoreGain = holdStoreGain;
         frame.emitWeight = emitWeight;
         frame.emitPrior = emitPriorValue;
         frame.emitFade = emitFadeValue;
@@ -1606,6 +1735,8 @@ public:
                     cap = L::sel(grows, scaled, cap);
                 }
             }
+            // The stores also fill between the peaks.
+            cap = cap * (Kd(1.0) + Kd(static_cast<double>(cellParams.holdCharge)) * (frame.holdStoreGain - Kd(1.0)));
             const D fullCredit = Kd(-static_cast<double>(cellParams.elPolCredit)) * cap;
             D spent0 = getAt<L>(ch, &CellState::chargeSpent, 0);
             D spent1 = getAt<L>(ch, &CellState::chargeSpent, 1);
@@ -2666,6 +2797,102 @@ public:
 #endif
     }
 
+    // The hold's reference (prepareLight (H)): the law's mean light of a lone sine over that of its held, tilted copy.
+    // Rows: the sine's frequency, half an octave apart from 62.5 Hz to 16 kHz. Columns: its peak, on the light table's
+    // step from the table's start. power and slew / power are natural logs of the drive's mean squares (the slew
+    // normalised to 1 kHz, so their ratio is the frequency's square). Bilinear, held at the ends.
+    double holdPriorAt(double powerLog, double rateLog) const noexcept
+    {
+        const double row = std::clamp(1.4426950408889634 * rateLog + 8.0, 0.0, kHoldRows - 1.001);
+        const double column = std::clamp((4.3429448190325175 * powerLog + 3.0102999566398120 - cellParams.lightTableStartDb)
+                                             * lightTableInvStep, 0.0, kHoldColumns - 1.001);
+        const auto r = static_cast<size_t>(row), c = static_cast<size_t>(column);
+        const double u = row - static_cast<double>(r), v = column - static_cast<double>(c);
+        const auto& a = holdPrior[r];
+        const auto& b = holdPrior[r + 1];
+        return (1.0 - u) * (a[c] + v * (a[c + 1] - a[c])) + u * (b[c] + v * (b[c + 1] - b[c]));
+    }
+
+    // The two mean lights behind the hold's reference, which do not depend on the rate: built where the emission prior
+    // is. holdSine is the sine's own, holdSineLog the log of the held sine's, kHoldMargin columns wider at both ends
+    // for the tilt.
+    void buildHoldSines() noexcept
+    {
+        holdOn = cellParams.holdSeconds > 0.0f && (cellParams.emitPeakExp > 0.0f || cellParams.emitRiseGain != 0.0f);
+        if (!holdOn) return;
+        constexpr size_t kPoints = 128;
+        const auto mean = [&](const std::array<double, kPoints>& shapeDb, int column) {
+            const double peakDb = cellParams.lightTableStartDb + cellParams.lightTableStepDb * column;
+            double sum = 0.0;
+            for (const double db : shapeDb)
+                sum += tableLookup(cellParams.lightTable, cellParams.lightTableSize, cellParams.lightTableStartDb,
+                                   cellParams.lightTableStepDb, cellParams.lightSlopeAbove, peakDb + db);
+            return sum / static_cast<double>(kPoints);
+        };
+        std::array<double, kPoints> sineDb{}, heldDb{};
+        for (size_t i = 0; i < kPoints; ++i)
+            sineDb[i] = 8.685889638065035 * std::log(std::sin(3.141592653589793 * (static_cast<double>(i) + 0.5) / kPoints));
+        for (int c = 0; c < kHoldColumns; ++c) holdSine[static_cast<size_t>(c)] = mean(sineDb, c);
+        for (int r = 0; r < kHoldRows; ++r)
+        {
+            // The hold moves once a block, to the block's peak or to the last level less a block's fall.
+            const double pointsPerSecond = 2.0 * holdRowHz(r) * kPoints;
+            const size_t block = std::max<size_t>(1, static_cast<size_t>(kHoldBlockSeconds * pointsPerSecond + 0.5));
+            const double fall = 8.685889638065035 * static_cast<double>(block)
+                / (static_cast<double>(cellParams.holdSeconds) * pointsPerSecond);
+            if (block >= kPoints) heldDb.fill(0.0);   // every block holds a peak
+            else
+            {
+                std::array<double, 5 * kPoints> track{};   // four half-cycles to settle, the fifth kept
+                for (size_t i = 0; i < track.size(); ++i)
+                {
+                    double top = -240.0;
+                    for (size_t k = 0; k < block && k <= i; ++k) top = std::max(top, sineDb[(i - k) % kPoints]);
+                    track[i] = i >= block ? std::max(top, track[i - block] - fall) : top;
+                }
+                std::copy(track.end() - kPoints, track.end(), heldDb.begin());
+            }
+            for (int c = 0; c < kHoldColumns + 2 * kHoldMargin; ++c)
+                holdSineLog[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+                    std::log(std::max(mean(heldDb, c - kHoldMargin), 1.0e-30));
+        }
+    }
+
+    // The hold's coefficients and reference at this rate (setRate, so on the audio thread at an oversampling change:
+    // about a thousand table reads, no light law).
+    void updateHoldPrior() noexcept
+    {
+        if (!holdOn) return;
+        holdTiltStep = 1.0 - std::exp(-6.283185307179586 * static_cast<double>(cellParams.holdTiltHz) * dt);
+        holdLowGain = std::pow(10.0, 0.05 * static_cast<double>(cellParams.holdLowDb));
+        holdHighGain = std::pow(10.0, 0.05 * static_cast<double>(cellParams.holdHighDb));
+        holdBlock = std::max(1, static_cast<int>(kHoldBlockSeconds * sampleRate + 0.5));
+        invHoldBlock = 1.0 / holdBlock;
+        for (auto& left : state.holdLeft.v) left = std::min(left, holdBlock);
+        holdAverageStep = 1.0 - std::exp(-dt * holdBlock / kHoldAverageSeconds);
+        holdPriorStep = 1.0 - std::exp(-dt * holdBlock * kHoldPriorBlocks / kHoldAverageSeconds);
+        holdFallDb = 8.685889638065035 * dt * holdBlock / static_cast<double>(cellParams.holdSeconds);
+        for (int r = 0; r < kHoldRows; ++r)
+        {
+            // The tilt's gain on this row's sine: high + (low - high) b / (1 - (1 - b) e^-jw).
+            const double w = 6.283185307179586 * std::min(holdRowHz(r) * dt, 0.45), keep = 1.0 - holdTiltStep;
+            const double re = 1.0 - keep * std::cos(w), im = keep * std::sin(w), size = re * re + im * im;
+            const double share = (holdLowGain - holdHighGain) * holdTiltStep / size;
+            const double gain = std::sqrt((holdHighGain + share * re) * (holdHighGain + share * re) + share * share * im * im);
+            const double shift = 20.0 * std::log10(gain) * lightTableInvStep + kHoldMargin;
+            const auto& log = holdSineLog[static_cast<size_t>(r)];
+            for (int c = 0; c < kHoldColumns; ++c)
+            {
+                const double at = std::clamp(c + shift, 0.0, kHoldColumns + 2 * kHoldMargin - 1.001);
+                const auto k = static_cast<size_t>(at);
+                const double part = at - static_cast<double>(k);
+                const double heldSine = std::exp(log[k] + part * (log[k + 1] - log[k]));
+                holdPrior[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+                    heldSine > 1.0e-12 ? holdSine[static_cast<size_t>(c)] / heldSine : 1.0;
+            }
+        }
+    }
+
     // The emission prior depends on the cell's parameters only, never on the rate, so it is built here (on
     // construction and setParams) and not in setRate: rebuilding it there cost about 2.9 ms on the audio
     // thread at every oversampling change.
@@ -2740,6 +2967,7 @@ public:
         cachedPrNorm = -1.0;
         cachedElementPr = -1.0f;
         buildEmitPrior();
+        buildHoldSines();
         buildTableQuiet();
         if (sampleRate > 0.0)
             setRate(static_cast<float>(sampleRate) * (halfDetectorRate ? 2.0f : 1.0f), halfDetectorRate);
@@ -2767,7 +2995,7 @@ public:
         // The emission's shape (prepareLight, emitLight): its estimator settled like the frequency law's above, the
         // half-cycle reference a settled sine of peak el, the charge scale at rest.
         state.emitLast[c] = 0.0;
-        state.emitDrivePower[c] = state.emitSlewPower[c] = el * el;
+        state.emitDrivePower[c] = state.emitSlewPower[c] = state.holdPower[c] = state.holdSlew[c] = std::max(el * el, 1.0e-30);
         state.emitPeakPrev[c] = state.emitPeakCur[c] = el;
         state.emitScale[c] = 1.0;
         state.emitSumPlain[c] = state.emitSumApplied[c] = state.emitSumFade[c] = 0.0;
@@ -2815,6 +3043,12 @@ private:
     // How far the shape's half turn (radians) and the frequency law's ratio (relative) may move from their last
     // exact evaluation before prepareLight evaluates them again (second- and third-order expansions in between).
     static constexpr double kShapeTurnTolerance = 0.01;
+    static constexpr double kHoldMost = 20.0;   // prepareLight (H): the most the hold multiplies the light by
+    static constexpr double kHoldDark = 1.0e-6;   // a mean light under this is none (the table's least is 0.0055)
+    static constexpr int kHoldRows = 17, kHoldColumns = 60, kHoldMargin = 3;   // holdPrior, holdSineLog
+    static constexpr double kHoldBlockSeconds = 1.0 / 24000.0, kHoldAverageSeconds = 0.01;
+    static constexpr int kHoldPriorBlocks = 8;
+    static double holdRowHz(int row) noexcept { return 62.5 * std::pow(2.0, 0.5 * row); }
     static constexpr double kFreqLawTolerance = 0.10;
     static constexpr float kFloorPowTolerance = 0.05f;   // expandedPow: relative move of x before a new evaluation
     static constexpr double kLogTolerance = 0.02;         // expandedLog: relative move before a new evaluation
@@ -2830,9 +3064,18 @@ private:
         // R14 drive trackers: peak-held envelope, its dB value, the slow dB tracker, and the hold countdown.
         OptoPair<double> driveEnv{0.0}, driveDb{kLfCutFloorDb}, driveSlow{kLfCutFloorDb};
         OptoPair<int> driveHold{0};
+        OptoPair<float> burstPower{0.0f};   // the input's mean power over burstTau (prepareLight, Compress)
         OptoPair<double> estimatedFrequencyHz{1000.0};
         OptoPair<double> panelRecovery{0.0}, negativePeak{0.0};
         OptoPair<double> drivePower{0.0}, slewPower{0.0}, drivePrev{0.0};
+        // The hold between peaks (prepareLight (H)): its tilt's low-pass, the held level in dB, and the mean light of
+        // the held drive and of the drive as it is, the drive's and its slew's mean power, what the hold adds to the light.
+        OptoPair<double> holdLow{0.0}, holdDb{-240.0}, holdLight{0.0}, holdPlain{0.0}, holdPower{1.0e-30}, holdSlew{1.0e-30}, holdExtra{0.0};
+        OptoPair<double> holdFill{0.0};   // how far those averages have filled since the panel was dark
+        // This block's peak and sum of the law's light, the samples left in it, and the gain in force until its end.
+        OptoPair<double> holdPeak{0.0}, holdSum{0.0}, holdGain{1.0}, holdStoreGain{1.0};
+        OptoPair<int> holdLeft{0}, holdTurn{0};
+        OptoPair<double> holdReference{1.0};   // holdPriorAt(), read once in kHoldPriorBlocks blocks; holdTurn counts them
         OptoPair<double> reversalPeak{0.0}, reversalPhi{1.0}, slewLow{0.0}, trap{0.0};
         OptoPair<double> fluxHighPassLow{0.0}, fluxLow{0.0}, fluxPeak{0.0};
         // What each polarity of the drive has moved through the panel, light x seconds (below zero: credit).
@@ -3073,6 +3316,7 @@ private:
         invTimeScaleLight = 1.0 / static_cast<double>(cellParams.timeScaleLight);
         invLfLitSpanDb = 1.0 / static_cast<double>(cellParams.lfLitSpanDb);
         invLfTermGrSpan = 1.0f / cellParams.lfTermGrSpan;
+        invBurstSpan = 1.0f / std::max(cellParams.burstSpan, 1.0e-3f);
         // Disabled traps contribute zero fill to every charge and recovery path.
         invTrapCapacity = cellParams.trapCapacity > 0.0f
             ? 1.0 / static_cast<double>(cellParams.trapCapacity) : 0.0;
@@ -3227,11 +3471,17 @@ private:
     std::array<double, 64> emitPrior{};   // per light-table entry: law mean / (law x weight) mean on a sine
     bool emitPriorOn = false;
     double emitLeak = 1.0;
+    bool holdOn = false;
+    int holdBlock = 1;
+    double holdTiltStep = 1.0, holdLowGain = 1.0, holdHighGain = 1.0, holdFallDb = 0.0, holdAverageStep = 1.0, holdPriorStep = 1.0, invHoldBlock = 1.0;
+    std::array<double, kHoldColumns> holdSine{};
+    std::array<std::array<double, kHoldColumns + 2 * kHoldMargin>, kHoldRows> holdSineLog{};
+    std::array<std::array<double, kHoldColumns>, kHoldRows> holdPrior{};
     // Reciprocals of the per-sample divisors (buildTableQuiet, setRate).
     double lightTableInvStep = 1.0, conductanceTableInvStep = 1.0, invTimeScaleLight = 1.0, invLfLitSpanDb = 1.0;
     double gainStep = 1.0;
     double invTrapCapacity = 1.0, invFadeLowSpan = 1.0, invFadeTopSpan = 1.0, invDt = 1.0;
-    float invLfTermGrSpan = 1.0f;
+    float invLfTermGrSpan = 1.0f, invBurstSpan = 1.0f, burstStep = 1.0f;
     lanes::lanemath::FixedPower capPower, freqPower;
     lanes::lanemath::FixedPower clockPower;   // timeScale()'s power of the light (timeScaleExponent; setParams)
     int emitPriorSize = 0;
