@@ -9,7 +9,8 @@
 #include "MultiCompStudioVcaLaw.hpp"
 #include "MultiCompParams.hpp"
 #include "MultiCompOptoShelf.hpp"
-#include "MultiCompOptoCell.hpp"
+#include "MultiCompOptoElement.hpp"
+#include "MultiCompOptoLoop.hpp"
 #include "MultiCompOptoBandwidth.hpp"
 #include "MultiCompOptoOutputCurve.hpp"
 #include "MultiCompOptoOutputStage.hpp"
@@ -32,11 +33,6 @@
 
 namespace duskaudio
 {
-
-// OPTO stereo link inside the cell, at the light (OptoCell::setLinkWeight,
-// processLightPair) instead of a blend toward the sample-wise larger channel
-// ahead of the cell. Off, the linked detector is the blend, as before.
-inline constexpr bool kOptoLinkAtDriveDefault = true;
 
 class MultiCompModes
 {
@@ -69,7 +65,10 @@ public:
         fetTransientShaper.prepare(fs);
         for (auto& d : opto) d = OptoState{};
         configureOptoStage();
-        optoCell.reset();
+        optoLoop.reset();
+        optoElement.reset();
+        for (auto& key : optoKeys) key.reset();
+        optoLoad.reset();
         for (auto& shelf : optoShelf) shelf.reset();
         for (auto& filter : optoPreHighPass) filter.reset();
         for (auto& filter : optoPostHighPass) filter.reset();
@@ -157,7 +156,10 @@ public:
             case MultiCompMode::Opto:
                 for (auto& d : opto) d = OptoState{};
                 configureOptoStage();
-                optoCell.reset();
+                optoLoop.reset();
+                optoElement.reset();
+                for (auto& key : optoKeys) key.reset();
+                optoLoad.reset();
                 for (auto& shelf : optoShelf) shelf.reset();
                 for (auto& filter : optoPreHighPass) filter.reset();
                 for (auto& filter : optoPostHighPass) filter.reset();
@@ -193,7 +195,10 @@ public:
     {
         for (auto& d : opto) d = OptoState{};
         configureOptoStage();
-        optoCell.reset();
+        optoLoop.reset();
+        optoElement.reset();
+        for (auto& key : optoKeys) key.reset();
+        optoLoad.reset();
         for (auto& shelf : optoShelf) shelf.reset();
         for (auto& filter : optoPreHighPass) filter.reset();
         for (auto& filter : optoPostHighPass) filter.reset();
@@ -222,14 +227,12 @@ public:
     // the compression character instead of doing nothing.
     float process(MultiCompMode mode, float input, int ch, const float sc,
                   const MultiCompParameterState& p, float localMix = 1.0f,
-                  bool external = false, float optoDetector = 0.0f,
-                  bool useOptoDetector = false) noexcept
+                  bool external = false) noexcept
     {
         ch = std::clamp(ch, 0, 1);
         switch (mode)
         {
-            case MultiCompMode::Opto: return processOpto(
-                input, ch, sc, p, external, optoDetector, useOptoDetector);
+            case MultiCompMode::Opto: return processOpto(input, ch, sc, p);
             case MultiCompMode::Bus: return processBus(input, ch, sc, p, localMix, external);
             // These run a block at a time: the FET modes in reduceFetBlock() and stepFetMeasuredAll(), VCA and Studio VCA at
             // the host rate in MultiCompDSP::processVcaRange and processStudioVcaRange.
@@ -311,7 +314,7 @@ public:
         ch = std::clamp(ch, 0, 1);
         switch (mode)
         {
-            case MultiCompMode::Opto: return gainToDecibels(optoCell.meterGain(ch));
+            case MultiCompMode::Opto: return gainToDecibels(optoLoop.gain(ch) * optoElement.share(ch));
             // The arm that is not running is at rest.
             case MultiCompMode::FET: return gainToDecibels(fetBlackStage.gain(ch) * fetMeasuredAll.gain(ch));
             case MultiCompMode::VCA: return gainToDecibels(vca[ch].envelope);
@@ -482,61 +485,89 @@ public:
         configureOptoStage();
     }
 
-    // OPTO stereo link (see kOptoLinkAtDriveDefault). MultiCompDSP asks which
-    // form is active and hands over the link amount once per sample.
-    bool optoCanPairIndependentChannels() const noexcept { return optoCell.canPairIndependentChannels(); }
-    bool optoLinksAtDrive() const noexcept { return optoLinkAtDrive; }
+    bool optoChannelsInStep() const noexcept { return optoLoop.phasesAgree(); }
 
-    // What processOptoPreStage() hands the output stage for one phase.
+    // A 44.1 / 48 kHz host with oversampling off: the loop needs twice that rate, so its key comes from OptoKeyDoubler.
+    bool optoKeyDoubled() const noexcept { return osFactor == 1 && hostRateMultiple(fs) == 1; }
+    // One per channel, fed at every setting (process() or idle()) so that a switch of the setting finds its history.
+    // The knob's load on the audio, ahead of the mode's oversampling.
+    OptoKnobLoad& optoKnobLoad() noexcept { return optoLoad; }
+    OptoKeyDoubler& optoKeyDoubler(int ch) noexcept { return optoKeys[static_cast<size_t>(ch)]; }
+
+    // What optoApplyGain() hands the output stage for one phase.
     struct OptoStageFeed
     {
         float input = 0.0f;         // the stage's input
         bool muted = false;         // Gain at zero: the stage runs on silence, the output is 0
     };
 
-    // One stereo sample of OPTO up to the output stage, which then runs over the block (optoStageBlock()). With a
-    // link amount set the two cells advance together from their linked light (OptoCell::processLightPair) and each
-    // channel's audio takes the gain that call hands back; without one, each channel runs on its own.
-    void optoPreStagePair(const std::array<float, 2>& input, const std::array<float, 2>& sidechain,
-                          const MultiCompParameterState& p, bool external,
-                          const std::array<float, 2>& detector, OptoStageFeed& left, OptoStageFeed& right) noexcept
+    // One stereo sample of OPTO up to the output stage, which then runs over the block (optoStageBlock()): the two cells
+    // step together, from their linked light where a link amount is set (OptoLoop::processPair).
+    void optoPreStagePair(const std::array<float, 2>& input, const std::array<float, 2>& key,
+                          const MultiCompParameterState& p, OptoStageFeed& left, OptoStageFeed& right) noexcept
     {
-        if (!optoCell.linked() && !optoCanPairIndependentChannels())
+        if (!optoLoop.linked() && !optoChannelsInStep())
         {
-            processOptoPreStage(input[0], 0, sidechain[0], p, external, detector[0], true, false, 1.0f, left);
-            processOptoPreStage(input[1], 1, sidechain[1], p, external, detector[1], true, false, 1.0f, right);
+            optoPreStage(input[0], 0, key[0], p, left);
+            optoPreStage(input[1], 1, key[1], p, right);
             return;
         }
-        const auto oldGain = optoCell.processLightPair(input, sidechain, external,
-            detector, p.optoLimit.load(std::memory_order_relaxed),
-            p.optoPeakReduction.load(std::memory_order_relaxed));
-        optoApplyGainPair(input, oldGain, p.optoPeakReduction.load(std::memory_order_relaxed),
-                          p.optoGain.load(std::memory_order_relaxed), left, right);
+        const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
+        const bool limit = p.optoLimit.load(std::memory_order_relaxed);
+        const auto gain = optoLoop.processPair(key, limit, peakReduction);
+        if (optoKeyDoubled()) (void)optoLoop.processPair(key, limit, peakReduction);   // as in optoPreStage()
+        optoApplyGainPair(input, gain, peakReduction, p.optoGain.load(std::memory_order_relaxed), left, right);
     }
 
-    OPTO_FORCE_INLINE void optoApplyGainPair(const std::array<float, 2>& input, const std::array<float, 2>& oldGain,
-                                             float peakReduction, float gainKnob,
-                                             OptoStageFeed& left, OptoStageFeed& right) noexcept
+    // A sample of one channel through everything between the cell and the output stage, at the cell's gain for it.
+    OPTO_FORCE_INLINE void optoApplyGain(float input, int ch, float gain, float peakReduction, float gainKnob,
+                                         OptoStageFeed& feed) noexcept
     {
-        const std::array<float, 2> cellInput{{optoPreHighPass[0].process(input[0]), optoPreHighPass[1].process(input[1])}};
-        const std::array<float, 2> audio{{optoShelf[0].process(cellInput[0]), optoShelf[1].process(cellInput[1])}};
-        const auto term = optoCell.elementTermPair(cellInput, oldGain, peakReduction);
-        if (!(gainKnob == optoMakeupKnob))
+        const auto c = static_cast<size_t>(ch);
+        // The cell works on the input behind the first sub-audio high-pass. The reference leveler's HF rise acts on the
+        // audio before harmonic generation: 1 -> 4 kHz fundamentals at -6 dBFS / PR 0 move H2..H5 by
+        // +.03/-.12/-.10/-.03 dB where a shelf behind it predicts +.12/+.30/+.51/+.72. The key stays unshelved.
+        const float cellInput = optoPreHighPass[c].process(input);
+        const float audio = optoShelf[c].process(cellInput);
+        const float compressed = (audio - optoElement.term(ch, cellInput, gain, peakReduction)) * gain;
+        if (!(gainKnob == optoMakeupKnob))   // a pure function of the knob: evaluated when it moves (NaN: always)
         {
             optoMakeupKnob = gainKnob;
             optoMakeup = optoKnobToLinearGain(gainKnob);
         }
-        const float makeup = optoMakeup;
-        OptoStageFeed* feeds[2] = {&left, &right};
-        for (size_t c = 0; c < 2; ++c)
+        // `+ 0.0f`: a -0 compressed sample leaves as +0.
+        feed = optoMakeup == 0.0f ? OptoStageFeed{0.0f, true} : OptoStageFeed{(compressed + 0.0f) * optoMakeup, false};
+    }
+    OPTO_FORCE_INLINE void optoApplyGainPair(const std::array<float, 2>& input, const std::array<float, 2>& gain,
+                                             float peakReduction, float gainKnob,
+                                             OptoStageFeed& left, OptoStageFeed& right) noexcept
+    {
+        optoApplyGain(input[0], 0, gain[0], peakReduction, gainKnob, left);
+        optoApplyGain(input[1], 1, gain[1], peakReduction, gainKnob, right);
+    }
+
+    // OPTO where the host runs at 44.1 / 48 kHz with oversampling off: the audio at the host rate, `keys` at twice that
+    // (OptoKeyDoubler), the key's second phase of each pair standing on the audio's sample. The loop's own step is half a
+    // sample, as everywhere else: a sample takes the gain from between the two.
+    void optoPreStageDoubled(const float* const* audio, const float* const* keys, const MultiCompParameterState& p,
+                             const float* gainKnob, int channels, int samples, OptoStageFeed* const* feeds) noexcept
+    {
+        const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
+        const bool limit = p.optoLimit.load(std::memory_order_relaxed);
+        for (int i = 0; i < samples; ++i)
         {
-            if (makeup == 0.0f)
-                *feeds[c] = OptoStageFeed{0.0f, true};
+            if (channels == 2)
+            {
+                optoLoop.stepPair({{keys[0][2 * i], keys[1][2 * i]}}, limit, peakReduction);
+                optoApplyGainPair({{audio[0][i], audio[1][i]}}, {{optoLoop.gain(0), optoLoop.gain(1)}}, peakReduction,
+                                  gainKnob[i], feeds[0][i], feeds[1][i]);
+                optoLoop.stepPair({{keys[0][2 * i + 1], keys[1][2 * i + 1]}}, limit, peakReduction);
+            }
             else
             {
-                const float compressed = (audio[c] - term[c]) * oldGain[c];
-                feeds[c]->input = (compressed + 0.0f) * makeup;
-                feeds[c]->muted = false;
+                optoLoop.step(0, keys[0][2 * i], limit, peakReduction);
+                optoApplyGain(audio[0][i], 0, optoLoop.gain(0), peakReduction, gainKnob[i], feeds[0][i]);
+                optoLoop.step(0, keys[0][2 * i + 1], limit, peakReduction);
             }
         }
     }
@@ -547,21 +578,20 @@ public:
                                   const MultiCompParameterState& p, const float* gainKnob,
                                   int samples, OptoStageFeed* left, OptoStageFeed* right) noexcept
     {
-        if (osFactor < 2 || !optoCell.canStepTwoPhases() || (!optoCell.linked() && !optoCanPairIndependentChannels()))
+        if (osFactor < 2 || !optoLoop.canStepTwoPhases())
             return false;
         const int factor = osFactor;
         const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
         const bool limit = p.optoLimit.load(std::memory_order_relaxed);
-        // With a complete pair of phases per tick, the detector reads only
+        // With a complete pair of phases per tick, the loop reads only
         // the second key. Its feedback uses its own gain, so the filters
-        // and element meter can run afterwards at the full audio rate.
+        // and the element can run afterwards at the full audio rate.
         // Store the shared gain in the second feed until both inputs use it.
         for (int k = 1; k < samples * factor; k += 2)
         {
-            const std::array<float, 2> key{{keyLeft[k], keyRight[k]}};
-            const auto gain = optoCell.stepLightPair({{audioLeft[k], audioRight[k]}}, key, false, key, limit, peakReduction);
-            left[k].input = gain[0];
-            right[k].input = gain[1];
+            left[k].input = optoLoop.gain(0);
+            right[k].input = optoLoop.gain(1);
+            optoLoop.stepPair({{keyLeft[k], keyRight[k]}}, limit, peakReduction);
         }
         for (int i = 0; i < samples; ++i)
             for (int phase = 0; phase < factor; phase += 2)
@@ -576,38 +606,39 @@ public:
 
     // As in the stereo block path, save the gain from before each tick.
     // The second phase holds it until both audio phases have consumed it.
-    bool tryOptoPreStageMonoBlock(const float* audio, const float* key, MultiCompParameterState& p,
+    bool tryOptoPreStageMonoBlock(const float* audio, const float* key, const MultiCompParameterState& p,
                                  const float* gainKnob, int samples, OptoStageFeed* feeds) noexcept
     {
-        if (osFactor < 2 || !optoCell.canStepTwoPhases())
+        if (osFactor < 2 || !optoLoop.canStepTwoPhases())
             return false;
         const int factor = osFactor;
         const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
         const bool limit = p.optoLimit.load(std::memory_order_relaxed);
         for (int k = 1; k < samples * factor; k += 2)
         {
-            feeds[k].input = optoCell.gain(0);
-            optoCell.stepLight(0, audio[k], 0.0f, key[k], false, key[k], true, limit, peakReduction);
+            feeds[k].input = optoLoop.gain(0);
+            optoLoop.step(0, key[k], limit, peakReduction);
         }
         for (int i = 0; i < samples; ++i)
-        {
-            p.optoGain.store(gainKnob[i], std::memory_order_relaxed);
             for (int phase = 0; phase < factor; phase += 2)
             {
                 const int k = i * factor + phase;
                 const float gain = feeds[k + 1].input;
-                for (int j = k; j < k + 2; ++j)
-                    processOptoPreStage(audio[j], 0, key[j], p, false, key[j], true, true, gain, feeds[j]);
+                for (int j = k; j < k + 2; ++j) optoApplyGain(audio[j], 0, gain, peakReduction, gainKnob[i], feeds[j]);
             }
-        }
         return true;
     }
 
-    void optoPreStage(float input, int ch, float sidechain, const MultiCompParameterState& p, bool external,
-                      float optoDetector, bool useOptoDetector, OptoStageFeed& feed) noexcept
+    // One phase of one channel on its own up to the output stage.
+    void optoPreStage(float input, int ch, float key, const MultiCompParameterState& p, OptoStageFeed& feed) noexcept
     {
-        processOptoPreStage(input, std::clamp(ch, 0, 1), sidechain, p, external, optoDetector, useOptoDetector,
-                            false, 1.0f, feed);
+        const float peakReduction = p.optoPeakReduction.load(std::memory_order_relaxed);
+        optoApplyGain(input, ch, optoLoop.gain(ch), peakReduction, p.optoGain.load(std::memory_order_relaxed), feed);
+        const bool limit = p.optoLimit.load(std::memory_order_relaxed);
+        optoLoop.process(ch, key, limit, peakReduction);
+        // A sample at a time there is no doubled key: the loop's two steps share this one. The block path has
+        // optoPreStageDoubled().
+        if (optoKeyDoubled()) optoLoop.process(ch, key, limit, peakReduction);
     }
     // optoStageSample() for `count` consecutive phases of one channel (count
     // at most 4 x the prepared block): each stage element over the block, in
@@ -651,20 +682,7 @@ public:
             if (feeds[k].muted) outputs[k] = 0.0f;
     }
 
-    void setOptoLinkWeight(float weight) noexcept
-    {
-        optoCell.setLinkWeight(optoLinkAtDrive ? weight : 0.0f);
-    }
-    // Lab-only switches; the plugin always runs the defaults.
-    void setOptoLinkAtDrive(bool on) noexcept { optoLinkAtDrive = on; }
-    void setOptoFloorLaw(const std::array<float, 6>& law) noexcept { optoCell.setFloorLaw(law); }
-    void setOptoFluxLaw(const std::array<float, 6>& law) noexcept { optoCell.setFluxLaw(law); }
-#if !defined(MULTICOMP_FIXED_OPTO_CALIBRATION)
-    void setOptoCellConstants(const std::array<float, kOptoCellDefaults.size()>& values) noexcept
-    {
-        optoCell.setParams(optoCellParamsFrom(values));
-    }
-#endif
+    void setOptoLinkWeight(float weight) noexcept { optoLoop.setLinkWeight(weight); }
 
     // Whether a FET mode runs the circuit of MultiCompFetStage.hpp: always, but for FET BLACK's All buttons on the
     // Measured curve, which keep the feed-forward arm that process() steps.
@@ -757,12 +775,13 @@ private:
     void configureOptoStage() noexcept
     {
         const bool oversampled = (optoSettingFactor > 0 ? optoSettingFactor : osFactor) >= 2;
-        for (auto& d : opto)
-            d.stage.configure(osFactor, optoStageLatencyHost(fs), oversampled);
+        // Where the key is doubled the audio meets the gain late by the doubler's delay, out of the stage's own latency.
+        const int latency = optoStageLatencyHost(fs) - (optoKeyDoubled() ? OptoKeyDoubler::kDelay : 0);
+        for (auto& d : opto) d.stage.configure(osFactor, latency, oversampled);
     }
 
     // The output stage's own state. The detector, estimator and cell state
-    // live in OptoCell (MultiCompOptoCell.hpp).
+    // live in OptoLoop (MultiCompOptoLoop.hpp).
     struct OptoState
     {
         OptoStageOversampler stage;
@@ -827,8 +846,10 @@ private:
     int optoSettingFactor = 0;   // setOptoSettingFactor(); 0: not set
     bool prepared = false;
     std::array<OptoState, 2> opto{};
-    OptoCell optoCell;
-    bool optoLinkAtDrive = kOptoLinkAtDriveDefault;
+    OptoLoop optoLoop;
+    OptoInputElement optoElement;
+    std::array<OptoKeyDoubler, 2> optoKeys;
+    OptoKnobLoad optoLoad;
     std::array<OptoHfShelf, kChannels> optoShelf{};
     std::array<OptoSubsonicHighPass, kChannels> optoPreHighPass{}, optoPostHighPass{};
     std::array<VCAState, 2> vca{};
@@ -881,7 +902,7 @@ private:
     HardwareEmulation::StereoConvolution busConvolution;
     MultiCompTransientShaper fetTransientShaper, transientShaper;   // the circuit's at the host rate; the feed-forward arm's
 
-    float optoMakeupKnob = std::numeric_limits<float>::quiet_NaN(), optoMakeup = 1.0f;   // processOptoPreStage()
+    float optoMakeupKnob = std::numeric_limits<float>::quiet_NaN(), optoMakeup = 1.0f;   // optoPreStage()
     std::vector<float> optoStageScratch;   // optoStageBlock()
     double vcaDetectorStep = 0.0, vcaDetectorFloorPower = 0.0;   // MultiCompVcaLaw.hpp, DETECTOR; refreshed with the rate
     // The COMPRESSION law and the output gain only move with their knobs; the
@@ -939,10 +960,11 @@ private:
         // The VCA detector runs once per host sample.
         vcaDetectorFloorPower = std::pow(10.0, vcaLaw::kDetectorFloorDb * 0.1);
         vcaDetectorStep = 1.0 / (vcaLaw::kDetectorSeconds * fs);
-        // The detector sees the oversampled stream. At 176.4/192 kHz
-        // advance light and charge at 88.2/96 kHz, keeping audio and the
-        // element meter at the full mode rate. Host FIR delay still uses fs.
-        optoCell.setRate(sr, OptoBandwidth::halfDetectorRate(sr));
+        // The loop steps at 88.2 / 96 kHz: at the mode rate, on every second phase of a 176.4 / 192 kHz one, or twice a
+        // host sample (optoKeyDoubled()). Audio and the element keep the mode rate.
+        optoLoop.setRate(optoKeyDoubled() ? 2.0 * sr : sr, OptoBandwidth::halfDetectorRate(sr));
+        optoElement.setRate(sr);
+        optoLoad.prepare(fs);
     }
 
     static int hardwareGainIndex(int factor) noexcept
@@ -1018,51 +1040,15 @@ private:
         for (int ch = 0; ch < 2; ++ch) { inputTransformerBus[ch].reset(); outputTransformerBus[ch].reset(); }
     }
 
-    float processOpto(float input, int ch, float sidechain,
-                      const MultiCompParameterState& p, bool external,
-                      float optoDetector, bool useOptoDetector) noexcept
+    float processOpto(float input, int ch, float key, const MultiCompParameterState& p) noexcept
     {
         OptoStageFeed feed;
-        processOptoPreStage(input, ch, sidechain, p, external, optoDetector, useOptoDetector,
-                            false, 1.0f, feed);
+        optoPreStage(input, ch, key, p, feed);
         return optoStageSample(ch, feed);
     }
 
-    // OPTO for one oversampled phase, everything ahead of the output stage. What the stage needs goes into `feed`;
-    // optoStageSample() (or optoStageBlock() over many phases) finishes the sample.
-    void processOptoPreStage(float input, int ch, float sidechain,
-                             const MultiCompParameterState& p, bool external,
-                             float optoDetector, bool useOptoDetector,
-                             bool cellPreAdvanced, float pairGain, OptoStageFeed& feed) noexcept
-    {
-        // Native opto leveler HF rise acts on the audio before harmonic generation:
-        // 1 -> 4 kHz fundamentals at -6 dBFS / PR 0 move H2..H5 by
-        // +.03/-.12/-.10/-.03 dB where a post-colour shelf predicts
-        // +.12/+.30/+.51/+.72 (opto-shelf-placement-20260917). The detector
-        // tap stays on the unshelved input.
-        // The cell works on the input behind the first sub-audio high-pass.
-        const float cellInput = optoPreHighPass[ch].process(input);
-        const float audio = optoShelf[ch].process(cellInput);
-        const float appliedGain = cellPreAdvanced ? pairGain : optoCell.gain(ch);
-        // The cell's input element takes its term off the audio ahead of the gain.
-        const float compressed = (audio - optoCell.elementTerm(
-            ch, cellInput, appliedGain,
-            p.optoPeakReduction.load(std::memory_order_relaxed))) * appliedGain;
-        // OptoCell advances this channel to the gain for the next sample.
-        if (!cellPreAdvanced) optoCell.process(ch, input, compressed, sidechain, external,
-                         optoDetector, useOptoDetector, p.optoLimit.load(std::memory_order_relaxed),
-                         p.optoPeakReduction.load(std::memory_order_relaxed));
-        const float gainKnob = p.optoGain.load(std::memory_order_relaxed);
-        if (!(gainKnob == optoMakeupKnob))   // a pure function of the knob: evaluated when it moves (NaN: always)
-        {
-            optoMakeupKnob = gainKnob;
-            optoMakeup = optoKnobToLinearGain(gainKnob);
-        }
-        // `+ 0.0f`: a -0 compressed sample leaves as +0.
-        feed = optoMakeup == 0.0f ? OptoStageFeed{0.0f, true} : OptoStageFeed{(compressed + 0.0f) * optoMakeup, false};
-    }
 
-    // The output stage behind processOptoPreStage(): the static curve at twice the mode rate and its high-pass. With
+    // The output stage behind optoPreStage(): the static curve at twice the mode rate and its high-pass. With
     // Gain at zero it runs on silence, so its delay lines and the high-pass are clean when the knob comes back up.
     float optoStageSample(int ch, const OptoStageFeed& feed) noexcept
     {

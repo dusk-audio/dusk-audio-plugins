@@ -1591,72 +1591,12 @@ void testOptoSoftKneeParity()
     std::printf("opto soft knee: worst %.6f dB\n", worst);
 }
 
-#if defined(__aarch64__)
-void testOptoIndependentLanes()
-{
-    using Cell = duskaudio::OptoCell;
-    using Pair = duskaudio::lanes::Lane2;
-    Cell cell;
-    cell.setRate(96000.0f);
-    bool independent = true;
-    for (int loud : {0, 1})
-    {
-        const int quiet = 1 - loud;
-        cell.reset();
-        const auto key = loud == 0 ? Pair::f(-0.65f, -0.16f) : Pair::f(-0.16f, -0.65f);
-        Cell::FrameT<Pair> onset{};
-        for (int i = 0; i < 6; ++i)
-            onset = cell.prepareLightT<Pair>(0, key, key, false, key, false, false, 90.0f);
-        const double active = Pair::lane(onset.reversalPower, loud);
-        const double idle = Pair::lane(onset.reversalPower, quiet);
-        std::printf("Opto reversal power active %.9g quiet %.9g\n", active, idle);
-        independent &= active > 0.0 && idle == 0.0;
-
-        // Prime unequal populations, then give both channels the same dark
-        // frame. Only one has enough stored charge to trigger a flash.
-        for (bool refill : {false, true})
-        {
-            cell.reset();
-            cell.prepareLight(0, 0, 0, 0, false, 0, false, false, refill ? 94.0f : 88.0f);
-            Cell::LightFrame initial{};
-            for (int i = 0; i < 16; ++i)
-            {
-                initial.light = initial.lawLight = initial.clockLight = 20000.0;
-                cell.advanceLight(loud, initial, false);
-                initial.light = initial.lawLight = initial.clockLight = refill ? 10000.0 : 1000.0;
-                cell.advanceLight(quiet, initial, false);
-            }
-            Cell scalar = cell;
-            Cell::LightFrame frame{};
-            frame.negativeOnset = refill ? 0.0 : 1.0;
-            frame.reversalPower = refill ? 0.021 : 0.010;
-            frame.refillCredit = 1.0;
-            frame.inputPower = 0.01f;
-            Cell::FrameT<Pair> pair{};
-            pair.negativeOnset = Pair::d(frame.negativeOnset);
-            pair.reversalPower = Pair::d(frame.reversalPower);
-            pair.refillCredit = Pair::d(frame.refillCredit);
-            pair.inputPower = Pair::f(frame.inputPower);
-            cell.advanceLightT<Pair>(0, pair, false);
-            for (int ch : {loud, quiet})
-            {
-                scalar.advanceLight(ch, frame, false);
-                std::printf("Opto flash refill %d channel %d paired %.9g scalar %.9g\n",
-                            refill, ch, cell.gain(ch), scalar.gain(ch));
-                independent &= std::abs(cell.gain(ch) - scalar.gain(ch)) < 1.0e-6f;
-            }
-        }
-    }
-    require(independent, "Opto onset and flash gates apply independently to each channel");
-}
-#endif
-
-void testOptoReversalHistory()
+void testOptoLinkedOnset()
 {
     // One side of a linked pair receives a partial 1 kHz cycle at 96 kHz.
-    duskaudio::OptoCell cell;
-    cell.setRate(96000.0f);
-    cell.setLinkWeight(1.0f);
+    duskaudio::OptoLoop loop;
+    loop.setRate(96000.0);
+    loop.setLinkWeight(1.0f);
     const auto run = [&](float peak)
     {
         std::array<float, 512> gain{};
@@ -1664,31 +1604,26 @@ void testOptoReversalHistory()
         for (size_t i = 0; i < gain.size(); ++i)
         {
             const float key = i < 88 ? peak * std::sin(2.0f * kPi * static_cast<float>(i) / 96.0f) : 0.0f;
-            const std::array<float, 2> detector{key, 0.0f};
-            const auto pair = cell.processLightPair({}, detector, true, detector, false, 87.0f);
+            const auto pair = loop.processPair({{key, 0.0f}}, false, 87.0f);
             gain[i] = pair[0];
             mismatch = std::max(mismatch, std::abs(pair[0] - pair[1]));
         }
         const float minimum = *std::min_element(gain.begin(), gain.end());
-        std::printf("Opto reversal peak %.2f minimum gain %.6f linked difference %.9g\n", peak, minimum, mismatch);
-        require(minimum < 0.5f && mismatch < 1.0e-6f,
-                "One-sided Opto reversals drive both linked channels equally");
+        std::printf("Opto linked onset peak %.2f minimum gain %.6f linked difference %.9g\n", peak, minimum, mismatch);
+        require(minimum < 0.5f && mismatch < 1.0e-6f, "a one-sided onset drives both linked Opto channels equally");
         return gain;
     };
-    cell.reset();
+    loop.reset();
     const auto fresh = run(0.66f);
-    cell.reset();
+    loop.reset();
     run(-0.66f);
-    cell.reset();
+    loop.reset();
     require(run(0.66f) == fresh, "Opto reset clears the first swing before the next burst");
 }
 
 void testOptoResetClearsSpectralAndEventState()
 {
-    testOptoReversalHistory();
-#if defined(__aarch64__)
-    testOptoIndependentLanes();
-#endif
+    testOptoLinkedOnset();
     float worst = 0.0f, activePeak = 0.0f;
     for (const bool limit : {false, true})
     for (const double rate : {44100.0, 48000.0, 96000.0})
@@ -10269,16 +10204,16 @@ void testOptoStereoDetectorIsolation()
                     engine->setOptoLinkWeight(0.0f);
                     duskaudio::MultiCompModes::OptoStageFeed discard;
                     if (monoFirst)
-                        engine->optoPreStage(0.5f, 0, 0.5f, parameters, false, 0.5f, true, discard);
+                        engine->optoPreStage(0.5f, 0, 0.5f, parameters, discard);
                 }
                 for (int i = 0; i < 4096; ++i)
                 {
                     const std::array<float, 2> x{{0.8f * std::sin(0.13f * i), 0.04f * std::sin(0.053f * i)}};
                     duskaudio::MultiCompModes::OptoStageFeed actual[2], expected;
-                    pair.optoPreStagePair(x, x, parameters, false, x, actual[0], actual[1]);
+                    pair.optoPreStagePair(x, x, parameters, actual[0], actual[1]);
                     for (int ch = 0; ch < 2; ++ch)
                     {
-                        separate.optoPreStage(x[ch], ch, x[ch], parameters, false, x[ch], true, expected);
+                        separate.optoPreStage(x[ch], ch, x[ch], parameters, expected);
                         peak = std::max(peak, std::abs(expected.input));
                         if (actual[ch].input != expected.input) ++differences;
                     }
@@ -10323,8 +10258,7 @@ void testOptoStereoDetectorIsolation()
                 Feed expected[2];
                 const std::array<float, 2> key{{keys[0][k], keys[1][k]}};
                 parameters.optoGain.store(knobs[k / factor], std::memory_order_relaxed);
-                separate.optoPreStagePair({{audio[0][k], audio[1][k]}}, key, parameters, false, key,
-                                          expected[0], expected[1]);
+                separate.optoPreStagePair({{audio[0][k], audio[1][k]}}, key, parameters, expected[0], expected[1]);
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     peakInput = std::max(peakInput, std::abs(expected[ch].input));

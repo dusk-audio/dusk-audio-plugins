@@ -276,12 +276,10 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     truePeakDetector.setQuality(MultiCompTruePeakDetector::Quality::Standard4x);
     for (auto& os : oversamplers) { os.setFactor(4); os.prepare(maxBlock); os.reset(); }
     for (auto& os : keyOversamplers) { os.setFactor(4); os.prepare(maxBlock); }
-    optoLinkedDetectorUpsampler.reset();
     for (auto& os : optoOwnDetectorUpsamplers) os.reset();
     for (auto& os : keyOversamplers) os.reset();
     antiAliasLatency = static_cast<int>(std::lround(oversamplers[0].latency()));
     for (auto& os : oversamplers) os.setFactor(initialOversampling);
-    optoLinkedDetectorUpsampler.setFactor(initialOversampling);
     for (auto& os : optoOwnDetectorUpsamplers) os.setFactor(initialOversampling);
     for (auto& os : keyOversamplers) os.setFactor(initialOversampling);
     for (auto& f : sidechainFilters) f.prepare(sampleRate);
@@ -320,10 +318,10 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& v : studioVcaGainCurves) v.assign(static_cast<size_t>(maxBlock), 1.0f);
     studioVcaMakeupGain.assign(static_cast<size_t>(maxBlock), 1.0f);
     for (auto& v : optoOwnFeed) v.assign(static_cast<size_t>(maxBlock), 0.0f);
-    optoLinkedPhaseBlock.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
+    for (auto& v : optoLoadedAudio) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    optoKeyScratch.assign(static_cast<size_t>(maxBlock + OptoKeyDoubler::kHistory), 0.0f);
     optoGainKnob.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : optoStageFeeds) v.assign(static_cast<size_t>(maxBlock * 4), MultiCompModes::OptoStageFeed{});
-    optoLinkedDetectorUpsampler.reserveBlock(maxBlock);
     for (auto& os : optoOwnDetectorUpsamplers) os.reserveBlock(maxBlock);
     for (auto& v : sanitizedInput) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : sanitizedSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
@@ -420,7 +418,6 @@ void MultiCompDSP::reset()
     truePeakDetector.prepare();
     truePeakActive = false;
     for (auto& os : oversamplers) os.reset();
-    optoLinkedDetectorUpsampler.reset();
     for (auto& os : optoOwnDetectorUpsamplers) os.reset();
     for (auto& os : keyOversamplers) os.reset();
     for (auto& f : sidechainFilters) f.reset();
@@ -1083,7 +1080,6 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             if (lastConfig.mode == static_cast<int>(MultiCompMode::Multiband))
             {
                 for (auto& os : oversamplers) os.reset();
-                optoLinkedDetectorUpsampler.reset();
                 for (auto& upsampler : optoOwnDetectorUpsamplers) upsampler.reset();
                 for (auto& upsampler : keyOversamplers) upsampler.reset();
                 for (auto& line : hostSidechainHistory) line.fill(0.0f);
@@ -2027,7 +2023,6 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     const float linkAmount = std::clamp(params.stereoLink.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     const int inputDelay = mode == MultiCompMode::Opto ? OptoBandwidth::delay(sampleRate) : 0;
     for (auto& os : oversamplers) os.setFactor(actualOs, inputDelay);
-    optoLinkedDetectorUpsampler.setFactor(actualOs);
     for (auto& os : optoOwnDetectorUpsamplers) os.setFactor(actualOs);
     for (auto& os : keyOversamplers) os.setFactor(actualOs);
     const int hostSidechainDelay = oversamplers[0].hostSidechainAlignmentSamples();
@@ -2306,7 +2301,6 @@ void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSa
     const bool historyOnly = oversamplers[0].getFactor() == 1;
     float* aligned0 = historyOnly ? nullptr : vcaFeedScratch[0].data();
     float* aligned1 = historyOnly ? nullptr : vcaFeedScratch[1].data();
-    float* feed = vcaFeedScratch[2].data();
     int write = hostSidechainWrite;
     delayLineBlock(hostSidechainHistory[0].data(), kHostSidechainRing, write, hostSidechainDelay, sc0, aligned0, nSamples);
     write = hostSidechainWrite;
@@ -2318,9 +2312,7 @@ void MultiCompDSP::idleHostRateFeeds(const float* sc0, const float* sc1, int nSa
         keyOversamplers[0].idleBlock(sc0, nSamples);
         keyOversamplers[1].idleBlock(sc1, nSamples);
     }
-    for (int i = 0; i < nSamples; ++i)
-        feed[i] = std::abs(aligned0[i]) >= std::abs(aligned1[i]) ? aligned0[i] : aligned1[i];
-    optoLinkedDetectorUpsampler.idleBlock(feed, nSamples);
+    float* feed = vcaFeedScratch[2].data();
     if (midSideDetector)
         for (int i = 0; i < nSamples; ++i) feed[i] = (aligned0[i] + aligned1[i]) * 0.5f;
     optoOwnDetectorUpsamplers[0].idleBlock(midSideDetector ? feed : aligned0, nSamples);
@@ -2649,14 +2641,8 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     const int factor = modes.oversamplingFactor();
     const bool link = linkMode == 0 && linkAmount > 0.0001f && nCh > 1;
     const bool midSideDetector = linkMode == 1 && nCh > 1;
-    // Only a linked stereo pair blends toward the linked detector; Dual
-    // Mono, Mid-Side and mono keep each channel's own feed.
-    const float optoLinkWeight = link ? linkAmount : 0.0f;
-    // OPTO can link inside the cell instead (kOptoLinkAtDriveDefault): the
-    // cell then gets each channel's own detector and the link amount.
-    const bool optoCellLink = link && modes.optoLinksAtDrive();
-    const float optoBlendWeight = optoCellLink ? 0.0f : optoLinkWeight;
-    modes.setOptoLinkWeight(optoCellLink ? optoLinkWeight : 0.0f);
+    // A stereo link is inside the cell: each channel brings its own detector. Dual Mono, Mid-Side and mono have none.
+    modes.setOptoLinkWeight(link ? linkAmount : 0.0f);
     // processBlock has already applied the HP and shelf EQ to the sidechain.
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
@@ -2665,11 +2651,9 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     else
         for (int i = 0; i < nSamples; ++i)
             optoGainKnob[static_cast<size_t>(i)] = optoGainDbToKnob(outputDbCurve[static_cast<size_t>(i)]);
-    // The detector feeds: the BUS one idles, the linked and own ones are read
-    // when this block uses them (LazyUpsampler).
+    // The detector feeds: only the channels' own are read (LazyUpsampler).
     float* aligned0 = vcaFeedScratch[0].data();
     float* aligned1 = vcaFeedScratch[1].data();
-    float* scSigned = vcaFeedScratch[2].data();
     int write = hostSidechainWrite;
     delayLineBlock(hostSidechainHistory[0].data(), kHostSidechainRing, write, hostSidechainDelay, sc0, aligned0, nSamples);
     write = hostSidechainWrite;
@@ -2677,17 +2661,6 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
     hostSidechainWrite = write;
     keyOversamplers[0].idleBlock(sc0, nSamples);
     keyOversamplers[1].idleBlock(sc1, nSamples);
-    for (int i = 0; i < nSamples; ++i)
-        scSigned[i] = std::abs(aligned0[i]) >= std::abs(aligned1[i]) ? aligned0[i] : aligned1[i];
-    float* linkedPhases = optoLinkedPhaseBlock.data();
-    if (optoBlendWeight > 0.0f)
-        optoLinkedDetectorUpsampler.upsampleBlock(scSigned, nSamples, linkedPhases);
-    else
-    {
-        optoLinkedDetectorUpsampler.idleBlock(scSigned, nSamples);
-        if (!optoCellLink)
-            std::fill_n(linkedPhases, nSamples * factor, 0.0f);
-    }
     float* ownFeed0 = optoOwnFeed[0].data();
     float* ownFeed1 = optoOwnFeed[1].data();
     for (int i = 0; i < nSamples; ++i)
@@ -2703,53 +2676,42 @@ void MultiCompDSP::processOptoRange(const float* const* in, const float* const* 
         optoOwnDetectorUpsamplers[1].upsampleBlock(ownFeed1, nSamples, ownPhases[1]);
     else
         optoOwnDetectorUpsamplers[1].idleBlock(ownFeed1, nSamples);
+    float* const loaded[kMaxChannels] = {optoLoadedAudio[0].data(), optoLoadedAudio[1].data()};
+    modes.optoKnobLoad().process(in, loaded, nCh, nSamples, modeParams.optoPeakReduction.load(std::memory_order_relaxed));
     for (int ch = 0; ch < nCh; ++ch)
-        oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audioPhaseBlock[static_cast<size_t>(ch)].data());
+        oversamplers[static_cast<size_t>(ch)].upsampleBlock(loaded[ch], nSamples, audioPhaseBlock[static_cast<size_t>(ch)].data());
 
-    const bool independentPair = nCh == 2 && !link && modes.optoCanPairIndependentChannels();
-    if (optoCellLink || independentPair)
+    const float* const ownFeeds[kMaxChannels] = {ownFeed0, ownFeed1};
+    MultiCompModes::OptoStageFeed* const stageFeeds[kMaxChannels] = {optoStageFeeds[0].data(), optoStageFeeds[1].data()};
+    const bool doubled = modes.optoKeyDoubled();
+    if (doubled)
     {
-        const float* audioLeft = audioPhaseBlock[0].data();
-        const float* audioRight = audioPhaseBlock[1].data();
-        auto* feedLeft = optoStageFeeds[0].data();
-        auto* feedRight = optoStageFeeds[1].data();
-        const bool batch = modes.tryOptoPreStagePairBlock(
-            audioLeft, audioRight, ownPhases[0], ownPhases[1], modeParams,
-            optoGainKnob.data(), nSamples, feedLeft, feedRight);
-        if (!batch)
-            for (int i = 0; i < nSamples; ++i)
-            {
-                modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(i)], std::memory_order_relaxed);
-                for (int k = i * factor; k < (i + 1) * factor; ++k)
-                {
-                    const std::array<float, 2> detector{{ownPhases[0][k], ownPhases[1][k]}};
-                    modes.optoPreStagePair({{audioLeft[k], audioRight[k]}}, detector, modeParams, external, detector,
-                                           feedLeft[k], feedRight[k]);
-                }
-            }
+        // The loop at twice the host rate; its audio waits in `delayed` for the key's filter.
+        float* keys[kMaxChannels] = {optoOwnPhaseBlock[0].data(), optoOwnPhaseBlock[1].data()};
+        float* delayed[kMaxChannels] = {outputPhaseBlock[0].data(), outputPhaseBlock[1].data()};
+        for (int ch = 0; ch < nCh; ++ch)
+            modes.optoKeyDoubler(ch).process(ownFeeds[ch], audioPhaseBlock[static_cast<size_t>(ch)].data(), nSamples,
+                                             keys[ch], delayed[ch], optoKeyScratch.data());
+        modes.optoPreStageDoubled(delayed, keys, modeParams, optoGainKnob.data(), nCh, nSamples, stageFeeds);
     }
     else
     {
-        // Each channel on its own (the cell's link weight is 0), so channel
-        // by channel.
-        for (int ch = 0; ch < nCh; ++ch)
+        for (int ch = 0; ch < nCh; ++ch) modes.optoKeyDoubler(ch).idle(ownFeeds[ch], loaded[ch], nSamples);
+        const float* audio[kMaxChannels] = {audioPhaseBlock[0].data(), audioPhaseBlock[1].data()};
+        const bool batch = nCh == 2
+            ? modes.tryOptoPreStagePairBlock(audio[0], audio[1], ownPhases[0], ownPhases[1], modeParams,
+                                             optoGainKnob.data(), nSamples, stageFeeds[0], stageFeeds[1])
+            : modes.tryOptoPreStageMonoBlock(audio[0], ownPhases[0], modeParams, optoGainKnob.data(), nSamples,
+                                             stageFeeds[0]);
+        for (int i = 0; !batch && i < nSamples; ++i)
         {
-            const size_t c = static_cast<size_t>(ch);
-            const float* audio = audioPhaseBlock[c].data();
-            auto* feeds = optoStageFeeds[c].data();
-            const bool batch = nCh == 1 && modes.tryOptoPreStageMonoBlock(
-                audio, ownPhases[c], modeParams, optoGainKnob.data(), nSamples, feeds);
-            if (!batch)
-                for (int i = 0; i < nSamples; ++i)
-                {
-                    modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(i)], std::memory_order_relaxed);
-                    for (int k = i * factor; k < (i + 1) * factor; ++k)
-                    {
-                        const float own = ownPhases[c][k];
-                        const float detector = own + (linkedPhases[k] - own) * optoBlendWeight;
-                        modes.optoPreStage(audio[k], ch, detector, modeParams, external, detector, true, feeds[k]);
-                    }
-                }
+            modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(i)], std::memory_order_relaxed);
+            for (int k = i * factor; k < (i + 1) * factor; ++k)
+                if (nCh == 2)
+                    modes.optoPreStagePair({{audio[0][k], audio[1][k]}}, {{ownPhases[0][k], ownPhases[1][k]}}, modeParams,
+                                           stageFeeds[0][k], stageFeeds[1][k]);
+                else
+                    modes.optoPreStage(audio[0][k], 0, ownPhases[0][k], modeParams, stageFeeds[0][k]);
         }
     }
     modeParams.optoGain.store(optoGainKnob[static_cast<size_t>(nSamples - 1)], std::memory_order_relaxed);

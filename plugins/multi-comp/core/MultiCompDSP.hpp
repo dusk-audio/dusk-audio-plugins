@@ -273,15 +273,10 @@ private:
     double sampleRate = 48000.0;
     int maxBlock = 512;
     std::array<MultiCompAntiAliasing, kMaxChannels> oversamplers;
-    // OPTO detector feeds use the classic 47-tap upsampler on the host-rate
-    // sidechain (delayed by kHostSidechainAlignmentSamples): the cell's onset
-    // and silence laws were measured through that reconstruction, and its
-    // gain is applied to the wide-FIR audio path pre-gain (feed-forward), so
-    // this keeps every OPTO dynamic bit-identical while the audio path is flat.
-    // Detector feeds: OPTO reads the first two. The third takes the key up the
-    // audio's own filters, for BUS and for the FETs while they detect on a key
-    // (processFetRange). Other modes leave them idle (LazyUpsampler).
-    LazyUpsampler<MultiCompOversampler> optoLinkedDetectorUpsampler;
+    // OPTO's detector feeds use the classic 47-tap upsampler on the host-rate sidechain (delayed by
+    // kHostSidechainAlignmentSamples); the loop's gain is applied to the wide-FIR audio path.
+    // keyOversamplers take the key up the audio's own filters, for BUS and for the FETs while they detect on a key
+    // (processFetRange). Other modes leave the feeds idle (LazyUpsampler).
     std::array<LazyUpsampler<MultiCompOversampler>, kMaxChannels> optoOwnDetectorUpsamplers;
     std::array<LazyUpsampler<MultiCompAntiAliasing>, kMaxChannels> keyOversamplers;
     MultiCompTruePeakDetector truePeakDetector;
@@ -333,11 +328,11 @@ private:
     // (one mode runs per block).
     std::array<std::vector<float>, kMaxChannels> audioPhaseBlock, outputPhaseBlock;
     // OPTO block path (processOptoRange): the detector feeds per oversampled
-    // phase, what the pre-stage hands the stage, and the Gain knob per host
-    // sample.
-    std::array<std::vector<float>, kMaxChannels> optoOwnPhaseBlock, optoOwnFeed;
+    // phase, the audio behind the knob's load, what the pre-stage hands the
+    // stage, and the Gain knob per host sample.
+    std::array<std::vector<float>, kMaxChannels> optoOwnPhaseBlock, optoOwnFeed, optoLoadedAudio;
     std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
-    std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
+    std::vector<float> optoKeyScratch, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
     // keyOversamplers' output per oversampled phase (BUS, and the FETs' key), and
     // per host sample what FET BLACK's Transient divides the reduction by, what
