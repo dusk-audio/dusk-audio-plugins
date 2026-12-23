@@ -129,10 +129,6 @@ struct FetBlackVoice
         return (x + x * x * sum) * L::d(s.inverse);
     }
 
-    static bool bendsDetector(const Settings&) noexcept { return false; }
-    template <class L>
-    static typename L::D detected(const Settings&, typename L::D u, typename L::D, typename L::D) noexcept { return u; }
-
     template <class L>
     static typename L::D fromLanes(const double* v) noexcept
     {
@@ -184,7 +180,6 @@ struct FetBlueVoice
     struct Settings
     {
         bool element = false;                       // None has it switched out
-        bool detectorBends = false;                 // the detector reads the second layer of its bend
         float drive = 1.0f, restDb = 0.0f, excess = 0.0f;   // `restDb`: the reduction the element rests at
         double positiveCeiling = kPositiveCeiling, negativeCeiling = -kNegativeCeiling;
         double inputCeiling = kInputCeiling;
@@ -219,7 +214,6 @@ struct FetBlueVoice
             s.negativeCeiling = -kNegativeCeiling / knobs;
             s.positiveCeiling = kPositiveCeiling - kPositiveShare * (kNegativeCeiling + s.negativeCeiling);
             s.inputCeiling = kInputCeiling / knobs;
-            s.detectorBends = c.atSlo;
         }
         else
             outputDb += ratioDb;
@@ -255,18 +249,6 @@ struct FetBlueVoice
             return std::clamp(amplifier(x), s.negativeCeiling, s.positiveCeiling) * s.reference;
         };
         return L::map(one, y, reduction);
-    }
-
-    // What the detector reads for a signal `u` ahead of the gain. At the slow Attack stop, where it charges hardly
-    // anything a cycle, the element's second layer shows in it; elsewhere the loop's own values hold that.
-    static bool bendsDetector(const Settings& s) noexcept { return s.detectorBends; }
-    template <class L>
-    static typename L::D detected(const Settings& s, typename L::D u, typename L::D gain, typename L::D reduction) noexcept
-    {
-        const auto one = [&s](double level, double at) noexcept {
-            return static_cast<double>(fetBlueCell::detectorBend(static_cast<float>(level) * s.drive, reductionDb(s, at), s.excess));
-        };
-        return u * L::map(one, u * gain, reduction);
     }
 };
 
@@ -497,7 +479,6 @@ private:
             d.filter = gatherAll<L>(g, &Channel::filter);
         }
 
-        const bool detectorBent = Voice::bendsDetector(settings);
         for (int i = 0; i < b.samples; ++i)
         {
             std::array<D, Groups> read;
@@ -505,7 +486,6 @@ private:
             {
                 Lanes& d = s[static_cast<size_t>(g)];
                 D x = load<L>(b.detector, g, i);
-                if (detectorBent) x = Voice::template detected<L>(settings, x, d.loop.gain, d.loop.reduction);
                 if constexpr (Voice::kSideChainFilter)
                 {
                     // It sits ahead of the gain, not behind it: what it makes of a hit does not see the gain fall. It runs

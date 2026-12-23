@@ -12,12 +12,12 @@
 // (2026-12-23). A faster host makes the attack slower for the same reason, as on the references: at 192 kHz 0.4 to 0.7 dB
 // more of a hit gets through than at 48 with Attack halfway, 1.8 dB fully clockwise.
 //
-// The rectifier reads y ahead of the curves in the audio path, so the reduction does not depend on the colour (but for
-// one term at FET BLUE's slow Attack stop: FetBlueVoice::detected). Its voltage, `detectorGain` times the level less the
-// threshold, charges the node through the Attack resistor while it stands above it: through the whole of a sample, with
+// The rectifier reads y ahead of the curves in the audio path, so the reduction does not depend on the colour. Its
+// voltage, `detectorGain` times the level less the threshold, charges the node through the Attack resistor while it stands above it: through the whole of a sample, with
 // the audio held and the gain falling as it charges. The node discharges through the
 // Release resistor and shares its charge with a slower memory capacitor. The law turns half of each, over the ratio's
 // bias, into decibels: a parabola across the knee and a line above it.
+// On FET BLUE every charging sample loses a fixed bit of its charge (`lostAt`).
 // Charging stops dead at a ratio's `maximumDb` of reduction; only what the node still passes to the memory goes past that.
 //
 // Fitted on 2026-12-22 to recordings of the references alone: 1 kHz ladders, bursts and releases at 43 Attack and
@@ -73,6 +73,7 @@ struct Loop
     double detectorGain = 1.0, threshold = 1.0, bias = 1.0, asymmetry = 1.0, maximumCharge = 1.0;
     double nodeKeeps = 1.0, nodeFromMemory = 0.0, memoryFromNode = 0.0, memoryKeeps = 1.0;
     double sampleSeconds = 0.0, attackSeconds = 1.0, straight = 1.0;
+    const ChargeLoss* chargeLoss = nullptr;
     double slope = 0.0, kneeNepers = 1.0, kneeCurve = 0.0, lineOffset = 0.0, restNepers = 0.0;
     // `atStop`: Attack is in the detent at its slow end, which has a resistor of its own: the tables' first node.
     // `thresholdGain` scales the detector alone, `rate` is the host's.
@@ -88,6 +89,7 @@ struct Loop
         threshold = r.threshold;
         bias = r.bias;
         asymmetry = r.asymmetry;
+        chargeLoss = r.chargeLoss;
         attackSeconds = 1.0e-3 * read(kAttackResistorNodes, r.attackMs);
         straight = atStop ? 1.0 : 1.0 - (1.0 - attack) * (1.0 - attack) * (1.0 - attack);
         sampleSeconds = 1.0 / rate;
@@ -174,7 +176,9 @@ struct Loop
         if (L::any(charging))
         {
             const D over = L::sel(charging, level * gain / need, K(1.0));
-            const D charge = K(2.0) * volts * (charged<L>(over, volts, x, node) - K(1.0));
+            D charge = K(2.0) * volts * (charged<L>(over, volts, x, node) - K(1.0));
+            if (chargeLoss != nullptr)
+                charge = vmax(charge - L::map([this](double at) noexcept { return lostAt(at); }, reduction), K(0.0));
             const D room = vmax(K(maximumCharge) - memory - node, K(0.0));
             node = node + L::sel(charging, vmin(charge, room), K(0.0));
             volts = K(bias) + K(0.5) * (node + memory);
@@ -188,6 +192,18 @@ struct Loop
         s.memory = L::sel(empty, K(0.0), memory);
         s.reduction = L::sel(empty, K(0.0), reduction);
         s.gain = L::sel(empty, K(1.0), gain);
+    }
+
+    // V of a sample's charge that never arrives, by the nepers of reduction it starts from. It counts where a sample brings
+    // hardly more: at FET BLUE's slow Attack stop, whose steps it holds back at some reductions until the level is up to
+    // 2.5 dB higher.
+    double lostAt(double nepersNow) const noexcept
+    {
+        constexpr double kStepsPerNeper = 4.0 * kDbPerNeper;
+        const ChargeLoss& loss = *chargeLoss;
+        const double at = std::clamp(nepersNow * kStepsPerNeper, 0.0, static_cast<double>(loss.size() - 1) - 1.0e-6);
+        const auto below = static_cast<size_t>(at);
+        return 1.0e-6 * (loss[below] + (at - static_cast<double>(below)) * (loss[below + 1] - loss[below]));
     }
 
     // The share of a state charged under `from` that holds the same reduction here, so that another Ratio takes the

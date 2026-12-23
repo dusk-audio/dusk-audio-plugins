@@ -24,7 +24,7 @@ public:
 
     // Exact poles. Each step's numerator meets the ladder at DC and at the top of the band, and the last zero, three taps,
     // meets the whole curve there and at 10 kHz too: within 0.02 dB of it everywhere from 88.2 kHz up. The sections run in
-    // parallel, so that the loop around them waits for one multiplication.
+    // parallel: a sample waits for one multiplication of the one before.
     void setRate(double rate) noexcept
     {
         constexpr double pi = 3.14159265358979323846;
