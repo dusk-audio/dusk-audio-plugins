@@ -85,7 +85,8 @@ struct Loop
             return atStop ? static_cast<double>(v[0]) : readTable(nodes, v, attack, attack < nodes[1] ? 0 : 1); };
         knobGain = read(kAttackNodes, r.attackGain) * readTable(kReleaseNodes, r.releaseGain, release) * corner(r, atStop, attack, release);
         detectorGain = r.detectorGain * knobGain * thresholdGain;
-        threshold = bias = r.bias;
+        threshold = r.threshold;
+        bias = r.bias;
         asymmetry = r.asymmetry;
         attackSeconds = 1.0e-3 * read(kAttackResistorNodes, r.attackMs);
         straight = atStop ? 1.0 : 1.0 - (1.0 - attack) * (1.0 - attack) * (1.0 - attack);
