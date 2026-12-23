@@ -73,11 +73,18 @@ inline constexpr std::array<ExcessKnot, 18> kExcess{{
 struct CubicKnot { int row; float positive, negative; };
 inline constexpr std::array<CubicKnot, 23> kCubic{{
     {83, -0.0200f, 0.0674f}, {96, -0.0230f, 0.0503f}, {115, -0.0292f, 0.0142f}, {128, -0.0221f, -0.0042f},
-    {137, -0.0141f, -0.0229f}, {160, 0.0041f, -0.0009f}, {173, 0.0177f, 0.0026f}, {189, 0.0317f, -0.0197f},
-    {198, 0.0368f, -0.0116f}, {205, 0.0367f, -0.0362f}, {211, 0.0345f, -0.0170f}, {216, 0.0156f, -0.0543f},
-    {219, 0.0006f, -0.0989f}, {220, -0.0020f, -0.0949f}, {222, 0.0051f, 0.0094f}, {223, -0.0006f, 0.0371f},
-    {224, -0.0083f, 0.0590f}, {225, -0.0232f, 0.1020f}, {226, -0.0327f, 0.1141f}, {228, -0.0494f, 0.1291f},
-    {229, -0.0542f, 0.1343f}, {231, -0.0456f, 0.1337f}, {232, -0.0449f, 0.1336f}}};
+    {137, -0.0141f, -0.0229f}, {148, -0.0044f, -0.0112f}, {160, 0.0041f, -0.0009f}, {173, 0.0177f, 0.0026f},
+    {189, 0.0317f, -0.0197f}, {198, 0.0368f, -0.0116f}, {205, 0.0367f, -0.0362f}, {211, 0.0345f, -0.0170f},
+    {216, 0.0156f, -0.0543f}, {219, 0.0006f, -0.0989f}, {220, -0.0020f, -0.0949f}, {222, 0.0051f, 0.0094f},
+    {224, 0.0267f, 0.0871f}, {225, 0.0490f, 0.1600f}, {226, 0.0441f, 0.1758f}, {228, 0.0274f, 0.1908f},
+    {229, 0.0226f, 0.1960f}, {231, 0.0312f, 0.1954f}, {232, 0.0319f, 0.1953f}}};
+
+// What goes with `excess` in `cubic`, over the rows above the 4:1 button's rest: five pairs of buttons rest up there, and
+// bend so until something charges the detector. At Attack's slow stop, where the knobs ask for up to 1.8 times the gain,
+// that lasts for several cycles of a hit. One pair of values serves the five (first half cycles of bursts from rest at
+// three slow Attacks, within 0.07 dB up to 20:1's threshold, 0.15 for 2:1 with 20:1).
+inline constexpr int kFirstRowAtRest = 226;
+inline constexpr float kRestExcessPositive = -0.3775f, kRestExcessNegative = -0.2051f;
 
 template <class Knot, size_t N>
 constexpr float readKnots(const std::array<Knot, N>& knots, float Knot::* value, int row) noexcept
@@ -90,10 +97,11 @@ constexpr float readKnots(const std::array<Knot, N>& knots, float Knot::* value,
     return low.*value + (high.*value - low.*value) * static_cast<float>(row - low.row) / static_cast<float>(high.row - low.row);
 }
 
-// Everything at one gain, by side: the share a sample of size a is raised by is level + a (slope + excess * more + a square).
+// Everything at one gain, by side: the share a sample of size a is raised by is
+// level + a (slope + excess * more + a (square + excess * moreSquare)).
 struct Row
 {
-    struct Side { float slope, more, square; } positive, negative;
+    struct Side { float slope, more, square, moreSquare; } positive, negative;
     float level;
 };
 inline constexpr std::array<Row, kRows + 1> kTable = [] {
@@ -103,8 +111,10 @@ inline constexpr std::array<Row, kRows + 1> kTable = [] {
         const int row = std::min(i, kRows - 1);   // the last one twice, for the interval above it
         const float even = readKnots(kElement, &ElementKnot::even, row), odd = readKnots(kElement, &ElementKnot::odd, row);
         const float moreEven = readKnots(kExcess, &ExcessKnot::even, row), moreOdd = readKnots(kExcess, &ExcessKnot::odd, row);
-        table[static_cast<size_t>(i)] = {{odd + even, moreOdd + moreEven, readKnots(kCubic, &CubicKnot::positive, row)},
-                                         {odd - even, moreOdd - moreEven, readKnots(kCubic, &CubicKnot::negative, row)},
+        const float cubicUp = readKnots(kCubic, &CubicKnot::positive, row), cubicDown = readKnots(kCubic, &CubicKnot::negative, row);
+        const bool rests = row >= kFirstRowAtRest;
+        table[static_cast<size_t>(i)] = {{odd + even, moreOdd + moreEven, cubicUp, rests ? kRestExcessPositive : 0.0f},
+                                         {odd - even, moreOdd - moreEven, cubicDown, rests ? kRestExcessNegative : 0.0f},
                                          readKnots(kElement, &ElementKnot::level, row)};
     }
     return table;
@@ -143,7 +153,7 @@ inline constexpr float kFloor = -0.6f;
 inline float bend(float x, float gain, float excess) noexcept
 {
     const Place at(x, gain);
-    const float unit = 1.0f + at.level(), square = at.read(&Row::Side::square);
+    const float unit = 1.0f + at.level(), square = at.read(&Row::Side::square) + excess * at.read(&Row::Side::moreSquare);
     const float slope = at.read(&Row::Side::slope) + excess * at.read(&Row::Side::more);
     const auto bent = [&](float size) noexcept { return size * (unit + size * (slope + size * square)); };
     const float size = std::abs(x);

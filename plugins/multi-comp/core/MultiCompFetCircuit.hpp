@@ -81,13 +81,13 @@ struct Loop
         attack = std::clamp(attack, 0.0, 1.0);
         release = std::clamp(release, 0.0, 1.0);
         // (Between the first two nodes the curve is theirs alone: a detent ends at the second.)
-        const auto read = [&](const std::array<float, kAttackNodes.size()>& v) noexcept {
-            return atStop ? static_cast<double>(v[0]) : readTable(kAttackNodes, v, attack, attack < kAttackNodes[1] ? 0 : 1); };
-        knobGain = read(r.attackGain) * readTable(kReleaseNodes, r.releaseGain, release) * corner(r, atStop, attack, release);
+        const auto read = [&](const auto& nodes, const auto& v) noexcept {
+            return atStop ? static_cast<double>(v[0]) : readTable(nodes, v, attack, attack < nodes[1] ? 0 : 1); };
+        knobGain = read(kAttackNodes, r.attackGain) * readTable(kReleaseNodes, r.releaseGain, release) * corner(r, atStop, attack, release);
         detectorGain = r.detectorGain * knobGain * thresholdGain;
         threshold = bias = r.bias;
         asymmetry = r.asymmetry;
-        attackSeconds = 1.0e-3 * read(r.attackMs);
+        attackSeconds = 1.0e-3 * read(kAttackResistorNodes, r.attackMs);
         straight = atStop ? 1.0 : 1.0 - (1.0 - attack) * (1.0 - attack) * (1.0 - attack);
         sampleSeconds = 1.0 / rate;
         // The Release pot: a resistor that falls evenly over its middle and stands still at both ends.

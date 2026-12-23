@@ -9,8 +9,10 @@
 namespace duskaudio::fetCircuit
 {
 // Where the knob tables were read. The Attack pot stands still up to .075 and starts over .02 further on. The first node
-// is the slow stop, which on FET BLUE is a detent of its own up to the second.
+// is the slow stop, which on FET BLUE is a detent of its own up to the second. The resistor reaches its end just before
+// the knob does, the detector's gain does not.
 inline constexpr std::array<double, 15> kAttackNodes{{0.0, 0.005, 0.075, 0.095, 0.125, 0.1875, 0.25, 0.375, 0.5, 0.625, 0.75, 0.8125, 0.875, 0.9375, 1.0}};
+inline constexpr auto kAttackResistorNodes = [] { auto nodes = kAttackNodes; nodes.back() = 0.9721; return nodes; }();
 inline constexpr double kNominalRelease = 0.66595458984375;
 inline constexpr std::array<double, 12> kReleaseNodes{{0.0, 0.0625, 0.125, 0.25, 0.375, 0.5, 0.58, kNominalRelease, 0.75, 0.85, 0.95, 1.0}};
 

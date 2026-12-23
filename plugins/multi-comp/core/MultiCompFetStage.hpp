@@ -8,6 +8,7 @@
 // channel's arithmetic is the same either way.
 #pragma once
 
+#include "MultiCompFetBlackBend.hpp"
 #include "MultiCompFetBlueCellLaw.hpp"
 #include "MultiCompFetCircuit.hpp"
 #include "MultiCompFetSideChainFilter.hpp"
@@ -78,60 +79,25 @@ struct FetBlackVoice
         -0.150000f, 0.000000f}};
     static constexpr float kInputTrimDb = 31.3535f, kOutputTrimDb = 12.8464f;
 
-    // The output stage ahead of OUTPUT, on the gain's product x over the level the loop holds it to: the element's own even
-    // and odd terms, which follow the reduction G, and the amplifier's fifth, x + even(G) x^2 + odd(G) x^3 + fifth x^5; then
-    // straight on for `kStraight` of the way to a ceiling and level into it along a parabola. The terms are the settled
-    // harmonics', the rest is read off the first crests after silence, up to four times over the ceilings, both ways up.
-    // One stage serves every Ratio, which differ in the level they bring to it: theirs over 4:1's is `kStageLevel`.
-    static constexpr std::array<double, kRatios> kStageLevel{{1.0, 1.0475, 1.068, 1.117, 0.82}};
-    static constexpr std::array<double, 16> kColourReductionsDb{{0.0, 1.0, 2.5, 5.0, 7.5, 10.0, 13.0, 16.0, 19.0, 22.0, 24.0, 27.0, 29.0, 31.0, 33.5, 34.5}};
-    static constexpr std::array<double, 16> kEven{{-.0104, -.0088, -.0072, -.0049, -.0020, .0009, .0052, .0094, .0140, .0205, .0252, .0362, .0442, .0450, .0456, .0458}};
-    static constexpr std::array<double, 16> kOdd{{-.0299, -.0314, -.0321, -.0314, -.0314, -.0300, -.0262, -.0193, -.0100, -.0020, .0004, -.0018, -.0027, .0023, .0057, .0101}};
-    static constexpr double kFifth = .0021, kColourLimit = 5.0;   // past the limit the bend holds: the ceilings are nearer
-    static constexpr double kPositiveCeiling = 2.898, kNegativeCeiling = 2.435, kStraight = .565;
-    // All buttons hold the element in a state of its own until something charges the detector: other terms, and ceilings that
-    // stop it dead, in the same unit. The first dB of reduction brings it onto the curve above. Below `lowest` the terms
-    // would turn back.
-    struct Rest { double even, odd, fourth, fifth, lowest, highest, negativeCeiling, positiveCeiling; };
-    static constexpr Rest kAllAtRest{-.0186, -.01763, .00245, -.00026, -3.348, 3.9, -2.403, 2.810};
-    // The terms on an even grid, half a dB apart, up to where the deepest fitted slope ends.
-    static constexpr int kColourSteps = 69;
-    struct Terms { double even, odd, lowest; };   // the negative side is level below `lowest`, where it would turn back
-    static constexpr std::array<Terms, kColourSteps + 1> kColourTerms = [] {
-        std::array<Terms, kColourSteps + 1> terms{};
-        for (int i = 0; i <= kColourSteps; ++i)
-        {
-            const double x = 0.5 * i;
-            size_t k = 0;
-            while (k + 2 < kColourReductionsDb.size() && x > kColourReductionsDb[k + 1]) ++k;
-            const double way = (x - kColourReductionsDb[k]) / (kColourReductionsDb[k + 1] - kColourReductionsDb[k]);
-            Terms& t = terms[static_cast<size_t>(i)];
-            t = {kEven[k] + way * (kEven[k + 1] - kEven[k]), kOdd[k] + way * (kOdd[k + 1] - kOdd[k]), 0.0};
-            const auto slope = [&](double y) { return 1.0 + y * (2.0 * t.even + y * (3.0 * t.odd + y * y * 5.0 * kFifth)); };
-            // Down in small steps to where the slope passes zero, if it does, and then halving in on it.
-            double falling = 0.0;
-            while (falling > -kColourLimit && slope(falling) >= 0.0) { t.lowest = falling; falling -= 0.0625; }
-            if (falling <= -kColourLimit) t.lowest = -kColourLimit;
-            else for (int n = 0; n < 16; ++n) { const double y = 0.5 * (t.lowest + falling); (slope(y) > 0.0 ? t.lowest : falling) = y; }
-        }
-        return terms;
-    }();
-
+    // The output stage ahead of OUTPUT is one curve for every Ratio, on the gain's product over the level the loop holds it
+    // to: MultiCompFetBlackBend.hpp.
     struct Settings
     {
         double scale = 1.0, inverse = 1.0, lineScale = 1.0;
-        bool restApart = false;   // the element's state at rest is not the common curve's
+        double rest = 0.0;   // where on the curve the element rests, in its table's steps
     };
 
     static const fetCircuit::Ratio& ratio(int position) noexcept { return fetCircuit::kBlackRatios[static_cast<size_t>(position)]; }
     static bool compresses(int) noexcept { return true; }
 
-    // All buttons play 1.2 dB louder below the threshold. Returns the settings; inputDb and outputDb may be moved.
+    // All buttons rest further up the element's curve and play louder by it. Returns the settings; inputDb and outputDb may be
+    // moved.
     static Settings settings(const FetControls& c, double knobGain, float& inputDb, float&) noexcept
     {
-        if (c.ratio == kAllButtons) inputDb += 1.2f;
-        const double level = knobGain / kStageLevel[static_cast<size_t>(c.ratio)];
-        return {level, 1.0 / level, 1.0, c.ratio == kAllButtons};
+        const bool all = c.ratio == kAllButtons;
+        if (all) inputDb += static_cast<float>(fetBlackBend::kAllAbove);
+        const double level = knobGain / fetBlackBend::kLevels[static_cast<size_t>(c.ratio)];
+        return {level, 1.0 / level, 1.0, all ? 0.0 : fetBlackBend::kAllAbove * fetBlackBend::kStepsPerDb};
     }
 
     // What the colour follows: nepers of reduction.
@@ -144,38 +110,23 @@ struct FetBlackVoice
     static typename L::D colour(const Settings& s, typename L::D y, typename L::D reduction) noexcept
     {
         using D = typename L::D;
-        const auto K = [](double x) noexcept { return L::d(x); };
-        const auto clamp = [](D x, D low, D high) noexcept { return lanes::vmin(lanes::vmax(x, low), high); };
-        double even[L::kLanes], odd[L::kLanes], lowest[L::kLanes];
+        namespace bend = fetBlackBend;
+        constexpr double kLast = static_cast<double>(bend::kSteps) - 1.0e-6;
+        double held[bend::kValues][L::kLanes];
         for (int k = 0; k < L::kLanes; ++k)
         {
-            const double at = std::min(2.0 * fetCircuit::Loop::kDbPerNeper * L::lane(reduction, k), kColourSteps - 1.0e-6);
+            const double wanted = s.rest + bend::kStepsPerDb * fetCircuit::Loop::kDbPerNeper * L::lane(reduction, k);
+            const double at = wanted < kLast ? wanted : kLast;
             const auto i = static_cast<size_t>(at);
             const double way = at - static_cast<double>(i);
-            const Terms &here = kColourTerms[i], &next = kColourTerms[i + 1];
-            even[k] = here.even + way * (next.even - here.even);
-            odd[k] = here.odd + way * (next.odd - here.odd);
-            lowest[k] = here.lowest + way * (next.lowest - here.lowest);
+            const bend::Values &here = bend::kGrid[i], &next = bend::kGrid[i + 1];
+            for (size_t v = 0; v < bend::kValues; ++v) held[v][k] = here[v] + way * (next[v] - here[v]);
         }
-        const D driven = y * K(s.scale), x = clamp(driven, fromLanes<L>(lowest), K(kColourLimit)), x2 = x * x;
-        const D bent = x + x2 * (fromLanes<L>(even) + x * (fromLanes<L>(odd) + x2 * K(kFifth)));
-        constexpr double up = kStraight * kPositiveCeiling, down = kStraight * kNegativeCeiling;
-        const auto over = [&](D past, double room) noexcept {   // `past` the straight part, with `room` left to the ceiling
-            const D by = clamp(past, K(0.0), K(2.0 * room));
-            return by * (K(1.0) - by * K(0.25 / room));
-        };
-        D out = clamp(bent, K(-down), K(up)) + over(bent - K(up), kPositiveCeiling - up)
-            - over(K(-down) - bent, kNegativeCeiling - down);
-        const D firstDb = K(1.0) - reduction * K(fetCircuit::Loop::kDbPerNeper);
-        if (s.restApart && L::any(firstDb > K(0.0)))
-        {
-            constexpr Rest r = kAllAtRest;
-            const D z = clamp(driven, K(r.lowest), K(r.highest));
-            const D apart = clamp(z + z * z * (K(r.even) + z * (K(r.odd) + z * (K(r.fourth) + z * K(r.fifth)))),
-                                  K(r.negativeCeiling), K(r.positiveCeiling));
-            out = out + clamp(firstDb, K(0.0), K(1.0)) * (apart - out);
-        }
-        return out * K(s.inverse);
+        const auto value = [&held](size_t v) noexcept { return fromLanes<L>(held[v]); };
+        const D x = lanes::vmin(lanes::vmax(y * L::d(s.scale), -value(bend::kPowers)), value(bend::kPowers + 1));
+        D sum = value(bend::kPowers - 1);
+        for (size_t v = bend::kPowers - 1; v-- > 0;) sum = sum * x + value(v);
+        return (x + x * x * sum) * L::d(s.inverse);
     }
 
     static bool bendsDetector(const Settings&) noexcept { return false; }
