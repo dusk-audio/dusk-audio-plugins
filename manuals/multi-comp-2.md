@@ -172,6 +172,7 @@ The OPTO face is shown in the Overview.
 - **METER keys:** INPUT, OUTPUT or GR (default). INPUT and OUTPUT read peak level with 0 on the DECIBELS scale at -12 dBFS. The choice is not saved with the session.
 - **MIX:** set screw, 0 to 100%, default 100%.
 - VCA has no attack or release controls: its timing follows the reference's program-dependent detector.
+- The compressor runs at the host rate, like its reference, so OVERSAMPLING only affects DRIVE here.
 
 ### BUS
 
@@ -263,7 +264,7 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 
 **PROCESSING**
 
-- **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the compressor and DRIVE at two or four times the host rate to keep their distortion from aliasing; 4X costs the most CPU. OPTO and FET BLACK were tuned at 2X; FET BLUE runs its amplifier at 4X at either setting, like its reference. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample.
+- **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the compressor and DRIVE at two or four times the host rate to keep their distortion from aliasing; 4X costs the most CPU. OPTO and FET BLACK were tuned at 2X; FET BLUE runs its amplifier at 4X at either setting, like its reference. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample, and in VCA while DRIVE is OFF.
 - **TRUE PEAK:** off by default, with 4X (default) or 8X precision. The detector reads true peaks, including those that fall between samples, instead of the sample values. It changes what triggers the compression, not the audio. In MULTIBAND it applies only while EXTERNAL KEY is in use.
 - **ANALOG NOISE:** off by default. Adds a faint hiss, about -85 dBFS RMS, in every mode except DIGITAL and MULTIBAND.
 

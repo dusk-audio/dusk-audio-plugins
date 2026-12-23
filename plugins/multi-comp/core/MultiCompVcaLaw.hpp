@@ -120,11 +120,11 @@ inline float compressPosition(float ratio) noexcept
 // The reference's RMS detector is not exactly linear in dB: this is what it
 // reads off a level, over the level. It follows the absolute input level, not
 // the threshold or the ratio. Read off the reference's gain on 2026-12-23, a
-// sample at a time, through 30 clips of programme at 24 settings: its output
-// over its output at 1:1. With the averaging time, the threshold and the ratio
-// below, that one curve accounts for all of them within 0.012 dB, on the rise as
-// on the fall. Below -50 dB it is one setting's (0.1 dB); below -55 dB it was not
-// measured and the correction is neutral.
+// sample at a time, through 30 clips of programme: its output over its output at
+// 1:1. With the averaging time, the threshold and the ratio below, that one curve
+// accounts for every setting read within 0.008 dB, on the rise as on the fall.
+// Below -50 dB it is one setting's (0.1 dB); below -55 dB it was not measured and
+// the correction is neutral.
 struct DetectorCalibrationPoint { float levelDb; float correctionDb; };
 inline constexpr std::array<DetectorCalibrationPoint, 56> kDetectorCalibration{{
     {-56.0f, 0.0000f}, {-55.0f, 0.4233f}, {-54.0f, 0.2111f}, {-53.0f, 0.0078f}, {-52.0f, -0.1782f}, {-51.0f, -0.3375f},

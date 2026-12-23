@@ -1817,12 +1817,14 @@ private:
         drawerKnob(dl, "##set_sc_high_gain", pid(ParamId::ScHighGain), L::highGainX, L::rowAKnobY, "HIGH GAIN", true);
 
         drawerHeading(dl, L::processingX0, L::processingX1, L::rowA, "PROCESSING");
-        // Studio VCA runs at the host rate at every setting and Multiband runs no oversampler.
+        // Studio VCA runs at the host rate at every setting, VCA too unless DRIVE is on, and Multiband runs no oversampler.
+        const bool oversamplingApplies = mode != 5 && mode != 7 && (mode != 2
+            || (values[pid(ParamId::Distortion)] > 0.5f && values[pid(ParamId::DistortionAmount)] > 0.0f));
         panel.text(dl, L::processingToggleX0, row1 + 6.0f, L::legendSize, colourWithAlpha(DrawerTheme::legend,
-                   mode == 5 || mode == 7 ? 0.4f : 1.0f), "OVERSAMPLING", -1, true);
+                   oversamplingApplies ? 1.0f : 0.4f), "OVERSAMPLING", -1, true);
         static constexpr const char* kOversamplingShort[3] = {"OFF", "2X", "4X"};
         drawerSegments(dl, "##set_os", pid(ParamId::Oversampling), L::processingSegmentsX, row1,
-                       L::processingSegmentW, kOversamplingShort, 3, false, mode != 5 && mode != 7);
+                       L::processingSegmentW, kOversamplingShort, 3, false, oversamplingApplies);
         // On an external key the plugin actually has, or on the track where the mode detects it as host samples.
         const bool truePeakApplies = duskaudio::truePeakApplies(static_cast<duskaudio::MultiCompMode>(mode), externalKeyInUse());
         illuminatedToggle(dl, "##set_tp", pid(ParamId::TruePeakEnable), L::processingToggleX0, row2,
