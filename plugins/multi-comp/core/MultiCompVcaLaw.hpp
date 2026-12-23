@@ -25,6 +25,11 @@ inline constexpr float kThresholdMinDb = -55.0f;
 inline constexpr float kThresholdMaxDb = 0.0f;
 inline constexpr float kThresholdDefaultDb = -27.0f;   // reference default 0.509064
 
+// What the detector's level is held against, in dB of a sine's peak: the knob's
+// own scale is 0.2% short of its text. Found with the detector's curve below,
+// 24 settings from -55 to -12 dB, within 0.004 dB above -50.
+inline constexpr float appliedThresholdDb(float knobDb) noexcept { return 0.99828f * knobDb + 0.2355f; }
+
 // COMPRESSION: knob position 0..100 (%) to the ratio the device APPLIES,
 // measured as a 6 dB input step (-12 -> -6 dBFS, 15-21 dB over threshold)
 // over the output step at 21 regular positions plus the held-out 97.5 %
@@ -33,8 +38,10 @@ inline constexpr float kThresholdDefaultDb = -27.0f;   // reference default 0.50
 // 90 %), so the measured table is the law. At the INF stop the reference's
 // output actually falls slightly with input: from -12 to -6 dBFS it drops
 // 0.070243 dB at each of three thresholds, i.e. a -0.011707 dB/dB slope or
-// -85.418:1 (the read-out shows INF). Between points the ratio is interpolated
-// linearly in 1/ratio (slope), the quantity a compressor applies.
+// -85.418:1 (the read-out shows INF). Between points a cubic runs through
+// position / (1 - 1/ratio), which is almost a straight line over the whole
+// knob: 11 positions between the points, read off programme on 2026-12-23,
+// agree within 0.15% of the reduction.
 struct CompressPoint { float position; float ratio; };
 inline constexpr std::array<CompressPoint, 22> kCompressLaw{{
     {0.0f, 1.000f},
@@ -69,19 +76,21 @@ inline constexpr float lawSlope(float ratio) noexcept
 inline float compressSlope(float position) noexcept
 {
     const float p = std::clamp(position, 0.0f, 100.0f);
-    for (size_t i = 1; i < kCompressLaw.size(); ++i)
+    size_t upper = 1;
+    while (p > kCompressLaw[upper].position) ++upper;
+    if (p == kCompressLaw[upper].position) return lawSlope(kCompressLaw[upper].ratio);
+    // The four points around it, all of them off the stop at 0, where the quantity is 0 over 0.
+    const size_t first = std::clamp<size_t>(upper, 3, kCompressLaw.size() - 2) - 2;
+    float curve = 0.0f;
+    for (size_t i = first; i < first + 4; ++i)
     {
-        const auto& a = kCompressLaw[i - 1];
-        const auto& b = kCompressLaw[i];
-        if (p <= b.position)
-        {
-            const float t = (p - a.position) / (b.position - a.position);
-            const float sa = lawSlope(a.ratio);
-            const float sb = lawSlope(b.ratio);
-            return sa + (sb - sa) * t;
-        }
+        float weight = 1.0f;
+        for (size_t j = first; j < first + 4; ++j)
+            if (j != i)
+                weight *= (p - kCompressLaw[j].position) / (kCompressLaw[i].position - kCompressLaw[j].position);
+        curve += weight * kCompressLaw[i].position / (1.0f - lawSlope(kCompressLaw[i].ratio));
     }
-    return lawSlope(kCompressLaw.back().ratio);
+    return 1.0f - p / curve;
 }
 
 // Ratio for a knob position; reads as infinite from the point the slope
@@ -99,37 +108,35 @@ inline float compressPosition(float ratio) noexcept
     if (!(ratio > 1.0f)) return 0.0f;
     if (std::isinf(ratio)) return 100.0f;
     const float slope = 1.0f / ratio;
-    for (size_t i = 1; i < kCompressLaw.size(); ++i)
+    float below = 0.0f, above = 100.0f;   // the slope falls all the way
+    for (int i = 0; i < 30; ++i)
     {
-        const auto& a = kCompressLaw[i - 1];
-        const auto& b = kCompressLaw[i];
-        const float sa = lawSlope(a.ratio);
-        const float sb = lawSlope(b.ratio);
-        if (slope <= sa && slope >= sb)
-        {
-            const float t = (sa - sb) > 0.0f ? (sa - slope) / (sa - sb) : 0.0f;
-            return a.position + (b.position - a.position) * t;
-        }
+        const float middle = 0.5f * (below + above);
+        (compressSlope(middle) > slope ? below : above) = middle;
     }
-    return 100.0f;
+    return 0.5f * (below + above);
 }
 
-// The reference's RMS detector is not exactly linear in dB. Dense 1 dB
-// sweeps at threshold positions 0, 0.25 and 0.509064 showed that the
-// ratio-normalised residual follows absolute input level, not threshold or
-// ratio: the same correction fitted at 4:1, combined with the directly
-// measured Inf-stop slope above, predicts the held-out Inf curves within
-// 0.017 dB. These points are a reduced linear interpolation of that 4:1 fit.
-// Below the measured onset the correction is neutral; above the measured
-// range it is held rather than extrapolated.
+// The reference's RMS detector is not exactly linear in dB: this is what it
+// reads off a level, over the level. It follows the absolute input level, not
+// the threshold or the ratio. Read off the reference's gain on 2026-12-23, a
+// sample at a time, through 30 clips of programme at 24 settings: its output
+// over its output at 1:1. With the averaging time, the threshold and the ratio
+// below, that one curve accounts for all of them within 0.012 dB, on the rise as
+// on the fall. Below -50 dB it is one setting's (0.1 dB); below -55 dB it was not
+// measured and the correction is neutral.
 struct DetectorCalibrationPoint { float levelDb; float correctionDb; };
-inline constexpr std::array<DetectorCalibrationPoint, 18> kDetectorCalibration{{
-    {-56.0f, 0.0000f}, {-55.0f, 0.4237f}, {-54.0f, 0.1705f},
-    {-52.0f, -0.2395f}, {-50.0f, -0.5287f}, {-48.0f, -0.7115f},
-    {-46.0f, -0.8128f}, {-44.0f, -0.8555f}, {-42.0f, -0.8425f},
-    {-40.0f, -0.7701f}, {-36.0f, -0.6011f}, {-32.0f, -0.3873f},
-    {-28.0f, -0.1744f}, {-24.0f, 0.0282f}, {-20.0f, 0.1538f},
-    {-16.0f, 0.2235f}, {-14.0f, 0.2401f}, {0.0f, 0.2401f},
+inline constexpr std::array<DetectorCalibrationPoint, 56> kDetectorCalibration{{
+    {-56.0f, 0.0000f}, {-55.0f, 0.4233f}, {-54.0f, 0.2111f}, {-53.0f, 0.0078f}, {-52.0f, -0.1782f}, {-51.0f, -0.3375f},
+    {-50.0f, -0.4651f}, {-49.0f, -0.5634f}, {-48.0f, -0.6380f}, {-47.0f, -0.6932f}, {-46.0f, -0.7305f}, {-45.0f, -0.7519f},
+    {-44.0f, -0.7601f}, {-43.0f, -0.7635f}, {-42.0f, -0.7581f}, {-41.0f, -0.7434f}, {-40.0f, -0.7255f}, {-39.0f, -0.6806f},
+    {-38.0f, -0.6417f}, {-37.0f, -0.6045f}, {-36.0f, -0.5562f}, {-35.0f, -0.5047f}, {-34.0f, -0.4528f}, {-33.0f, -0.4003f},
+    {-32.0f, -0.3517f}, {-31.0f, -0.2971f}, {-30.0f, -0.2466f}, {-29.0f, -0.1970f}, {-28.0f, -0.1476f}, {-27.0f, -0.1003f},
+    {-26.0f, -0.0561f}, {-25.0f, -0.0165f}, {-24.0f, 0.0216f}, {-23.0f, 0.0585f}, {-22.0f, 0.0907f}, {-21.0f, 0.1201f},
+    {-20.0f, 0.1455f}, {-19.0f, 0.1682f}, {-18.0f, 0.1877f}, {-17.0f, 0.2040f}, {-16.0f, 0.2170f}, {-15.0f, 0.2281f},
+    {-14.0f, 0.2354f}, {-13.0f, 0.2401f}, {-12.0f, 0.2428f}, {-11.0f, 0.2424f}, {-10.0f, 0.2433f}, {-9.0f, 0.2413f},
+    {-8.0f, 0.2413f}, {-7.0f, 0.2378f}, {-6.0f, 0.2404f}, {-5.0f, 0.2513f}, {-4.0f, 0.2597f}, {-3.0f, 0.2742f},
+    {-2.0f, 0.2849f}, {0.0f, 0.3063f},
 }};
 
 // 2026-10-11: independent Q FIT 1 kHz positive input levels, two ratios
@@ -137,7 +144,7 @@ inline constexpr std::array<DetectorCalibrationPoint, 18> kDetectorCalibration{{
 // hold misses 2.361935 dB at +15 dB. Preserve the old domain through 0 dB.
 inline constexpr float kHotDetectorCalibrationStrength = 1.0f;
 inline constexpr std::array<DetectorCalibrationPoint, 6> kHotDetectorCalibration{{
-    {0.0f, 0.2401f},
+    {0.0f, 0.3063f},
     {3.0f, 0.3871333165921654f},
     {6.0f, 0.6474051045335686f},
     {9.0f, 1.0665004629175474f},
@@ -249,24 +256,21 @@ inline float detectorCorrectionDb(float inputPeakDb) noexcept
     return detectorSegmentCorrectionDb(kDetectorSegments[static_cast<size_t>(row)], inputPeakDb);
 }
 
-// DETECTOR ONSET: the reference's RMS state cannot climb faster than a fixed
-// rate, and it climbs from a floor. Stepping a 1 kHz tone out of digital
-// silence, its gain stays at unity for 0.54 ms at any step level from -24 to
-// 0 dBFS (26-28 samples at 48 kHz, 52-55 at 96 kHz); a pedestal far below
-// threshold shortens that (8 samples from -60 dBFS, 2-3 from -50), and for
-// several milliseconds afterwards the unit reduces as if the energy of that
-// first half-millisecond had never arrived (-2.3 / -1.1 / -0.7 dB less GR over
-// the next three cycles). One rule reproduces all of it: the power
-// integrator's state rises by at most kDetectorRiseDbPerMs, from
-// kDetectorFloorDb, and energy beyond the limit is discarded. Fitted
-// 2026-09-11 to 28 stepped probes (dusk-audio-tools
-// plugins/MultiComp/tests/programme_parity/vca: fit_onset_state.py): first
-// cycle within 0.9 dB, the next three within 0.2 dB (previously up to 13 dB
-// and 3.8 dB), confirmed unchanged in time at 96 kHz. Steady state, release
-// and steps from a -40 dBFS pedestal are unaffected: the limit binds only
-// while the state is far below the arriving power.
-inline constexpr float kDetectorRiseDbPerMs = 84.5467219f;
-inline constexpr float kDetectorFloorDb = -91.1694352f;
+// DETECTOR: the reference averages in the log domain. With P its mean square and x a sample, each host sample moves
+//
+//     ln P by (min(x^2 / P, kDetectorMostOver) - 1) / (kDetectorSeconds fs),
+//
+// and P stops at kDetectorFloorDb. A plain one-pole average of x^2 moves ln P by the logarithm of one plus that: up to 6%
+// less while a hit stands 25 dB over it. The step was read off the reference's own gain, sample by sample, through 30
+// clips: it holds from 20 dB under the average to 24 dB over, the sample itself being all that enters.
+//
+// The time is where the level curve above reads the same on the rise as on the fall, within 0.02 ms. The other two show
+// at the onset of a tone out of silence only: the gain stays at unity for half a millisecond, whatever the step's level,
+// and what comes in meanwhile is lost to the average. They were fitted to steps of 1 kHz out of silence and out of
+// pedestals at -60 and -40 dB RMS, at 48 and 96 kHz: 0.12 dB rms over the first four cycles.
+inline constexpr double kDetectorSeconds = 0.03469;
+inline constexpr double kDetectorMostOver = 645.0;
+inline constexpr double kDetectorFloorDb = -91.89;
 
 // OUTPUT GAIN: linear -20..+20 dB (probe_gain_law.py: matches the read-back to
 // 0.003 dB at every position) -- identical to the existing vca_output law.

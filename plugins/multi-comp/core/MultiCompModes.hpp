@@ -305,7 +305,7 @@ public:
     {
         const auto& a = vca[0];
         const auto& b = vca[1];
-        return a.rms == b.rms && a.envelope == b.envelope;
+        return a.power == b.power && a.envelope == b.envelope;
     }
 
     void mirrorVcaDetector() noexcept { vca[1] = vca[0]; }
@@ -321,20 +321,21 @@ public:
     {
         if (numSamples <= 0) return;
         auto& d = vca[static_cast<size_t>(std::clamp(ch, 0, 1))];
-        const float rmsCoeff = vcaRmsCoeff, oneMinusCoeff = 1.0f - vcaRmsCoeff;
-        const float floorPower = vcaDetectorFloorPower, rise = vcaDetectorRise;
-        float rms = d.rms;
+        const double step = vcaDetectorStep, floorPower = vcaDetectorFloorPower;
+        double power = std::max(d.power, floorPower);
         for (int i = 0; i < numSamples; ++i)
         {
-            // The state climbs at most vcaDetectorRise per sample from its floor; energy arriving faster is discarded
-            // (MultiCompVcaLaw.hpp, DETECTOR ONSET).
-            const float previous = std::max(rms, floorPower);
-            rms = std::min(previous * rmsCoeff + sidechain[i] * sidechain[i] * oneMinusCoeff, previous * rise);
-            // A finite but absurd input (|x| > 1.8e19) overflows the power: the integrator recharges from the floor.
-            if (!std::isfinite(rms)) rms = 0.0f;
-            gains[i] = rms;
+            // MultiCompVcaLaw.hpp, DETECTOR.
+            const double sample = sidechain[i], ratio = sample * sample / power;
+            const double nepers = step * ((ratio < vcaLaw::kDetectorMostOver ? ratio : vcaLaw::kDetectorMostOver) - 1.0);
+            // exp(nepers) within 1e-7: the step cannot pass 0.45, from 41 kHz up.
+            power *= 1.0 + nepers * (1.0 + nepers * (1.0 / 2.0) * (1.0 + nepers * (1.0 / 3.0) * (1.0 + nepers * (1.0 / 4.0)
+                         * (1.0 + nepers * (1.0 / 5.0) * (1.0 + nepers * (1.0 / 6.0))))));
+            power = std::max(power, floorPower);
+            gains[i] = static_cast<float>(power);
         }
-        d.rms = rms;
+        // Seconds of an absurd input (over 1e15) would leave an average that takes seconds more to fall.
+        d.power = power < 1.0e30 ? power : floorPower;
         vcaLawGains(gains, gains, numSamples, vcaThresholdDb(p), vcaSlopeFor(p));
         d.envelope = gains[numSamples - 1];
     }
@@ -901,7 +902,7 @@ private:
         bool shortEventEnabled = false;
         bool shortEventConsumed = false;
     };
-    struct VCAState { float envelope = 1, rms = 0; };
+    struct VCAState { float envelope = 1; double power = 0.0; };
     struct BusState
     {
         // The side chain's timing capacitors, in dB: their voltage is the control, in double because a gain round trip
@@ -1018,14 +1019,7 @@ private:
     float optoInvSampleRate = 1.0f / 48000.0f;
     float optoMakeupKnob = std::numeric_limits<float>::quiet_NaN(), optoMakeup = 1.0f;   // processOptoPreStage()
     std::vector<float> optoStageScratch;   // optoStageBlock()
-    // VCA detector onset limit (MultiCompVcaLaw.hpp), refreshed with the rate.
-    float vcaDetectorFloorPower = 0.0f, vcaDetectorRise = 1.0f;
-    // The averaging time of the detector's mean square, read off the reference's
-    // gain sample by sample through drum and programme onsets, both in the host's
-    // rate: 34.3 to 34.75 ms serve single clips best, one constant for the rise and
-    // the fall serves them as well as two.
-    static constexpr float kVcaRmsSeconds = 0.0344f;
-    float vcaRmsCoeff = 0.0f;   // host-rate pole of the RMS integrator, refreshed with the rate
+    double vcaDetectorStep = 0.0, vcaDetectorFloorPower = 0.0;   // MultiCompVcaLaw.hpp, DETECTOR; refreshed with the rate
     // The COMPRESSION law and the output gain only move with their knobs; the
     // per-sample path reads them through these one-entry caches.
     float vcaSlopePosition = std::numeric_limits<float>::quiet_NaN(), vcaSlope = 0.0f;
@@ -1094,10 +1088,9 @@ private:
             filter.prepare(sr, kOptoPreHighPassHz, kOptoPreHighPassQ);
         for (auto& filter : optoPostHighPass)
             filter.prepare(sr, kOptoPostHighPassHz, kOptoPostHighPassQ);
-        // The VCA detector runs once per host sample, so its limit uses fs.
-        vcaDetectorFloorPower = std::pow(10.0f, vcaLaw::kDetectorFloorDb * 0.1f);
-        vcaDetectorRise = std::pow(10.0f, vcaLaw::kDetectorRiseDbPerMs * 100.0f / static_cast<float>(fs));
-        vcaRmsCoeff = std::exp(-1.0f / (kVcaRmsSeconds * static_cast<float>(fs)));
+        // The VCA detector runs once per host sample.
+        vcaDetectorFloorPower = std::pow(10.0, vcaLaw::kDetectorFloorDb * 0.1);
+        vcaDetectorStep = 1.0 / (vcaLaw::kDetectorSeconds * fs);
         // The detector sees the oversampled stream. At 176.4/192 kHz
         // advance light and charge at 88.2/96 kHz, keeping audio and the
         // element meter at the full mode rate. Host FIR delay still uses fs.
@@ -2306,13 +2299,10 @@ private:
 #endif
     }
 
-    // THRESHOLD reads in dB and the measured onset for a sine sits 0.26 dB
-    // above the knob text (knee fit -26.742 dBFS for '-27.0'); the RMS of a
-    // full-scale sine is 3.01 dB below its peak, and our own fixed-tau onset
-    // read 0.03 dB low, hence +0.29 on top of the RMS-vs-peak offset.
+    // The law is in a sine's peak level, the detector in its mean square, 3.01 dB below.
     static float vcaThresholdDb(const MultiCompParameterState& p) noexcept
     {
-        return p.vcaThreshold.load(std::memory_order_relaxed) - 3.0103f + 0.29f;
+        return vcaLaw::appliedThresholdDb(p.vcaThreshold.load(std::memory_order_relaxed)) - 3.0103f;
     }
 
     // COMPRESSION is a knob position; the applied ratio comes from the
