@@ -131,7 +131,7 @@ struct FetBlackVoice
 
     static bool bendsDetector(const Settings&) noexcept { return false; }
     template <class L>
-    static typename L::D detected(const Settings&, typename L::D u, typename L::D) noexcept { return u; }
+    static typename L::D detected(const Settings&, typename L::D u, typename L::D, typename L::D) noexcept { return u; }
 
     template <class L>
     static typename L::D fromLanes(const double* v) noexcept
@@ -185,7 +185,7 @@ struct FetBlueVoice
     {
         bool element = false;                       // None has it switched out
         bool detectorBends = false;                 // the detector reads the second layer of its bend
-        float drive = 1.0f, elementGain = 1.0f, excess = 0.0f;
+        float drive = 1.0f, restDb = 0.0f, excess = 0.0f;   // `restDb`: the reduction the element rests at
         double positiveCeiling = kPositiveCeiling, negativeCeiling = -kNegativeCeiling;
         double inputCeiling = kInputCeiling;
         double reference = 1.0, lineScale = 1.0;
@@ -213,7 +213,8 @@ struct FetBlueVoice
         if (s.element)
         {
             const double knobs = kKnobGains[static_cast<size_t>(c.ratio)] * knobGain;
-            s.elementGain = static_cast<float>(linear(ratioDb));
+            s.restDb = -ratioDb;
+            s.drive = static_cast<float>(linear(ratioDb));
             s.excess = static_cast<float>(knobs - 1.0);
             s.negativeCeiling = -kNegativeCeiling / knobs;
             s.positiveCeiling = kPositiveCeiling - kPositiveShare * (kNegativeCeiling + s.negativeCeiling);
@@ -222,7 +223,7 @@ struct FetBlueVoice
         }
         else
             outputDb += ratioDb;
-        s.drive = static_cast<float>(s.elementGain / s.reference);
+        s.drive = static_cast<float>(s.drive / s.reference);
         return s;
     }
 
@@ -236,33 +237,36 @@ struct FetBlueVoice
         return x < 0.0 ? -side(kNegativeSide, std::min(-x, kNegativeEnd)) : side(kPositiveSide, std::min(x, kPositiveEnd));
     }
 
-    // What the colour follows: the gain.
+    // What the colour follows: nepers of reduction.
     template <class L>
-    static typename L::D followed(typename L::D gain, typename L::D) noexcept { return gain; }
-    static constexpr float kFollowedAtRest = 1.0f;
+    static typename L::D followed(typename L::D, typename L::D reduction) noexcept { return reduction; }
+    static constexpr float kFollowedAtRest = 0.0f;
+    static float reductionDb(const Settings& s, double nepers) noexcept
+    {
+        return s.restDb + static_cast<float>(fetCircuit::Loop::kDbPerNeper * nepers);
+    }
 
     template <class L>
-    static typename L::D colour(const Settings& s, typename L::D y, typename L::D gain) noexcept
+    static typename L::D colour(const Settings& s, typename L::D y, typename L::D reduction) noexcept
     {
         const auto one = [&s](double signal, double at) noexcept {
             float x = static_cast<float>(signal) * s.drive;
-            if (s.element) x = fetBlueCell::bend(x, static_cast<float>(at) * s.elementGain, s.excess);
+            if (s.element) x = fetBlueCell::bend(x, reductionDb(s, at), s.excess);
             return std::clamp(amplifier(x), s.negativeCeiling, s.positiveCeiling) * s.reference;
         };
-        return L::map(one, y, gain);
+        return L::map(one, y, reduction);
     }
 
     // What the detector reads for a signal `u` ahead of the gain. At the slow Attack stop, where it charges hardly
     // anything a cycle, the element's second layer shows in it; elsewhere the loop's own values hold that.
     static bool bendsDetector(const Settings& s) noexcept { return s.detectorBends; }
     template <class L>
-    static typename L::D detected(const Settings& s, typename L::D u, typename L::D gain) noexcept
+    static typename L::D detected(const Settings& s, typename L::D u, typename L::D gain, typename L::D reduction) noexcept
     {
-        const auto one = [&s](double signal, double at) noexcept {
-            const float x = static_cast<float>(signal * at) * s.drive;
-            return signal * static_cast<double>(fetBlueCell::excessBend(x, static_cast<float>(at) * s.elementGain, s.excess));
+        const auto one = [&s](double level, double at) noexcept {
+            return static_cast<double>(fetBlueCell::detectorBend(static_cast<float>(level) * s.drive, reductionDb(s, at), s.excess));
         };
-        return L::map(one, u, gain);
+        return u * L::map(one, u * gain, reduction);
     }
 };
 
@@ -501,7 +505,7 @@ private:
             {
                 Lanes& d = s[static_cast<size_t>(g)];
                 D x = load<L>(b.detector, g, i);
-                if (detectorBent) x = Voice::template detected<L>(settings, x, d.loop.gain);
+                if (detectorBent) x = Voice::template detected<L>(settings, x, d.loop.gain, d.loop.reduction);
                 if constexpr (Voice::kSideChainFilter)
                 {
                     // It runs whether or not its switch is in, so that the switch takes effect without a transient.
