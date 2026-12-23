@@ -290,7 +290,7 @@ inline constexpr bool kLifecycleResetEnabled = true;
 // half-cycle shapes at 15--45 Hz, both levels and ratios, to 0.0100 dB.
 // Complex response residual: 0.002591 dB / 0.01660 degrees. The detector
 // branches before the audio pole; adding that pole gives 0.643 dB / 5.62
-// degree residual. The existing 35 ms RMS integrator and gain law stay put.
+// degree residual. The existing RMS integrator and gain law stay put.
 inline constexpr float kDetectorCouplingStrength = 1.0f;
 inline constexpr double kDetectorCouplingHz = 20.02072895668114;
 

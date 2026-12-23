@@ -128,7 +128,6 @@ public:
         // A new rate starts at the first phase of a host sample. Keep the
         // control envelope, but realign its sampling clock.
         for (auto& d : bus) d.detectorPhase = 0;
-        for (auto& d : vca) d.phase = 0;
         transientShaper.setRate(sr);
         fetTransientShaper.setRate(fs);
         updateRateCoefficients(sr);
@@ -279,10 +278,10 @@ public:
         {
             case MultiCompMode::Opto: return processOpto(
                 input, ch, sc, p, external, optoDetector, useOptoDetector);
-            case MultiCompMode::VCA: return processVCA(input, ch, sc, p, external);
             case MultiCompMode::Bus: return processBus(input, ch, sc, p, localMix, external);
-            // These run a block at a time: the FET modes in reduceFetBlock() and stepFetMeasuredAll(), Studio VCA at the
-            // host rate in MultiCompDSP::processStudioVcaRange.
+            // These run a block at a time: the FET modes in reduceFetBlock() and stepFetMeasuredAll(), VCA and Studio VCA at
+            // the host rate in MultiCompDSP::processVcaRange and processStudioVcaRange.
+            case MultiCompMode::VCA:
             case MultiCompMode::FET:
             case MultiCompMode::FetBlue:
             case MultiCompMode::StudioVCA: return input;
@@ -306,78 +305,38 @@ public:
     {
         const auto& a = vca[0];
         const auto& b = vca[1];
-        return a.phase == b.phase && a.rmsWrite == b.rmsWrite && a.rms == b.rms
-            && a.envelope == b.envelope && a.rmsHistory == b.rmsHistory;
+        return a.rms == b.rms && a.envelope == b.envelope;
     }
 
     void mirrorVcaDetector() noexcept { vca[1] = vca[0]; }
 
-    // The VCA on one channel for a block: the cell gain of every oversampled
-    // phase (envelopes[i * osFactor + phase]), the values processVCA reaches
-    // phase by phase, in three passes: the detector, each phase's aligned
-    // power, then the gain law on all of them (independent iterations, four
-    // at a time). The knobs are block-constant here (the DSP syncs them once
-    // per block). `lawScratch` holds numSamples + 64 floats.
-    void vcaBlockEnvelopes(int ch, const float* sidechain, int numSamples,
-                           const MultiCompParameterState& p, float* envelopes,
-                           float* lawScratch) noexcept
+    // The VCA on one channel for a block: the cell's gain per host sample. The unit is a true-RMS detector driving the
+    // gain directly: one power integrator, no envelope behind it, and the gain runs at the host rate, on the power the
+    // sample itself has reached, as in the reference (2026-12-23: its gain steps once a host sample, with no trace of a
+    // filter around the corner where it sets in). Attack, release, Over Easy and detector mode stay host-visible for
+    // state compatibility; the reference has no such controls. It adds no harmonics of its own (H2 and H4 at the
+    // numerical floor), and its H3 is what the detector's ripple imposes on the carrier, so the gain is applied clean.
+    // The knobs are block-constant here (the DSP syncs them once per block).
+    void vcaGains(int ch, const float* sidechain, int numSamples, const MultiCompParameterState& p, float* gains) noexcept
     {
+        if (numSamples <= 0) return;
         auto& d = vca[static_cast<size_t>(std::clamp(ch, 0, 1))];
-        const float thresholdDb = vcaThresholdDb(p);
-        const float slope = vcaSlopeFor(p);
-        if (d.phase != 0 || numSamples <= 0)
-        {   // mid-sample (never in the DSP's block path): phase by phase
-            for (int i = 0; i < numSamples; ++i)
-                for (int phase = 0; phase < osFactor; ++phase)
-                    envelopes[i * osFactor + phase] = advanceVcaEnvelope(d, sidechain[i], thresholdDb, slope);
-            return;
-        }
-        // The phases' read positions in the power history (advanceVcaEnvelope).
-        const float upDelay = osFactor == 4 ? 33.25f : osFactor == 2 ? 31.5f : 0.0f;
-        std::array<unsigned, 4> whole{};
-        std::array<float, 4> fraction{};
-        for (int phase = 0; phase < osFactor; ++phase)
+        const float rmsCoeff = vcaRmsCoeff, oneMinusCoeff = 1.0f - vcaRmsCoeff;
+        const float floorPower = vcaDetectorFloorPower, rise = vcaDetectorRise;
+        float rms = d.rms;
+        for (int i = 0; i < numSamples; ++i)
         {
-            const float delay = std::max(upDelay - static_cast<float>(phase) / osFactor, 0.0f);
-            whole[static_cast<size_t>(phase)] = static_cast<unsigned>(delay);
-            fraction[static_cast<size_t>(phase)] = delay - static_cast<float>(whole[static_cast<size_t>(phase)]);
+            // The state climbs at most vcaDetectorRise per sample from its floor; energy arriving faster is discarded
+            // (MultiCompVcaLaw.hpp, DETECTOR ONSET).
+            const float previous = std::max(rms, floorPower);
+            rms = std::min(previous * rmsCoeff + sidechain[i] * sidechain[i] * oneMinusCoeff, previous * rise);
+            // A finite but absurd input (|x| > 1.8e19) overflows the power: the integrator recharges from the floor.
+            if (!std::isfinite(rms)) rms = 0.0f;
+            gains[i] = rms;
         }
-        // Pass 1: the detector, one history sample per host sample, kept in
-        // order behind the 64 the ring held before the block.
-        constexpr int kHistory = 64;
-        float* power = lawScratch;
-        for (int age = kHistory - 1; age >= 0; --age)
-            power[kHistory - 1 - age] = d.rmsHistory[(d.rmsWrite - static_cast<unsigned>(age)) & 63u];
-        {   // pushVcaDetector() with the state in registers; the ring takes the block's tail.
-            const float rmsCoeff = vcaRmsCoeff, oneMinusCoeff = 1.0f - vcaRmsCoeff;
-            const float floorPower = vcaDetectorFloorPower, rise = vcaDetectorRise;
-            float rms = d.rms;
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const float previous = std::max(rms, floorPower);
-                rms = std::min(previous * rmsCoeff + sidechain[i] * sidechain[i] * oneMinusCoeff,
-                               previous * rise);
-                if (!std::isfinite(rms)) rms = 0.0f;
-                power[kHistory + i] = rms;
-            }
-            d.rms = rms;
-            for (int i = std::max(0, numSamples - kHistory); i < numSamples; ++i)
-                d.rmsHistory[(d.rmsWrite + 1u + static_cast<unsigned>(i)) & 63u] = power[kHistory + i];
-            d.rmsWrite = (d.rmsWrite + static_cast<unsigned>(numSamples)) & 63u;
-        }
-        // Pass 2: each phase's aligned power, interpolated between history
-        // samples exactly as advanceVcaEnvelope does.
-        for (int phase = 0; phase < osFactor; ++phase)
-        {
-            const float* recent = power + kHistory - static_cast<int>(whole[static_cast<size_t>(phase)]);
-            const float f = fraction[static_cast<size_t>(phase)];
-            float* aligned = envelopes + phase;
-            for (int i = 0; i < numSamples; ++i)
-                aligned[i * osFactor] = recent[i] + (recent[i - 1] - recent[i]) * f;
-        }
-        // Pass 3: the law on every phase, in place.
-        vcaLawGains(envelopes, envelopes, numSamples * osFactor, thresholdDb, slope);
-        d.envelope = envelopes[numSamples * osFactor - 1];
+        d.rms = rms;
+        vcaLawGains(gains, gains, numSamples, vcaThresholdDb(p), vcaSlopeFor(p));
+        d.envelope = gains[numSamples - 1];
     }
 
     // The VCA output gain for a knob value (one-entry cache: the knob moves
@@ -942,15 +901,7 @@ private:
         bool shortEventEnabled = false;
         bool shortEventConsumed = false;
     };
-    struct VCAState
-    {
-        float envelope = 1, rms = 0;
-        // Native power history aligns the detector with the upsampling FIR.
-        // 4x needs 13.25 native samples, including one interpolation tap.
-        std::array<float, 64> rmsHistory{};
-        unsigned rmsWrite = 0;
-        int phase = 0;
-    };
+    struct VCAState { float envelope = 1, rms = 0; };
     struct BusState
     {
         // The side chain's timing capacitors, in dB: their voltage is the control, in double because a gain round trip
@@ -1069,11 +1020,11 @@ private:
     std::vector<float> optoStageScratch;   // optoStageBlock()
     // VCA detector onset limit (MultiCompVcaLaw.hpp), refreshed with the rate.
     float vcaDetectorFloorPower = 0.0f, vcaDetectorRise = 1.0f;
-    // 35 ms: the single-constant fit to the reference step family gave
-    // 31 ms (attack) / 35 ms (release); at 33 ms our attack and release
-    // both read 1-7 ms fast against the reference, so the constant sits
-    // at the release fit.
-    static constexpr float kVcaRmsSeconds = 0.035f;
+    // The averaging time of the detector's mean square, read off the reference's
+    // gain sample by sample through drum and programme onsets, both in the host's
+    // rate: 34.3 to 34.75 ms serve single clips best, one constant for the rise and
+    // the fall serves them as well as two.
+    static constexpr float kVcaRmsSeconds = 0.0344f;
     float vcaRmsCoeff = 0.0f;   // host-rate pole of the RMS integrator, refreshed with the rate
     // The COMPRESSION law and the output gain only move with their knobs; the
     // per-sample path reads them through these one-entry caches.
@@ -2376,86 +2327,6 @@ private:
             vcaSlope = vcaLaw::compressSlope(position);
         }
         return vcaSlope;
-    }
-
-    // The VCA detector's host-rate step: one sample into the RMS integrator
-    // and the power history.
-    void pushVcaDetector(VCAState& d, float sidechain) noexcept
-    {
-        const float rmsCoeff = vcaRmsCoeff;
-        // The state climbs at most vcaDetectorRise per sample from its
-        // floor; energy arriving faster is discarded (MultiCompVcaLaw.hpp,
-        // DETECTOR ONSET).
-        const float previous = std::max(d.rms, vcaDetectorFloorPower);
-        d.rms = std::min(previous * rmsCoeff + sidechain * sidechain * (1.0f - rmsCoeff),
-                         previous * vcaDetectorRise);
-        // A finite but absurd input (|x| > 1.8e19) overflows the power
-        // state to infinity within one block; the aligned-history read
-        // below would then interpolate inf - inf = NaN and the gain cell
-        // would sit at unity with finite output, so the shared non-finite
-        // latch never fires. Drop such a state before it enters the
-        // history; the integrator recharges from the floor. Byte-identical
-        // for every finite state.
-        if (!std::isfinite(d.rms)) d.rms = 0.0f;
-        d.rmsWrite = (d.rmsWrite + 1u) & 63u;
-        d.rmsHistory[d.rmsWrite] = d.rms;
-    }
-
-    // One oversampled phase of the VCA: the detector advances on the native
-    // phase; returns the cell gain for this phase (also kept in d.envelope).
-    float advanceVcaEnvelope(VCAState& d, float sidechain, float thresholdDb, float slope) noexcept
-    {
-        // VCA compressor model (reference campaign 2026-09-01). The unit is a true-RMS
-        // detector driving the gain directly: one first-order power integrator,
-        // no separate attack/release envelope. Fitting a single time constant to
-        // nine reference step responses (three depths x three ratios) gave
-        // 31 ms on attack and 35 ms on release with 0.22 / 0.06 dB RMSE, and the
-        // equal-RMS crest triplet read identical GR for sine, gated bursts and
-        // noise -- an RMS detector with no crest sensitivity. The attack/release,
-        // Over Easy and detector-mode parameters stay host-visible for state
-        // compatibility but the reference has no such controls; they are inert.
-        // The DSP supplies the selected, filtered, linked native sample on
-        // every phase. Integrate power once: interpolating the detector
-        // waveform first changes its high-frequency RMS. The audio reaches
-        // this gain cell later, through the upsampling FIR. Applying today's
-        // power to that delayed audio adds unintended lookahead: the measured
-        // 50 Hz burst reads 7.57 dB at 1x but 7.78 dB at 4x (reference 7.60 dB).
-        if (d.phase == 0) pushVcaDetector(d, sidechain);
-        // The wide 127-tap DuskOversampler's upsampling group delays are 63
-        // samples at 2x, and 2*63 + 7 at 4x (31.5 / 33.25 host samples; the
-        // classic 47-tap stage gave 11.5 / 13.25). Read that same time in the
-        // native power history (the 64-entry ring covers it);
-        // interpolate power across phases before converting it to gain.
-        // (Interpolating gains between whole-sample law points instead moved
-        // an onset table cell 0.20 dB toward the bar, 2026-10-19.)
-        // The ring stays in host samples when oversampling is automated.
-        const float upDelay = osFactor == 4 ? 33.25f : osFactor == 2 ? 31.5f : 0.0f;
-        // Never negative for a phase inside the current factor; the clamp only
-        // guards the unsigned conversion against a stale phase.
-        const float delay = std::max(upDelay - static_cast<float>(d.phase) / osFactor, 0.0f);
-        const auto whole = static_cast<unsigned>(delay);
-        const float fraction = delay - static_cast<float>(whole);
-        const float recent = d.rmsHistory[(d.rmsWrite - whole) & 63u];
-        const float older = d.rmsHistory[(d.rmsWrite - whole - 1u) & 63u];
-        const float alignedRms = recent + (older - recent) * fraction;
-        d.phase = (d.phase + 1) % osFactor;
-        // The reference adds no even-order or fifth harmonic at all (H2/H4 at
-        // the numerical floor across the 100-cell static grid) and its H3
-        // (~-69 dBc) is what this detector's own 2 kHz ripple imposes on a
-        // 1 kHz carrier, so the gain is applied clean.
-        d.envelope = vcaLawGain(alignedRms, thresholdDb, slope);
-        return d.envelope;
-    }
-
-    float processVCA(float input, int ch, float sidechain,
-                     const MultiCompParameterState& p, bool /*external*/) noexcept
-    {
-        const float envelope = advanceVcaEnvelope(vca[ch], sidechain, vcaThresholdDb(p), vcaSlopeFor(p));
-        // The reference's output gain remains linear at +20 dB: a -0.1 dBFS
-        // unity-ratio sine peaks at 9.888659 (2026-09-07 capture). A +/-2
-        // guard here clips ordinary makeup gain and loses 11.26 dB RMS on
-        // that row. Preserve the floating-point headroom of the measured unit.
-        return input * envelope * vcaOutputGainFor(p.vcaOutput.load(std::memory_order_relaxed));
     }
 
     float busFeedbackMagnitude(BusState& d, int ch) noexcept

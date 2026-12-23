@@ -76,11 +76,15 @@ int oversamplingFactorForSetting(int setting) noexcept
 // The audio anti-alias oversampler's factor for a mode. Opto and vintage FET keep the mode rate of a 44.1 / 48 kHz
 // host (fixedRateModeFactor()): Opto's side chain is designed and fitted at the default 2x setting's mode rate there
 // and depends on it, and of the FETs only the output stage is oversampled, which has nothing left to fold up there.
-// Studio VCA, and the FETs' loop and gain, run at the host rate at every setting: so do their references, and the gain's
-// modulation (and what that aliases) is part of the measured sound. Every other mode runs the setting.
-int audioFactorForMode(MultiCompMode mode, int settingFactor, double hostRate) noexcept
+// FET BLUE's output stage stops dead at a ceiling: at 2x a hot 14 kHz tone leaves 2 kHz 28 dB below it where the
+// reference, whose amplifier runs at 4x, leaves it 76 dB below. So it runs 4x at the 2x setting as well.
+// Studio VCA, VCA, and the FETs' loop and gain, run at the host rate at every setting: so do their references, and the
+// gain's modulation (and what that aliases) is part of the measured sound. VCA has nothing else to oversample than DRIVE.
+// Every other mode runs the setting.
+int audioFactorForMode(MultiCompMode mode, int settingFactor, double hostRate, bool drive) noexcept
 {
-    if (mode == MultiCompMode::StudioVCA) return 1;
+    if (mode == MultiCompMode::StudioVCA || (mode == MultiCompMode::VCA && !drive)) return 1;
+    if (mode == MultiCompMode::FetBlue && settingFactor > 1) settingFactor = 4;
     return mode == MultiCompMode::Opto || mode == MultiCompMode::FET || mode == MultiCompMode::FetBlue
         ? fixedRateModeFactor(settingFactor, hostRate) : settingFactor;
 }
@@ -258,10 +262,10 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     busCompressionMeter.prepare(sampleRate);
     busMeterReading.store(0.0f, std::memory_order_relaxed);
     maxBlock = std::max(1, blockSize);
-    const int settingOversampling = oversamplingFactorForSetting(params.oversampling.load(std::memory_order_relaxed));
+    const SwitchConfig config = requestedConfig(kMaxChannels);
+    const int settingOversampling = oversamplingFactorForSetting(config.oversampling);
     const int initialOversampling = audioFactorForMode(
-        static_cast<MultiCompMode>(std::clamp(params.mode.load(std::memory_order_relaxed), 0, 7)),
-        settingOversampling, sampleRate);
+        static_cast<MultiCompMode>(config.mode), settingOversampling, sampleRate, config.drive != 0);
     modes.setOptoSettingFactor(settingOversampling);
     modes.prepare(sampleRate, maxBlock, initialOversampling);
     // Clear the BUS path after hardware calibration on a rate change.
@@ -299,8 +303,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& v : vcaSidechain) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto* curve : {&outputDbCurve, &driveAmountCurve, &inputMoveCurve}) curve->assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : bandMakeupMoves) v.assign(static_cast<size_t>(maxBlock), 1.0f);
-    vcaEnvelopes.assign(static_cast<size_t>(maxBlock * 4), 1.0f);
-    vcaLawScratch.assign(static_cast<size_t>(2 * (maxBlock + 64)), 0.0f);
+    vcaGains.assign(static_cast<size_t>(maxBlock), 1.0f);
     vcaOutputGains.assign(static_cast<size_t>(maxBlock), 1.0f);
     vcaPhases.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : vcaFeedScratch) v.assign(static_cast<size_t>(maxBlock), 0.0f);
@@ -805,7 +808,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     }
     const int linkMode = blockConfig.linkMode;
     const int settingOversampling = oversamplingFactorForSetting(blockConfig.oversampling);
-    const int actualOversampling = audioFactorForMode(mode, settingOversampling, sampleRate);
+    const int actualOversampling = audioFactorForMode(mode, settingOversampling, sampleRate, blockConfig.drive != 0);
     modes.setOptoSettingFactor(settingOversampling);
     const float globalLookaheadMs = globalLookaheadForMode(mode, blockConfig.globalLookahead);
     const float digitalLookaheadMs = std::clamp(blockConfig.digitalLookahead, 0.0f, 10.0f);
@@ -1705,7 +1708,8 @@ bool MultiCompDSP::switchChangesAudioPath(const SwitchConfig& from, const Switch
     if (from.oversampling == to.oversampling) return false;
     const int fromFactor = oversamplingFactorForSetting(from.oversampling);
     const int toFactor = oversamplingFactorForSetting(to.oversampling);
-    if (audioFactorForMode(mode, fromFactor, sampleRate) != audioFactorForMode(mode, toFactor, sampleRate))
+    const bool drive = from.drive != 0;   // the same in both
+    if (audioFactorForMode(mode, fromFactor, sampleRate, drive) != audioFactorForMode(mode, toFactor, sampleRate, drive))
         return true;
     return mode == MultiCompMode::Opto && (fromFactor >= 2) != (toFactor >= 2);
 }
@@ -2235,7 +2239,8 @@ void MultiCompDSP::processDigitalRange(const float* const* in, const float* cons
 // VCA mode's share of processRange, a block at a time. The VCA is feed-forward
 // (its gain follows the detector feed, never its own output), so it runs in
 // three passes: the host-rate bookkeeping every mode keeps, each channel's cell
-// gains, and the audio through the oversampler.
+// gains and the audio through them at the host rate, and DRIVE in the
+// oversampler, which without one (audioFactorForMode) only adds the common latency.
 void MultiCompDSP::processVcaRange(const float* const* in, const float* const* sidechain,
                                    float* const* out, int nCh, int nSamples, float linkAmount,
                                    int linkMode, int hostSidechainDelay, Drive drive) noexcept
@@ -2267,7 +2272,6 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
             std::copy_n(own, nSamples, sc);
     }
     modeParams.vcaOutput.store(outputDbCurve[static_cast<size_t>(nSamples - 1)], std::memory_order_relaxed);
-    const int factor = modes.oversamplingFactor();
     // Full link feeds both detectors the same absolute maximum. Reuse
     // the gain curve only when they also start the block in the same state.
     const bool sharedDetector = link && linkAmount == 1.0f && modes.vcaDetectorsMatch();
@@ -2278,14 +2282,13 @@ void MultiCompDSP::processVcaRange(const float* const* in, const float* const* s
         if (ch == 1 && sharedDetector)
             modes.mirrorVcaDetector();
         else
-            modes.vcaBlockEnvelopes(ch, vcaSidechain[static_cast<size_t>(ch)].data(), nSamples, modeParams,
-                                    vcaEnvelopes.data(), vcaLawScratch.data());
-        const float* envelopes = vcaEnvelopes.data();
-        const float* outputGains = vcaOutputGains.data();
-        oversamplers[static_cast<size_t>(ch)].processBlock(in[ch], out[ch], nSamples, vcaPhases.data(),
-            [&](int i, int phase, float sample) noexcept {
-                return drive(sample * envelopes[i * factor + phase] * outputGains[i], i);
-            });
+            modes.vcaGains(ch, vcaSidechain[static_cast<size_t>(ch)].data(), nSamples, modeParams, vcaGains.data());
+        // The reference's output gain stays linear at +20 dB: nothing holds the wet block down.
+        float* wet = audioPhaseBlock[0].data();
+        for (int i = 0; i < nSamples; ++i)
+            wet[i] = in[ch][i] * vcaGains[static_cast<size_t>(i)] * vcaOutputGains[static_cast<size_t>(i)];
+        oversamplers[static_cast<size_t>(ch)].processBlock(wet, out[ch], nSamples, vcaPhases.data(),
+            [&](int i, int, float sample) noexcept { return drive(sample, i); });
     }
 }
 

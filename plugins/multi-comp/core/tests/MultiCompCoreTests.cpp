@@ -16991,26 +16991,29 @@ void testFetBlueElementKeepsLargeCrests()
     require(worst <= fx::kElementCrestBoundDb, "FET BLUE's gain element passes crests far over the threshold as the reference's does");
 }
 
-// The element's curve never folds back: at every gain and Ratio position a larger input gives a larger output, however
+// The element's curve never folds back: at every reduction and Ratio position a larger input gives a larger output, however
 // far over the settled levels the signal stands.
 void testFetBlueElementNeverFoldsBack()
 {
-    namespace cell = duskaudio::fetBlueCell;
+    using Lane = duskaudio::lanes::Lane1;
     int checked = 0, falls = 0;
-    for (int knobs = -4; knobs <= 25; ++knobs)   // of the second layer: -0.2 to 1.25
-        for (float gain = 0.0005f; gain < 1.4f; gain *= 1.05f)
+    duskaudio::FetBlueElement element;
+    for (int knobs = -4; knobs <= 28; ++knobs)   // the excess: -0.2 to 1.4, past what Attack and Release ask for
+    {
+        element.setExcess(0.05f * static_cast<float>(knobs));
+        for (float reductionDb = -2.5f; reductionDb < 45.0f; reductionDb += 0.17f)   // from under its first knot to over its last
         {
-            const float excess = 0.05f * static_cast<float>(knobs);
-            float previous = cell::bend(-24.0f, gain, excess);
+            float previous = element.bend<Lane>(-24.0f, reductionDb);
             for (int i = -1199; i <= 1200; ++i)
             {
-                const float y = cell::bend(0.02f * static_cast<float>(i), gain, excess);
+                const float y = element.bend<Lane>(0.02f * static_cast<float>(i), reductionDb);
                 ++checked;
                 // (Level where it is held; a rounding step is not a fall.)
                 falls += !(y >= previous - 2.0e-6f * std::abs(previous));
                 previous = y;
             }
         }
+    }
     std::printf("FET BLUE element's curve: %d steps, %d of them down\n", checked, falls);
     require(checked > 1000000 && falls == 0, "FET BLUE's gain element never turns a rising signal down");
 }

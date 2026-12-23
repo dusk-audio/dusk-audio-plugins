@@ -159,8 +159,8 @@ struct FetBlueVoice
     static constexpr double kPositiveEnd = 5.0, kNegativeEnd = 2.75;   // the curves are level there
     static constexpr std::array<double, 7> kPositiveSide{{0.999900895, -0.228754999, -0.00504076561, 0.0118771881,
         -0.000814471482, -0.00018783501, 1.27441214e-05}};
-    static constexpr std::array<double, 6> kNegativeSide{{0.999900895, 0.0139459106, -0.271412674, 0.139639045,
-        -0.0292747893, 0.00196127423}};
+    static constexpr std::array<double, 7> kNegativeSide{{0.999900895, 0.0139459106, -0.271412674, 0.139639045,
+        -0.0292747893, 0.00196127423, 0.0}};
     // Each position's linear gain re the 4:1's: the ratio network loads the circuit, and the gain element stands that
     // much further up its own curve. None has the element switched out, so its gain is the output's.
     static constexpr std::array<float, kRatios> kRatioGainsDb{{-0.1006f, -0.1002f, 0.0f, 0.1003f, -0.3004f, -0.0386f,
@@ -179,8 +179,9 @@ struct FetBlueVoice
 
     struct Settings
     {
-        bool element = false;                       // None has it switched out
-        float drive = 1.0f, restDb = 0.0f, excess = 0.0f;   // `restDb`: the reduction the element rests at
+        bool bends = false;                   // None has the element switched out
+        float drive = 1.0f, restDb = 0.0f;    // `restDb`: the reduction the element rests at
+        FetBlueElement element;
         double positiveCeiling = kPositiveCeiling, negativeCeiling = -kNegativeCeiling;
         double inputCeiling = kInputCeiling;
         double reference = 1.0, lineScale = 1.0;
@@ -204,13 +205,13 @@ struct FetBlueVoice
         Settings s;
         s.reference = linear(kAmplifierReferenceDb);
         s.lineScale = linear(-headroomDb);
-        s.element = compresses(c.ratio);
-        if (s.element)
+        s.bends = compresses(c.ratio);
+        if (s.bends)
         {
             const double knobs = kKnobGains[static_cast<size_t>(c.ratio)] * knobGain;
             s.restDb = -ratioDb;
             s.drive = static_cast<float>(linear(ratioDb));
-            s.excess = static_cast<float>(knobs - 1.0);
+            s.element.setExcess(static_cast<float>(knobs - 1.0));
             s.negativeCeiling = -kNegativeCeiling / knobs;
             s.positiveCeiling = kPositiveCeiling - kPositiveShare * (kNegativeCeiling + s.negativeCeiling);
             s.inputCeiling = kInputCeiling / knobs;
@@ -221,34 +222,30 @@ struct FetBlueVoice
         return s;
     }
 
-    static double amplifier(double x) noexcept
+    template <class L>
+    static typename L::D amplifier(typename L::D x) noexcept
     {
-        const auto side = [](const auto& c, double at) noexcept {
-            double sum = c[c.size() - 1];
-            for (size_t i = c.size() - 1; i-- > 0;) sum = sum * at + c[i];
-            return sum * at;
-        };
-        return x < 0.0 ? -side(kNegativeSide, std::min(-x, kNegativeEnd)) : side(kPositiveSide, std::min(x, kPositiveEnd));
+        const auto negative = x < L::d(0.0);
+        const auto size = L::sel(negative, lanes::vmin(-x, L::d(kNegativeEnd)), lanes::vmin(x, L::d(kPositiveEnd)));
+        auto sum = L::d(0.0);
+        for (size_t i = kPositiveSide.size(); i-- > 0;)
+            sum = sum * size + L::sel(negative, L::d(kNegativeSide[i]), L::d(kPositiveSide[i]));
+        sum = sum * size;
+        return L::sel(negative, -sum, sum);
     }
 
     // What the colour follows: nepers of reduction.
     template <class L>
     static typename L::D followed(typename L::D, typename L::D reduction) noexcept { return reduction; }
     static constexpr float kFollowedAtRest = 0.0f;
-    static float reductionDb(const Settings& s, double nepers) noexcept
-    {
-        return s.restDb + static_cast<float>(fetCircuit::Loop::kDbPerNeper * nepers);
-    }
-
     template <class L>
     static typename L::D colour(const Settings& s, typename L::D y, typename L::D reduction) noexcept
     {
-        const auto one = [&s](double signal, double at) noexcept {
-            float x = static_cast<float>(signal) * s.drive;
-            if (s.element) x = fetBlueCell::bend(x, reductionDb(s, at), s.excess);
-            return std::clamp(amplifier(x), s.negativeCeiling, s.positiveCeiling) * s.reference;
-        };
-        return L::map(one, y, reduction);
+        auto x = L::toF(y) * L::f(s.drive);
+        if (s.bends)
+            x = s.element.template bend<L>(x, L::f(s.restDb) + L::toF(L::d(fetCircuit::Loop::kDbPerNeper) * reduction));
+        const auto stopped = lanes::vmin(lanes::vmax(amplifier<L>(L::toD(x)), L::d(s.negativeCeiling)), L::d(s.positiveCeiling));
+        return stopped * L::d(s.reference);
     }
 };
 

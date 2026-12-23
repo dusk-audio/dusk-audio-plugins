@@ -325,7 +325,7 @@ private:
     // VCA block path (processVcaRange): each channel's detector feed, the
     // output gain per host sample, and the cell gain per oversampled phase.
     std::array<std::vector<float>, kMaxChannels> vcaSidechain;
-    std::vector<float> vcaEnvelopes, vcaLawScratch, vcaOutputGains, vcaPhases;
+    std::vector<float> vcaGains, vcaOutputGains, vcaPhases;
     // The block paths' host-rate feeds (VCA, OPTO, FET): the aligned host
     // sidechains, then scratch.
     std::array<std::vector<float>, 3> vcaFeedScratch;
