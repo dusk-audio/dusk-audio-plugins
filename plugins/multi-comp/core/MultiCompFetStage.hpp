@@ -508,9 +508,10 @@ private:
                 if (detectorBent) x = Voice::template detected<L>(settings, x, d.loop.gain, d.loop.reduction);
                 if constexpr (Voice::kSideChainFilter)
                 {
-                    // It runs whether or not its switch is in, so that the switch takes effect without a transient.
-                    const D tilted = sideChainFilter.process<L>(d.filter, x * d.loop.gain);
-                    if (controls.sideChainFilter) x = tilted / d.loop.gain;
+                    // It sits ahead of the gain, not behind it: what it makes of a hit does not see the gain fall. It runs
+                    // whether or not its switch is in, so that the switch takes effect without a transient.
+                    const D tilted = sideChainFilter.process<L>(d.filter, x);
+                    if (controls.sideChainFilter) x = tilted;
                 }
                 read[static_cast<size_t>(g)] = x;
             }

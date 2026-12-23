@@ -1,9 +1,10 @@
 // Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
-// FET BLUE's side-chain filter: the +3 dB/octave tilt its switch puts between the gain and the rectifier.
+// FET BLUE's side-chain filter: the +3 dB/octave tilt its switch puts in the detector's path, ahead of the gain.
 //
 // Read off the reference on 2026-12-22: 31 tones from 20 Hz to 20 kHz, each against the flat detector gain that brings the
 // loop to the same level. Three Ratios, two Attacks and two levels give one curve within 0.02 dB, and a ladder of four
-// resistor-capacitor steps and one last zero runs through it within 0.01 dB.
+// resistor-capacitor steps and one last zero runs through it within 0.01 dB. Where it sits was read off half cycles out of
+// silence (2026-12-23): ahead of the gain they agree within 0.1 to 0.5% of the crest, behind it they were 5 to 23% off.
 #pragma once
 
 #include <algorithm>
