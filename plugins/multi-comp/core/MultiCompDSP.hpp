@@ -339,10 +339,10 @@ private:
     std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
     std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
-    // keyOversamplers' output per oversampled phase (BUS and the FETs), what FET
-    // BLACK's Transient divides the reduction by per phase, and BUS's Mix ramp
-    // per host sample.
-    std::array<std::vector<float>, kMaxChannels> keyPhases, fetEasingPhases;
+    // keyOversamplers' output per oversampled phase (BUS, and the FETs' key), and
+    // per host sample what FET BLACK's Transient divides the reduction by, what
+    // the FETs' colour follows (behind that of the blocks before) and BUS's Mix ramp.
+    std::array<std::vector<float>, kMaxChannels> keyPhases, fetEasing, fetFollowed;
     std::vector<float> busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
     // linear makeup gain shared by both channels.

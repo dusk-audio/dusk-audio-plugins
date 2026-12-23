@@ -74,10 +74,10 @@ int oversamplingFactorForSetting(int setting) noexcept
 }
 
 // The audio anti-alias oversampler's factor for a mode. Opto and vintage FET keep the mode rate of a 44.1 / 48 kHz
-// host (fixedRateModeFactor()): their side chains are designed and fitted at the default 2x setting's mode rate
-// there and depend on it (the FET loop since 2026-10-20). Studio VCA runs at the host rate at every setting: its
-// reference has no oversampling, and its gain modulation (and what that aliases) is part of the measured sound.
-// Every other mode runs the setting.
+// host (fixedRateModeFactor()): Opto's side chain is designed and fitted at the default 2x setting's mode rate there
+// and depends on it, and of the FETs only the output stage is oversampled, which has nothing left to fold up there.
+// Studio VCA, and the FETs' loop and gain, run at the host rate at every setting: so do their references, and the gain's
+// modulation (and what that aliases) is part of the measured sound. Every other mode runs the setting.
 int audioFactorForMode(MultiCompMode mode, int settingFactor, double hostRate) noexcept
 {
     if (mode == MultiCompMode::StudioVCA) return 1;
@@ -310,7 +310,8 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     for (auto& v : optoOwnPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : outputPhaseBlock) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
     for (auto& v : keyPhases) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
-    for (auto& v : fetEasingPhases) v.assign(static_cast<size_t>(maxBlock * 4), 0.0f);
+    for (auto& v : fetEasing) v.assign(static_cast<size_t>(maxBlock), 0.0f);
+    for (auto& v : fetFollowed) v.assign(static_cast<size_t>(maxBlock + MultiCompModes::kFetPast), 0.0f);
     busMixCurve.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaLevels) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : studioVcaGainCurves) v.assign(static_cast<size_t>(maxBlock), 1.0f);
@@ -2493,13 +2494,9 @@ void MultiCompDSP::processBusChannels(const float* const* in, const float* const
     }
 }
 
-// Vintage FET mode's share of processRange, a block at a time: the host-rate
-// bookkeeping, the audio up and down the oversampler as blocks, the cell sample
-// by sample in between (it feeds back on itself). Unlinked, each channel on its
-// own (the two cells share only pure knob memos); linked, the pair advances
-// together, each channel reading its partner's upsampled input. Every sidechain
-// read happens before the first output write, so `out` may alias `in` or
-// `sidechain`.
+// The FET modes' share of processRange, a block at a time: the host-rate bookkeeping, the circuit's loop and gain at the
+// host rate, its output stage at the oversampled one; or FET BLACK's feed-forward arm, sample by sample at that rate.
+// Every sidechain read happens before the first output write, so `out` may alias `in` or `sidechain`.
 void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, const float* const* sidechain,
                                    float* const* out, int nCh, int nSamples, bool external,
                                    float linkAmount, int linkMode, int factor, int hostSidechainDelay,
@@ -2514,40 +2511,36 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     const float* sc0 = sidechain != nullptr ? sidechain[0] : in[0];
     const float* sc1 = nCh > 1 ? (sidechain != nullptr ? sidechain[1] : in[1]) : sc0;
     const float* outputDb = outputDbCurve.data();
-    // A moving INPUT scales the audio and the key where the mode applies the knob: per oversampled phase.
-    const auto moveInput = [inputMove, nSamples, factor](float* phases) noexcept {
-        if (inputMove == nullptr) return;
-        for (int i = 0; i < nSamples; ++i)
-            for (int phase = 0; phase < factor; ++phase) phases[i * factor + phase] *= inputMove[i];
-    };
     // The detectors read the driven audio itself unless the key is another signal, or the track's own shaped by the
-    // sidechain EQ. That goes up the filters the audio goes through, so it reaches the detector with the audio's own
-    // delay: taken from the host samples it would run 31 to 33 of them ahead at 2X and 4X.
+    // sidechain EQ.
     const bool keyed = external || !sidechainEQ[0].isFlat();
-    idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector, !keyed);
+    const bool circuit = MultiCompModes::fetCircuitRuns(mode, modeParams);
+    idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector, circuit || !keyed);
     float* key[kMaxChannels] = {keyPhases[0].data(), keyPhases[1].data()};
-    if (keyed)
+    if (circuit)
     {
-        keyOversamplers[0].upsampleOwnBlock(sc0, nSamples, key[0]);
-        if (nCh == 2) keyOversamplers[1].upsampleOwnBlock(sc1, nSamples, key[1]);
-        else keyOversamplers[1].idleBlock(sc1, nSamples);
-        if (midSideDetector) encodeMidSide(key[0], key[1], nSamples * factor);
-        for (int ch = 0; ch < nCh; ++ch) moveInput(key[ch]);
-    }
-
-    if (MultiCompModes::fetCircuitRuns(mode, modeParams))
-    {
-        // The circuit a block at a time: each channel's audio up the oversampler, the loop, the distortion, and down.
+        // Each channel's audio through the loop, up the oversampler, through the distortion, and down.
         float* audio[kMaxChannels] = {audioPhaseBlock[0].data(), audioPhaseBlock[1].data()};
         float* results[kMaxChannels] = {outputPhaseBlock[0].data(), outputPhaseBlock[1].data()};
-        float* easing[kMaxChannels] = {fetEasingPhases[0].data(), fetEasingPhases[1].data()};
-        for (int ch = 0; ch < nCh; ++ch)
+        float* easing[kMaxChannels] = {fetEasing[0].data(), fetEasing[1].data()};
+        float* followed[kMaxChannels] = {fetFollowed[0].data(), fetFollowed[1].data()};
+        const auto drivenInto = [inputMove, nSamples](const float* from, float* to) noexcept {
+            if (inputMove == nullptr) std::copy_n(from, nSamples, to);
+            else for (int i = 0; i < nSamples; ++i) to[i] = from[i] * inputMove[i];
+        };
+        if (keyed)
         {
-            oversamplers[static_cast<size_t>(ch)].upsampleBlock(in[ch], nSamples, audio[ch]);
-            moveInput(audio[ch]);
+            drivenInto(sc0, key[0]);
+            if (nCh == 2) drivenInto(sc1, key[1]);
+            if (midSideDetector) encodeMidSide(key[0], key[1], nSamples);
         }
-        modes.processFetBlock(mode, nCh, modeParams, link ? linkAmount : 0.0f, nSamples, factor, outputDb, audio,
-                              keyed ? key : nullptr, easing, results);
+        for (int ch = 0; ch < nCh; ++ch) drivenInto(in[ch], results[ch]);
+        modes.reduceFetBlock(mode, nCh, modeParams, link ? linkAmount : 0.0f, nSamples, results, keyed ? key : nullptr,
+                             easing, followed);
+        float late[4];
+        for (int phase = 0; phase < factor; ++phase) late[phase] = oversamplers[0].upsamplingDelay(phase);
+        for (int ch = 0; ch < nCh; ++ch) oversamplers[static_cast<size_t>(ch)].upsampleBlock(results[ch], nSamples, audio[ch]);
+        modes.finishFetBlock(mode, nCh, nSamples, factor, late, outputDb, audio, followed, results);
         for (int ch = 0; ch < nCh; ++ch)
         {
             drive.block(results[ch], nSamples, factor);
@@ -2556,7 +2549,22 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
         return;
     }
 
-    // FET BLACK's All buttons on the Measured curve.
+    // FET BLACK's All buttons on the Measured curve, whose key goes up the filters the audio goes through, so it reaches
+    // the detector with the audio's own delay: taken from the host samples it would run 31 to 33 of them ahead at 2X and 4X.
+    // A moving INPUT scales the audio and the key per oversampled phase.
+    const auto moveInput = [inputMove, nSamples, factor](float* phases) noexcept {
+        if (inputMove == nullptr) return;
+        for (int i = 0; i < nSamples; ++i)
+            for (int phase = 0; phase < factor; ++phase) phases[i * factor + phase] *= inputMove[i];
+    };
+    if (keyed)
+    {
+        keyOversamplers[0].upsampleOwnBlock(sc0, nSamples, key[0]);
+        if (nCh == 2) keyOversamplers[1].upsampleOwnBlock(sc1, nSamples, key[1]);
+        else keyOversamplers[1].idleBlock(sc1, nSamples);
+        if (midSideDetector) encodeMidSide(key[0], key[1], nSamples * factor);
+        for (int ch = 0; ch < nCh; ++ch) moveInput(key[ch]);
+    }
     modes.beginFetMeasuredAll(modeParams);
     if (!link)
     {

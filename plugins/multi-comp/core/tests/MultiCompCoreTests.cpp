@@ -52,36 +52,22 @@ struct MultiCompDSPTestAccess
         return 20.0f * std::log10(std::max(dsp.autoGainSmoother.value(), 1.0e-9f));
     }
 
-    // The vintage FET envelope gain, in dB, straight off the mode state --
-    // NOT the published meter, which is smoothed and clamped. `processFET`
-    // indexes `fetBroadbandK2` at `-gainToDecibels(envelope + 0.001f)`, so the
-    // raw envelope is the only way to read that lookup's own argument.
-    static float fetEnvelopeGainDb(const MultiCompDSP& dsp, int channel) noexcept
-    {
-        return dsp.modes.fetColourGainReduction(channel);
-    }
-
-    static float fetNetGainReductionDb(const MultiCompDSP& dsp,
-                                       int channel) noexcept
+    // The FET mode's gain (dB) straight off the mode state, not the published meter, which is smoothed and clamped.
+    static float fetGainReductionDb(const MultiCompDSP& dsp, int channel) noexcept
     {
         return dsp.modes.gainReduction(MultiCompMode::FET, channel);
     }
 
-    static std::array<float, 2> fetRecoveryGains(
-        const MultiCompDSP& dsp) noexcept
-    {
-        return {{dsp.modes.fetPostBurstRecoveryGain(0),
-                 dsp.modes.fetPostBurstRecoveryGain(1)}};
-    }
-
-    // A fault arising inside a stage, the output recovery's remaining trigger (no sub-ceiling input overflows a
-    // mode since FET BLUE replaced Studio FET): FET BLUE's low section loses its corner, so its next output sample
-    // is NaN. Between blocks only, as setFetDynamicsParams requires.
+    // A fault arising inside a stage, the output recovery's remaining trigger (no sub-ceiling input overflows a mode):
+    // both of FET BLUE's channels take one sample that is not a number, which its filters keep, so its next output
+    // sample is NaN. Between blocks only.
     static void faultFetBlue(MultiCompDSP& dsp) noexcept
     {
-        auto params = FetDynamicsParams::fromArray(kFetBlueDynamicsDefaults);
-        params.lfHpFrequency = std::numeric_limits<float>::quiet_NaN();
-        dsp.modes.setFetDynamicsParams(params, 1);
+        float bad[2]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
+        float past[2][MultiCompModes::kFetPast + 1]{};
+        float* audio[]{&bad[0], &bad[1]};
+        float* followed[]{past[0], past[1]};
+        dsp.modes.reduceFetBlock(MultiCompMode::FetBlue, 2, dsp.params, 0.0f, 1, audio, nullptr, nullptr, followed);
     }
 
     static void setFetStartupState(
@@ -11311,9 +11297,9 @@ void testFetAbsoluteGainAnchors()
 
 void testFetMeasuredCurveAllButtons()
 {
-    // `processFET` reaches `fetAllProcessorCorrectionDb` only on the Modern
-    // curve. With Curve = Measured and ratio ALL it takes
-    // `lookupTables.getAllButtonsReduction()` instead, a different law, and the
+    // The feedback loop runs All only on the Modern curve. With Curve =
+    // Measured and ratio ALL the mode runs FetMeasuredAll instead, on
+    // `lookupTables.getAllButtonsReduction()`, a different law, and the
     // whole FET limiter campaign is pinned to Modern -- so nothing else in this file
     // or in the campaign exercises that arm. These are recorded regression
     // vectors, not reference parity: the reference unit was never rendered on
@@ -11383,7 +11369,7 @@ void testFetAllButtonsKneeTransition()
     // knot spacing of the law, so it read one knot per row and could not see
     // the segment interiors either: it reported 0.167 dB of error where a
     // 0.5 dB sweep of the same operating point found 0.334 dB. The law is now
-    // fetAllLaw::SettledLaw, run by the feedback loop.
+    // the feedback loop's own (fetCircuit::kBlackRatios, the last set).
     //
     // Levels are the internal level the Input 0.4 law produces under the
     // pre-Wave-5 40.0 dB absolute input constant, which is the campaign's
@@ -11794,125 +11780,167 @@ std::vector<float> renderReferenceFetProgramme(int blockSize, int ratio = 0, dou
 
 void testFetBlockOutputRamp()
 {
-    // Compare the block loop with the independent per-phase entry point,
-    // including changes to both the feedback controls and the Output ramp.
+    // A block against the same samples handed over one at a time, and a stereo pair without a link against two channels
+    // on engines of their own: through knob, Ratio and Output changes, every kind of link, a key that comes and goes, a
+    // stretch in mono and, on FET BLACK, the Transient extension.
     using duskaudio::MultiCompMode;
     constexpr int frames = 127, factor = 4, phases = frames * factor;
-    for (int voice : {0, 1})
+    struct Buffers
     {
-        const auto mode = voice == 0 ? MultiCompMode::FET : MultiCompMode::FetBlue;
+        float audio[2][phases], key[2][phases], easing[2][phases], followed[2][phases + duskaudio::MultiCompModes::kFetPast],
+            up[2][phases], out[2][phases];
+    };
+    // What stands in a phase went into the oversampler this long before.
+    const float late[factor]{2.75f, 2.5f, 2.25f, 2.0f};
+    for (const auto mode : {MultiCompMode::FET, MultiCompMode::FetBlue})
+    {
+        const bool blue = mode == MultiCompMode::FetBlue;
         auto block = std::make_unique<duskaudio::MultiCompModes>();
         auto single = std::make_unique<duskaudio::MultiCompModes>();
-        for (auto* engine : {block.get(), single.get()})
-        {
+        std::array<std::unique_ptr<duskaudio::MultiCompModes>, 2> apart{
+            std::make_unique<duskaudio::MultiCompModes>(), std::make_unique<duskaudio::MultiCompModes>()};
+        for (auto* engine : {block.get(), single.get(), apart[0].get(), apart[1].get()})
             engine->prepare(48000.0, frames, factor);
-            engine->selectFetVoice(voice);
-        }
         duskaudio::MultiCompParameterState p;
         p.fetInput.store(15.0f);
         p.fetBlueHeadroom.store(4);
-        p.fetBlueScFilter.store(true);
-        float outputDb[frames], audio[2][phases], key[2][phases], rendered[2][phases]{};
-        const float* inputs[]{audio[0], audio[1]};
-        const float* keys[]{key[0], key[1]};
-        float partial[2][phases];
-        float* outputs[]{rendered[0], rendered[1]};
-        float maxDelta = 0.0f, peak = 0.0f, reduction = 0.0f;
-        for (int pass = 0; pass < 5; ++pass)
+        auto whole = std::make_unique<Buffers>(), one = std::make_unique<Buffers>(), own = std::make_unique<Buffers>();
+        struct Pass { int ratio; float attack, release, link, transient; bool keyed, filter; int channels; };
+        constexpr std::array<Pass, 8> passes{{{0, 0.1f, 600.0f, 0.0f, 0.0f, false, true, 2},
+            {1, 0.8f, 100.0f, 0.0f, 0.0f, true, true, 2}, {2, 0.1f, 600.0f, 0.0f, 100.0f, true, false, 2},
+            {4, 0.02f, 50.0f, 0.0f, 100.0f, false, true, 2}, {4, 0.02f, 50.0f, 1.0f, 100.0f, false, true, 2},
+            {3, 0.1f, 600.0f, 0.25f, 0.0f, true, false, 2}, {0, 0.1f, 600.0f, 1.0f, 0.0f, true, true, 1},
+            {2, 0.8f, 1100.0f, 1.0f, 0.0f, true, true, 2}}};
+        float outputDb[frames];
+        float sampleDelta = 0.0f, laneDelta = 0.0f, peak = 0.0f, reduction = 0.0f;
+        const auto worse = [](float& worst, float a, float b) {
+            const float delta = std::abs(a - b);
+            worst = std::isfinite(delta) ? std::max(worst, delta) : 1.0f;
+        };
+        for (size_t pass = 0; pass < passes.size(); ++pass)
         {
-            p.fetAttack.store(pass == 1 ? 0.8f : 0.1f);
-            p.fetRelease.store(pass == 1 ? 100.0f : 600.0f);
-            p.fetRatio.store(pass % 3);
-            p.fetBlueRatio.store(pass % 3 + 1);
-            for (int i = 0; i < frames; ++i)
-                outputDb[i] = pass == 1 ? 0.0f : -8.0f + 0.1f * i;
+            const Pass& c = passes[pass];
+            p.fetAttack.store(c.attack);
+            p.fetRelease.store(c.release);
+            p.fetRatio.store(c.ratio);
+            p.fetBlueRatio.store(c.ratio == 4 ? 10 : c.ratio + 1);
+            p.fetTransient.store(c.transient);
+            p.fetBlueScFilter.store(c.filter);
+            for (int i = 0; i < frames; ++i) outputDb[i] = pass == 1 ? 0.0f : -8.0f + 0.1f * static_cast<float>(i);
             for (int k = 0; k < phases; ++k)
             {
-                audio[0][k] = 0.15f * std::sin(0.07f * k);
-                audio[1][k] = 0.11f * std::cos(0.03f * k);
-                key[0][k] = 0.75f * std::sin(0.04f * k);
-                // A slow rise leaves a detector transient when the right key disconnects.
-                key[1][k] = pass == 2 ? 1.5f * k / phases : 0.45f * std::cos(0.06f * k);
-                partial[0][k] = key[1][k] * 0.25f;
-                partial[1][k] = key[0][k] * 0.25f;
+                const auto t = static_cast<float>(k);
+                whole->audio[0][k] = 0.15f * std::sin(0.07f * t);
+                whole->audio[1][k] = 0.11f * std::cos(0.03f * t);
+                whole->key[0][k] = 0.75f * std::sin(0.04f * t);
+                whole->key[1][k] = pass == 2 ? 1.5f * t / phases : 0.45f * std::cos(0.06f * t);
             }
-            // Leave full link and return to it with different filter histories.
-            // The per-phase path always advances each partner independently.
-            const float* partners[]{pass == 1 ? partial[0] : key[1], pass == 1 ? partial[1] : key[0]};
-            // Switch to mono during the filter tail, then restore stereo.
-            const int channels = pass == 3 ? 1 : 2;
-            block->processFetC6Block(channels, p, true, frames, factor, outputDb, inputs, keys,
-                                     channels == 1 ? nullptr : partners, outputs);
-            for (int k = 0; k < phases; ++k)
-            {
-                p.fetOutput.store(outputDb[k / factor]);
-                for (int ch = 0; ch < channels; ++ch)
+            *one = *whole;
+            *own = *whole;
+            // `at` samples into the buffers of channel `first` and up; held phases stand in for the oversampler's.
+            const auto run = [&](duskaudio::MultiCompModes& engine, Buffers& b, int first, int count, int at, int samples) {
+                float *audio[2], *key[2], *easing[2], *followed[2], *up[2], *out[2];
+                for (int ch = 0; ch < count; ++ch)
                 {
-                    single->setFetLinkPartner(ch, channels == 1 ? 0.0f : partners[ch][k]);
-                    const float expected = single->process(mode, inputs[ch][k], ch, keys[ch][k], p, 1.0f, true);
-                    const float delta = std::abs(rendered[ch][k] - expected);
-                    maxDelta = std::isfinite(delta) ? std::max(maxDelta, delta) : 1.0f;
-                    peak = std::max(peak, std::abs(rendered[ch][k]));
+                    const int from = first + ch;
+                    audio[ch] = b.audio[from] + at;
+                    key[ch] = b.key[from] + at;
+                    easing[ch] = b.easing[from] + at;
+                    followed[ch] = b.followed[from];
+                    up[ch] = b.up[from] + at * factor;
+                    out[ch] = b.out[from] + at * factor;
                 }
-            }
+                engine.reduceFetBlock(mode, count, p, c.link, samples, audio, c.keyed ? key : nullptr, easing, followed);
+                for (int ch = 0; ch < count; ++ch)
+                    for (int k = 0; k < samples * factor; ++k) up[ch][k] = audio[ch][k / factor];
+                engine.finishFetBlock(mode, count, samples, factor, late, outputDb + at, up, followed, out);
+            };
+            run(*block, *whole, 0, c.channels, 0, frames);
+            for (int i = 0; i < frames; ++i) run(*single, *one, 0, c.channels, i, 1);
+            const bool separate = pass < 4;   // no link so far
+            if (separate) for (int ch = 0; ch < 2; ++ch) run(*apart[static_cast<size_t>(ch)], *own, ch, 1, 0, frames);
+            for (int ch = 0; ch < c.channels; ++ch)
+                for (int k = 0; k < phases; ++k)
+                {
+                    worse(sampleDelta, whole->out[ch][k], one->out[ch][k]);
+                    if (separate) worse(laneDelta, whole->out[ch][k], own->out[ch][k]);
+                    peak = std::max(peak, std::abs(whole->out[ch][k]));
+                }
             reduction = std::min(reduction, block->gainReduction(mode, 0));
         }
-        std::printf("FET voice %d Output ramp peak %.9g GR %.6f delta %.9g\n", voice, peak, reduction, maxDelta);
-        require(peak > 0.01f && reduction < -1.0f && maxDelta < 1.0e-6f,
-                "FET block follows per-phase Output and feedback changes under compression");
+        std::printf("FET %s blocks: peak %.4g, GR %.3f dB, off the single samples %.3g, off channels on their own %.3g\n",
+                    blue ? "BLUE" : "BLACK", peak, reduction, sampleDelta, laneDelta);
+        require(peak > 0.01f && reduction < -1.0f && sampleDelta < 1.0e-6f && laneDelta < 1.0e-6f,
+                "a FET block is its samples one by one, and an unlinked pair two channels");
     }
 }
 
-// A 14 kHz tone exposes a 16 kHz fold when the two rectified peaks
-// are averaged before the charge threshold. Project whole cycles only.
-void testFetFourPhaseFoldback()
+// The references run their gain once a host sample: a steady 14 kHz tone comes back with what that gain's ripple folds to
+// at 48 kHz. Those lines are the references' own, no more and no less (recorded 2026-12-23, dB below the tone, at the end
+// of a second each at -20, -14 and -8 dBFS).
+void testFetRippleLines()
 {
     using P = MultiCompDSP::Parameter;
-    constexpr int rate = 48000, block = 127;
-    constexpr double radians = 2.0 * 3.14159265358979323846 / rate;
-    for (auto mode : {duskaudio::MultiCompMode::FET, duskaudio::MultiCompMode::FetBlue})
+    constexpr int rate = 48000, block = 127, window = 9600;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr std::array<int, 8> kiloHertz{{2, 6, 8, 12, 16, 18, 20, 22}};
+    struct Case { const char* name; duskaudio::MultiCompMode mode; float ratio, attack; std::array<double, 8> lines; };
+    const Case cases[]{
+        {"FET BLACK 4:1, Attack .5", duskaudio::MultiCompMode::FET, 0.0f, 0.5f, {{-89.7, -84.9, -83.1, -78.0, -78.6, -88.0, -84.2, -87.3}}},
+        {"FET BLACK All, Attack 1", duskaudio::MultiCompMode::FET, 4.0f, 1.0f, {{-67.4, -64.9, -63.1, -55.5, -56.1, -62.7, -64.7, -66.9}}},
+        {"FET BLUE 4:1, Attack 1", duskaudio::MultiCompMode::FetBlue, 2.0f, 1.0f, {{-85.4, -83.4, -81.9, -73.3, -74.0, -79.9, -83.0, -85.0}}},
+        {"FET BLUE 20:1, Attack .5", duskaudio::MultiCompMode::FetBlue, 4.0f, 0.5f, {{-83.8, -82.1, -80.3, -71.9, -72.4, -78.4, -81.6, -83.5}}}};
+    for (const auto& c : cases)
     {
         MultiCompDSP dsp;
-        dsp.setMode(static_cast<int>(mode));
+        dsp.setMode(static_cast<int>(c.mode));
         dsp.setOversampling(kOversampling4xSetting);
         dsp.setParameter(P::NoiseEnable, 0.0f);
-        dsp.setParameter(P::FetInput, 13.75f);
-        dsp.setParameter(P::FetOutput, 0.0f);
-        dsp.setParameter(P::FetRatio, 0.0f);
-        dsp.setParameter(P::FetBlueRatio, 1.0f);
-        dsp.setParameter(P::FetAttack, fetAttackPlain(0.5f));
+        dsp.setParameter(P::FetInput, 10.0f);
+        dsp.setParameter(P::FetOutput, 5.03662109375f);
+        dsp.setParameter(c.mode == duskaudio::MultiCompMode::FET ? P::FetRatio : P::FetBlueRatio, c.ratio);
+        dsp.setParameter(P::FetAttack, fetAttackPlain(c.attack));
         dsp.setParameter(P::FetRelease, fetReleasePlain(0.5f));
         dsp.setStereoLink(100.0f);
         dsp.prepare(rate, block);
-        double toneSin = 0.0, toneCos = 0.0, foldSin = 0.0, foldCos = 0.0;
-        const int end = rate + dsp.getLatencySamples();
+        std::vector<double> out;
+        const int end = 3 * rate + dsp.getLatencySamples();
         for (int offset = 0; offset < end; offset += block)
         {
-            float left[block], right[block], a[block], b[block];
-            const int count = std::min(block, end - offset);
-            for (int i = 0; i < count; ++i)
+            float in[block], left[block], right[block];
+            for (int i = 0; i < block; ++i)
             {
-                left[i] = static_cast<float>(0.4 * std::sin(radians * 14000 * (offset + i)));
-                right[i] = 0.5f * left[i];
+                const int at = offset + i;
+                const double level = std::pow(10.0, (-20.0 + 6.0 * std::min(at / rate, 2)) / 20.0);
+                in[i] = static_cast<float>(level * std::sin(2.0 * pi * 14000.0 / rate * at));
             }
-            const float* in[]{left, right};
-            float* out[]{a, b};
-            dsp.processBlock(in, out, 2, count);
-            for (int i = std::max(0, end - rate / 2 - offset); i < count; ++i)
-            {
-                const double phase = radians * (offset + i);
-                toneSin += a[i] * std::sin(14000 * phase);
-                toneCos += a[i] * std::cos(14000 * phase);
-                foldSin += a[i] * std::sin(16000 * phase);
-                foldCos += a[i] * std::cos(16000 * phase);
-            }
+            const float* ins[]{in, in};
+            float* outs[]{left, right};
+            dsp.processBlock(ins, outs, 2, block);
+            out.insert(out.end(), left, left + block);
         }
-        const double tone = std::hypot(toneSin, toneCos) * 4.0 / rate;
-        const double fold = std::hypot(foldSin, foldCos) * 4.0 / rate;
-        require(tone > 0.01, "FET 4x passes the 14 kHz test tone");
-        std::printf("FET 4x mode %d tone %.6f fold %.2f dBc\n",
-                    static_cast<int>(mode), tone, 20.0 * std::log10(fold / tone));
-        require(fold < 0.00005 * tone, "FET 4x keeps the 16 kHz fold below -86 dBc");
+        const auto line = [&](int kHz) {
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < window; ++i)
+            {
+                const double turn = 2.0 * pi * i / window, phase = 2.0 * pi * 1000.0 * kHz / rate * i;
+                const double x = out[static_cast<size_t>(end - window + i)] * (0.42 - 0.5 * std::cos(turn) + 0.08 * std::cos(2.0 * turn));
+                re += x * std::cos(phase);
+                im += x * std::sin(phase);
+            }
+            return std::hypot(re, im);
+        };
+        const double tone = line(14);
+        double worst = 0.0;
+        std::printf("%s, 14 kHz:", c.name);
+        for (size_t k = 0; k < kiloHertz.size(); ++k)
+        {
+            const double level = 20.0 * std::log10(line(kiloHertz[k]) / tone);
+            std::printf(" %d kHz %.1f (%+.2f)", kiloHertz[k], level, level - c.lines[k]);
+            worst = std::max(worst, std::abs(level - c.lines[k]));
+        }
+        std::printf("\n");
+        require(worst < 0.5, "a FET mode leaves its reference's own lines around a 14 kHz tone, within 0.5 dB");
     }
 }
 
@@ -12558,8 +12586,8 @@ void testFetLoopStateLifecycle()
     constexpr int blockSize = 256;
     const auto envelope = [](const MultiCompDSP& dsp) noexcept {
         return std::array<float, 2>{{
-            duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0),
-            duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 1)}};
+            duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0),
+            duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 1)}};
     };
     const auto isClear = [](const std::array<float, 2>& gains) noexcept {
         return gains[0] == 0.0f && gains[1] == 0.0f;
@@ -13299,6 +13327,9 @@ void reportFetQuietChannelAttack()
 
 void testFetStartupStateLifecycleAndCounterSaturation()
 {
+    // All on the measured curve: the one FET BLACK setting whose onset correction these counters time.
+    constexpr int kAll = 4;
+    constexpr float kMeasuredCurve = 1.0f;
     constexpr std::array<float, 2> peaks{{0.25f, 0.75f}};
     constexpr std::array<int, 2> poisonedActiveSamples{{7, 11}};
     constexpr std::array<int, 2> poisonedSilentSamples{{13, 17}};
@@ -13313,7 +13344,7 @@ void testFetStartupStateLifecycleAndCounterSaturation()
     };
 
     MultiCompDSP dsp;
-    prepareReferenceFet(dsp, 48000.0, 64, 0.8f, 0.625915527f, 0);
+    prepareReferenceFet(dsp, 48000.0, 64, 0.8f, 0.625915527f, kAll, kMeasuredCurve);
     dsp.prepare(48000.0, 64);
 
     poisonState(dsp);
@@ -13351,7 +13382,7 @@ void testFetStartupStateLifecycleAndCounterSaturation()
     const auto afterBypass = duskaudio::MultiCompDSPTestAccess::fetStartupState(dsp);
 
     MultiCompDSP live;
-    prepareReferenceFet(live, 48000.0, 64, 0.8f, 0.625915527f, 0);
+    prepareReferenceFet(live, 48000.0, 64, 0.8f, 0.625915527f, kAll, kMeasuredCurve);
     live.prepare(48000.0, 64);
     live.setMode(static_cast<int>(duskaudio::MultiCompMode::FET));
     live.reset();
@@ -13867,9 +13898,10 @@ void testFetStartupCeilingNeighbours()
 }
 
 // ---------------------------------------------------------------------------
-// Vintage-FET broadband H2 surface (`fetBroadbandK2`).
+// Vintage-FET broadband H2 surface: FetBlackVoice::kEven, which the settled second harmonic reads
+// (`fetBroadbandK2` in the notes below was the table they replaced).
 //
-// The table is indexed by the value `processFET` computes per sample as
+// The table was indexed by the value the old processor computed per sample as
 // `-gainToDecibels(envelope + 0.001f)` -- NOT by the settled output-referred
 // reduction the campaign's render probes report, and not by the published
 // meter. The +0.001 offset alone costs 0.087 dB at 20 dB of reduction, and the
@@ -13967,7 +13999,7 @@ FetHarmonicMeasurement measureFetHarmonics(double frequencyHz, float inputDbfs,
         if (offset + count > measureStart && offset < measureStop)
         {
             const float envelope = duskaudio::decibelsToGain(
-                duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0));
+                duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0));
             const double reduction = -static_cast<double>(
                 duskaudio::gainToDecibels(envelope + 0.001f));
             reductionSum += reduction;
@@ -14014,7 +14046,7 @@ struct FetDetectorMeasurement
 // Null-method diagnostic for the vintage detector's private transformer path.
 // The ordinary render and the external-sidechain render receive the same sine
 // as audio and detector input. Their audio path is therefore identical. The
-// only intended difference is at processFET's detector selection: internal
+// only intended difference is at the mode's detector selection: internal
 // reads inputTransformerFet, external reads the raw prepared sidechain. Reading
 // the mode envelope directly avoids attributing GR-dependent audio coloration
 // or harmonic energy to the detector.
@@ -14055,7 +14087,7 @@ FetDetectorMeasurement measureFetDetectorTransformer(
         if (sample < measureStart || sample >= measureStop)
             continue;
         const double reduction = -static_cast<double>(
-            duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0));
+            duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0));
         reductionSum += reduction;
         reductionMinimum = std::min(reductionMinimum, reduction);
         reductionMaximum = std::max(reductionMaximum, reduction);
@@ -14188,7 +14220,7 @@ void reportFetEnvelopeTrace()
                          std::abs(static_cast<double>(outRight))));
             if (n < loudFrom) continue;
             const float envelopeDb
-                = duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0);
+                = duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0);
             std::uint32_t bits;
             std::memcpy(&bits, &envelopeDb, sizeof(bits));
             for (int byte = 0; byte < 4; ++byte)
@@ -16589,7 +16621,7 @@ constexpr double kFetBluePi = 3.14159265358979323846;
 struct FetBlueSetting
 {
     float inputPosition = 0.375f;
-    int ratio = 2;          // FetVoice position: 0 None, 1 2:1, 2 4:1, 3 8:1, 4 20:1
+    int ratio = 2;          // FetBlueVoice position: 0 None, 1 2:1, 2 4:1, 3 8:1, 4 20:1
     int headroom = 3;       // 16 dB
     bool scFilter = false;
     float attackPosition = 0.5f, releasePosition = 0.66595459f;
@@ -16857,27 +16889,6 @@ void testFetBlueRatioGainsMatchReference()
 // The amplifier with the gain element out: gain change, H2 and H3 at 1 kHz.
 void testFetBlueAmplifierMatchesReference()
 {
-    // The reference binary search is constant between consecutive knots.
-    // Check both sides of every possible transition in either lookup.
-    const auto& knots = duskaudio::kFetBlueAmplifierBreaks;
-    int checked = 0, mismatches = 0;
-    const auto check = [&](float edge) {
-        constexpr float inf = std::numeric_limits<float>::infinity();
-        for (float x : {std::nextafter(edge, -inf), edge, std::nextafter(edge, inf)})
-        {
-            if (x <= knots.front() || x >= knots.back()) continue;
-            const int expected = static_cast<int>(std::upper_bound(knots.begin(), knots.end(), x) - knots.begin()) - 1;
-            ++checked;
-            if (duskaudio::fetBlueAmplifierSegment(x) != expected) ++mismatches;
-        }
-    };
-    for (float knot : knots) check(knot);
-    for (int octave = -8; octave < 4; ++octave)
-        for (int i : {-7, -6, -5, -4, 4, 5, 6, 7})
-            check(std::ldexp(static_cast<float>(i), octave - 2));
-    std::printf("FET BLUE amplifier segments: %d checks, %d mismatches\n", checked, mismatches);
-    require(checked > 400 && mismatches == 0, "Blue amplifier segments agree with binary search at every boundary");
-
     namespace fx = fetBlueFixtures;
     std::vector<float> levels;
     for (int level = -40; level <= 0; level += 4) levels.push_back(static_cast<float>(level));
@@ -16986,15 +16997,17 @@ void testFetBlueElementNeverFoldsBack()
 {
     namespace cell = duskaudio::fetBlueCell;
     int checked = 0, falls = 0;
-    for (const auto& table : cell::kTables)
-        for (float gain = 0.0005f; gain < 1.4f; gain *= 1.01f)
+    for (int knobs = -4; knobs <= 25; ++knobs)   // of the second layer: -0.2 to 1.25
+        for (float gain = 0.0005f; gain < 1.4f; gain *= 1.05f)
         {
-            float previous = cell::bend(-24.0f, gain, table);
-            for (int i = -2399; i <= 2400; ++i)
+            const float excess = 0.05f * static_cast<float>(knobs);
+            float previous = cell::bend(-24.0f, gain, excess);
+            for (int i = -1199; i <= 1200; ++i)
             {
-                const float y = cell::bend(0.01f * static_cast<float>(i), gain, table);
+                const float y = cell::bend(0.02f * static_cast<float>(i), gain, excess);
                 ++checked;
-                falls += !(y > previous);
+                // (Level where it is held; a rounding step is not a fall.)
+                falls += !(y >= previous - 2.0e-6f * std::abs(previous));
                 previous = y;
             }
         }
@@ -17002,12 +17015,115 @@ void testFetBlueElementNeverFoldsBack()
     require(checked > 1000000 && falls == 0, "FET BLUE's gain element never turns a rising signal down");
 }
 
+// The first milliseconds of a hit: on a ramp from rest there is no carrier, so the gain can be read at every sample. With
+// one charging time through the knee the two-button pairs held on to 2 dB too much for 0.1 ms.
+void testFetOnsetMatchesReference()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr int rate = 48000, block = 256, ramps = 30;
+    // 0.06, 0.08, 0.11, 0.15, 0.2 of full scale in 0.25 to 8 ms each, a second apart as the reference heard them.
+    constexpr std::array<float, 5> tops{{0.06f, 0.08f, 0.11f, 0.15f, 0.2f}};
+    constexpr std::array<double, 6> rises{{0.25, 0.5, 1.0, 2.0, 4.0, 8.0}};
+    const auto startOf = [](int k) { return rate / 2 + k * rate; };
+    std::vector<float> input(static_cast<size_t>(startOf(ramps)), 0.0f);
+    for (int k = 0; k < ramps; ++k)
+    {
+        const int rise = static_cast<int>(std::lround(48.0 * rises[static_cast<size_t>(k % 6)])), hold = 144, fall = 96;
+        for (int i = 0; i < rise + hold + fall; ++i)
+        {
+            const double shape = i < rise ? static_cast<double>(i) / rise : i < rise + hold ? 1.0
+                : 0.5 + 0.5 * std::cos(3.14159265358979323846 * (i - rise - hold) / fall);
+            input[static_cast<size_t>(startOf(k) + i)] = static_cast<float>(-tops[static_cast<size_t>(k / 6)] * shape);
+        }
+    }
+    double worst = 0.0, worstRow = 0.0;
+    std::vector<float> output;
+    int latency = 0;
+    for (size_t at = 0; at < fx::onsets.size(); ++at)
+    {
+        const auto& row = fx::onsets[at];
+        if (at == 0 || row.blue != fx::onsets[at - 1].blue || row.ratio != fx::onsets[at - 1].ratio)
+        {
+            if (row.blue)
+            {
+                FetBlueSetting setting;
+                setting.inputPosition = 0.5f;
+                setting.ratio = row.ratio;
+                setting.releasePosition = 1.0f;
+                output = renderFetBlue(setting, input, latency);
+            }
+            else
+            {
+                MultiCompDSP dsp;
+                prepareReferenceFet(dsp, rate, block, 0.5f, 0.625915527f, row.ratio);
+                dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(1.0f));
+                dsp.prepare(rate, block);
+                latency = dsp.getLatencySamples();
+                output.assign(input.size(), 0.0f);
+                for (size_t from = 0; from < input.size(); from += block)
+                {
+                    const int count = static_cast<int>(std::min<size_t>(block, input.size() - from));
+                    const float* in[] = {input.data() + from};
+                    float* out[] = {output.data() + from};
+                    dsp.processBlock(in, out, 1, count);
+                }
+            }
+        }
+        const int start = startOf(24 + (row.riseMs == 2 ? 3 : 4));
+        double sum = 0.0;
+        for (size_t i = 0; i < fx::onsetMs.size(); ++i)
+        {
+            const auto n = static_cast<size_t>(start + std::lround(48.0f * fx::onsetMs[i]));
+            const double gain = 20.0 * std::log10(std::abs(static_cast<double>(output[n + static_cast<size_t>(latency)]) / input[n]));
+            const double error = std::isfinite(gain) ? gain - row.gainDb[i] : 100.0;
+            if (std::abs(error) > 0.25)
+                std::printf("  FET %s ratio position %d, %d ms, at %.2f ms: %+.2f dB\n", row.blue ? "BLUE" : "BLACK",
+                            row.ratio, row.riseMs, static_cast<double>(fx::onsetMs[i]), error);
+            sum += error * error;
+            worst = std::max(worst, std::abs(error));
+        }
+        worstRow = std::max(worstRow, std::sqrt(sum / static_cast<double>(fx::onsetMs.size())));
+    }
+    std::printf("FET onsets: worst moment %.2f dB off the reference, worst ramp %.2f dB rms\n", worst, worstRow);
+    require(worst < 1.0 && worstRow < 0.4, "both FET modes start to reduce as the references do");
+}
+
+// Nor does the curve ahead of FET BLACK's Output, at any Ratio position or reduction.
+void testFetBlackColourNeverFoldsBack()
+{
+    using Voice = duskaudio::FetBlackVoice;
+    using Lane = duskaudio::lanes::Lane1;
+    int checked = 0, falls = 0;
+    for (int ratio = 0; ratio < Voice::kRatios; ++ratio)
+    {
+        duskaudio::FetControls controls;
+        controls.ratio = ratio;
+        float inputDb = 0.0f, outputDb = 0.0f;
+        const Voice::Settings settings = Voice::settings(controls, 1.0, inputDb, outputDb);
+        for (int tenth = 0; tenth <= 400; ++tenth)
+        {
+            const double reduction = 0.1 * tenth / duskaudio::fetCircuit::Loop::kDbPerNeper;
+            double previous = Voice::colour<Lane>(settings, -6.0, reduction);
+            for (int i = -1199; i <= 1200; ++i)
+            {
+                const double y = Voice::colour<Lane>(settings, 0.005 * i, reduction);
+                ++checked;
+                falls += !(y >= previous - 1.0e-6);
+                previous = y;
+            }
+        }
+    }
+    std::printf("FET BLACK colour: %d steps, %d of them down\n", checked, falls);
+    require(checked > 1000000 && falls == 0, "FET BLACK's colour never turns a rising signal down");
+}
+
 // Past its fitted table the amplifier holds its end values, so driving it harder never takes level away or turns
 // a crest over. Extended along its end pieces' tangents, the positive side turned down past the table and crossed
 // zero. Ratio None (the gain element out), Input fully clockwise, Output 0 dB, Headroom 28 dB (its maximum, the
 // hardest drive): a 1 kHz staircase from -24 to +12 dBFS in 3 dB steps, each step's settled part read. The output's
 // fundamental never falls as the input rises, and at the input's crests (n = 12 and 36 mod 48) the output keeps the
-// input's polarity.
+// input's polarity. The fundamental is read on a second staircase 3 Hz lower: 1 kHz divides the sample rate, so what
+// folds of a clipped 1 kHz tone lands on its fundamental, which then moves by 0.0005 dB either way.
 void testFetBlueAmplifierHoldsPastItsTable()
 {
     std::vector<float> levels;
@@ -17018,6 +17134,8 @@ void testFetBlueAmplifierHoldsPastItsTable()
     setting.ratio = 0; setting.inputPosition = 1.0f; setting.outputDb = 0.0f; setting.headroom = 6;
     int latency = 0;
     const std::vector<float> output = renderFetBlue(setting, input, latency);
+    constexpr double fundamentalHz = 299.0 * 48000.0 / 14400.0;   // 299 cycles in the samples each step is read over
+    const std::vector<float> rising = renderFetBlue(setting, fetBlueSteps(fundamentalHz, levels, seconds), latency);
     const size_t step = static_cast<size_t>(seconds * 48000.0);
     double previous = 0.0, worstFallDb = 0.0;
     float lowestPositiveCrest = std::numeric_limits<float>::infinity();
@@ -17026,7 +17144,7 @@ void testFetBlueAmplifierHoldsPastItsTable()
     {
         const size_t end = 24000 + (k + 1) * step - 960, from = end - 14400 + 960;
         requireStructure(end + static_cast<size_t>(latency) <= output.size(), "the staircase covers every read step");
-        const double fundamental = fetBlueLockIn(output, 1000.0, from, end, latency);
+        const double fundamental = fetBlueLockIn(rising, fundamentalHz, end - 14400, end, latency);
         float positiveCrest = std::numeric_limits<float>::infinity();
         float negativeCrest = -std::numeric_limits<float>::infinity();
         for (size_t n = from; n < end; ++n)
@@ -17249,6 +17367,8 @@ int main(int argc, char** argv)
     { testHiddenControlsStayOutOfModesWithoutThem(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--global-lookahead-scope") == 0)
     { testGlobalLookaheadOnlyInDigitalModes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-high-drive") == 0)
+    { testOptoHighDrivePolarity(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--opto-recovery") == 0)
     {
         testOptoRecoveryParity();
@@ -17280,6 +17400,8 @@ int main(int argc, char** argv)
         testFetBlueElementColoursAsTheReferenceDoes();
         testFetBlueElementKeepsLargeCrests();
         testFetBlueElementNeverFoldsBack();
+        testFetBlackColourNeverFoldsBack();
+        testFetOnsetMatchesReference();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
         testFetBlueReleasesWithoutDeepening();
@@ -17420,7 +17542,7 @@ int main(int argc, char** argv)
     }
     if (argc == 2 && std::strcmp(argv[1], "--fet-block") == 0)
     {
-        testFetFourPhaseFoldback();
+        testFetRippleLines();
         testFetBlockSizeInvariance();
         testFetBlockOutputRamp();
         std::puts("Multi-Comp FET block-size test: PASS");
@@ -17741,7 +17863,7 @@ static void runOptoGates()
 static void runFetGates()
 {
     testFetMeasuredCurveAllButtons();
-    testFetFourPhaseFoldback();
+    testFetRippleLines();
     testFetBlockSizeInvariance();
     testFetBlockOutputRamp();
     testFetResetClearsProgrammeAndColourState();
@@ -17883,6 +18005,8 @@ static void runSwitchAndVoiceGates()
     testFetBlueElementColoursAsTheReferenceDoes();
     testFetBlueElementKeepsLargeCrests();
     testFetBlueElementNeverFoldsBack();
+    testFetBlackColourNeverFoldsBack();
+    testFetOnsetMatchesReference();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
     testFetBlueScFilterHoldsAtEveryRate();

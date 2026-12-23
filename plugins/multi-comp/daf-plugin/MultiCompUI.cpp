@@ -353,16 +353,15 @@ inline float optoMeterDisplayValue(float gainReductionDb) noexcept
 
 inline constexpr const char* optoKnobValueSuffix() noexcept { return ""; }
 
-// FET BLUE's Attack has the reference's SLO detent at its counter-clockwise stop: the loop takes its slower attack
-// and raised threshold (FetVoice::sloAttackScales, sloLoadDb) while the attack position is 0, i.e. while the plain
-// value the DSP receives sits on the descriptor's minimum. The face reads the core's own position law
-// (duskaudio::fetAttackPositionFromMilliseconds), so it names SLO exactly where the DSP engages it.
+// FET BLUE's Attack has the reference's SLO detent at its counter-clockwise stop: the loop takes that stop's own
+// resistor and detector gain (the first node of its Attack tables) there. The face asks the core's own law
+// (duskaudio::fetBlueAttackAtSlo), so it names SLO exactly where the DSP engages it.
 // The reference names that stop SLO in its own readout. The face prints SLO there (kFetSloText), and its readout and
 // typed entry name the detent. The dials' law and typed text are the host text's too (MultiCompParams.hpp:
 // fetTimingDialValue, fetTimingHostValue, parseFetTimingText).
 inline bool fetAttackAtSlo(float plainMilliseconds) noexcept
 {
-    return duskaudio::fetAttackPositionFromMilliseconds(plainMilliseconds) <= 0.0f;
+    return duskaudio::fetBlueAttackAtSlo(duskaudio::fetAttackPositionFromMilliseconds(plainMilliseconds));
 }
 
 inline bool optoKnobUsesPlainDomainDrag(uint32_t parameter) noexcept

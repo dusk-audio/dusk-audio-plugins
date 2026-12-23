@@ -125,4 +125,25 @@ struct ScFilterRow { float hz, onMinusOffDb; };
 inline constexpr std::array<ScFilterRow, 4> scFilter{{{100.0f, 3.65f}, {300.0f, -0.23f}, {1000.0f, -4.91f}, {4000.0f, -10.03f}}};
 // The voice's three-shelf prototype, its gain set through the loop, reads these within 0.09 dB.
 inline constexpr float kScFilterBoundDb = 0.15f;
+
+// How the detector starts: the gain (dB) this many ms into a one-sided ramp from rest to 0.2 of full scale, held 3 ms,
+// at Input .5, Output .6259, Attack .5 and Release 1. Ratio positions of FET BLACK (4:1, 20:1, All) and FET BLUE (20:1,
+// 2:1+8:1, 4:1+20:1, 2:1+20:1).
+inline constexpr std::array<float, 8> onsetMs{{0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.5f}};
+struct OnsetRow { bool blue; int ratio, riseMs; std::array<float, 8> gainDb; };
+inline constexpr std::array<OnsetRow, 14> onsets{{
+    {false, 0, 2, {{16.24f, 13.74f, 11.14f, 8.82f, 6.82f, 3.65f, 0.46f, -1.25f}}},
+    {false, 0, 4, {{17.46f, 16.43f, 14.86f, 13.13f, 11.46f, 8.54f, 4.21f, -0.12f}}},
+    {false, 3, 2, {{16.39f, 12.92f, 9.99f, 7.69f, 5.84f, 2.93f, 1.56f, 0.59f}}},
+    {false, 3, 4, {{17.73f, 17.41f, 15.58f, 13.51f, 11.70f, 8.79f, 4.62f, 0.78f}}},
+    {false, 4, 2, {{19.00f, 16.55f, 12.51f, 9.51f, 7.15f, 3.60f, 0.61f, -0.72f}}},
+    {false, 4, 4, {{19.01f, 18.91f, 18.42f, 15.43f, 13.06f, 9.49f, 4.69f, 0.01f}}},
+    {true, 4, 2, {{7.49f, 5.20f, 2.65f, 0.42f, -1.48f, -4.34f, -5.73f, -6.04f}}},
+    {true, 4, 4, {{7.63f, 7.57f, 7.19f, 5.67f, 4.15f, 1.43f, -2.53f, -5.84f}}},
+    {true, 8, 2, {{9.68f, 8.68f, 5.66f, 3.26f, 1.35f, -1.70f, -3.70f, -4.23f}}},
+    {true, 8, 4, {{9.68f, 9.63f, 9.57f, 8.31f, 6.55f, 3.62f, -0.28f, -3.78f}}},
+    {true, 9, 2, {{9.68f, 9.62f, 7.32f, 4.11f, 1.79f, -1.79f, -4.58f, -5.50f}}},
+    {true, 9, 4, {{9.68f, 9.63f, 9.57f, 9.51f, 7.66f, 4.02f, -0.63f, -4.71f}}},
+    {true, 10, 2, {{9.28f, 9.22f, 9.14f, 6.41f, 3.90f, 0.50f, -2.05f, -2.78f}}},
+    {true, 10, 4, {{9.28f, 9.23f, 9.17f, 9.11f, 9.05f, 6.31f, 1.73f, -2.14f}}}}};
 }

@@ -259,6 +259,14 @@ public:
         return 0.0f;
     }
 
+    // How many host samples ago what stands in phase `k` of upsampleBlock()'s newest sample went in.
+    float upsamplingDelay(int k) const noexcept
+    {
+        constexpr float stage = static_cast<float>(Stage::NSide - 1);
+        if (factor == 4) return stage + 1.5f + 0.25f * static_cast<float>(3 - k);
+        return factor == 2 ? stage + 0.5f * static_cast<float>(1 - k) : 0.0f;
+    }
+
     template <class Fn>
     float processSample(float x, Fn&& f) noexcept
     {

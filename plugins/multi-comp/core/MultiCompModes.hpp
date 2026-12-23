@@ -83,15 +83,16 @@ public:
         osFactor = newFactor;
         const double modeRate = fs * osFactor;
         transientShaper.prepare(modeRate);
+        fetTransientShaper.prepare(fs);
         for (auto& d : opto) d = OptoState{};
         configureOptoStage();
         optoCell.reset();
         for (auto& shelf : optoShelf) shelf.reset();
         for (auto& filter : optoPreHighPass) filter.reset();
         for (auto& filter : optoPostHighPass) filter.reset();
-        fetBlackStage.setRate(modeRate);
+        fetBlackStage.setRate(fs, modeRate);
         fetBlackStage.reset();
-        fetBlueStage.setRate(modeRate);
+        fetBlueStage.setRate(fs, modeRate);
         fetBlueStage.reset();
         for (auto& d : vca) d = VCAState{};
         for (auto& d : bus) d = BusState{};
@@ -129,9 +130,10 @@ public:
         for (auto& d : bus) d.detectorPhase = 0;
         for (auto& d : vca) d.phase = 0;
         transientShaper.setRate(sr);
+        fetTransientShaper.setRate(fs);
         updateRateCoefficients(sr);
-        fetBlackStage.setRate(sr);
-        fetBlueStage.setRate(sr);
+        fetBlackStage.setRate(fs, sr);
+        fetBlueStage.setRate(fs, sr);
         fetMeasuredAll.setRate(sr, osFactor);
         // The Opto fields below store elapsed or remaining samples. Preserve
         // their physical time when runtime oversampling changes the rate.
@@ -213,6 +215,7 @@ public:
                 fetBlackStage.reset();
                 fetMeasuredAll.reset();
                 transientShaper.idle();
+                fetTransientShaper.idle();
                 break;
             case MultiCompMode::Bus:
                 clearBusState();
@@ -258,6 +261,7 @@ public:
         digitalWrite.fill(0);
         resetHardware();
         transientShaper.reset();
+        fetTransientShaper.reset();
     }
 
     // `external` is the EFFECTIVE sidechain state (the parameter AND a host
@@ -277,7 +281,7 @@ public:
                 input, ch, sc, p, external, optoDetector, useOptoDetector);
             case MultiCompMode::VCA: return processVCA(input, ch, sc, p, external);
             case MultiCompMode::Bus: return processBus(input, ch, sc, p, localMix, external);
-            // These run a block at a time: the FET modes in processFetBlock() and stepFetMeasuredAll(), Studio VCA at the
+            // These run a block at a time: the FET modes in reduceFetBlock() and stepFetMeasuredAll(), Studio VCA at the
             // host rate in MultiCompDSP::processStudioVcaRange.
             case MultiCompMode::FET:
             case MultiCompMode::FetBlue:
@@ -792,21 +796,21 @@ public:
             || p.fetRatio.load(std::memory_order_relaxed) < FetBlackVoice::kAllButtons;
     }
 
-    // A block of a FET mode on the circuit: `samples` host samples of `factor` phases on one or two channels. `audio`,
-    // `key` (the detectors' own signal; null: the audio) and `easing` (room for a block of phases) are taken as scratch.
-    // `link` is the share of the other channel's level each detector reads, `outputDb` the Output knob per host sample.
-    void processFetBlock(MultiCompMode mode, int channelCount, const MultiCompParameterState& p, float link, int samples,
-                         int factor, const float* outputDb, float* const* audio, float* const* key,
-                         float* const* easing, float* const* out) noexcept
+    // A block of a FET mode on the circuit, in two parts: up to its gain at the host rate and, on that audio oversampled,
+    // from there on (FetStage). `easing` is room for a block, `followed` for one behind kFetPast samples.
+    static constexpr int kFetPast = FetStage<FetBlackVoice>::kPast;
+    void reduceFetBlock(MultiCompMode mode, int channelCount, const MultiCompParameterState& p, float link, int samples,
+                        float* const* audio, float* const* key, float* const* easing, float* const* followed) noexcept
     {
         FetControls controls = fetBlackControls(p);
         if (mode == MultiCompMode::FetBlue)
         {
             constexpr auto relaxed = std::memory_order_relaxed;
+            controls.atSlo = fetBlueAttackAtSlo(controls.attack);
             controls.ratio = p.fetBlueRatio.load(relaxed);
             controls.headroomStep = p.fetBlueHeadroom.load(relaxed);
             controls.sideChainFilter = p.fetBlueScFilter.load(relaxed);
-            fetBlueStage.process(channelCount, controls, link, samples, factor, outputDb, audio, key, nullptr, out);
+            fetBlueStage.reduce(channelCount, controls, link, samples, audio, key, nullptr, followed);
             return;
         }
         // FET BLACK's Transient extension eases the reduction the audio gets while a hit lasts.
@@ -814,12 +818,20 @@ public:
         const bool eased = transient > 0.0f;
         if (eased)
             for (int ch = 0; ch < channelCount; ++ch)
-                for (int k = 0; k < samples * factor; ++k)
-                    easing[ch][k] = transientShaper.processSmoothed(audio[ch][k], ch, transient);
+                for (int i = 0; i < samples; ++i)
+                    easing[ch][i] = fetTransientShaper.processSmoothed(audio[ch][i], ch, transient);
         else
-            transientShaper.idle();
-        fetBlackStage.process(channelCount, controls, link, samples, factor, outputDb, audio, key,
-                              eased ? easing : nullptr, out);
+            fetTransientShaper.idle();
+        fetBlackStage.reduce(channelCount, controls, link, samples, audio, key, eased ? easing : nullptr, followed);
+    }
+    void finishFetBlock(MultiCompMode mode, int channelCount, int samples, int factor, const float* late,
+                        const float* outputDb, const float* const* audio, const float* const* followed,
+                        float* const* out) noexcept
+    {
+        if (mode == MultiCompMode::FetBlue)
+            fetBlueStage.finish(channelCount, samples, factor, late, outputDb, audio, followed, out);
+        else
+            fetBlackStage.finish(channelCount, samples, factor, late, outputDb, audio, followed, out);
     }
 
     // FET BLACK's All buttons on the Measured curve: the block's knobs, then one oversampled sample at a time. `key` is
@@ -1050,7 +1062,7 @@ private:
 
     std::array<HardwareEmulation::TransformerEmulation, 2> inputTransformerBus, outputTransformerBus;
     HardwareEmulation::StereoConvolution busConvolution;
-    MultiCompTransientShaper transientShaper;
+    MultiCompTransientShaper fetTransientShaper, transientShaper;   // the circuit's at the host rate; the feed-forward arm's
 
     float optoInvSampleRate = 1.0f / 48000.0f;
     float optoMakeupKnob = std::numeric_limits<float>::quiet_NaN(), optoMakeup = 1.0f;   // processOptoPreStage()

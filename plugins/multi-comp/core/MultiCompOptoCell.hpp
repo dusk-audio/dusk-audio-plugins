@@ -1561,7 +1561,10 @@ public:
                 extra = L::sel(lit && extra >= Kd(1.0e-30) && visfinite(extra), extra, Kd(0.0));
                 const auto dark = !lit && held == Kd(0.0);
                 fill = L::sel(dark, Kd(0.0), fill);
-                turn = L::sel(due && dark, L::i(0), turn);
+                // The next light's first reference waits its full turn: read at the first glimpse of a tone, it would hang on
+                // where in its cycle that glimpse falls. None, the hold adds nothing.
+                turn = L::sel(due && dark, L::i(kHoldPriorBlocks - 1), turn);
+                put<L>(ch, &CellState::holdReference, L::sel(due && dark, Kd(0.0), get<L>(ch, &CellState::holdReference)));
                 keep(&CellState::holdDb, heldDb);
                 keep(&CellState::holdLight, held);
                 keep(&CellState::holdPlain, plain);
@@ -3074,8 +3077,8 @@ private:
         OptoPair<double> holdFill{0.0};   // how far those averages have filled since the panel was dark
         // This block's peak and sum of the law's light, the samples left in it, and the gain in force until its end.
         OptoPair<double> holdPeak{0.0}, holdSum{0.0}, holdGain{1.0}, holdStoreGain{1.0};
-        OptoPair<int> holdLeft{0}, holdTurn{0};
-        OptoPair<double> holdReference{1.0};   // holdPriorAt(), read once in kHoldPriorBlocks blocks; holdTurn counts them
+        OptoPair<int> holdLeft{0}, holdTurn{kHoldPriorBlocks - 1};
+        OptoPair<double> holdReference{0.0};   // holdPriorAt(), read once in kHoldPriorBlocks blocks; holdTurn counts them
         OptoPair<double> reversalPeak{0.0}, reversalPhi{1.0}, slewLow{0.0}, trap{0.0};
         OptoPair<double> fluxHighPassLow{0.0}, fluxLow{0.0}, fluxPeak{0.0};
         // What each polarity of the drive has moved through the panel, light x seconds (below zero: credit).

@@ -786,6 +786,11 @@ public:
                 phases[i * phaseCount + phase] = fn(i, phase, phases[i * phaseCount + phase]);
         downsampleBlock(phases, n, output);
     }
+    // How many samples ago what stands in phase `k` of upsampleBlock()'s newest sample went in.
+    float upsamplingDelay(int k) const noexcept
+    {
+        return useClassic ? classicStage.upsamplingDelay(k) : oversampler.upsamplingDelay(k);
+    }
     // upsampleSample() / downsampleSample() for n samples; phases interleaved,
     // getFactor() per sample. downsampleBlock() consumes `phases`.
     void upsampleBlock(const float* input, int n, float* phases) noexcept
