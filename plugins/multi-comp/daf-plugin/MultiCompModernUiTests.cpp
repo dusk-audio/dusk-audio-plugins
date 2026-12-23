@@ -46,6 +46,7 @@ public:
     uint32_t getHeight() const { return height; }
     float getScaleFactor() const { return 1; }
     uint32_t sizeRequests = 0;
+    std::vector<bool> keyboardWanted;   // per frame, as the text focus bridge below finds it
     void setSize(uint32_t, uint32_t) { ++sizeRequests; }
     void setGeometryConstraints(uint32_t, uint32_t, bool) {}
     void* getPluginInstancePointer() const { return instance; }
@@ -62,6 +63,16 @@ protected:
     virtual void programLoaded(uint32_t) {}
     virtual void uiIdle() {}
     virtual void onImGuiDisplay() {}
+};
+}
+
+namespace duskdaf
+{
+// In place of DuskImGuiTextInput.hpp's bridge, which hands a native window the keyboard while a value is typed.
+struct DuskImGuiTextInputFocus
+{
+    template <class UIType>
+    void update(UIType& ui) { ui.keyboardWanted.push_back(ImGui::GetIO().WantTextInput); }
 };
 }
 
@@ -679,6 +690,27 @@ void numericOwnership()
     check(own == 1 && sibling == 0, "numeric entry commits to its original band before selection changes");
 }
 
+// A Windows host keeps the keyboard until the text focus bridge asks for it, and the bridge sees only the frames the
+// editor runs it in: from the double-click that opens a value to the Return that commits it, and at no other time.
+void typedValueWantsKeyboard()
+{
+    Host h(6);
+    const uint32_t threshold = pid(ParamId::DigitalThreshold);
+    const auto wanted = [&h] { return !h.ui.keyboardWanted.empty() && h.ui.keyboardWanted.back(); };
+    h.click(Modern::d(0), Modern::dRow1);
+    const bool wantedByClick = wanted();
+    h.click(Modern::d(0), Modern::dRow1); h.frame();
+    const bool wantedByValue = wanted();
+    ImGui::GetIO().AddInputCharactersUTF8("-12"); h.frame(); h.frame();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true); h.frame();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false); h.frame(); h.frame();
+    const bool wantedAfter = wanted();
+    std::printf("keyboard wanted: click=%d value=%d after=%d, committed writes=%d\n", wantedByClick, wantedByValue,
+                wantedAfter, h.count(h.ui.writes, threshold, -12));
+    check(!wantedByClick && wantedByValue && !wantedAfter && h.count(h.ui.writes, threshold, -12) == 1,
+          "the editor asks for the keyboard while a value is typed and gives it back after");
+}
+
 // The mode row under a host's face mask (multiCompSetHostFaces), by its tabs' presses: the allowed modes' tabs from
 // the left in mode order, none for a single mode, all eight for an empty mask and for an editor without the plugin.
 // A press where no tab is drawn selects nothing, and AUTO MAKEUP stays where it is. The Mode a host sets outside the
@@ -952,6 +984,7 @@ int main(int argc, char** argv)
     if (!embedded && run("drawer-keys")) drawerKeysAndCorner();
     if (embedded && run("embedded")) embeddedWindow();
     if (run("numeric")) numericOwnership();
+    if (run("typed-value")) typedValueWantsKeyboard();
     if (run("host-faces")) hostFaces();
     if (run("host-button")) hostButton();
     if (run("restore")) restoredFace();

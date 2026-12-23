@@ -657,6 +657,7 @@ inline unsigned multibandShownBands(const bool enabled[4]) noexcept
 
 #ifndef MULTICOMP_UI_TEST_HOST
 #include "DafUI.hpp"
+#include "DuskImGuiTextInput.hpp" // Windows host focus while typing values
 #endif
 #include "MultiCompAccess.hpp"
 #include "MultiCompVersion.hpp"
@@ -1089,6 +1090,7 @@ protected:
         escapeOwnedLastFrame = ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive()
             || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
         ImGui::PopStyleVar(2);
+        textInputFocus.update(*this);
         // A host can service the request synchronously, so never resize from
         // inside the active ImGui window.
         if (grip.resized)
@@ -1107,6 +1109,7 @@ private:
     bool drawingTrackedControl = false;
     ImGuiID drawingTrackedId = 0;
     duskdaf::DuskPanel panel;
+    duskdaf::DuskImGuiTextInputFocus textInputFocus;
     ImDrawListSplitter optoKnobSplitter;
     ImDrawListSplitter fetKnobSplitter;
     ImDrawListSplitter vcaKnobSplitter;
