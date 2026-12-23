@@ -14,7 +14,6 @@
 #include "MultiCompOptoOutputCurve.hpp"
 #include "MultiCompOptoOutputStage.hpp"
 #include "MultiCompOptoStageOversampler.hpp"
-#include "MultiCompOptoStructuralHarmonics.hpp"
 #include "MultiCompFetMeasuredAll.hpp"
 #include "MultiCompFetStage.hpp"
 #include "MultiCompHelpers.hpp"
@@ -34,22 +33,6 @@
 namespace duskaudio
 {
 
-// R10's tone-only harmonic synthesis (cell ripple scale and cell-distortion
-// injection, both armed by tone detection) does not ship: owner decision
-// 2026-09-30.  Off from R11a so every measurement shows the physical model
-// alone; deleted in R13 (docs/opto-r10-harmonic-structure-2026-09-30.md).
-inline constexpr bool kOptoToneSynthesisEnabled = false;
-
-// Every correction gated by input classification (tone/sine-likeness,
-// frequency or event detection, stationarity, knob windows): terms T1-T15 of
-// docs/opto-r11a-classifier-audit-2026-09-30.md, i.e. the whole
-// meterCorrectionDb sum and the small LF settled correction.  Off by default
-// (owner, 2026-09-30): the default build is the physical base.  With it off
-// the classifiers C1-C7 still run but drive nothing; they are removed when
-// physical dynamics replace them (R12+).  The cell's continuous EL frequency
-// law and LF floor (C8, C9) are not affected.
-inline constexpr bool kOptoClassifierCorrectionsEnabled = false;
-
 // OPTO stereo link inside the cell, at the light (OptoCell::setLinkWeight,
 // processLightPair) instead of a blend toward the sample-wise larger channel
 // ahead of the cell. Off, the linked detector is the blend, as before.
@@ -62,9 +45,9 @@ public:
 
     void prepare(double sampleRate, int maxBlock, int oversamplingFactor)
     {
-        // optoStageBlock(): stage input, two gain curves and the stage's own scratch, for 4x phases.
+        // optoStageBlock(): stage input and the stage's own scratch, for 4x phases.
         const int phases = 4 * std::max(1, maxBlock);
-        optoStageScratch.assign(static_cast<size_t>(3 * phases + OptoStageOversampler::blockScratch(phases)), 0.0f);
+        optoStageScratch.assign(static_cast<size_t>(phases + OptoStageOversampler::blockScratch(phases)), 0.0f);
         const double newFs = sampleRate > 0.0 ? sampleRate : 48000.0;
         const int newFactor = oversamplingFactor == 4 ? 4 : (oversamplingFactor == 2 ? 2 : 1);
         // The skip is only safe once the one-time work below has actually run.
@@ -121,7 +104,6 @@ public:
         const double newFs = sampleRate > 0.0 ? sampleRate : 48000.0;
         const int newFactor = oversamplingFactor == 4 ? 4 : (oversamplingFactor == 2 ? 2 : 1);
         if (newFs == fs && newFactor == osFactor) return;
-        const double oldModeRate = fs * osFactor;
         fs = newFs;
         osFactor = newFactor;
         const float sr = static_cast<float>(fs * osFactor);
@@ -134,36 +116,6 @@ public:
         fetBlackStage.setRate(fs, sr);
         fetBlueStage.setRate(fs, sr);
         fetMeasuredAll.setRate(sr, osFactor);
-        // The Opto fields below store elapsed or remaining samples. Preserve
-        // their physical time when runtime oversampling changes the rate.
-        const double counterScale = static_cast<double>(sr) / oldModeRate;
-        const auto scaleCounter = [counterScale](int value, int maximum) {
-            if (value <= 0) return 0;
-            return std::min(maximum, std::max(1, static_cast<int>(
-                std::lround(static_cast<double>(value) * counterScale))));
-        };
-        optoCell.scaleCounters(scaleCounter);
-        for (auto& d : opto)
-        {
-            d.toneInputPeakHold = scaleCounter(
-                d.toneInputPeakHold, optoTonePeakHoldSamples);
-            d.tonePeriodSamples = scaleCounter(
-                d.tonePeriodSamples, std::max(1, static_cast<int>(
-                    std::lround(0.050 / optoInvSampleRate))));
-            d.broadbandSupportSamples = scaleCounter(
-                d.broadbandSupportSamples, optoBroadbandWarmupSamples);
-            d.sineSupportSamples = scaleCounter(
-                d.sineSupportSamples, optoGainRippleWarmupSamples);
-            d.shortEventAgeSamples = scaleCounter(
-                d.shortEventAgeSamples, std::max(1, static_cast<int>(
-                    std::lround(0.100 / optoInvSampleRate))));
-            d.shortEventSilenceSamples = scaleCounter(
-                d.shortEventSilenceSamples, optoShortEventRecurringMaxSamples);
-            d.longEventReleaseAgeSamples = scaleCounter(
-                d.longEventReleaseAgeSamples,
-                std::max(1, static_cast<int>(std::lround(
-                    4.0 / optoInvSampleRate))));
-        }
         updateHardwareRate(sr);
         selectHardwareGains();
         configureOptoStage();
@@ -359,8 +311,7 @@ public:
         ch = std::clamp(ch, 0, 1);
         switch (mode)
         {
-            case MultiCompMode::Opto: return gainToDecibels(optoCell.meterGain(ch))
-                - opto[static_cast<size_t>(ch)].meterCorrectionDb;
+            case MultiCompMode::Opto: return gainToDecibels(optoCell.meterGain(ch));
             // The arm that is not running is at rest.
             case MultiCompMode::FET: return gainToDecibels(fetBlackStage.gain(ch) * fetMeasuredAll.gain(ch));
             case MultiCompMode::VCA: return gainToDecibels(vca[ch].envelope);
@@ -540,8 +491,6 @@ public:
     struct OptoStageFeed
     {
         float input = 0.0f;         // the stage's input
-        float settledGain = 1.0f;   // the settled-power correction, before its delay
-        float meterGain = 1.0f;     // the gain-law corrections, before their delay
         bool muted = false;         // Gain at zero: the stage runs on silence, the output is 0
     };
 
@@ -561,14 +510,8 @@ public:
         const auto oldGain = optoCell.processLightPair(input, sidechain, external,
             detector, p.optoLimit.load(std::memory_order_relaxed),
             p.optoPeakReduction.load(std::memory_order_relaxed));
-        if constexpr (!kOptoToneSynthesisEnabled && !kOptoClassifierCorrectionsEnabled && kOptoPreHighPassAhead)
-        {   // processOptoPreStage()'s shipped path for both channels (the element's lanes at once)
-            optoApplyGainPair(input, oldGain, p.optoPeakReduction.load(std::memory_order_relaxed),
-                              p.optoGain.load(std::memory_order_relaxed), left, right);
-            return;
-        }
-        processOptoPreStage(input[0], 0, sidechain[0], p, external, detector[0], true, true, oldGain[0], left);
-        processOptoPreStage(input[1], 1, sidechain[1], p, external, detector[1], true, true, oldGain[1], right);
+        optoApplyGainPair(input, oldGain, p.optoPeakReduction.load(std::memory_order_relaxed),
+                          p.optoGain.load(std::memory_order_relaxed), left, right);
     }
 
     OPTO_FORCE_INLINE void optoApplyGainPair(const std::array<float, 2>& input, const std::array<float, 2>& oldGain,
@@ -588,14 +531,12 @@ public:
         for (size_t c = 0; c < 2; ++c)
         {
             if (makeup == 0.0f)
-                *feeds[c] = OptoStageFeed{0.0f, 1.0f, 1.0f, true};
+                *feeds[c] = OptoStageFeed{0.0f, true};
             else
             {
                 const float compressed = (audio[c] - term[c]) * oldGain[c];
                 feeds[c]->input = (compressed + 0.0f) * makeup;
                 feeds[c]->muted = false;
-                feeds[c]->settledGain = 1.0f;
-                feeds[c]->meterGain = 1.0f;
             }
         }
     }
@@ -606,8 +547,6 @@ public:
                                   const MultiCompParameterState& p, const float* gainKnob,
                                   int samples, OptoStageFeed* left, OptoStageFeed* right) noexcept
     {
-        if constexpr (kOptoToneSynthesisEnabled || kOptoClassifierCorrectionsEnabled || !kOptoPreHighPassAhead)
-            return false;
         if (osFactor < 2 || !optoCell.canStepTwoPhases() || (!optoCell.linked() && !optoCanPairIndependentChannels()))
             return false;
         const int factor = osFactor;
@@ -640,8 +579,6 @@ public:
     bool tryOptoPreStageMonoBlock(const float* audio, const float* key, MultiCompParameterState& p,
                                  const float* gainKnob, int samples, OptoStageFeed* feeds) noexcept
     {
-        if constexpr (kOptoToneSynthesisEnabled || kOptoClassifierCorrectionsEnabled || !kOptoPreHighPassAhead)
-            return false;
         if (osFactor < 2 || !optoCell.canStepTwoPhases())
             return false;
         const int factor = osFactor;
@@ -679,9 +616,9 @@ public:
     {
         if (count <= 0) return;
         const size_t c = static_cast<size_t>(std::clamp(ch, 0, 1));
-        const bool unity = optoStageCurveBlock(c, feeds, count, outputs);
+        const bool muted = optoStageCurveBlock(c, feeds, count, outputs);
         for (int k = 0; k < count; ++k) outputs[k] = optoPostHighPass[c].process(outputs[k]);
-        if (!unity) optoStageGainBlock(c, feeds, count, outputs);
+        if (muted) optoStageMute(feeds, count, outputs);
     }
     // optoStageBlock() for both channels: each channel's arithmetic unchanged, with the two post high-passes
     // (recursions bound by their own latency) interleaved in one loop.
@@ -689,48 +626,29 @@ public:
                             float* outputs1) noexcept
     {
         if (count <= 0) return;
-        const bool unity0 = optoStageCurveBlock(0, feeds0, count, outputs0);
-        const bool unity1 = optoStageCurveBlock(1, feeds1, count, outputs1);
+        const bool muted0 = optoStageCurveBlock(0, feeds0, count, outputs0);
+        const bool muted1 = optoStageCurveBlock(1, feeds1, count, outputs1);
         OptoSubsonicHighPass::processPairBlock(optoPostHighPass[0], optoPostHighPass[1], outputs0, outputs1, count);
-        if (!unity0) optoStageGainBlock(0, feeds0, count, outputs0);
-        if (!unity1) optoStageGainBlock(1, feeds1, count, outputs1);
+        if (muted0) optoStageMute(feeds0, count, outputs0);
+        if (muted1) optoStageMute(feeds1, count, outputs1);
     }
-    // optoStageBlock()'s steps ahead of and behind the post high-pass.
+    // optoStageBlock()'s steps ahead of and behind the post high-pass. The first returns whether any phase is muted.
     bool optoStageCurveBlock(size_t c, const OptoStageFeed* feeds, int count, float* outputs) noexcept
     {
         float* stage = optoStageScratch.data();
-        float* work = stage + count;
-        // Check while gathering the inputs. A mute must still silence the
-        // filtered output, and a non-unity delayed gain can outlast its feed.
-        bool unity = true;
+        bool muted = false;
         for (int k = 0; k < count; ++k)
         {
             stage[k] = feeds[k].muted ? 0.0f : feeds[k].input;
-            unity &= !feeds[k].muted && feeds[k].settledGain == 1.0f && feeds[k].meterGain == 1.0f;
+            muted |= feeds[k].muted;
         }
-        auto& d = opto[c];
-        d.stage.processBlock(stage, outputs, count, optocurve::OutputCurve{}, work);
-        return unity && d.settledGainDelay.allOnes() && d.meterGainDelay.allOnes();
+        opto[c].stage.processBlock(stage, outputs, count, optocurve::OutputCurve{}, stage + count);
+        return muted;
     }
-    void optoStageGainBlock(size_t c, const OptoStageFeed* feeds, int count, float* outputs) noexcept
+    static void optoStageMute(const OptoStageFeed* feeds, int count, float* outputs) noexcept
     {
-        auto& d = opto[c];
-        float* settled = optoStageScratch.data();
-        float* meter = settled + count;
         for (int k = 0; k < count; ++k)
-        {
-            const bool muted = feeds[k].muted;
-            settled[k] = muted ? 1.0f : feeds[k].settledGain;
-            meter[k] = muted ? 1.0f : feeds[k].meterGain;
-        }
-        const int stageDelay = d.stage.delaySamples();
-        const bool settledUnity = d.settledGainDelay.processBlock(settled, count, stageDelay);
-        const bool meterUnity = d.meterGainDelay.processBlock(meter, count, stageDelay);
-        if (settledUnity && meterUnity)   // x * 1 * 1 is x
-            for (int k = 0; k < count; ++k) outputs[k] = feeds[k].muted ? 0.0f : outputs[k];
-        else
-            for (int k = 0; k < count; ++k)
-                outputs[k] = feeds[k].muted ? 0.0f : outputs[k] * settled[k] * meter[k];
+            if (feeds[k].muted) outputs[k] = 0.0f;
     }
 
     void setOptoLinkWeight(float weight) noexcept
@@ -847,60 +765,7 @@ private:
     // live in OptoCell (MultiCompOptoCell.hpp).
     struct OptoState
     {
-        float gainMean = 1.0f;
-        // Two cascaded one-pole low-passes of the cell gain at half the tone
-        // frequency (unity at reset, so a fresh instance has no ripple
-        // transient); the gain minus this is the ripple the audio scales.
-        double rippleGainLow1 = 1.0;
-        double rippleGainLow2 = 1.0;
-        // Running correlation of the scaled ripple with the audio, so the
-        // ripple term adds harmonics without moving the settled level.
-        float rippleFundamentalMean = 0.0f;
-        // The output stage runs 2x oversampled; everything applied after it
-        // is delayed by the same constant latency so alignment is unchanged.
         OptoStageOversampler stage;
-        OptoStageDelay settledGainDelay, meterGainDelay;
-        float audioPowerMean = 0.0f;
-        float broadbandSlowPower = 0.0f;
-        float broadbandPowerDeviation = 0.0f;
-        float tonePredictionErrorMean = 0.0f;
-        float harmonicPredictionErrorMean = 0.0f;
-        double toneCurvatureNumeratorMean = 0.0;
-        double toneCurvatureDenominatorMean = 0.0;
-        float tonePrevious1 = 0.0f;
-        float tonePrevious2 = 0.0f;
-        int rippleSupportSamples = 0;
-        int harmonicSilenceSamples = 0;
-        int broadbandSupportSamples = 0;
-        int sineSupportSamples = 0;
-        float programmeCorrectionDb = 0.0f;
-        float toneInputPeak = 0.0f;
-        int toneInputPeakHold = 0;
-        float toneInputPrevious = 0.0f;
-        float toneMeasuredFrequencyHz = 1000.0f;
-        int tonePeriodSamples = 0;
-        int toneInputSign = 0;
-        float cycleInputPeak = 0.0f;
-        float previousCycleInputPeak = 0.0f;
-        float eventDropCorrectionDb = 0.0f;
-        float eventDropSlowCorrectionDb = 0.0f;
-        float eventDropDepthScale = 0.0f;
-        float shortEventPreviousInput = 0.0f;
-        float shortEventPeak = 0.0f;
-        float shortEventQuietPeak = 0.0f;
-        float shortEventGrDb = 0.0f;
-        float shortEventPreviousCorrectionDb = 0.0f;
-        float meterCorrectionDb = 0.0f;
-        int longEventReleaseAgeSamples = 0;
-        bool longEventReleaseActive = false;
-        int shortEventAgeSamples = 0;
-        int shortEventLastLoudAgeSamples = 0;
-        int shortEventQuietSamples = 0;
-        int shortEventSilenceSamples = 0;
-        float shortEventPowerMean = 0.0f;
-        bool shortEventActive = false;
-        bool shortEventEnabled = false;
-        bool shortEventConsumed = false;
     };
     struct VCAState { float envelope = 1; double power = 0.0; };
     struct BusState
@@ -1016,7 +881,6 @@ private:
     HardwareEmulation::StereoConvolution busConvolution;
     MultiCompTransientShaper fetTransientShaper, transientShaper;   // the circuit's at the host rate; the feed-forward arm's
 
-    float optoInvSampleRate = 1.0f / 48000.0f;
     float optoMakeupKnob = std::numeric_limits<float>::quiet_NaN(), optoMakeup = 1.0f;   // processOptoPreStage()
     std::vector<float> optoStageScratch;   // optoStageBlock()
     double vcaDetectorStep = 0.0, vcaDetectorFloorPower = 0.0;   // MultiCompVcaLaw.hpp, DETECTOR; refreshed with the rate
@@ -1024,21 +888,6 @@ private:
     // per-sample path reads them through these one-entry caches.
     float vcaSlopePosition = std::numeric_limits<float>::quiet_NaN(), vcaSlope = 0.0f;
     float vcaOutputDb = std::numeric_limits<float>::quiet_NaN(), vcaOutputGain = 1.0f;
-    float optoColourPeakRelease = 0;
-    float optoShortEventRelease = 0;
-    float optoEventDropSlowRelease = 0;
-    float optoGainRippleMeanStep = 0;
-    double optoGainRippleMeanStepDouble = 0;
-    float optoBroadbandSlowStep = 0;
-    float optoProgrammeStep = 0;
-    int optoGainRippleWarmupSamples = 1;
-    int optoBroadbandWarmupSamples = 1;
-    int optoTonePeakHoldSamples = 1;
-    int optoShortEventQuietSamples = 1;
-    int optoShortEventArmSamples = 1;
-    int optoShortEventRecurringMaxSamples = 1;
-    int optoTonePeriodMaxSamples = 1, optoToneMinimumPeriod = 2, optoToneMaximumPeriod = 2;
-    int optoLongEventAgeMaxSamples = 1, optoShortEventGapSamples = 1, optoShortEventAgeMaxSamples = 1;
     float busHardwareGain = 1.0f;
     std::array<float, 3> busHardwareGains{{1.0f, 1.0f, 1.0f}};
 
@@ -1082,7 +931,6 @@ private:
             -6.2831853f * busAudioControlSmoothingHz / busControlRate);
         busSideChain.prepare(fs);
         for (auto& filter : busFeedbackCoupling) filter.setSampleRate(sr, 1.6666667f);
-        optoInvSampleRate = 1.0f / sr;
         for (auto& shelf : optoShelf) shelf.prepare(sr);
         for (auto& filter : optoPreHighPass)
             filter.prepare(sr, kOptoPreHighPassHz, kOptoPreHighPassQ);
@@ -1095,40 +943,6 @@ private:
         // advance light and charge at 88.2/96 kHz, keeping audio and the
         // element meter at the full mode rate. Host FIR delay still uses fs.
         optoCell.setRate(sr, OptoBandwidth::halfDetectorRate(sr));
-        optoColourPeakRelease = std::exp(-optoInvSampleRate / 0.040f);
-        optoShortEventRelease = std::exp(-optoInvSampleRate / 0.030f);
-        optoEventDropSlowRelease = std::exp(-optoInvSampleRate / 0.120f);
-        optoGainRippleMeanStep = 1.0f - std::exp(-optoInvSampleRate / 0.020f);
-        optoGainRippleMeanStepDouble = 1.0 - std::exp(
-            -static_cast<double>(optoInvSampleRate) / 0.020);
-        optoBroadbandSlowStep = 1.0f - std::exp(-optoInvSampleRate / 1.0f);
-        optoProgrammeStep = 1.0f - std::exp(-optoInvSampleRate / 0.100f);
-        optoGainRippleWarmupSamples = std::max(1, static_cast<int>(
-            std::lround(0.100f * sr)));
-        optoBroadbandWarmupSamples = std::max(1, static_cast<int>(
-            std::lround(0.500f * sr)));
-        optoTonePeakHoldSamples = std::max(1, static_cast<int>(
-            std::lround(0.025f * sr)));
-        // A charge fixture switches directly from its burst to a low-level
-        // probe.  Detect that probe before it can materially enter the 1 ms
-        // analysis window.  Requiring several consecutive small, non-zero
-        // samples distinguishes it from the exact-zero gap in the crest gate.
-        optoShortEventQuietSamples = std::max(1, static_cast<int>(
-            std::lround(0.00012f * sr)));
-        optoShortEventArmSamples = std::max(1, static_cast<int>(
-            std::lround(0.075f * sr)));
-        optoShortEventRecurringMaxSamples = std::max(1, static_cast<int>(
-            std::lround(0.600f * sr)));
-        // Sample counts processOpto compares against on every sample, in the
-        // form it always computed them.
-        optoTonePeriodMaxSamples = std::max(1, static_cast<int>(std::lround(0.050f / optoInvSampleRate)));
-        optoToneMinimumPeriod = std::max(2, static_cast<int>(
-            std::lround(1.0f / (20000.0f * optoInvSampleRate))));
-        optoToneMaximumPeriod = std::max(optoToneMinimumPeriod, static_cast<int>(
-            std::lround(1.0f / (20.0f * optoInvSampleRate))));
-        optoLongEventAgeMaxSamples = std::max(1, static_cast<int>(std::lround(4.0f / optoInvSampleRate)));
-        optoShortEventGapSamples = std::max(1, static_cast<int>(std::lround(0.002f / optoInvSampleRate)));
-        optoShortEventAgeMaxSamples = std::max(1, static_cast<int>(std::lround(0.100f / optoInvSampleRate)));
     }
 
     static int hardwareGainIndex(int factor) noexcept
@@ -1204,408 +1018,6 @@ private:
         for (int ch = 0; ch < 2; ++ch) { inputTransformerBus[ch].reset(); outputTransformerBus[ch].reset(); }
     }
 
-    // The colour blend's own copy of the measured PR 0.7 static law: the
-    // 2026-08-21 Compress/Limit measurements with the arithmetic the old
-    // static-curve cell applied at PR 70, which keeps the blend
-    // sample-identical. Nothing else in the core reads these tables; the
-    // cell's static-curve tables and functions were removed on 2026-10-14
-    // with the unused generated harmonics header that last called them.
-    static constexpr std::array<float, 23> kOptoColourCompressCurve{{
-        0.9207f, 1.9474f, 3.1430f, 4.6974f, 6.1696f, 7.6165f,
-        9.2638f, 10.8676f, 12.4485f, 13.9366f, 15.7917f, 17.2499f,
-        19.0803f, 20.4897f, 22.3318f, 23.8425f, 25.2656f, 26.5058f,
-        28.2780f, 29.5828f, 30.6369f, 32.1649f, 32.9052f}};
-    static constexpr std::array<float, 23> kOptoColourLimitCurve{{
-        0.9379f, 1.9978f, 3.2454f, 4.8601f, 6.4467f, 8.0793f,
-        9.6964f, 11.7394f, 13.5249f, 15.2602f, 17.4341f, 19.2438f,
-        21.5010f, 23.3864f, 25.7863f, 27.9270f, 30.0609f, 32.0834f,
-        34.7103f, 36.8851f, 38.8184f, 40.5691f, 40.9082f}};
-
-    static float optoColourReferenceThresholdDb(bool limit) noexcept
-    {
-        constexpr std::array<float, 9> compressThresholds{{
-            -3.8483f, -10.8579f, -17.0206f, -21.4516f, -25.7740f,
-            -33.8121f, -40.1926f, -44.3555f, -45.4059f}};
-        constexpr std::array<float, 9> limitThresholds{{
-            -4.1256f, -11.1198f, -17.2740f, -21.6889f, -26.0047f,
-            -34.0625f, -40.5015f, -44.6568f, -45.6471f}};
-        const auto& thresholds = limit ? limitThresholds : compressThresholds;
-        const auto& curve = limit ? kOptoColourLimitCurve
-                                  : kOptoColourCompressCurve;
-        const float onsetOffset = (1.0f - curve[0])
-            / ((curve[1] - curve[0]) * 0.5f);
-        const float thresholdCorrection = -onsetOffset;
-        const float peakReduction = 70.0f;
-        const float normalised = std::clamp(peakReduction * 0.01f, 0.0f, 1.0f);
-        const float position = (normalised - 0.2f) * 10.0f;
-        const size_t index = static_cast<size_t>(position);
-        const float fraction = position - static_cast<float>(index);
-        return thresholds[index] + thresholdCorrection
-            + fraction * (thresholds[index + 1] - thresholds[index]);
-    }
-
-    static float optoColourReferenceCurveDb(float overshootDb, bool limit) noexcept
-    {
-        const auto& curve = limit ? kOptoColourLimitCurve
-                                  : kOptoColourCompressCurve;
-        const float position = overshootDb * 0.5f;
-        // Non-finite input samples are replaced before they reach any state,
-        // but a huge finite one overflows the detector, whose level then
-        // reads NaN. NaN fails both range tests below and would reach the
-        // size_t conversion, which is undefined behaviour (UBSan:
-        // float-cast-overflow). +/-inf is rejected too, defensively: -inf
-        // already reaches 0 on both curves, and +inf would extrapolate to
-        // +inf and leave the caller's blend ratio at 0 or NaN. No level, no
-        // colour.
-        if (!std::isfinite(position))
-            return 0.0f;
-        if (position <= 0.0f) {
-            if (limit) return std::max(0.0f, curve[0] + position * (curve[1] - curve[0]));
-            return curve[0] * std::exp(position * (curve[1] - curve[0]) / curve[0]);
-        }
-        if (position >= static_cast<float>(curve.size() - 1))
-        {
-            const float extraPosition
-                = position - static_cast<float>(curve.size() - 1);
-            if (limit)
-                return curve.back() + extraPosition
-                    * (curve.back() - curve[curve.size() - 2]);
-            constexpr float compressInitialSlope = 1.90f;
-            constexpr float slopeTransitionPositions = 0.10f;
-            const float tableEndSlope = curve.back()
-                - curve[curve.size() - 2];
-            if (extraPosition < slopeTransitionPositions)
-                return curve.back() + tableEndSlope * extraPosition
-                    + (compressInitialSlope - tableEndSlope)
-                        * extraPosition * extraPosition
-                        / (2.0f * slopeTransitionPositions);
-            const float limitSlope = kOptoColourLimitCurve.back()
-                - kOptoColourLimitCurve[kOptoColourLimitCurve.size() - 2];
-            const float limitContinuation = kOptoColourLimitCurve.back()
-                + extraPosition * limitSlope;
-            const float transitionValue = curve.back()
-                + slopeTransitionPositions
-                    * (tableEndSlope + compressInitialSlope) * 0.5f;
-            const float limitAtTransition = kOptoColourLimitCurve.back()
-                + slopeTransitionPositions * limitSlope;
-            const float initialGap = limitAtTransition - transitionValue;
-            const float convergenceRate = (compressInitialSlope - limitSlope)
-                / initialGap;
-            return limitContinuation - initialGap
-                * std::exp(-convergenceRate
-                    * (extraPosition - slopeTransitionPositions));
-        }
-        const size_t index = static_cast<size_t>(position);
-        const float fraction = position - static_cast<float>(index);
-        return curve[index] + fraction * (curve[index + 1] - curve[index]);
-    }
-
-    static std::array<float, 4> optoHarmonicRatios(
-        float inputLevelDb, float compressionBlend) noexcept
-    {
-        // Six measured 1 kHz endpoints, stored as linear amplitude ratios
-        // (10^(dBc/20)). Interpolating amplitudes makes each table endpoint
-        // reproduce its measured dBc value exactly. Measurements outside the
-        // -24/-12/-6 dBFS span are clamped because no extrapolation was measured.
-        constexpr std::array<float, 3> levels{{-24.0f, -12.0f, -6.0f}};
-        constexpr std::array<std::array<float, 4>, 3> uncompressed{{
-            {{0.0005565446f, 0.0000726942f, 0.0000030832f, 0.0000058884f}},
-            {{0.0021062019f, 0.0001267652f, 0.0000204644f, 0.0000541377f}},
-            {{0.0033381051f, 0.0016730156f, 0.0004310226f, 0.0005787620f}}
-        }};
-        constexpr std::array<std::array<float, 4>, 3> compressed{{
-            {{0.0023388372f, 0.0019386526f, 0.0011547820f, 0.0006974290f}},
-            {{0.0032322132f, 0.0017278260f, 0.0004645153f, 0.0005217951f}},
-            {{0.0021305906f, 0.0016311729f, 0.0003483373f, 0.0003384543f}}
-        }};
-        size_t lower = 0;
-        float levelFraction = 0.0f;
-        if (inputLevelDb >= levels.back())
-            lower = levels.size() - 1;
-        else if (inputLevelDb > levels.front())
-        {
-            lower = inputLevelDb < levels[1] ? 0u : 1u;
-            levelFraction = (inputLevelDb - levels[lower])
-                / (levels[lower + 1] - levels[lower]);
-        }
-        std::array<float, 4> ratios{};
-        const size_t upper = std::min(lower + 1, levels.size() - 1);
-        const float grFraction = std::clamp(compressionBlend, 0.0f, 1.0f);
-        for (size_t harmonic = 0; harmonic < ratios.size(); ++harmonic)
-        {
-            const float clean = uncompressed[lower][harmonic]
-                + (uncompressed[upper][harmonic] - uncompressed[lower][harmonic])
-                    * levelFraction;
-            const float reduced = compressed[lower][harmonic]
-                + (compressed[upper][harmonic] - compressed[lower][harmonic])
-                    * levelFraction;
-            ratios[harmonic] = clean + (reduced - clean) * grFraction;
-        }
-        return ratios;
-    }
-
-    static float optoShortEventCorrectionDb(int durationSamples,
-                                            float peakDbfs,
-                                            float peakReduction) noexcept
-    {
-        // Residual charge at PR 0.70, Compress, measured through the two AUs.
-        // The checkerboard cells in the core gate were not fitted: each is the
-        // quadratic-in-level prediction from the other three levels at the
-        // same duration.  The final zero row makes the onset-only population
-        // vanish before settled measurements begin.
-        constexpr std::array<float, 5> durations{{
-            17.0f, 48.0f, 144.0f, 480.0f, 4800.0f}};
-        constexpr std::array<float, 4> levels{{
-            -12.0f, -8.0f, -4.0f, -0.25f}};
-        constexpr std::array<std::array<float, 4>, 5> correction{{
-            {{0.693504f, 1.765942f, 1.902607f, 1.390991f}},
-            {{-0.002307f, 0.354538f, 0.157757f, 0.065774f}},
-            {{0.854975f, 0.599699f, 0.570413f, -0.027363f}},
-            {{0.821206f, 0.662275f, 0.508296f, 0.007319f}},
-            {{0.0f, 0.0f, 0.0f, 0.0f}}
-        }};
-        // R9's charge map is anchored at PR 70.  R8's existing PR 100
-        // recovery holdout must not inherit that one-axis refit.
-        constexpr std::array<std::array<float, 4>, 5> highPrCorrection{{
-            {{1.207076f, 2.566733f, 2.587469f, 1.390991f}},
-            {{0.245839f, 0.354538f, 0.479467f, 0.611413f}},
-            {{0.980175f, 0.751735f, 0.570413f, 0.442915f}},
-            {{0.821206f, 0.793592f, 0.694284f, 0.534704f}},
-            {{0.0f, 0.0f, 0.0f, 0.0f}}
-        }};
-        const auto span = [](float value, const float* points, int count) noexcept {
-            struct Result { int lo, hi; float t; };
-            if (value <= points[0]) return Result{0, 0, 0.0f};
-            if (value >= points[count - 1])
-                return Result{count - 1, count - 1, 0.0f};
-            int hi = 1;
-            while (hi < count && value > points[hi]) ++hi;
-            const int lo = hi - 1;
-            return Result{lo, hi,
-                (value - points[lo]) / (points[hi] - points[lo])};
-        };
-        const auto ds = span(static_cast<float>(durationSamples),
-                             durations.data(), static_cast<int>(durations.size()));
-        const auto ls = span(peakDbfs, levels.data(), static_cast<int>(levels.size()));
-        const auto levelMix = [&](const auto& table, int duration) noexcept {
-            const float a = table[static_cast<size_t>(duration)]
-                [static_cast<size_t>(ls.lo)];
-            return a + (table[static_cast<size_t>(duration)]
-                [static_cast<size_t>(ls.hi)] - a) * ls.t;
-        };
-        const auto durationMix = [&](const auto& table) noexcept {
-            const float a = levelMix(table, ds.lo);
-            return a + (levelMix(table, ds.hi) - a) * ds.t;
-        };
-        const float atPr70 = durationMix(correction);
-        const float atPr100 = durationMix(highPrCorrection);
-        const float highPrWeight = std::clamp(
-            (peakReduction - 70.0f) / 30.0f, 0.0f, 1.0f);
-        return atPr70 + (atPr100 - atPr70) * highPrWeight;
-    }
-
-    static float optoBroadbandCorrectionDb(float inputRmsDbfs) noexcept
-    {
-        // PR 0.70 Compress residual measured against the UAD broadband law.
-        // -24 dBFS is deliberately absent: linear interpolation from the
-        // adjacent fitted rows predicts its held-out residual.
-        constexpr std::array<float, 6> levels{{
-            -48.0f, -36.0f, -30.0f, -18.0f, -12.0f, 0.0f}};
-        constexpr std::array<float, 6> correction{{
-            0.0f, 0.544397f, 0.832127f, 0.340355f, 0.263519f, 0.0f}};
-        if (inputRmsDbfs <= levels.front()) return correction.front();
-        if (inputRmsDbfs >= levels.back()) return correction.back();
-        size_t hi = 1;
-        while (hi < levels.size() && inputRmsDbfs > levels[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float t = (inputRmsDbfs - levels[lo])
-            / (levels[hi] - levels[lo]);
-        return correction[lo] + (correction[hi] - correction[lo]) * t;
-    }
-
-    static float optoDetectorWeightingCorrectionDb(float frequencyHz) noexcept
-    {
-        constexpr std::array<float, 31> frequencies{{
-            20.0f, 25.178508f, 31.697864f, 39.905247f, 50.237728f,
-            63.245552f, 79.621437f, 100.237450f, 126.191467f,
-            158.865646f, 200.0f, 251.785080f, 316.978638f,
-            399.052460f, 502.377289f, 632.455505f, 796.214355f,
-            1002.374451f, 1261.914673f, 1588.656494f, 2000.0f,
-            2517.850830f, 3169.786377f, 3990.524658f, 5023.772949f,
-            6324.555176f, 7962.143555f, 10023.745117f, 12619.146484f,
-            15886.564453f, 20000.0f}};
-        // Required change in gain reduction at -24 dBFS / PR 0.70.  This is
-        // the UAD detector-weighting curve minus the landed R6 curve.
-        constexpr std::array<float, 31> correction{{
-            -0.462143f, -0.407804f, -0.363029f, -0.354412f, -0.312080f,
-            -0.235951f, -0.139738f, -0.060460f, 0.011710f, 0.055458f,
-            0.082746f, 0.123899f, 0.207278f, 0.283969f, 0.301318f,
-            0.263028f, 0.214356f, 0.194554f, 0.209549f, 0.246582f,
-            0.280679f, 0.300428f, 0.286160f, 0.259166f, 0.264597f,
-            0.298314f, 0.186614f, 0.090670f, 0.223235f, 0.338185f,
-            0.435184f}};
-        if (frequencyHz <= frequencies.front()) return correction.front();
-        if (frequencyHz >= frequencies.back()) return correction.back();
-        size_t hi = 1;
-        while (hi < frequencies.size() && frequencyHz > frequencies[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float logLo = std::log(frequencies[lo]);
-        const float t = (std::log(frequencyHz) - logLo)
-            / (std::log(frequencies[hi]) - logLo);
-        return correction[lo] + (correction[hi] - correction[lo]) * t;
-    }
-
-    static float optoLongEventReleaseCorrectionDb(float gapMs) noexcept
-    {
-        constexpr std::array<float, 18> gaps{{
-            0.0f, 1.0f, 2.0f, 3.0f, 5.0f, 8.0f, 10.0f, 15.0f,
-            25.0f, 30.0f, 40.0f, 60.0f, 120.0f, 250.0f, 500.0f,
-            1000.0f, 2000.0f, 4000.0f}};
-        constexpr std::array<float, 18> correction{{
-            0.539774f, 0.539774f, 0.754907f, 0.662672f, 0.757838f,
-            0.962865f, 0.941712f, 0.962770f, 0.874412f, 0.828487f,
-            0.758302f, 0.617563f, 0.234985f, 0.095107f, 0.275758f,
-            0.288961f, 0.203235f, 0.0f}};
-        if (gapMs <= gaps.front()) return correction.front();
-        if (gapMs >= gaps.back()) return correction.back();
-        size_t hi = 1;
-        while (hi < gaps.size() && gapMs > gaps[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float t = (gapMs - gaps[lo]) / (gaps[hi] - gaps[lo]);
-        return correction[lo] + (correction[hi] - correction[lo]) * t;
-    }
-
-    static float optoProgrammeCorrectionDb(float peakReduction) noexcept
-    {
-        constexpr std::array<float, 5> reductions{{
-            0.0f, 40.0f, 70.0f, 85.0f, 100.0f}};
-        constexpr std::array<float, 5> correction{{
-            0.0f, 0.10f, 0.0f, -0.28f, -0.18f}};
-        if (peakReduction <= reductions.front()) return correction.front();
-        if (peakReduction >= reductions.back()) return correction.back();
-        size_t hi = 1;
-        while (hi < reductions.size() && peakReduction > reductions[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float t = (peakReduction - reductions[lo])
-            / (reductions[hi] - reductions[lo]);
-        return correction[lo] + (correction[hi] - correction[lo]) * t;
-    }
-
-    static float optoLimitAttackLevelWeight(float peakDbfs) noexcept
-    {
-        constexpr std::array<float, 5> levels{{
-            -40.0f, -24.0f, -12.0f, -3.0f, 0.0f}};
-        constexpr std::array<float, 5> weights{{
-            0.0f, 0.17f, 1.0f, 0.50f, 0.40f}};
-        if (peakDbfs <= levels.front()) return weights.front();
-        if (peakDbfs >= levels.back()) return weights.back();
-        size_t hi = 1;
-        while (hi < levels.size() && peakDbfs > levels[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float t = (peakDbfs - levels[lo])
-            / (levels[hi] - levels[lo]);
-        return weights[lo] + (weights[hi] - weights[lo]) * t;
-    }
-
-    static float optoOnsetCorrectionDb(float peakReduction,
-                                        bool limit) noexcept
-    {
-        constexpr std::array<float, 9> reductions{{
-            20.0f, 30.0f, 40.0f, 50.0f, 60.0f,
-            70.0f, 80.0f, 90.0f, 100.0f}};
-        constexpr std::array<float, 9> compress{{
-            -0.25f, 0.30f, 0.20f, 0.17f, 0.03f,
-            0.0f, 0.0f, 0.0f, 0.0f}};
-        constexpr std::array<float, 9> limiting{{
-            -0.25f, 0.30f, 0.23f, 0.24f, 0.15f,
-            0.20f, 0.23f, 0.22f, 0.20f}};
-        const auto& correction = limit ? limiting : compress;
-        if (peakReduction <= reductions.front()) return correction.front();
-        if (peakReduction >= reductions.back()) return correction.back();
-        size_t hi = 1;
-        while (hi < reductions.size() && peakReduction > reductions[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float t = (peakReduction - reductions[lo])
-            / (reductions[hi] - reductions[lo]);
-        return correction[lo] + (correction[hi] - correction[lo]) * t;
-    }
-
-    static float optoCurveCorrectionDb(float peakReduction,
-                                        float reductionDb,
-                                        bool limit) noexcept
-    {
-        if (limit) return 0.0f;
-        constexpr std::array<float, 3> reductions{{40.0f, 70.0f, 100.0f}};
-        constexpr std::array<float, 7> gains{{
-            0.0f, 2.0f, 3.25f, 6.2f, 12.75f, 31.0f, 50.0f}};
-        constexpr std::array<std::array<float, 7>, 3> correction{{
-            {{0.0f, 0.0f, 0.05f, 0.169f, 0.0f, 0.0f, 0.0f}},
-            {{0.0f, 0.0f, 0.0f, -0.045f, 0.0f, 0.0f, 0.0f}},
-            {{0.0f, 0.0f, -0.112f, -0.037f, -0.303f, -0.437f, -0.437f}}
-        }};
-        const auto gainMix = [&](size_t row) noexcept {
-            if (reductionDb <= gains.front()) return correction[row].front();
-            if (reductionDb >= gains.back()) return correction[row].back();
-            size_t hi = 1;
-            while (hi < gains.size() && reductionDb > gains[hi]) ++hi;
-            const size_t lo = hi - 1;
-            const float t = (reductionDb - gains[lo])
-                / (gains[hi] - gains[lo]);
-            return correction[row][lo]
-                + (correction[row][hi] - correction[row][lo]) * t;
-        };
-        if (peakReduction <= reductions.front()) return gainMix(0);
-        if (peakReduction >= reductions.back()) return gainMix(2);
-        size_t hi = 1;
-        while (hi < reductions.size() && peakReduction > reductions[hi]) ++hi;
-        const size_t lo = hi - 1;
-        const float t = (peakReduction - reductions[lo])
-            / (reductions[hi] - reductions[lo]);
-        return gainMix(lo) + (gainMix(hi) - gainMix(lo)) * t;
-    }
-
-    static float optoSettledPowerCorrectionDb(float frequencyHz,
-                                               float inputPeakDbfs) noexcept
-    {
-        constexpr std::array<float, 12> frequencies{{
-            50.0f, 82.41f, 110.0f, 200.0f, 400.0f, 1000.0f,
-            2000.0f, 4000.0f, 6000.0f, 8000.0f, 12000.0f, 20000.0f}};
-        constexpr std::array<float, 12> correction{{
-            0.772f, 0.797f, 0.842f, 0.441f, 0.189f, 0.373f,
-            0.401f, 0.191f, 0.108f, 0.147f, 0.545f, 0.370f}};
-        const auto interpolate = [](float frequency, const auto& xs,
-                                    const auto& ys) noexcept {
-            if (frequency <= xs.front()) return ys.front();
-            if (frequency >= xs.back()) return ys.back();
-            size_t hi = 1;
-            while (hi < xs.size() && frequency > xs[hi]) ++hi;
-            const size_t lo = hi - 1;
-            const float logLo = std::log(xs[lo]);
-            const float t = (std::log(frequency) - logLo)
-                / (std::log(xs[hi]) - logLo);
-            return ys[lo] + (ys[hi] - ys[lo]) * t;
-        };
-        const float atMinus12 = interpolate(frequencyHz, frequencies, correction);
-        constexpr std::array<float, 6> highFrequencies{{
-            50.0f, 82.41f, 110.0f, 400.0f, 1000.0f, 4000.0f}};
-        constexpr std::array<float, 6> highCorrection{{
-            0.895f, 0.491f, 0.651f, 0.189f, 0.418f, 0.393f}};
-        const float atMinus6 = interpolate(
-            frequencyHz, highFrequencies, highCorrection);
-        constexpr std::array<float, 6> maximumCorrection{{
-            1.189f, 0.327f, 0.155f, 0.253f, 0.387f, 0.517f}};
-        const float atZero = interpolate(
-            frequencyHz, highFrequencies, maximumCorrection);
-        if (inputPeakDbfs <= -24.0f) return 0.0f;
-        if (inputPeakDbfs <= -12.0f)
-            return atMinus12 * (inputPeakDbfs + 24.0f) / 12.0f;
-        if (inputPeakDbfs <= -6.0f)
-            return atMinus12 + (atMinus6 - atMinus12)
-                * (inputPeakDbfs + 12.0f) / 6.0f;
-        return atMinus6 + (atZero - atMinus6)
-            * std::clamp((inputPeakDbfs + 6.0f) / 6.0f, 0.0f, 1.0f);
-    }
-
     float processOpto(float input, int ch, float sidechain,
                       const MultiCompParameterState& p, bool external,
                       float optoDetector, bool useOptoDetector) noexcept
@@ -1616,606 +1028,47 @@ private:
         return optoStageSample(ch, feed);
     }
 
-    // OPTO for one oversampled phase, everything ahead of the output stage:
-    // the cell, the colour and harmonic terms and every gain correction. What
-    // the stage and the gains behind it need goes into `feed`; optoStageSample()
-    // (or optoStageBlock() over many phases) finishes the sample. The output
-    // stage, its high-pass and the two aligned gain delays read nothing the
-    // corrections compute from them, so they can run later.
+    // OPTO for one oversampled phase, everything ahead of the output stage. What the stage needs goes into `feed`;
+    // optoStageSample() (or optoStageBlock() over many phases) finishes the sample.
     void processOptoPreStage(float input, int ch, float sidechain,
                              const MultiCompParameterState& p, bool external,
                              float optoDetector, bool useOptoDetector,
                              bool cellPreAdvanced, float pairGain, OptoStageFeed& feed) noexcept
     {
-        auto& d = opto[ch];
         // Native opto leveler HF rise acts on the audio before harmonic generation:
         // 1 -> 4 kHz fundamentals at -6 dBFS / PR 0 move H2..H5 by
         // +.03/-.12/-.10/-.03 dB where a post-colour shelf predicts
         // +.12/+.30/+.51/+.72 (opto-shelf-placement-20260917). The detector
         // tap stays on the unshelved input.
-        // What the cell works on: the input behind the first sub-audio
-        // high-pass when that sits ahead of the cell (kOptoPreHighPassAhead).
-        const float cellInput = kOptoPreHighPassAhead
-            ? optoPreHighPass[ch].process(input) : input;
+        // The cell works on the input behind the first sub-audio high-pass.
+        const float cellInput = optoPreHighPass[ch].process(input);
         const float audio = optoShelf[ch].process(cellInput);
-        // `gain` is the physical cell gain applied to this sample. Colour is
-        // added later as a residual with no fundamental term, so the static
-        // law no longer has to anticipate or invert a colour-stage level shift.
         const float appliedGain = cellPreAdvanced ? pairGain : optoCell.gain(ch);
-        // The cell's input element takes its term off the audio ahead of the
-        // gain (zero while the element is off).
+        // The cell's input element takes its term off the audio ahead of the gain.
         const float compressed = (audio - optoCell.elementTerm(
             ch, cellInput, appliedGain,
             p.optoPeakReduction.load(std::memory_order_relaxed))) * appliedGain;
-        const bool limit = p.optoLimit.load(std::memory_order_relaxed);
-        // Side-chain selection, level estimator, static law and cell
-        // populations are OptoCell (MultiCompOptoCell.hpp). It advances this
-        // channel to the gain for the next sample and leaves this sample's
-        // detector level and dynamic reduction for the colour blend below.
+        // OptoCell advances this channel to the gain for the next sample.
         if (!cellPreAdvanced) optoCell.process(ch, input, compressed, sidechain, external,
-                         optoDetector, useOptoDetector, limit,
+                         optoDetector, useOptoDetector, p.optoLimit.load(std::memory_order_relaxed),
                          p.optoPeakReduction.load(std::memory_order_relaxed));
-        const float dynamicGrDb = optoCell.dynamicGrDb(ch);
         const float gainKnob = p.optoGain.load(std::memory_order_relaxed);
         if (!(gainKnob == optoMakeupKnob))   // a pure function of the knob: evaluated when it moves (NaN: always)
         {
             optoMakeupKnob = gainKnob;
             optoMakeup = optoKnobToLinearGain(gainKnob);
         }
-        const float makeup = optoMakeup;
-        if constexpr (!kOptoToneSynthesisEnabled && !kOptoClassifierCorrectionsEnabled)
-        {
-            // The shipped state. With the tone synthesizer and the classifier
-            // corrections off, the trackers below feed nothing the output
-            // hears: the ripple and harmonic terms are zero, the settled and
-            // meter corrections unity (meterCorrectionDb stays 0). They are not
-            // run. `+ 0.0f` is the zero terms' sum, so a -0 compressed sample
-            // leaves as +0 exactly as before.
-            if (makeup == 0.0f)
-            {
-                if constexpr (!kOptoPreHighPassAhead)
-                    optoPreHighPass[ch].process(0.0f);
-                feed = OptoStageFeed{0.0f, 1.0f, 1.0f, true};
-                return;
-            }
-            const float cellOutput = (compressed + 0.0f) * makeup;
-            feed.input = kOptoPreHighPassAhead
-                ? cellOutput : optoPreHighPass[ch].process(cellOutput);
-            feed.muted = false;
-            feed.settledGain = 1.0f;
-            feed.meterGain = 1.0f;
-            return;
-        }
-        const float toneInputAbs = std::abs(input);
-        if (toneInputAbs >= d.toneInputPeak)
-        {
-            d.toneInputPeak = toneInputAbs;
-            d.toneInputPeakHold = optoTonePeakHoldSamples;
-        }
-        else if (d.toneInputPeakHold > 0)
-            --d.toneInputPeakHold;
-        else
-            d.toneInputPeak *= optoColourPeakRelease;
-        d.tonePeriodSamples = std::min(d.tonePeriodSamples + 1, optoTonePeriodMaxSamples);
-        const int toneInputSign = input >= 0.0f ? 1 : -1;
-        d.cycleInputPeak = std::max(d.cycleInputPeak, toneInputAbs);
-        if (d.toneInputSign < 0 && toneInputSign > 0)
-        {
-            if (d.toneMeasuredFrequencyHz >= 900.0f
-                && d.toneMeasuredFrequencyHz <= 1100.0f
-                && d.previousCycleInputPeak > 0.08f
-                && d.cycleInputPeak > 0.01f
-                && d.cycleInputPeak < 0.67f * d.previousCycleInputPeak)
-            {
-                const float dropDepthDb = gainToDecibels(
-                    d.previousCycleInputPeak / std::max(
-                        d.cycleInputPeak, 1.0e-12f));
-                d.eventDropDepthScale = std::clamp(
-                    (dropDepthDb - 6.0f) / 14.5f, 0.0f, 1.0f);
-                d.eventDropCorrectionDb = 0.25f;
-                d.eventDropSlowCorrectionDb = 0.55f;
-            }
-            d.previousCycleInputPeak = d.cycleInputPeak;
-            d.cycleInputPeak = toneInputAbs;
-            const int minimumPeriod = optoToneMinimumPeriod;
-            const int maximumPeriod = optoToneMaximumPeriod;
-            if (d.tonePeriodSamples >= minimumPeriod
-                && d.tonePeriodSamples <= maximumPeriod
-                && d.toneInputPeak > 1.0e-8f)
-                d.toneMeasuredFrequencyHz = 1.0f
-                    / (static_cast<float>(d.tonePeriodSamples) * optoInvSampleRate);
-            d.tonePeriodSamples = 0;
-        }
-        d.toneInputSign = toneInputSign;
-        d.eventDropCorrectionDb *= optoShortEventRelease;
-        d.eventDropSlowCorrectionDb *= optoEventDropSlowRelease;
-        // Mean cell gain over the ripple window, for the output-stage drive
-        // index of the harmonic calibration below.
-        d.gainMean += optoGainRippleMeanStep * (appliedGain - d.gainMean);
-        const float audioPower = audio * audio;
-        d.audioPowerMean += optoGainRippleMeanStep
-            * (audioPower - d.audioPowerMean);
-        d.broadbandSlowPower += optoBroadbandSlowStep
-            * (d.audioPowerMean - d.broadbandSlowPower);
-        d.broadbandPowerDeviation += optoBroadbandSlowStep
-            * (std::abs(d.audioPowerMean - d.broadbandSlowPower)
-               - d.broadbandPowerDeviation);
-        // The harmonic calibration is periodic-tone specific.  A
-        // second-order sinusoid predictor separates that condition from
-        // ordinary programme material without looking ahead or allocating.
-        // Estimate 1 - cos(w) from the second difference,
-        // (2 x[n-1] - x[n] - x[n-2]) x[n-1] = 2 (1 - cos w) x[n-1]^2.
-        // Forming cos(w) itself and taking acos() in float loses the tone:
-        // at the oversampled rate a 50 Hz tone has 1 - cos w = 5e-6, within
-        // ~45 float steps of 1.0, and the old estimate read 44.45 Hz.  The
-        // curvature form keeps full relative precision; the means are double.
-        const double previous1 = d.tonePrevious1;
-        const double curvatureNumerator =
-            (2.0 * previous1 - audio - d.tonePrevious2) * previous1;
-        const double curvatureDenominator = 2.0 * previous1 * previous1;
-        d.toneCurvatureNumeratorMean += optoGainRippleMeanStepDouble
-            * (curvatureNumerator - d.toneCurvatureNumeratorMean);
-        d.toneCurvatureDenominatorMean += optoGainRippleMeanStepDouble
-            * (curvatureDenominator - d.toneCurvatureDenominatorMean);
-        const double oneMinusCosine = std::clamp(
-            d.toneCurvatureNumeratorMean
-                / std::max(d.toneCurvatureDenominatorMean, 1.0e-24),
-            1.0e-14, 1.9999999);
-        const float recurrenceCosine = static_cast<float>(1.0 - oneMinusCosine);
-        float harmonicFrequencyHz = d.toneMeasuredFrequencyHz;
-        if (d.toneCurvatureDenominatorMean > 1.0e-10)
-        {
-            const float recurrenceFrequency = static_cast<float>(
-                2.0 * std::asin(std::sqrt(0.5 * oneMinusCosine))
-                / (6.283185307179586476925286766559 * optoInvSampleRate));
-            if (recurrenceFrequency >= 20.0f && recurrenceFrequency <= 20000.0f)
-                harmonicFrequencyHz = recurrenceFrequency;
-        }
-        // Split the cell gain into envelope and ripple at half the tone
-        // frequency: the light's ripple sits at 2f and above, so envelope
-        // motion (attack, recovery, programme) never reaches the ripple term.
-        // A fixed split let a post-burst recovery through as "ripple".
-        const double rippleLowStep = 1.0 - std::exp(
-            -3.141592653589793238462643383279 * kOptoRippleSplitRatio
-                * 2.0 * static_cast<double>(std::clamp(harmonicFrequencyHz, 20.0f, 4000.0f))
-                * static_cast<double>(optoInvSampleRate));
-        d.rippleGainLow1 += rippleLowStep
-            * (static_cast<double>(appliedGain) - d.rippleGainLow1);
-        d.rippleGainLow2 += rippleLowStep
-            * (d.rippleGainLow1 - d.rippleGainLow2);
-        // Keep the landed gain-law classifier on the detector's legacy tone
-        // estimate.  The fractional recurrence estimate above belongs only to
-        // the final harmonic synthesizer; feeding it back here changed the
-        // independently measured output-memory law.
-        const float toneRadians = 6.2831853071795864769f
-            * optoCell.estimatedFrequencyHz(ch) * optoInvSampleRate;
-        const float tonePrediction = 2.0f * std::cos(toneRadians)
-            * d.tonePrevious1 - d.tonePrevious2;
-        const float tonePredictionError = audio - tonePrediction;
-        const float harmonicPrediction = 2.0f * recurrenceCosine
-            * d.tonePrevious1 - d.tonePrevious2;
-        const float harmonicPredictionError = audio - harmonicPrediction;
-        d.tonePredictionErrorMean += optoGainRippleMeanStep
-            * (tonePredictionError * tonePredictionError
-               - d.tonePredictionErrorMean);
-        d.harmonicPredictionErrorMean += optoGainRippleMeanStep
-            * (harmonicPredictionError * harmonicPredictionError
-               - d.harmonicPredictionErrorMean);
-        d.tonePrevious2 = d.tonePrevious1;
-        d.tonePrevious1 = audio;
-        const bool periodicTone = d.tonePredictionErrorMean
-            <= 1.0e-5f * std::max(d.audioPowerMean, 1.0e-12f);
-        const bool harmonicPeriodicTone = d.harmonicPredictionErrorMean
-            <= 1.0e-5f * std::max(d.audioPowerMean, 1.0e-12f);
-        const bool sineLikeInput = d.toneInputPeak * d.toneInputPeak
-            < 3.0f * std::max(d.audioPowerMean, 1.0e-12f);
-        const bool calibrationTone = sineLikeInput && harmonicPeriodicTone;
-        if (sineLikeInput && d.audioPowerMean > 1.0e-10f)
-            d.sineSupportSamples = std::min(
-                d.sineSupportSamples + 1, optoGainRippleWarmupSamples);
-        else
-            d.sineSupportSamples = 0;
-        const bool stationaryBroadband = d.broadbandSlowPower > 1.0e-10f
-            && d.broadbandPowerDeviation
-                < 0.065f * d.broadbandSlowPower;
-        if (!periodicTone && stationaryBroadband)
-            d.broadbandSupportSamples = std::min(
-                d.broadbandSupportSamples + 1, optoBroadbandWarmupSamples);
-        else
-            d.broadbandSupportSamples = 0;
-        // The harmonic synthesizer arms only after 100 ms of continuous
-        // periodic programme, so isolated events and ordinary programme stay
-        // on the landed path.
-        if (toneInputAbs < 1.0e-8f)
-            d.harmonicSilenceSamples = std::min(
-                d.harmonicSilenceSamples + 1, 8);
-        else
-            d.harmonicSilenceSamples = 0;
-        if (d.harmonicSilenceSamples >= 8)
-            d.rippleSupportSamples = 0;
-        else if (d.audioPowerMean > 1.0e-10f && calibrationTone)
-            d.rippleSupportSamples = std::min(
-                d.rippleSupportSamples + 1, optoGainRippleWarmupSamples);
-        else
-            d.rippleSupportSamples = 0;
-
-        if (makeup == 0.0f)
-        {
-            // Keep the stage's delay lines and the output-side high-passes
-            // moving so an unmute is clean: the post high-pass follows the
-            // stage's zero-input output (optoStageSample), and the pre
-            // high-pass advances with zero when it sits behind the cell (ahead
-            // of the cell it has already run on this sample's input above).
-            if constexpr (!kOptoPreHighPassAhead)
-                optoPreHighPass[ch].process(0.0f);
-            feed = OptoStageFeed{0.0f, 1.0f, 1.0f, true};
-            return;
-        }
-        // The native sub-audio high-passes bracket the cell and the output
-        // nonlinearity (MultiCompOptoShelf.hpp: the first sits ahead of the
-        // cell); the post high-pass removes the DC of the curve's asymmetry,
-        // as in native.
-        //
-        // Cell ripple on the audio branch.  The cell's gain carries the
-        // light's ripple at twice the tone frequency; its odd harmonics fall
-        // at 6 dB/octave because the cell's fast response integrates that
-        // ripple.  MC-2's fast loop is ~1.5x slower than the reference (AM
-        // test, tau_eq 14 -> 2.5 ms against 22 -> 10 ms), so its ripple is
-        // ~3.5 dB too shallow at every frequency (kOptoCellRippleScale).
-        // Scale the ripple part of the gain on the audio path only: the
-        // detector feedback, and so the dynamics, are unchanged.  The frequency law is the cell's own; the
-        // tone-tracking low-pass only separates ripple from the envelope.
-        const float rippleGain = appliedGain
-            - static_cast<float>(d.rippleGainLow2);
-        const float harmonicPeakReduction = p.optoPeakReduction.load(
-            std::memory_order_relaxed);
-        // Armed with the harmonic synthesizer (100 ms of periodic tone):
-        // on transients the gain minus its low-pass is programme motion, not
-        // ripple, and scaling it would change the dynamics.
-        const bool harmonicsArmed = kOptoToneSynthesisEnabled
-            && d.rippleSupportSamples >= optoGainRippleWarmupSamples;
-        const float rippleScale = harmonicsArmed ? kOptoCellRippleScale : 0.0f;
-        // Cell distortion, injected at the cell output before Gain and the
-        // output stage (MultiCompOptoStructuralHarmonics.hpp).  A causal
-        // phase oscillator is recovered from the cell's input (the shelved
-        // audio, so the injected harmonics share the fundamental's path from
-        // here on) and H2-H7 sine/cosine bases carry the harmonics.  The
-        // 100 ms periodicity gate keeps this tone-derived branch out of
-        // transients and ordinary programme material.
-        const float toneSine = std::clamp(
-            audio / std::max(d.toneInputPeak, 1.0e-12f), -2.0f, 2.0f);
-        const float previousToneSine = d.toneInputPrevious;
-        d.toneInputPrevious = toneSine;
-        float cellHarmonics = 0.0f;
-        if (harmonicsArmed)
-        {   // The phase oscillator and its harmonic bases feed only the armed synthesizer.
-            const float phaseStep = 6.2831853071795864769f
-                * harmonicFrequencyHz * optoInvSampleRate;
-            const float phaseStepSine = std::sin(phaseStep);
-            float toneCosine = 0.0f;
-            if (std::abs(phaseStepSine) > 1.0e-5f)
-                toneCosine = (toneSine * std::cos(phaseStep)
-                    - previousToneSine) / phaseStepSine;
-            const float phaseMagnitude = std::sqrt(
-                toneSine * toneSine + toneCosine * toneCosine);
-            const float phaseScale = phaseMagnitude > 1.0e-5f
-                ? 1.0f / phaseMagnitude : 0.0f;
-            const float unitSine = toneSine * phaseScale;
-            const float unitCosine = toneCosine * phaseScale;
-            float harmonicSine = 0.0f;
-            float harmonicCosine = 1.0f;
-            std::array<float, 6> sineBases{};
-            std::array<float, 6> cosineBases{};
-            size_t harmonicIndex = 0;
-            for (int harmonic = 1; harmonic <= 7; ++harmonic)
-            {
-                const float nextCosine = harmonicCosine * unitCosine
-                    - harmonicSine * unitSine;
-                const float nextSine = harmonicSine * unitCosine
-                    + harmonicCosine * unitSine;
-                harmonicCosine = nextCosine;
-                harmonicSine = nextSine;
-                if (harmonic >= 2)
-                {
-                    sineBases[harmonicIndex] = harmonicSine;
-                    cosineBases[harmonicIndex] = harmonicCosine;
-                    ++harmonicIndex;
-                }
-            }
-            const float inputPeakDb = gainToDecibels(
-                std::max(d.toneInputPeak, 1.0e-12f));
-            const auto shape = optoStructuralHarmonics(
-                harmonicFrequencyHz, inputPeakDb, harmonicPeakReduction, limit);
-            const float cellFundamental = d.toneInputPeak * d.gainMean;
-            const float nyquist = 0.5f
-                / (optoInvSampleRate * static_cast<float>(osFactor));
-            for (size_t i = 0; i < sineBases.size(); ++i)
-                if (static_cast<float>(i + 2) * harmonicFrequencyHz < nyquist)
-                    cellHarmonics += cellFundamental
-                        * (shape[2 * i] * sineBases[i]
-                           + shape[2 * i + 1] * cosineBases[i]);
-        }
-        // Remove the ripple term's projection onto the fundamental: its job is
-        // the odd harmonics; the settled level stays the gain law's.
-        float rippleTerm = rippleScale * rippleGain * audio;
-        d.rippleFundamentalMean += optoGainRippleMeanStep
-            * (rippleTerm * audio - d.rippleFundamentalMean);
-        rippleTerm -= d.rippleFundamentalMean
-            / std::max(d.audioPowerMean, 1.0e-12f) * audio;
-        const float cellOutput = (compressed + rippleTerm + cellHarmonics) * makeup;
-        const float out = kOptoPreHighPassAhead
-            ? cellOutput : optoPreHighPass[ch].process(cellOutput);
-        // Static, memoryless output stage (MultiCompOptoOutputStage.hpp),
-        // fitted to the reference's PR 0 H1-H7 over every Gain's drive range.
-        // It replaces the linear-to-0.7 segmented curve plus the G3 quadratic:
-        // their abrupt knee switched harmonics on within 0.3 dB of drive.
-        feed.input = out;
-        feed.muted = false;
-        // R5's added harmonic power moved the marginal 82.41 Hz / -24 dBFS /
-        // PR 100 Compress settled cell from +0.481 to +0.503 dB.  Restore the
-        // audio-path power (not the detector state) with a sub-0.03 dB LF-only
-        // correction.  The fourth-order PR and frequency tapers make the
-        // 1 kHz harmonic calibration effectively unchanged.
-        const float prNormalised = std::clamp(
-            p.optoPeakReduction.load(std::memory_order_relaxed) * 0.01f,
-            0.0f, 1.0f);
-        const float prSquared = prNormalised * prNormalised;
-        const float settledFrequencyRatio = optoCell.estimatedFrequencyHz(ch) / 200.0f;
-        const float settledFrequencySquared = settledFrequencyRatio * settledFrequencyRatio;
-        const float settledCorrectionDb = limit || harmonicPeakReduction <= 10.0f
-            ? 0.0f
-            : 0.027f * prSquared * prSquared
-                / (1.0f + settledFrequencySquared * settledFrequencySquared);
-        feed.settledGain = kOptoClassifierCorrectionsEnabled
-            ? 1.0f + 0.115129255f * settledCorrectionDb : 1.0f;
-
-        const float frequencyHz = d.toneMeasuredFrequencyHz;
-        constexpr float shortEventThreshold = 0.0316227766f; // -30 dBFS
-        const bool shortEventLoud = std::abs(input) > shortEventThreshold;
-        if (d.longEventReleaseActive)
-            d.longEventReleaseAgeSamples = std::min(
-                d.longEventReleaseAgeSamples + 1, optoLongEventAgeMaxSamples);
-        if (!d.shortEventActive && !shortEventLoud)
-            d.shortEventSilenceSamples = std::min(
-                d.shortEventSilenceSamples + 1,
-                optoShortEventRecurringMaxSamples);
-        if (shortEventLoud)
-        {
-            if (!d.shortEventActive)
-            {
-                const bool recurringEvent = d.shortEventSilenceSamples
-                        >= optoShortEventGapSamples
-                    && d.shortEventSilenceSamples
-                        < optoShortEventRecurringMaxSamples
-                    && d.shortEventPreviousCorrectionDb > 0.0f;
-                d.shortEventEnabled = !d.shortEventConsumed
-                    && d.shortEventSilenceSamples >= optoShortEventArmSamples;
-                d.shortEventConsumed = true;
-                d.shortEventGrDb = recurringEvent
-                    ? d.shortEventPreviousCorrectionDb : 0.0f;
-                d.shortEventSilenceSamples = 0;
-                d.shortEventActive = true;
-                d.shortEventAgeSamples = 0;
-                d.shortEventLastLoudAgeSamples = 0;
-                d.shortEventPeak = 0.0f;
-                d.shortEventQuietPeak = 0.0f;
-                d.shortEventPowerMean = 0.0f;
-            }
-            d.shortEventQuietSamples = 0;
-            d.shortEventPeak = std::max(d.shortEventPeak, std::abs(input));
-        }
-        else if (d.shortEventActive
-                 && std::abs(input) < std::min(
-                     0.01f, 0.05f * d.shortEventPeak))
-        {
-            ++d.shortEventQuietSamples;
-            d.shortEventQuietPeak = std::max(
-                d.shortEventQuietPeak, std::abs(input));
-        }
-        else if (d.shortEventActive)
-        {
-            d.shortEventQuietSamples = 0;
-            d.shortEventQuietPeak = 0.0f;
-        }
-        if (d.shortEventActive)
-        {
-            d.shortEventAgeSamples = std::min(
-                d.shortEventAgeSamples + 1, optoShortEventAgeMaxSamples);
-            if (shortEventLoud)
-                d.shortEventLastLoudAgeSamples = d.shortEventAgeSamples;
-            d.shortEventPowerMean += (input * input - d.shortEventPowerMean)
-                / static_cast<float>(std::max(d.shortEventAgeSamples, 1));
-            const int durationAt48k = std::max(1, static_cast<int>(std::lround(
-                static_cast<float>(d.shortEventLastLoudAgeSamples)
-                    * 48000.0f * optoInvSampleRate)));
-            if (d.shortEventQuietSamples >= optoShortEventQuietSamples)
-            {
-                const float quietCeiling = std::min(
-                    0.01f, 0.05f * d.shortEventPeak);
-                const bool quietProbe = d.shortEventQuietPeak > 1.0e-6f
-                    && d.shortEventQuietPeak < quietCeiling;
-                const float eventCorrectionDb = d.shortEventPeak > 0.08f
-                    ? optoShortEventCorrectionDb(
-                        durationAt48k,
-                        gainToDecibels(std::max(d.shortEventPeak, 1.0e-12f)),
-                        p.optoPeakReduction.load(std::memory_order_relaxed))
-                    : 0.0f;
-                const float eventCrest = d.shortEventPeak / std::sqrt(
-                    std::max(d.shortEventPowerMean, 1.0e-12f));
-                const bool sineLikeEvent = durationAt48k <= 20
-                    || eventCrest < 1.8f;
-                d.shortEventPreviousCorrectionDb = sineLikeEvent
-                    ? eventCorrectionDb : 0.0f;
-                if (durationAt48k >= 4800
-                    && sineLikeEvent)
-                {
-                    d.longEventReleaseActive = true;
-                    d.longEventReleaseAgeSamples = 0;
-                }
-                d.shortEventGrDb = d.shortEventEnabled && quietProbe
-                    ? eventCorrectionDb : 0.0f;
-                d.shortEventActive = false;
-                d.shortEventAgeSamples = 0;
-                d.shortEventQuietSamples = 0;
-            }
-        }
-        else
-            d.shortEventGrDb *= optoShortEventRelease;
-        // Threshold gates below read the ripple-free (20 ms mean) cell
-        // reduction.  Gating on the instantaneous reduction switched each
-        // correction on and off twice per cycle wherever the cell's ripple
-        // straddled the 0.01 dB threshold -- a square-wave gain that put odd
-        // harmonics 23 dB above the clean level (50 Hz, -24 dBFS, PR .35).
-        const float gateGrDb = -gainToDecibels(std::max(d.gainMean, 1.0e-12f));
-        const float shortEventScale = limit ? 0.0f : std::clamp(
-            p.optoPeakReduction.load(std::memory_order_relaxed) / 70.0f,
-            0.0f, 1.5f);
-        const float peakReduction = p.optoPeakReduction.load(
-            std::memory_order_relaxed);
-        const float broadbandPrWeight = peakReduction <= 70.0f
-            ? peakReduction / 70.0f
-            : std::max((100.0f - peakReduction) / 30.0f, 0.0f);
-        const float broadbandCorrectionDb = !limit && !periodicTone
-            && !sineLikeInput
-            && stationaryBroadband
-            && d.broadbandSupportSamples >= optoBroadbandWarmupSamples
-            && gateGrDb > 0.01f
-            ? broadbandPrWeight * optoBroadbandCorrectionDb(
-                10.0f * std::log10(std::max(d.audioPowerMean, 1.0e-12f)))
-            : 0.0f;
-        const float detectorWeightingCorrectionDb = !limit && sineLikeInput
-            && d.sineSupportSamples >= optoGainRippleWarmupSamples
-            && peakReduction > 10.0f
-            && gateGrDb > 0.01f
-            ? std::clamp((peakReduction - 30.0f) / 40.0f, 0.0f, 1.0f)
-                * optoDetectorWeightingCorrectionDb(frequencyHz)
-            : 0.0f;
-        // This measured release-memory correction does not participate in the
-        // isolated charge gate.  Its paired music delta remains below the
-        // preregistered clip-noise floor, while removing it fails the separate
-        // sixteen-point output-memory gate (0.624 dB RMS versus 0.125 dB).
-        const float longEventReleaseCorrectionDb = !limit
-            && d.longEventReleaseActive
-            ? shortEventScale * optoLongEventReleaseCorrectionDb(
-                1000.0f * static_cast<float>(d.longEventReleaseAgeSamples)
-                    * optoInvSampleRate)
-            : 0.0f;
-        const float programmeTargetDb = !limit && !periodicTone
-            && !stationaryBroadband && !sineLikeInput
-            && gateGrDb > 0.01f
-            ? optoProgrammeCorrectionDb(peakReduction) : 0.0f;
-        d.programmeCorrectionDb += optoProgrammeStep
-            * (programmeTargetDb - d.programmeCorrectionDb);
-        const float limitPrWeight = std::max(
-            1.0f - std::abs(peakReduction - 60.0f) / 25.0f, 0.0f);
-        const float limitAttackSeconds = d.shortEventActive
-            ? static_cast<float>(d.shortEventAgeSamples) * optoInvSampleRate
-            : 2.0f;
-        const float limitAttackCorrectionDb = limit
-            ? 1.20f * limitPrWeight
-                * optoLimitAttackLevelWeight(gainToDecibels(
-                    std::max(d.toneInputPeak, 1.0e-12f)))
-                * std::exp(-limitAttackSeconds / 0.040f)
-            : 0.0f;
-        const float onsetCorrectionDb = sineLikeInput
-            && d.sineSupportSamples >= optoGainRippleWarmupSamples
-            && peakReduction > 10.0f
-            ? optoOnsetCorrectionDb(peakReduction, limit)
-                * (std::abs(peakReduction - 40.0f) < 0.5f
-                    ? std::clamp((23.75f
-                        - p.optoGain.load(std::memory_order_relaxed))
-                            / 0.20f, 0.0f, 1.0f)
-                    : 1.0f)
-                * std::clamp((dynamicGrDb - 0.30f) / 0.60f, 0.0f, 1.0f)
-                * std::clamp((3.0f - dynamicGrDb) * 0.5f, 0.0f, 1.0f)
-            : 0.0f;
-        const float curveCorrectionDb = sineLikeInput
-            && d.sineSupportSamples >= optoGainRippleWarmupSamples
-            && peakReduction >= 40.0f
-            ? optoCurveCorrectionDb(peakReduction, dynamicGrDb, limit)
-            : 0.0f;
-        const float highCurveCorrectionDb = !limit && sineLikeInput
-            && peakReduction >= 95.0f
-            ? -optoSettledPowerCorrectionDb(frequencyHz,
-                gainToDecibels(std::max(d.toneInputPeak, 1.0e-12f)))
-                * std::clamp(
-                (gainToDecibels(std::max(d.toneInputPeak, 1.0e-12f))
-                    + 6.0f) / 0.30f, 0.0f, 1.0f)
-                * std::clamp(
-                (-5.0f - gainToDecibels(std::max(
-                    d.toneInputPeak, 1.0e-12f))) / 0.30f, 0.0f, 1.0f)
-                * std::clamp((dynamicGrDb - 20.0f) / 10.0f, 0.0f, 1.0f)
-            : 0.0f;
-        const float eventDropPrScale = peakReduction <= 40.0f
-            ? 1.8f * std::clamp(peakReduction / 40.0f, 0.0f, 1.0f)
-            : peakReduction < 70.0f
-                ? 1.8f - 0.8f * (peakReduction - 40.0f) / 30.0f
-                : 1.0f;
-        const float eventDropCorrectionDb = !limit
-            ? eventDropPrScale * d.eventDropDepthScale
-                * d.eventDropCorrectionDb
-            : 0.0f;
-        const float eventDropSlowCorrectionDb = !limit
-            ? 0.45f * std::clamp(
-                (peakReduction - 70.0f) / 30.0f, 0.0f, 1.0f)
-                * d.eventDropDepthScale * d.eventDropSlowCorrectionDb
-            : 0.0f;
-        const float lfSettledPowerCorrectionDb = !limit && sineLikeInput
-            && d.sineSupportSamples >= optoGainRippleWarmupSamples
-            ? optoSettledPowerCorrectionDb(frequencyHz,
-                gainToDecibels(std::max(d.toneInputPeak, 1.0e-12f)))
-                * std::clamp((peakReduction - 70.0f) / 30.0f, 0.0f, 1.0f)
-            : 0.0f;
-        const float inputPeakDbfs = gainToDecibels(std::max(
-            d.toneInputPeak, 1.0e-12f));
-        const float hfMidPrCorrectionDb = !limit && sineLikeInput
-            ? -0.941f
-                * std::clamp(1.0f - std::abs(peakReduction - 85.0f) / 15.0f,
-                    0.0f, 1.0f)
-                * std::clamp(1.0f - std::abs(inputPeakDbfs + 18.0f) / 6.0f,
-                    0.0f, 1.0f)
-                * std::clamp((frequencyHz - 10000.0f) / 10000.0f,
-                    0.0f, 1.0f)
-            : 0.0f;
-        const float limitMidPrCorrectionDb = limit && sineLikeInput
-            ? 0.648f
-                * std::clamp(1.0f - std::abs(peakReduction - 85.0f) / 15.0f,
-                    0.0f, 1.0f)
-                * std::clamp(1.0f - std::abs(inputPeakDbfs + 18.0f) / 6.0f,
-                    0.0f, 1.0f)
-                * std::clamp(1.0f - std::abs(frequencyHz - 82.41f) / 35.0f,
-                    0.0f, 1.0f)
-            : 0.0f;
-        d.meterCorrectionDb = !kOptoClassifierCorrectionsEnabled ? 0.0f
-            : shortEventScale * d.shortEventGrDb
-            + broadbandCorrectionDb + detectorWeightingCorrectionDb
-            + longEventReleaseCorrectionDb + d.programmeCorrectionDb
-            + limitAttackCorrectionDb + onsetCorrectionDb
-            + curveCorrectionDb + highCurveCorrectionDb
-            + eventDropCorrectionDb
-            + eventDropSlowCorrectionDb + lfSettledPowerCorrectionDb
-            + hfMidPrCorrectionDb + limitMidPrCorrectionDb;
-        feed.meterGain = decibelsToGain(-d.meterCorrectionDb);
+        // `+ 0.0f`: a -0 compressed sample leaves as +0.
+        feed = optoMakeup == 0.0f ? OptoStageFeed{0.0f, true} : OptoStageFeed{(compressed + 0.0f) * optoMakeup, false};
     }
 
-    // The output stage behind processOptoPreStage(): the static curve at twice
-    // the mode rate, its high-pass, and the settled and meter corrections
-    // delayed to meet the stage's output.
+    // The output stage behind processOptoPreStage(): the static curve at twice the mode rate and its high-pass. With
+    // Gain at zero it runs on silence, so its delay lines and the high-pass are clean when the knob comes back up.
     float optoStageSample(int ch, const OptoStageFeed& feed) noexcept
     {
-        auto& d = opto[static_cast<size_t>(ch)];
-        const int stageDelay = d.stage.delaySamples();
-        if (feed.muted)
-        {
-            optoPostHighPass[ch].process(d.stage.process(0.0f, optocurve::OutputCurve{}));
-            d.settledGainDelay.process(1.0f, stageDelay);
-            d.meterGainDelay.process(1.0f, stageDelay);
-            return 0.0f;
-        }
-        const float shapedOutput = optoPostHighPass[ch].process(
-            d.stage.process(feed.input, optocurve::OutputCurve{}));
-        const float settledOutput = shapedOutput * d.settledGainDelay.process(feed.settledGain, stageDelay);
-        return settledOutput * d.meterGainDelay.process(feed.meterGain, stageDelay);
+        const float shaped = optoPostHighPass[ch].process(
+            opto[static_cast<size_t>(ch)].stage.process(feed.muted ? 0.0f : feed.input, optocurve::OutputCurve{}));
+        return feed.muted ? 0.0f : shaped;
     }
 
 

@@ -124,7 +124,6 @@ static bool optoStageMatchesSamples(MultiCompModes& modes)
         stage.configure(factor, optoStageLatencyHost(48000.0), factor > 1);
         OptoSubsonicHighPass highPass;
         highPass.prepare(48000.0 * factor, kOptoPostHighPassHz, kOptoPostHighPassQ);
-        OptoStageDelay settled, meter;
         int t = 0;
         for (int n : {1, 3, 4, 31, 32, 67, 5, 64, 37})
         {
@@ -134,15 +133,10 @@ static bool optoStageMatchesSamples(MultiCompModes& modes)
             {
                 auto& feed = feeds[k];
                 feed.input = 0.23f * std::cos(0.21f * t);
-                // Start each correction after both delay lines contain only ones.
                 feed.muted = t == 42 || t == 80;
-                if (t == 86) feed.settledGain = 0.5f;
-                if (t == 154) feed.meterGain = 0.75f;
                 const float shaped = stage.process(feed.muted ? 0.0f : feed.input, optocurve::OutputCurve{});
                 const float filtered = highPass.process(shaped);
-                const float a = settled.process(feed.settledGain, stage.delaySamples());
-                const float b = meter.process(feed.meterGain, stage.delaySamples());
-                expected[k] = feed.muted ? 0.0f : filtered * a * b;
+                expected[k] = feed.muted ? 0.0f : filtered;
                 peak = std::max(peak, std::abs(expected[k]));
             }
             modes.optoStageBlock(0, feeds, n, actual);
@@ -10240,7 +10234,7 @@ void testOptoExternalKeyRouting()
 void testOptoStereoDetectorIsolation()
 {
     duskaudio::MultiCompModes modes;
-    require(optoStageMatchesSamples(modes), "Opto block filter and delayed gains match individual samples");
+    require(optoStageMatchesSamples(modes), "Opto block filter matches individual samples");
     duskaudio::MultiCompParameterState parameters;
     modes.prepare(48000.0, 256, 1);
     parameters.optoPeakReduction.store(100.0f, std::memory_order_relaxed);
