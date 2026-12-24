@@ -5943,10 +5943,13 @@ void testGoldenVectors(int selectedMode = -1)
     // .039807227, peak .366986364 -> .385402024, both nearer the reference's .039997 and .401740; mode-4 RMS .057527512
     // -> .052062348, peak .508806050 -> .460520834, where the reference's peak is .433: 0.5 dB over, after 1.4.
     // Siblings unchanged, bound unchanged.
+    // FET BLUE's element and amplifier are one curve of the knobs' gain, and its loop loses charge by where a sample lands
+    // (MultiCompFetBlueCellLaw.hpp, MultiCompFetCircuit.hpp; 2026-12-24): mode-4 RMS .052062348 -> .052156623, peak
+    // .460520834 -> .455457330, where the reference's peak is .433. Siblings unchanged, bound unchanged.
     constexpr float expectedRms[] = {0.039807227f, 0.021684144f,
-                                     0.052062348f, 0.161433503f, 0.172472671f, 0.213454589f};
+                                     0.052156623f, 0.161433503f, 0.172472671f, 0.213454589f};
     constexpr float expectedPeak[] = {0.385402024f, 0.349883616f,
-                                      0.460520834f, 0.349220395f, 0.349556237f, 0.820877731f};
+                                      0.455457330f, 0.349220395f, 0.349556237f, 0.820877731f};
     std::puts("golden vectors: six JUCE-oracle modes, deterministic step/sine-burst RMS peak");
     for (size_t vectorIndex = 0; vectorIndex < std::size(modes); ++vectorIndex)
     {
