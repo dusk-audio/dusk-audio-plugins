@@ -17476,33 +17476,74 @@ void testFetOnsetMatchesReference()
     require(worst < 1.0 && worstRow < 0.4, "both FET modes start to reduce as the references do");
 }
 
-// Nor does the curve ahead of FET BLACK's Output, at any Ratio position or reduction.
-void testFetBlackColourNeverFoldsBack()
+// FET BLACK's curve ahead of Output does fold back: driven past its negative crest the output drops a little and is held
+// there. What the reference holds at All, however hard a tone drives it, by the reduction (single tones, 2026-12-24, each
+// level good to 0.3%). The curve that stopped at the crest held 3.6% too much at rest on that side.
+void testFetBlackColourHoldsAsTheReferenceDoes()
 {
     using Voice = duskaudio::FetBlackVoice;
     using Lane = duskaudio::lanes::Lane1;
-    int checked = 0, falls = 0;
-    for (int ratio = 0; ratio < Voice::kRatios; ++ratio)
-    {
+    struct Held { double reductionDb, negative, positive; };
+    constexpr std::array<Held, 16> reference{{
+        {0.0, 2.3175, 2.733}, {0.4, 2.386, 2.795}, {0.8, 2.466, 2.863}, {1.2, 2.503, 2.895}, {1.6, 2.514, 2.896},
+        {2.0, 2.495, 2.891}, {2.8, 2.437, 2.872}, {3.6, 2.365, 2.829}, {4.8, 2.266, 2.772}, {6.0, 2.225, 2.749},
+        {7.2, 2.236, 2.758}, {8.8, 2.297, 2.795}, {10.4, 2.369, 2.837}, {12.0, 2.410, 2.861}, {14.0, 2.421, 2.867},
+        {16.4, 2.383, 2.849}}};
+    const auto settingsAt = [](int ratio) {
         duskaudio::FetControls controls;
         controls.ratio = ratio;
         float inputDb = 0.0f, outputDb = 0.0f;
-        const Voice::Settings settings = Voice::settings(controls, 1.0, inputDb, outputDb);
-        for (int tenth = 0; tenth <= 400; ++tenth)
+        return Voice::settings(controls, 1.0, inputDb, outputDb);
+    };
+    const auto nepers = [](double db) { return db / duskaudio::fetCircuit::Loop::kDbPerNeper; };
+    // In units of the level the loop holds, as the table is.
+    const auto output = [](const Voice::Settings& settings, double x, double reduction) {
+        return Voice::colour<Lane>(settings, x / settings.scale, reduction) / settings.inverse; };
+
+    const Voice::Settings all = settingsAt(Voice::kRatios - 1);
+    double sum = 0.0, worst = 0.0;
+    for (const Held& row : reference)
+        for (const double side : {-1.0, 1.0})
         {
-            const double reduction = 0.1 * tenth / duskaudio::fetCircuit::Loop::kDbPerNeper;
-            double previous = Voice::colour<Lane>(settings, -6.0, reduction);
-            for (int i = -1199; i <= 1200; ++i)
-            {
-                const double y = Voice::colour<Lane>(settings, 0.005 * i, reduction);
-                ++checked;
-                falls += !(y >= previous - 1.0e-6);
-                previous = y;
-            }
+            const double held = side < 0.0 ? row.negative : row.positive;
+            const double off = side * output(all, 20.0 * side, nepers(row.reductionDb)) / held - 1.0;
+            sum += off * off;
+            worst = std::max(worst, std::abs(off));
         }
+    const double rms = std::sqrt(sum / (2.0 * reference.size()));
+    double crest = 0.0;
+    for (int i = 0; i <= 8000; ++i) crest = std::max(crest, -output(all, -0.001 * i, 0.0));
+    const double restFall = 1.0 + output(all, -20.0, 0.0) / crest;
+    std::printf("FET BLACK's held levels at All: %.2f%% rms off, worst %.2f%%; at rest the negative side falls %.2f%% off its "
+                "crest\n", 100.0 * rms, 100.0 * worst, 100.0 * restFall);
+    require(std::isfinite(rms) && rms <= 0.012 && worst <= 0.026,
+            "FET BLACK's colour holds a clipped signal at the reference's levels");
+    require(restFall >= 0.025, "FET BLACK's colour falls back from its negative crest at rest, as the reference does");
+
+    // Nowhere does it fall back further than that, or change a signal's polarity.
+    int checked = 0;
+    double fall = 0.0;
+    bool keepsPolarity = true;
+    for (int ratio = 0; ratio < Voice::kRatios; ++ratio)
+    {
+        const Voice::Settings settings = settingsAt(ratio);
+        for (int tenth = 0; tenth <= 400; ++tenth)
+            for (const double side : {-1.0, 1.0})
+            {
+                double highest = 0.0;
+                for (int i = 1; i <= 1200; ++i)
+                {
+                    const double y = side * output(settings, 0.005 * i * side, nepers(0.1 * tenth));
+                    ++checked;
+                    highest = std::max(highest, y);
+                    fall = std::max(fall, 1.0 - y / highest);
+                    keepsPolarity = keepsPolarity && y > 0.0;
+                }
+            }
     }
-    std::printf("FET BLACK colour: %d steps, %d of them down\n", checked, falls);
-    require(checked > 1000000 && falls == 0, "FET BLACK's colour never turns a rising signal down");
+    std::printf("FET BLACK colour: %d points, largest fall from a crest %.2f%%\n", checked, 100.0 * fall);
+    require(checked > 1000000 && keepsPolarity && fall <= 0.04,
+            "FET BLACK's colour never falls back further than the reference's");
 }
 
 // Past its fitted table the amplifier holds its end values, so driving it harder never takes level away or turns
@@ -17792,7 +17833,7 @@ int main(int argc, char** argv)
         testFetBlueElementColoursAsTheReferenceDoes();
         testFetBlueElementKeepsLargeCrests();
         testFetBlueElementNeverFoldsBack();
-        testFetBlackColourNeverFoldsBack();
+        testFetBlackColourHoldsAsTheReferenceDoes();
         testFetOnsetMatchesReference();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
@@ -17806,6 +17847,8 @@ int main(int argc, char** argv)
     // Also under --fet-blue and in the default run; separately reachable for their break-first proofs.
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-amplifier-hold") == 0)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-black-held") == 0)
+    { testFetBlackColourHoldsAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--rate-refresh") == 0)
     { testHardwareRateRefreshAfterOversamplingChange(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-no-ratio") == 0)
@@ -18410,7 +18453,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueElementColoursAsTheReferenceDoes();
     testFetBlueElementKeepsLargeCrests();
     testFetBlueElementNeverFoldsBack();
-    testFetBlackColourNeverFoldsBack();
+    testFetBlackColourHoldsAsTheReferenceDoes();
     testFetOnsetMatchesReference();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
