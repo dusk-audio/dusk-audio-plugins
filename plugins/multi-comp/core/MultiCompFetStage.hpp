@@ -89,6 +89,7 @@ struct FetBlackVoice
 
     static const fetCircuit::Ratio& ratio(int position) noexcept { return fetCircuit::kBlackRatios[static_cast<size_t>(position)]; }
     static bool compresses(int) noexcept { return true; }
+    static constexpr double kLetGoSeconds = 0.0;
 
     // All buttons rest further up the element's curve and play louder by it. Returns the settings; inputDb and outputDb may be
     // moved.
@@ -192,6 +193,9 @@ struct FetBlueVoice
         return fetCircuit::kBlueRatios[static_cast<size_t>(std::max(position, 1) - 1)];
     }
     static bool compresses(int position) noexcept { return position != kNone; }
+    // Without a RATIO button the reduction is gone this long after, whatever Release says: so the reference, at every
+    // reduction from 7 to 22 dB (2026-12-24).
+    static constexpr double kLetGoSeconds = 0.05;
 
     // Headroom: each 4 dB step past 16 dB drives the gain element 4 dB harder and trims the output back, so the gain
     // below the threshold stays.
@@ -261,7 +265,7 @@ public:
         behind = highPass(Voice::kBehind, newRate);
         if constexpr (Voice::kSideChainFilter)
             sideChainFilter.setRate(hostRate);
-        configured = false;
+        rateChanged = true;
     }
 
     void reset() noexcept { channels = {}; }
@@ -317,6 +321,7 @@ private:
         double ahead1 = 0.0, ahead2 = 0.0, key1 = 0.0, key2 = 0.0, behind1 = 0.0, behind2 = 0.0;
         std::array<double, FetSideChainFilter::kMemory> filter{};
         double applied = 1.0;
+        double letGo = 0.0, letGoStep = 0.0;   // what the gain still lacks of a reduction it lets go of (kLetGoSeconds)
     };
 
     double hostRate = 48000.0;
@@ -326,7 +331,7 @@ private:
     fetCircuit::Loop loop;
     typename Voice::Settings settings;
     FetControls controls;
-    bool configured = false;
+    bool configured = false, rateChanged = false;
     double inputGain = 1.0;
     float outputTrimDb = 0.0f;
     float outputGainAt = std::numeric_limits<float>::quiet_NaN();   // the OUTPUT that outputGain is for
@@ -341,7 +346,7 @@ private:
 
     void configure(const FetControls& c) noexcept
     {
-        if (configured && same(c, controls)) return;
+        if (configured && !rateChanged && same(c, controls)) return;
         const bool ratioChanged = configured && c.ratio != controls.ratio;
         const fetCircuit::Loop before = loop;
         controls = c;
@@ -349,7 +354,14 @@ private:
         const double threshold = std::pow(10.0, (-10.0 - static_cast<double>(c.thresholdDb)) / 20.0);
         loop.set(Voice::ratio(controls.ratio), c.atSlo, c.attack, c.release,
                  Voice::compresses(controls.ratio) ? threshold : 0.0, hostRate);
-        if (ratioChanged)
+        if (ratioChanged && !Voice::compresses(controls.ratio))
+            for (auto& d : channels)
+            {
+                d.letGo = 1.0 - d.applied;
+                d.letGoStep = d.letGo / (Voice::kLetGoSeconds * hostRate);
+                d.node = d.memory = 0.0;
+            }
+        else if (ratioChanged)
             for (auto& d : channels)
             {
                 const double share = loop.takeOver(before, d.node, d.memory);
@@ -362,6 +374,7 @@ private:
         inputGain = std::pow(10.0, static_cast<double>(inputDb) / 20.0);
         outputGainAt = std::numeric_limits<float>::quiet_NaN();
         configured = true;
+        rateChanged = false;
     }
 
     double outputGainFor(float outputDb) noexcept
@@ -455,9 +468,11 @@ private:
         {
             fetCircuit::Loop::State<L> loop;
             D applied;
+            D letGo, letGoStep;
             std::array<D, FetSideChainFilter::kMemory> filter;
         };
         std::array<Lanes, Groups> s;
+        const bool lettingGo = channels[0].letGo > 0.0 || channels[1].letGo > 0.0;
         for (int g = 0; g < Groups; ++g)
         {
             drive<L>(b.audio, g, b.samples, &Channel::ahead1, &Channel::ahead2);
@@ -473,6 +488,8 @@ private:
             d.loop = {gather<L>(g, &Channel::node), gather<L>(g, &Channel::memory),
                       gather<L>(g, &Channel::gain), gather<L>(g, &Channel::reduction)};
             d.applied = gather<L>(g, &Channel::applied);
+            d.letGo = gather<L>(g, &Channel::letGo);
+            d.letGoStep = gather<L>(g, &Channel::letGoStep);
             d.filter = gatherAll<L>(g, &Channel::filter);
         }
 
@@ -510,6 +527,11 @@ private:
                     reduction = reduction / load<L>(b.easing, g, i);
                     gain = lanes::lanemath::exp(-reduction);
                 }
+                if (lettingGo)
+                {
+                    d.letGo = lanes::vmax(d.letGo - d.letGoStep, K(0.0));
+                    gain = gain * (K(1.0) - d.letGo);
+                }
                 d.applied = gain;
                 store<L>(b.audio, g, i, load<L>(b.audio, g, i) * gain);
                 store<L>(b.followed, g, kPast + i, Voice::template followed<L>(gain, reduction));
@@ -524,6 +546,7 @@ private:
             scatter<L>(g, &Channel::gain, d.loop.gain);
             scatter<L>(g, &Channel::reduction, d.loop.reduction);
             scatter<L>(g, &Channel::applied, d.applied);
+            scatter<L>(g, &Channel::letGo, d.letGo);
             scatterAll<L>(g, &Channel::filter, d.filter);
             for (int lane = 0; lane < L::kLanes; ++lane)
                 std::copy_n(b.followed[g + lane] + b.samples, kPast, channels[static_cast<size_t>(g + lane)].followed.begin());

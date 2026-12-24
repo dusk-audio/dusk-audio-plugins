@@ -150,7 +150,8 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
     with treble on top follow it more closely.
   - FET BLACK and FET BLUE share one circuit. ALL, and two RATIO buttons pressed together, have timing of their own:
     the reduction goes on growing behind a hit at slow releases and lets go at an almost constant rate. The distortion
-    of both amplifiers was measured again.
+    of both amplifiers was measured again. FET BLUE is back at full level 50 ms after its last RATIO button is
+    released.
   - BUS runs its reference's side chain. Loud kicks at the fast settings no longer come out too bright between 1 and
     3 kHz.
   - VCA averages in the log domain at the host rate, as its reference does. OVERSAMPLING only affects DRIVE there, and

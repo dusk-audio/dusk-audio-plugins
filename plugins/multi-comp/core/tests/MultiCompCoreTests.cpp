@@ -16770,6 +16770,117 @@ std::vector<float> renderFetBlue(const FetBlueSetting& setting, const std::vecto
     return left;
 }
 
+// With its last RATIO button released FET BLUE is back at full level 50 ms later, as the reference is, from any reduction
+// and at any RELEASE. It held on to what it had for as long as RELEASE took: 15 dB half a second later at the slow end.
+void testFetBlueLetsGoWithoutARatio()
+{
+    using P = MultiCompDSP::Parameter;
+    constexpr int block = 64;
+    for (const double rate : {48000.0, 192000.0})
+        for (const int ratio : {1, 3, 4, 10})
+            for (const float release : {50.0f, 1100.0f})
+                for (const bool back : {false, true})   // 4:1 comes in again halfway
+                {
+                    const int change = static_cast<int>(rate) / block * block;
+                    const int again = change + static_cast<int>(0.025 * rate) / block * block;
+                    const int end = change + static_cast<int>(0.2 * rate) / block * block;
+                    std::array<std::vector<float>, 2> out;   // without a RATIO button from the start, and from the change on
+                    int latency = 0;
+                    for (size_t held = 0; held < 2; ++held)
+                    {
+                        MultiCompDSP dsp;
+                        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FetBlue));
+                        dsp.setParameter(P::NoiseEnable, 0.0f);
+                        dsp.setParameter(P::FetInput, 16.0f);
+                        dsp.setParameter(P::FetOutput, 0.0f);
+                        dsp.setParameter(P::FetRelease, release);
+                        dsp.setParameter(P::FetBlueRatio, held != 0 ? static_cast<float>(ratio) : 0.0f);
+                        dsp.prepare(rate, block);
+                        latency = dsp.getLatencySamples();
+                        for (int at = 0; at < end; at += block)
+                        {
+                            if (at == change) dsp.setParameter(P::FetBlueRatio, 0.0f);
+                            if (back && held != 0 && at == again) dsp.setParameter(P::FetBlueRatio, 2.0f);
+                            std::array<float, block> in, left, right;
+                            for (int i = 0; i < block; ++i)
+                                in[static_cast<size_t>(i)] = 0.25f * std::sin(2.0f * kPi * 1000.0f
+                                    * static_cast<float>(std::fmod((at + i) / rate, 1.0)));
+                            const float* ins[]{in.data(), in.data()};
+                            float* outs[]{left.data(), right.data()};
+                            dsp.processBlock(ins, outs, 2, block);
+                            require(left == right, "FET BLUE lets both channels go alike");
+                            out[held].insert(out[held].end(), left.begin(), left.end());
+                        }
+                    }
+                    // The gain over a period of the tone, against the same audio without a RATIO button.
+                    const int period = static_cast<int>(rate / 1000.0);
+                    const auto gain = [&](double seconds) {
+                        double power[2] = {0.0, 0.0};
+                        const int from = change + latency + static_cast<int>(seconds * rate);
+                        for (int i = 0; i < period; ++i)
+                            for (size_t held = 0; held < 2; ++held)
+                            {
+                                const double x = out[held][static_cast<size_t>(from + i)];
+                                power[held] += x * x;
+                            }
+                        return 10.0 * std::log10(power[1] / power[0]);
+                    };
+                    const double before = gain(-0.01), half = gain(0.0235), after = gain(0.051);
+                    double largestStep = 0.0, largestStepHeld = 0.0;
+                    for (int i = change + latency - 8; i < end; ++i)
+                    {
+                        const auto step = [&](size_t held) {
+                            return static_cast<double>(std::abs(out[held][static_cast<size_t>(i)] - out[held][static_cast<size_t>(i - 1)])); };
+                        largestStep = std::max(largestStep, step(1));
+                        largestStepHeld = std::max(largestStepHeld, step(0));
+                    }
+                    std::printf("FET BLUE from ratio position %2d to none%s, RELEASE %4.0f, %3.0f kHz: %+.2f dB before, %+.2f dB "
+                                "halfway, %+.2f dB after 51 ms, largest step %.2f of the tone's\n", ratio, back ? " and back" : "",
+                                release, rate / 1000.0, before, half, after, largestStep / largestStepHeld);
+                    require(before < -10.0, "FET BLUE compresses the tone it is to let go");
+                    require(half > before + 3.0 && half < -3.0, "FET BLUE lets go gradually without a RATIO button");
+                    if (!back) require(std::abs(after) < 0.05, "FET BLUE is back at full level 50 ms after its last RATIO button");
+                    require(largestStep < 1.05 * largestStepHeld, "FET BLUE lets go without a click");
+                }
+}
+
+// The same when the oversampling changes with the RATIO button.
+void testFetBlueLetsGoAtANewRate()
+{
+    static constexpr int block = 64;
+    float gain[2]{};
+    for (const int factor : {1, 2})   // the same one again, and a new one
+    {
+        duskaudio::MultiCompParameterState parameters;
+        parameters.fetInput.store(16.0f, std::memory_order_relaxed);
+        parameters.fetBlueRatio.store(3, std::memory_order_relaxed);
+        duskaudio::MultiCompModes engine;
+        engine.prepare(48000.0, block, 2);
+        engine.setRate(48000.0, 1);
+        engine.reset();
+        std::array<float, block> easing{};
+        std::array<float, block + duskaudio::MultiCompModes::kFetPast> follow{};
+        const auto play = [&](int from, int to) {
+            for (int at = from; at < to; at += block)
+            {
+                std::array<float, block> audio;
+                for (int i = 0; i < block; ++i)
+                    audio[static_cast<size_t>(i)] = 0.25f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>((at + i) % 48) / 48000.0f);
+                float *in[]{audio.data()}, *ease[]{easing.data()}, *followed[]{follow.data()};
+                engine.reduceFetBlock(duskaudio::MultiCompMode::FetBlue, 1, parameters, 0.0f, block, in, nullptr, ease, followed);
+            }
+        };
+        play(0, 48000);
+        const float held = engine.gainReduction(duskaudio::MultiCompMode::FetBlue, 0);
+        parameters.fetBlueRatio.store(0, std::memory_order_relaxed);
+        engine.setRate(48000.0, factor);
+        play(48000, 48000 + 2496);
+        gain[factor - 1] = engine.gainReduction(duskaudio::MultiCompMode::FetBlue, 0);
+        std::printf("FET BLUE to no ratio, oversampling 1x to %dx: %.2f dB before, %.2f dB after 52 ms\n", factor, held, gain[factor - 1]);
+        require(held < -10.0f && std::abs(gain[factor - 1]) < 0.05f, "FET BLUE lets go when the oversampling changes with the ratio");
+    }
+}
+
 // Sine steps at `hz`: `levels` dBFS each `seconds` long, after 0.5 s of silence.
 std::vector<float> fetBlueSteps(double hz, const std::vector<float>& levels, double seconds)
 {
@@ -17551,6 +17662,8 @@ int main(int argc, char** argv)
         testFetBlueHeadroomMovesTheDrive();
         testFetBlueRatioGainsMatchReference();
         testFetBlueAmplifierMatchesReference();
+        testFetBlueLetsGoWithoutARatio();
+        testFetBlueLetsGoAtANewRate();
         testFetBlueElementColoursAsTheReferenceDoes();
         testFetBlueElementKeepsLargeCrests();
         testFetBlueElementNeverFoldsBack();
@@ -17569,6 +17682,8 @@ int main(int argc, char** argv)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--rate-refresh") == 0)
     { testHardwareRateRefreshAfterOversamplingChange(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-no-ratio") == 0)
+    { testFetBlueLetsGoWithoutARatio(); testFetBlueLetsGoAtANewRate(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element") == 0)
     { testFetBlueElementColoursAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element-crests") == 0)
@@ -18161,6 +18276,8 @@ static void runSwitchAndVoiceGates()
     testFetBlueHeadroomMovesTheDrive();
     testFetBlueRatioGainsMatchReference();
     testFetBlueAmplifierMatchesReference();
+    testFetBlueLetsGoWithoutARatio();
+    testFetBlueLetsGoAtANewRate();
     testFetBlueElementColoursAsTheReferenceDoes();
     testFetBlueElementKeepsLargeCrests();
     testFetBlueElementNeverFoldsBack();
