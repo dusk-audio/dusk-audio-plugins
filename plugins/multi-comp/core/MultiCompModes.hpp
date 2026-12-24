@@ -488,10 +488,11 @@ public:
     bool optoChannelsInStep() const noexcept { return optoLoop.phasesAgree(); }
 
     // A 44.1 / 48 kHz host with oversampling off: the loop needs twice that rate, so its key comes from OptoKeyDoubler.
-    bool optoKeyDoubled() const noexcept { return osFactor == 1 && hostRateMultiple(fs) == 1; }
-    // One per channel, fed at every setting (process() or idle()) so that a switch of the setting finds its history.
+    bool optoKeyDoubled() const noexcept { return optoKeyDoubled(osFactor); }
+    bool optoKeyDoubled(int factor) const noexcept { return factor == 1 && hostRateMultiple(fs) == 1; }
     // The knob's load on the audio, ahead of the mode's oversampling.
     OptoKnobLoad& optoKnobLoad() noexcept { return optoLoad; }
+    // One per channel, fed at every setting (process() or idle()) so that a switch of the setting finds its history.
     OptoKeyDoubler& optoKeyDoubler(int ch) noexcept { return optoKeys[static_cast<size_t>(ch)]; }
 
     // What optoApplyGain() hands the output stage for one phase.
@@ -939,6 +940,7 @@ private:
         selectHardwareGains();
         resetHardware();
         const float sr = static_cast<float>(rate);
+        optoLoop.prepare({{optoLoopRate(1), optoLoopRate(2), optoLoopRate(4)}});   // every setRate() this host can ask for
         updateRateCoefficients(sr);
     }
 
@@ -960,11 +962,18 @@ private:
         // The VCA detector runs once per host sample.
         vcaDetectorFloorPower = std::pow(10.0, vcaLaw::kDetectorFloorDb * 0.1);
         vcaDetectorStep = 1.0 / (vcaLaw::kDetectorSeconds * fs);
-        // The loop steps at 88.2 / 96 kHz: at the mode rate, on every second phase of a 176.4 / 192 kHz one, or twice a
-        // host sample (optoKeyDoubled()). Audio and the element keep the mode rate.
-        optoLoop.setRate(optoKeyDoubled() ? 2.0 * sr : sr, OptoBandwidth::halfDetectorRate(sr));
+        // The loop steps at the mode rate, on every second phase of a 176.4 / 192 kHz one, or twice a host sample
+        // (optoKeyDoubled()). Audio and the element keep the mode rate.
+        optoLoop.setRate(optoLoopRate(osFactor), OptoBandwidth::halfDetectorRate(sr));
         optoElement.setRate(sr);
         optoLoad.prepare(fs);
+    }
+
+    // The rate OPTO's loop steps at for a mode factor: 88.2 / 96 kHz at every rate the mode itself runs at.
+    double optoLoopRate(int factor) const noexcept
+    {
+        const double sr = static_cast<float>(fs * factor);
+        return optoKeyDoubled(factor) ? 2.0 * sr : OptoBandwidth::halfDetectorRate(sr) ? 0.5 * sr : sr;
     }
 
     static int hardwareGainIndex(int factor) noexcept

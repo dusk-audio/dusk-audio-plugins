@@ -1593,6 +1593,54 @@ void testOptoSoftKneeParity()
     std::printf("opto soft knee: worst %.6f dB\n", worst);
 }
 
+// The bend of a lit cell takes at most 1 / 1.59454 of its input either way, whatever the level and the reduction: past
+// that the output would change sign inside a half wave. It is below 0 only between .043 and .073 dB of reduction.
+void testOptoBendStaysBounded()
+{
+    double most = 0.0;
+    for (const float knob : {15.0f, 50.0f, 70.0f})
+        for (int k = 0; k <= 4000; ++k)
+        {
+            const float gain = std::pow(10.0f, -0.0005f * static_cast<float>(k) / 20.0f * (k < 1000 ? 1.0f : 20.0f));
+            for (double input = 0.01; input < 300.0; input *= 1.07)
+            {
+                const double taken = duskaudio::OptoInputElement::bend(duskaudio::OptoInputElement::bendDepthAt(knob), input, gain) / input;
+                most = std::max(most, std::isfinite(taken) ? std::abs(taken) : 1.0e9);
+            }
+        }
+    std::printf("Opto bend: takes at most %.4f of its input\n", most);
+    require(most <= 0.6272, "the bend of a lit Opto cell stays inside its bound at every level and reduction");
+}
+
+// Turning Peak Reduction sounds the same whatever the host's block size is: one pass in blocks of 512, one in 17.
+void testOptoKnobMovesAlikeInEveryBlockSize()
+{
+    constexpr int step = 8704, total = 6 * step;   // a multiple of both sizes
+    constexpr float positions[] = {30.0f, 95.0f, 40.0f, 70.0f, 55.0f, 100.0f};
+    const auto render = [&](int block) {
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, positions[0]);
+        dsp.prepare(48000.0, 512);
+        std::vector<float> in(static_cast<size_t>(total)), out(in.size());
+        for (int n = 0; n < total; ++n)
+            in[static_cast<size_t>(n)] = static_cast<float>(0.2 * std::sin(2.0 * kPi * 300.0 * n / 48000.0) + 0.2 * std::sin(2.0 * kPi * 9000.0 * n / 48000.0));
+        for (int n = 0; n < total; n += block)
+        {
+            if (n % step == 0) dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, positions[n / step]);
+            const float* inputs[] = {in.data() + n};
+            float* outputs[] = {out.data() + n};
+            dsp.processBlock(inputs, outputs, 1, block);
+        }
+        return out;
+    };
+    const std::vector<float> large = render(512), small = render(17);
+    double apart = 0.0;
+    for (size_t n = 0; n < large.size(); ++n) apart = std::max(apart, std::abs(static_cast<double>(large[n]) - small[n]));
+    std::printf("Opto knob in blocks of 512 and 17: %.3g apart at most\n", apart);
+    require(apart <= 1.0e-6, "a turned Peak Reduction moves alike in every block size");
+}
+
 void testOptoLinkedOnset()
 {
     // One side of a linked pair receives a partial 1 kHz cycle at 96 kHz.
@@ -1626,6 +1674,8 @@ void testOptoLinkedOnset()
 void testOptoResetClearsSpectralAndEventState()
 {
     testOptoLinkedOnset();
+    testOptoBendStaysBounded();
+    testOptoKnobMovesAlikeInEveryBlockSize();
     float worst = 0.0f, activePeak = 0.0f;
     for (const bool limit : {false, true})
     for (const double rate : {44100.0, 48000.0, 96000.0})

@@ -5,7 +5,7 @@
 //   key  -> sub-audio high-pass -> input element (MultiCompOptoElement.hpp, the same strength as on the audio)
 //        -> K(PR) (a (its share through the cell: x g, less the cell's bend) + b x), g the gain of the step before
 //        -> three filter sections -> dead zone -> one section -> hard clip -> two sections -> |y|
-//        -> light = L y^2 / (1 + |y| / Y)
+//        -> light = L y^2 / (1 + (y / Y)^4)^(1/4)
 //   cell: free carriers N and three kinds of traps T1..T3
 //        N'  = light - K0 N - sum Ci N (1 - Ti / Mi) + sum Ei Ti
 //        Ti' = Ci N (1 - Ti / Mi) - Ei Ti
@@ -156,17 +156,29 @@ class OptoLoop
 public:
     static constexpr int kChannels = 2;
 
-    // Coefficients at the rate process() is called at; history is kept. halfRate: the loop steps on every second call.
-    void setRate(double sr, bool halfRate = false) noexcept
+    // The rates setRate() will be asked for. Designing the sections takes longer than a short audio block leaves, so
+    // setRate() only looks them up.
+    static constexpr size_t kRates = 3;
+    void prepare(const std::array<double, kRates>& rates) noexcept
+    {
+        for (size_t k = 0; k < kRates; ++k)
+        {
+            const auto end = designs.begin() + static_cast<std::ptrdiff_t>(k);
+            const auto same = std::find_if(designs.begin(), end, [&](const Sections& s) noexcept { return s.rate == rates[k]; });
+            designs[k] = same != end ? *same : design(rates[k]);
+        }
+    }
+    // Coefficients at the rate the loop steps at; history is kept. halfRate: only every second call is a step.
+    void setRate(double rate, bool halfRate = false) noexcept
     {
         halfDetectorRate = halfRate;
         detectorPhase = {};
-        const double rate = halfRate ? 0.5 * sr : sr;
         using namespace optoLoopLaw;
         OptoSubsonicHighPass coupling;
         coupling.prepare(rate, kOptoPreHighPassHz, kOptoPreHighPassQ);
         highPass = coupling.coefficients();
-        design(rate);
+        const auto known = std::find_if(designs.begin(), designs.end(), [rate](const Sections& s) noexcept { return s.rate == rate; });
+        sections = known != designs.end() ? *known : design(rate);
         const double dt = 1.0 / rate;
         lightStep = dt;
         recombine = kRecombination * dt;
@@ -262,12 +274,14 @@ private:
         const double z = element * g, over = std::max(coupled - OptoInputElement::kThreshold, 0.0);
         const double let = coupled - over * z / (1.0 + z);
         const double output = g * (let - OptoInputElement::bend(bendDepth, coupled, c.gain));
-        const double v = treble.run(rise.run(low.run(drive * (limit ? kLimitOutput * output + kLimitInput * let : output), c.low), c.rise), c.treble);
+        const Sections& q = sections;
+        const double driven = drive * (limit ? kLimitOutput * output + kLimitInput * let : output);
+        const double v = q.treble.run(q.rise.run(q.low.run(driven, c.low), c.rise), c.treble);
         // Nothing below the foot; from kCornerWidth above it the straight line of slope 1 through 1; a cubic between them.
         const double size = std::abs(v) - kDeadFoot, into = std::clamp(size, 0.0, kCornerWidth);
         const double through = into * into * (kCornerSquare + kCornerCube * into) + std::max(size - kCornerWidth, 0.0);
-        const double clipped = std::clamp(between.run(std::copysign(through, v), c.between), -kClip, kClip);
-        const double y = std::abs(slow.run(fast.run(clipped, c.fast), c.slow));
+        const double clipped = std::clamp(q.between.run(std::copysign(through, v), c.between), -kClip, kClip);
+        const double y = std::abs(q.slow.run(q.fast.run(clipped, c.fast), c.slow));
         // Light: the square of y up to a knee, in proportion to y above it.
         const double square = y * y, past = square * kLightKneeInverse;
         return kLight * square / std::sqrt(std::sqrt(1.0 + past * past));
@@ -302,30 +316,40 @@ private:
         element = OptoInputElement::strengthAt(peakReduction);
         bendDepth = OptoInputElement::bendDepthAt(peakReduction);
     }
-    void design(double rate) noexcept
+    struct Sections
+    {
+        double rate = 0.0;
+        OptoSection<3, 2> low;
+        OptoSection<2, 1> rise, between, fast, slow;
+        OptoSection<5, 2> treble;
+    };
+    static Sections design(double rate) noexcept
     {
         using namespace optoLoopLaw;
         const OptoSectionDesigner designer(rate);
+        Sections made;
+        made.rate = rate;
         auto ahead = designer.second(kLow);
-        low = designer.fit<3, 2>(ahead, designer.poles(kLow));
+        made.low = designer.fit<3, 2>(ahead, designer.poles(kLow));
         const auto add = [&ahead](const OptoSectionDesigner::Response& more) noexcept {
             for (size_t k = 0; k < ahead.size(); ++k) ahead[k] *= more[k];
         };
         // Each section is fitted to its own response alone; the last one ahead of the dead zone also takes up what the
         // first two have left.
         auto next = designer.shelf(kRiseHz, kRiseGain);
-        rise = designer.fit<2, 1>(next, designer.pole(kRiseHz));
+        made.rise = designer.fit<2, 1>(next, designer.pole(kRiseHz));
         add(next);
         add(designer.second(kTreble));
         add(designer.shelf(kTrebleCutHz, 0.0));
-        treble = designer.fit<5, 2>(ahead, designer.poles(kTreble));
+        made.treble = designer.fit<5, 2>(ahead, designer.poles(kTreble));
         const auto single = [&designer](double hz, double gain) noexcept {
             auto response = designer.shelf(hz, gain);
             return designer.fit<2, 1>(response, designer.pole(hz));
         };
-        between = single(kBetweenHz, kBetweenGain);
-        fast = single(kFastHz, kFastGain);
-        slow = single(kSlowHz, kSlowGain);
+        made.between = single(kBetweenHz, kBetweenGain);
+        made.fast = single(kFastHz, kFastGain);
+        made.slow = single(kSlowHz, kSlowGain);
+        return made;
     }
 
     static constexpr double kKeyLimit = 256.0;
@@ -334,9 +358,8 @@ private:
     bool halfDetectorRate = false;
     float linkWeight = 0.0f;
     OptoSubsonicHighPass::Coefficients highPass{};
-    OptoSection<3, 2> low;
-    OptoSection<2, 1> rise, between, fast, slow;
-    OptoSection<5, 2> treble;
+    Sections sections;
+    std::array<Sections, kRates> designs{};
     double lightStep = 0.0, recombine = 0.0;
     std::array<double, kTraps> capture{}, emit{};
     float cachedPr = -1.0f;
@@ -361,23 +384,30 @@ public:
             table[k + 1] = {unity * zero[0], unity * zero[1], pole[0], pole[1]};
         }
         table[0] = {table[1][2], table[1][3], table[1][2], table[1][3]};   // at 40: zeros on the poles
+        move = kMove * 48000.0 / hostRate;
         reset();
     }
     void reset() noexcept
     {
         lines = {};
         position = -1.0;
+        held = 0;
     }
-    // The channels' next `count` samples, never in place. A turned knob moves the filter over about 20 ms.
+    // The channels' next `count` samples, never in place. A turned knob moves the filter a step every kMoveSamples, over
+    // up to 15 ms, and at the same samples whatever the blocks are.
     void process(const float* const* in, float* const* out, int channels, int count, float peakReduction) noexcept
     {
         const double target = (std::clamp(static_cast<double>(peakReduction), kFirst, kLast) - kFirst) / kStep;
         if (position < 0.0) position = target;
         for (int from = 0; from < count;)
         {
-            const bool moving = position != target;
-            const int n = moving ? std::min(count - from, kMoveSamples) : count - from;
-            if (moving) position += std::clamp(target - position, -kMove, kMove);
+            if (held == 0 && position != target)
+            {
+                position += std::clamp(target - position, -move, move);
+                held = kMoveSamples;
+            }
+            const int n = held > 0 ? std::min(count - from, held) : count - from;
+            held = std::max(0, held - n);
             const Section section = at(position);
             for (int ch = 0; ch < channels; ++ch)
                 run(section, position <= 0.0, lines[static_cast<size_t>(ch)], in[ch] + from, out[ch] + from, n);
@@ -386,7 +416,8 @@ public:
     }
 
 private:
-    static constexpr double kFirst = 40.0, kLast = 95.0, kStep = 5.0, kMove = 0.25;
+    static constexpr double kFirst = 40.0, kLast = 95.0, kStep = 5.0;
+    static constexpr double kMove = 0.25;   // of a step, every kMoveSamples at 48 kHz
     static constexpr int kMoveSamples = 16;
     using Coefficients = std::array<double, 4>;   // b1, b2, a1, a2; b0 makes it unity at DC
     struct Section { double b0, b1, b2, a1, a2; };
@@ -431,6 +462,7 @@ private:
 
     std::array<Coefficients, optoLoopLaw::kLoadZero.size() + 1> table{};
     std::array<Line, OptoLoop::kChannels> lines{};
-    double position = -1.0;
+    double position = -1.0, move = kMove;
+    int held = 0;   // samples left at this position
 };
 } // namespace duskaudio

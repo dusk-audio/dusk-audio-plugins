@@ -66,8 +66,9 @@ public:
         const double pr = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
         return pr <= kInertPr ? 0.0 : kBendDepth * std::clamp((0.80 - pr) * 5.0, 0.0, 1.0);
     }
-    // What the bend takes off `input`: b y^2 of it, y the sample behind the gain, bounded by 1 / kBendFold. Its strength
-    // b depends on the cell's gain alone. The side chain reads the cell's output, so it loses this as well.
+    // What the bend takes off `input`: b y^2 of it, y the sample behind the gain, at most 1 / kBendFold either way. Its
+    // strength b depends on the cell's gain alone, and is below 0 in a cell that has only just begun to conduct. The side
+    // chain reads the cell's output, so it loses this as well.
     OPTO_FORCE_INLINE static double bend(double depth, double input, float gain) noexcept
     {
         if (depth == 0.0) return 0.0;
@@ -76,7 +77,7 @@ public:
         {
             if (dim <= kDim.front().dim) return 0.0;
             const double b = depth * barelyLit(dim) * y * y;
-            return input * b / (1.0 + kBendFold * b);
+            return input * b / (1.0 + kBendFold * std::abs(b));
         }
         const double b = depth * g * (1.0 - kBendTaper * g) * (1.0 - (1.0 + kBendDark) * g) * y * y;
         const double left = (g + kBendKnee) * (1.0 - (1.0 + kBendDark - kBendLight) * g);
