@@ -71,9 +71,14 @@ public:
     OPTO_FORCE_INLINE static double bend(double depth, double input, float gain) noexcept
     {
         if (depth == 0.0) return 0.0;
-        const double g = gain, y = input * g;
-        const double lit = std::max(1.0 - (1.0 + kBendDark) * g, 0.0);
-        const double b = depth * g * (1.0 - kBendTaper * g) * lit * y * y;
+        const double g = gain, dim = 1.0 - g, y = input * g;
+        if (dim < kDim.back().dim)
+        {
+            if (dim <= kDim.front().dim) return 0.0;
+            const double b = depth * barelyLit(dim) * y * y;
+            return input * b / (1.0 + kBendFold * b);
+        }
+        const double b = depth * g * (1.0 - kBendTaper * g) * (1.0 - (1.0 + kBendDark) * g) * y * y;
         const double left = (g + kBendKnee) * (1.0 - (1.0 + kBendDark - kBendLight) * g);
         return input * b / (left + kBendFold * b);
     }
@@ -125,6 +130,19 @@ private:
     static constexpr float kScale = 0.896706104f;
     static constexpr double kBendDepth = 0.54975, kBendKnee = 0.52441, kBendTaper = 0.34303, kBendLight = 0.00704,
         kBendDark = 0.00492, kBendFold = 1.59454;
+
+    // A cell that has only begun to conduct: no bend up to .043 dB of reduction, then slightly less than none (at full
+    // scale the signal stands still while the gain falls), then straight lines up to where the law above takes over.
+    struct Dim { double dim, strength; };
+    static constexpr std::array<Dim, 5> kDim{{
+        {0.004926, 0}, {0.008232, -0.00600273}, {0.010978, 0.16462}, {0.011662, 0.179172}, {0.013320, 0.237273}}};
+    static double barelyLit(double dim) noexcept
+    {
+        size_t k = 1;
+        while (dim > kDim[k].dim) ++k;
+        const Dim &from = kDim[k - 1], &to = kDim[k];
+        return from.strength + (dim - from.dim) / (to.dim - from.dim) * (to.strength - from.strength);
+    }
 
     struct Channel { double last = 0.0, taken = 0.0, power = 0.0; };
     std::array<Channel, kChannels> channels{};
