@@ -16209,8 +16209,7 @@ void testAtomicControlSnapshotsAreSingleLoad()
                                              "void MultiCompDSP::processMultiband(");
     const std::string lookahead = sourceSection(source, "void MultiCompDSP::prepareLookahead(",
                                                  "void MultiCompDSP::syncModeParameters(");
-    require(occurrenceCount(prepare, "params.oversampling.load") == 1,
-            "prepare snapshots oversampling exactly once");
+    require(occurrenceCount(prepare, " = requestedConfig(") == 1, "prepare snapshots its configuration exactly once");
     // What a switch holds while it fades out (SwitchConfig) is read in one place, once a block, and nowhere else: a
     // stage that read its parameter itself would take the new value under the old audio.
     const std::string config = sourceSection(source, "MultiCompDSP::SwitchConfig MultiCompDSP::requestedConfig(",
@@ -16224,14 +16223,14 @@ void testAtomicControlSnapshotsAreSingleLoad()
                              "params.fetRatio.load", "params.fetCurve.load", "multibandButtons()"})
     {
         readOnce = readOnce && occurrenceCount(config, load) == 1;
-        for (const std::string* section : {&block, &range, &lookahead, &multiband})
+        for (const std::string* section : {&prepare, &block, &range, &lookahead, &multiband})
             readElsewhere = readElsewhere || occurrenceCount(*section, load) != 0;
     }
     for (const char* load : {"params.mbEnabled", "params.mbSolo", "params.mbBypass"})
-        for (const std::string* section : {&block, &range, &lookahead, &multiband})
+        for (const std::string* section : {&prepare, &block, &range, &lookahead, &multiband})
             readElsewhere = readElsewhere || occurrenceCount(*section, load) != 0;
     require(readOnce, "the configuration reads each of its parameters exactly once");
-    require(!readElsewhere, "processing consumes the block's configuration without atomic re-reads");
+    require(!readElsewhere, "prepare and processing consume the configuration without atomic re-reads");
     std::puts("atomic snapshots: what a switch holds is loaded once per block, in requestedConfig()");
 }
 
