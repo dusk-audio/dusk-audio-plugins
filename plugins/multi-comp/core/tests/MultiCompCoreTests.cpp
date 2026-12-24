@@ -17166,6 +17166,56 @@ void testFetBluePairsTimeAsTheReferenceDoes()
     std::printf("FET BLUE pairs: worst row %.2f dB rms (bound %.2f)\n", worst, fx::kPairBoundDb);
 }
 
+// The first milliseconds of a hit on two Ratio buttons with ATTACK at its slow stop, where the gain comes down while the
+// element still carries the whole hit: the output sample by sample against the reference's (fixtures: pairHits).
+void testFetBluePairsTakeAHitAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr int rest = 48000, apart = 24480, up = 48, level = 240, down = 192;
+    constexpr size_t pulses = 28, read = 6;   // -39 to 0 dBFS in steps of 3 dB, up and down; the last levels are read
+    const auto startOf = [](size_t pulse) { return static_cast<size_t>(rest) + pulse * static_cast<size_t>(apart); };
+    std::vector<float> input(startOf(pulses), 0.0f);
+    for (size_t pulse = 0; pulse < pulses; ++pulse)
+        for (int i = 0; i < up + level + down; ++i)
+        {
+            const double shape = i < up ? 0.5 - 0.5 * std::cos(kFetBluePi * i / up)
+                               : i < up + level ? 1.0 : 0.5 + 0.5 * std::cos(kFetBluePi * (i - up - level) / down);
+            input[startOf(pulse) + static_cast<size_t>(i)] = static_cast<float>(
+                (pulse % 2 == 0 ? shape : -shape) * std::pow(10.0, 0.05 * (-39.0 + 3.0 * static_cast<double>(pulse / 2))));
+        }
+    double worst = 0.0;
+    for (size_t first = 0; first < fx::pairHits.size(); first += read)
+    {
+        FetBlueSetting setting;
+        setting.ratio = fx::pairHits[first].ratio;
+        setting.inputPosition = 0.7f; setting.attackPosition = 0.0f; setting.releasePosition = 0.8f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        const auto gain = [&](size_t pulse, int sample) {
+            const size_t at = startOf(pulse) + static_cast<size_t>(sample);
+            return at + static_cast<size_t>(latency) < output.size()
+                ? static_cast<double>(output[at + static_cast<size_t>(latency)]) / static_cast<double>(input[at]) : 0.0;
+        };
+        const double atRest = gain(0, up + level / 2);   // sample 168
+        for (size_t k = 0; k < read; ++k)
+        {
+            const auto& row = fx::pairHits[first + k];
+            const size_t pulse = 2 * static_cast<size_t>(std::lround((row.levelDbfs + 39.0f) / 3.0f)) + (row.negative ? 1 : 0);
+            require(row.ratio == setting.ratio && pulse < pulses, "the pair hits stand ratio by ratio, each on a pulse");
+            std::printf("FET BLUE pair %2d hit of %+.0f dBFS, %s:", row.ratio, row.levelDbfs, row.negative ? "down" : "up");
+            for (size_t at = 0; at < fx::pairHitSamples.size(); ++at)
+            {
+                const double db = 20.0 * std::log10(gain(pulse, fx::pairHitSamples[at]) / atRest), off = db - row.gainsDb[at];
+                std::printf(" %+.2f (%+.2f)", db, off);
+                worst = std::isfinite(off) ? std::max(worst, std::abs(off)) : std::numeric_limits<double>::infinity();
+            }
+            std::printf("\n");
+        }
+    }
+    std::printf("FET BLUE pairs' hits: worst %.2f dB (bound %.2f)\n", worst, fx::kPairHitBoundDb);
+    require(worst <= fx::kPairHitBoundDb, "FET BLUE's button pairs take a hit at the slow Attack stop as the reference does");
+}
+
 // Headroom: a drive offset (its reduction curve moves 4 dB a step; the reference's rows at 8 and 24 dB).
 void testFetBlueHeadroomMovesTheDrive()
 {
@@ -17746,6 +17796,7 @@ int main(int argc, char** argv)
         testFetBlueSettlesAtTheSlowStop();
         testFetBlueReleasesWithoutDeepening();
         testFetBluePairsTimeAsTheReferenceDoes();
+        testFetBluePairsTakeAHitAsTheReferenceDoes();
         std::puts("Multi-Comp FET BLUE reference tests: PASS");
         return 0;
     }
@@ -17762,6 +17813,8 @@ int main(int argc, char** argv)
     { testFetBlueElementKeepsLargeCrests(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pairs") == 0)
     { testFetBluePairsTimeAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pair-hits") == 0)
+    { testFetBluePairsTakeAHitAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--studio-vca") == 0)
     {
         testStudioVcaStaticsMatchReference();
@@ -18362,6 +18415,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueSettlesAtTheSlowStop();
     testFetBlueReleasesWithoutDeepening();
     testFetBluePairsTimeAsTheReferenceDoes();
+    testFetBluePairsTakeAHitAsTheReferenceDoes();
 }
 
 static int runCoreTests(int argc, char** argv)
