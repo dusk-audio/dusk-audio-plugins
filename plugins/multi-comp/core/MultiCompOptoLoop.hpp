@@ -4,12 +4,17 @@
 //
 //   key  -> sub-audio high-pass -> input element (MultiCompOptoElement.hpp, the same strength as on the audio)
 //        -> K(PR) (a (its share through the cell: x g, less the cell's bend) + b x), g the gain of the step before
-//        -> three filter sections -> dead zone -> one section -> hard clip -> two sections -> |y|
+//        -> three filter sections -> dead zone -> one section, clipped at its node -> two sections -> |y|
 //        -> light = L y^2 / (1 + (y / Y)^4)^(1/4)
 //   cell: free carriers N and three kinds of traps T1..T3
 //        N'  = light - K0 N - sum Ci N (1 - Ti / Mi) + sum Ei Ti
 //        Ti' = Ci N (1 - Ti / Mi) - Ei Ti
 //        g   = 1 / (1 + N)
+//
+// The clip sits on the node that the section behind the dead zone drives. The section's capacitor charges to the clipped
+// voltage, not to the one the dead zone would have driven it to, and what the clip takes off comes back through one pole
+// to the dead zone's input. So the half waves after a loud one start from where the clip left the capacitor, which sets
+// how fast a loud tone is taken down from its first sample. With nothing clipped the section is a plain shelf.
 //
 // Compress feeds the cell's output back alone (a = 1, b = 0); Limit takes a part of the cell's input as well.
 // A stereo link is the brighter channel's light on both cells.
@@ -254,8 +259,9 @@ private:
     {
         double coupling1 = 0.0, coupling2 = 0.0;
         std::array<double, 2> low{};
-        std::array<double, 1> rise{}, between{}, fast{}, slow{};
+        std::array<double, 1> rise{}, fast{}, slow{};
         std::array<double, 4> treble{};
+        double rest = 0.0, excess = 0.0;
         double carriers = 0.0;
         std::array<double, kTraps> traps{};
         float gain = 1.0f;
@@ -276,11 +282,15 @@ private:
         const double output = g * (let - OptoInputElement::bend(bendDepth, coupled, c.gain));
         const Sections& q = sections;
         const double driven = drive * (limit ? kLimitOutput * output + kLimitInput * let : output);
-        const double v = q.treble.run(q.rise.run(q.low.run(driven, c.low), c.rise), c.treble);
+        const double v = q.treble.run(q.rise.run(q.low.run(driven, c.low), c.rise), c.treble) + c.excess;
         // Nothing below the foot; from kCornerWidth above it the straight line of slope 1 through 1; a cubic between them.
         const double size = std::abs(v) - kDeadFoot, into = std::clamp(size, 0.0, kCornerWidth);
         const double through = into * into * (kCornerSquare + kCornerCube * into) + std::max(size - kCornerWidth, 0.0);
-        const double clipped = std::clamp(q.between.run(std::copysign(through, v), c.between), -kClip, kClip);
+        // The capacitor charges to the clipped node; what the clip takes off goes back to the stage's input.
+        const double node = q.stage.direct * std::copysign(through, v) + c.rest;
+        const double clipped = std::clamp(node, -kClip, kClip);
+        c.excess = q.stage.fade * c.excess + q.stage.back * (node - clipped);
+        c.rest = q.stage.keep * c.rest + q.stage.charge * clipped;
         const double y = std::abs(q.slow.run(q.fast.run(clipped, c.fast), c.slow));
         // Light: the square of y up to a knee, in proportion to y above it.
         const double square = y * y, past = square * kLightKneeInverse;
@@ -316,11 +326,15 @@ private:
         element = OptoInputElement::strengthAt(peakReduction);
         bendDepth = OptoInputElement::bendDepthAt(peakReduction);
     }
+    // The clipped section: node = direct x dead zone + the capacitor's share (Cell::rest), which keeps `keep` of itself and
+    // gains `charge` of the clipped node a step. Cell::excess is what the clip took off on its way back to the input.
+    struct Stage { double direct = 1.0, keep = 0.0, charge = 0.0, fade = 0.0, back = 0.0; };
     struct Sections
     {
         double rate = 0.0;
         OptoSection<3, 2> low;
-        OptoSection<2, 1> rise, between, fast, slow;
+        OptoSection<2, 1> rise, fast, slow;
+        Stage stage;
         OptoSection<5, 2> treble;
     };
     static Sections design(double rate) noexcept
@@ -346,7 +360,12 @@ private:
             auto response = designer.shelf(hz, gain);
             return designer.fit<2, 1>(response, designer.pole(hz));
         };
-        made.between = single(kBetweenHz, kBetweenGain);
+        const auto shelf = single(kBetweenHz, kBetweenGain);
+        made.stage.direct = shelf.b[0];
+        made.stage.charge = (shelf.b[1] - shelf.a[0] * shelf.b[0]) / shelf.b[0];
+        made.stage.keep = -shelf.a[0] - made.stage.charge;
+        made.stage.fade = -designer.pole(kExcessHz)[0];
+        made.stage.back = kExcessShare * (1.0 - made.stage.fade) / shelf.b[0];
         made.fast = single(kFastHz, kFastGain);
         made.slow = single(kSlowHz, kSlowGain);
         return made;

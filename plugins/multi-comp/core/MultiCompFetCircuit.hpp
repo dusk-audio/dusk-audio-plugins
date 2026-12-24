@@ -13,17 +13,25 @@
 // more of a hit gets through than at 48 with Attack halfway, 1.8 dB fully clockwise.
 //
 // The rectifier reads y ahead of the curves in the audio path, so the reduction does not depend on the colour. Its
-// voltage, `detectorGain` times the level less the threshold, charges the node through the Attack resistor while it stands above it: through the whole of a sample, with
-// the audio held and the gain falling as it charges. The node discharges through the
-// Release resistor and shares its charge with a slower memory capacitor. The law turns half of each, over the ratio's
-// bias, into decibels: a parabola across the knee and a line above it.
-// On FET BLUE every charging sample loses a fixed bit of its charge (`lostAt`).
+// voltage, `detectorGain` times the level less the threshold, charges the node through the Attack resistor while it stands
+// above it: through the whole of a sample, with the audio held and the gain falling as it charges. The node discharges
+// through the Release resistor and shares its charge with a slower memory capacitor. The law turns half of each, over the
+// ratio's bias, into decibels: a parabola across the knee and a line above it.
+// On FET BLUE and on FET BLACK's All every charging sample loses a bit of its charge, by the reduction it lands on
+// (`lostAt`).
 // Charging stops dead at a ratio's `maximumDb` of reduction; only what the node still passes to the memory goes past that.
 //
 // Fitted on 2026-12-22 to recordings of the references alone: 1 kHz ladders, bursts and releases at 43 Attack and
-// Release positions a Ratio. The envelope agrees within 0.003 to 0.03 dB rms, and within 0.02 to 0.12 at the two-button
-// pairs' slow Attack stop. How it starts was read off one-sided ramps from rest, a sample at a time. Every term is a part
-// of the circuit except one: `straight`, how much of the law's knee the charge ignores (charged()).
+// Release positions a Ratio. FET BLACK's envelope agrees within 0.003 to 0.03 dB rms. How it starts was read off one-sided
+// ramps from rest, a sample at a time. Every term is a part of the circuit except one: `straight`, how much of the law's
+// knee the charge ignores (charged()).
+//
+// FET BLUE's was refined on 2026-12-24 with a quiet second tone on the other channel, which tells the reference's reduction
+// at every sample, and with hits out of 3 s of silence without it: that tone alone holds the node some 0.05 V up, which
+// hides where the two-button pairs' threshold and rest lie. Over pulses to full scale, ramps and programme-like material
+// the reduction agrees within 0.014 to 0.033 dB rms, and on 4:1 + 8:1 and 2:1 + 4:1 within 0.053 and 0.114.
+// At the slow stop the detector's gain was read at all twelve nodes of the Release table: read at five and drawn straight
+// between them, it was up to 3% off, which left 2:1 + 20:1 wrong by 0.24 dB rms at a Release of .125.
 #pragma once
 
 #include "MultiCompFetCircuitTables.hpp"
@@ -66,7 +74,8 @@ struct Loop
     // can deliver.
     static constexpr double kMaximumDrive = 1.0e5;
 
-    static constexpr int kSolverSteps = 2;
+    // How charged() gets to the voltage. (FET BLUE keeps the two steps its tables were proved with.)
+    enum class Solver { TwoNewtonSteps, HalleySteps };
 
     // The knobs' own share: the detector's gain over its value at the nominal positions, which the colour reads too.
     double knobGain = 1.0;
@@ -84,7 +93,8 @@ struct Loop
         // (Between the first two nodes the curve is theirs alone: a detent ends at the second.)
         const auto read = [&](const auto& nodes, const auto& v) noexcept {
             return atStop ? static_cast<double>(v[0]) : readTable(nodes, v, attack, attack < nodes[1] ? 0 : 1); };
-        knobGain = read(kAttackNodes, r.attackGain) * readTable(kReleaseNodes, r.releaseGain, release) * corner(r, atStop, attack, release);
+        knobGain = read(kAttackNodes, r.attackGain) * readTable(kReleaseNodes, atStop ? r.stopReleaseGain : r.releaseGain, release)
+            * (atStop ? 1.0 : corner(r, attack, release));
         detectorGain = r.detectorGain * knobGain * thresholdGain;
         threshold = r.threshold;
         bias = r.bias;
@@ -127,7 +137,7 @@ struct Loop
     // had no knee towards the fast one (`straight`). So the references: their gain, read a sample at a time from hits of up
     // to 30 dB, is this within 0.02 dB from Attack .75 up and within 0.1 below, with one resistor for FET BLACK's four
     // single Ratios (2026-12-23).
-    template <class L>
+    template <class L, Solver Method>
     typename L::D charged(typename L::D over, typename L::D volts, typename L::D x, typename L::D node) const noexcept
     {
         using D = typename L::D;
@@ -142,20 +152,43 @@ struct Loop
         // Up to 1 V there is no law, and the voltage follows outright.
         const D flat = K(0.5) * (held + level);
         const auto below = flat < K(1.0);
-        // Past that, Newton's method on the voltage's logarithm, down from where it would go if only the law took the rise.
-        const D goal = lanes::lanemath::log(level) + nepers<L>(x);
-        const D law = vmax(goal - lanes::lanemath::log(vmax(twice, K(2.0)) - held), K(0.0));
+        // Past that, the voltage's logarithm, down from where it would go if only the law took the rise.
+        const D start = nepers<L>(x), goal = lanes::lanemath::log(level) + start;
+        const D from = vmax(twice, K(2.0)), aboveStart = from - held;
+        const D law = vmax(goal - lanes::lanemath::log(aboveStart), K(0.0));
         D at = L::sel(law < K(lineOffset), lanes::vsqrt(law * K(1.0 / kneeCurve)), (law + K(lineOffset)) * K(1.0 / slope));
-        for (int i = 0; i < kSolverSteps; ++i)
+        if constexpr (Method == Solver::TwoNewtonSteps)
+            for (int i = 0; i < 2; ++i)
+            {
+                const D v = K(2.0) * lanes::lanemath::exp(at), above = v - held;
+                at = at + (goal - nepers<L>(at) - lanes::lanemath::log(above)) / (bend(at) + v / above);
+            }
+        else
         {
-            const D v = K(2.0) * lanes::lanemath::exp(at), above = v - held;
-            at = at + (goal - nepers<L>(at) - lanes::lanemath::log(above)) / (bend(at) + v / above);
+            // Or from where the tangent leads, if that is lower. From there one step that counts with the curvature is
+            // enough, but for the few samples of a hit where it still moves the reduction by a quarter of a dB: they take
+            // another. That is within 8e-4 dB of the exact voltage's reduction on synthetic music at every Ratio of FET
+            // BLACK, two steps of Newton's within 8e-3.
+            constexpr double kFarNepers = 0.03;
+            const D rise = vmax(law - start, K(0.0));
+            at = vmin(at, vmax(x, K(0.0)) + rise * aboveStart / (bend(x) * aboveStart + from));
+            const auto stepFrom = [&](D here) noexcept {
+                const D v = K(2.0) * lanes::lanemath::exp(here), above = v - held;
+                const D miss = goal - nepers<L>(here) - lanes::lanemath::log(above), steepness = bend(here) * above + v;
+                const D curvature = L::sel(here < K(kneeNepers), K(2.0 * kneeCurve), K(0.0)) * above * above - v * held;
+                const D square = steepness * steepness;
+                return K(2.0) * miss * steepness * above / vmax(K(2.0) * square + miss * curvature, square);
+            };
+            const D step = stepFrom(at);
+            at = at + step;
+            const auto wide = lanes::vabs(step) * K(slope) > K(kFarNepers);
+            if (L::any(wide)) at = at + L::sel(wide, stepFrom(at), K(0.0));
         }
         return vmax(L::sel(below, flat / volts, lanes::lanemath::exp(at - x)), K(1.0));
     }
 
     // One sample: `own` and `partner` are what the detectors read ahead of the gain (partner null: unlinked).
-    template <class L>
+    template <class L, Solver Method>
     void advance(State<L>& s, typename L::D own, const typename L::D* partner) const noexcept
     {
         using D = typename L::D;
@@ -176,13 +209,21 @@ struct Loop
         if (L::any(charging))
         {
             const D over = L::sel(charging, level * gain / need, K(1.0));
-            D charge = K(2.0) * volts * (charged<L>(over, volts, x, node) - K(1.0));
-            if (chargeLoss != nullptr)
-                charge = vmax(charge - L::map([this](double at) noexcept { return lostAt(at); }, reduction), K(0.0));
+            const D charge = K(2.0) * volts * (charged<L, Method>(over, volts, x, node) - K(1.0));
             const D room = vmax(K(maximumCharge) - memory - node, K(0.0));
             node = node + L::sel(charging, vmin(charge, room), K(0.0));
             volts = K(bias) + K(0.5) * (node + memory);
-            const D after = nepers<L>(lanes::lanemath::log(volts)) - K(restNepers);
+            const D landed = lanes::lanemath::log(volts);
+            D after = nepers<L>(landed) - K(restNepers);
+            if (chargeLoss != nullptr)
+            {
+                const D lost = L::sel(charging, L::map([this](double at) noexcept { return lostAt(at); }, after), K(0.0));
+                if (L::any(lost > K(0.0)))   // (Where nothing is lost the next sample need not wait for the table.)
+                {
+                    node = node - lost;
+                    after = nepers<L>(landed - K(0.5) * lost / volts) - K(restNepers);
+                }
+            }
             reduction = L::sel(charging, after, reduction);
             gain = L::sel(charging, lanes::lanemath::exp(-after), gain);
         }
@@ -194,16 +235,16 @@ struct Loop
         s.gain = L::sel(empty, K(1.0), gain);
     }
 
-    // V of a sample's charge that never arrives, by the nepers of reduction it starts from. It counts where a sample brings
-    // hardly more: at FET BLUE's slow Attack stop, whose steps it holds back at some reductions until the level is up to
-    // 2.5 dB higher.
-    double lostAt(double nepersNow) const noexcept
+    // V that a charging sample leaves the node short by, from the nepers of reduction it would land on. It can be more than
+    // the sample brings, as on the reference: held to that, the reduction on 2:1 + 4:1 is off twice as far (0.22 dB rms).
+    double lostAt(double nepersThen) const noexcept
     {
-        constexpr double kStepsPerNeper = 4.0 * kDbPerNeper;
+        constexpr double kStepsPerNeper = 80.0 * kDbPerNeper;
         const ChargeLoss& loss = *chargeLoss;
-        const double at = std::clamp(nepersNow * kStepsPerNeper, 0.0, static_cast<double>(loss.size() - 1) - 1.0e-6);
+        const double at = std::clamp(nepersThen * kStepsPerNeper - 0.5, 0.0, static_cast<double>(loss.size() - 1) - 1.0e-6);
         const auto below = static_cast<size_t>(at);
-        return 1.0e-6 * (loss[below] + (at - static_cast<double>(below)) * (loss[below + 1] - loss[below]));
+        const double from = static_cast<double>(loss[below]), to = static_cast<double>(loss[below + 1]);
+        return 1.0e-6 * (from + (at - static_cast<double>(below)) * (to - from));
     }
 
     // The share of a state charged under `from` that holds the same reduction here, so that another Ratio takes the
@@ -222,7 +263,7 @@ struct Loop
 private:
     // What the Attack and Release positions do to the detector's gain together, beyond the product of their tables: read
     // on seven lines across Attack, linear between them, and 1 on both nominal lines.
-    static double corner(const Ratio& r, bool atStop, double attack, double release) noexcept
+    static double corner(const Ratio& r, double attack, double release) noexcept
     {
         constexpr std::array<double, 7> attacks{{0.075, 0.095, 0.25, 0.5, 0.75, 0.875, 1.0}};
         constexpr std::array<double, 5> releases{{0.0, 0.4, kNominalRelease, 0.85, 1.0}};
@@ -240,7 +281,6 @@ private:
                 return k == nominalRelease ? 1.0 : static_cast<double>(line[k - (k > nominalRelease)]); };
             return at(j) + along * (at(j + 1) - at(j));
         };
-        if (atStop) return on(r.stopCorner);
         const auto line = [&](size_t k) noexcept { return k == nominalAttack ? 1.0 : on(r.corner[k - (k > nominalAttack)]); };
         return line(i) + across * (line(i + 1) - line(i));
     }

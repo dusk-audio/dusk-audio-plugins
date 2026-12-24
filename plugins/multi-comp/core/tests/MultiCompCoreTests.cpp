@@ -1742,6 +1742,81 @@ void testOptoResetClearsSpectralAndEventState()
             "Opto reset clears spectral and event history on both active channels");
 }
 
+// Loud tones under full Peak Reduction from their first sample, 60 ms each and 2.4 s apart. The side chain's clip holds
+// the reduction back for about 10 ms when the first half wave is the one the input element leaves alone. The reduction
+// is read over 1 ms on the linked other channel, whose carrier at a quarter of the rate has the same size at every
+// sample. The figures are the reference's at 48 kHz, 4, 7, 10, 15 and 25 ms into each tone; other rates follow the
+// plug-in's own reading at 48 kHz.
+void testOptoLoudOnsetFromEitherHalfWave()
+{
+    struct Onset { double sign, levelDb; std::array<double, 5> reduction; };
+    static constexpr std::array<Onset, 5> kOnsets{{
+        {-1.0, -0.25, {{13.0, 16.8, 21.6, 26.8, 31.0}}},
+        {-1.0, -2.0, {{13.9, 18.2, 22.5, 26.9, 30.4}}},
+        {-1.0, -4.0, {{14.5, 19.0, 22.8, 26.4, 29.4}}},
+        {-1.0, -8.0, {{16.4, 20.4, 23.0, 25.4, 27.1}}},
+        {1.0, -0.25, {{23.6, 26.6, 28.4, 30.3, 32.4}}}}};
+    static constexpr std::array<double, 5> kMilliseconds{{4.0, 7.0, 10.0, 15.0, 25.0}};
+    using Readings = std::array<std::array<double, 5>, 5>;
+    const auto reductions = [](double rate) {
+        const auto samples = [rate](double milliseconds) { return static_cast<int>(std::lround(milliseconds * rate / 1000.0)); };
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, 100.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLink, 100.0f);
+        dsp.prepare(rate, 256);
+        const int lead = samples(200.0), each = samples(2460.0), total = lead + each * static_cast<int>(kOnsets.size());
+        std::vector<float> tone(static_cast<size_t>(total)), carrier(tone.size()), toneOut(tone.size()), carrierOut(tone.size());
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (int n = 0; n < samples(60.0); ++n)
+                tone[static_cast<size_t>(lead + each * static_cast<int>(k) + n)] = static_cast<float>(
+                    kOnsets[k].sign * std::pow(10.0, kOnsets[k].levelDb / 20.0) * std::sin(2.0 * std::acos(-1.0) * 1000.0 * n / rate));
+        for (size_t n = 0; n < carrier.size(); ++n) carrier[n] = n % 4 == 0 || n % 4 == 3 ? 0.001f : -0.001f;
+        for (int n = 0; n < total; n += 256)
+        {
+            const float* inputs[] = {tone.data() + n, carrier.data() + n};
+            float* outputs[] = {toneOut.data() + n, carrierOut.data() + n};
+            dsp.processBlock(inputs, outputs, 2, std::min(256, total - n));
+        }
+        const auto power = [&](int from) {
+            double sum = 0.0;
+            for (int n = from; n < from + samples(1.0); ++n)
+                sum += static_cast<double>(carrierOut[static_cast<size_t>(n)]) * carrierOut[static_cast<size_t>(n)];
+            return sum;
+        };
+        const int first = lead + dsp.getLatencySamples();
+        const double rest = power(first - samples(20.0));
+        Readings result{};
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (size_t m = 0; m < kMilliseconds.size(); ++m)
+                result[k][m] = 10.0 * std::log10(rest / power(first + each * static_cast<int>(k) + samples(kMilliseconds[m])));
+        return result;
+    };
+    const Readings base = reductions(48000.0);
+    double off = 0.0;
+    for (size_t k = 0; k < kOnsets.size(); ++k)
+    {
+        std::printf("Opto onset, first half wave %s, %.2f dBFS:", kOnsets[k].sign < 0.0 ? "down" : "up", kOnsets[k].levelDb);
+        for (size_t m = 0; m < kMilliseconds.size(); ++m)
+        {
+            const double error = base[k][m] - kOnsets[k].reduction[m];
+            off = std::max(off, std::isfinite(error) ? std::abs(error) : 1.0e9);
+            std::printf(" %.2f (%+.2f)", base[k][m], error);
+        }
+        std::printf(" dB\n");
+    }
+    require(off <= 1.0, "Opto takes a loud tone down as the reference does from either half wave");
+    for (const double rate : {44100.0, 88200.0, 96000.0, 176400.0, 192000.0})
+    {
+        const Readings now = reductions(rate);
+        double apart = 0.0;
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (size_t m = 0; m < kMilliseconds.size(); ++m)
+                apart = std::max(apart, std::isfinite(now[k][m]) ? std::abs(now[k][m] - base[k][m]) : 1.0e9);
+        std::printf("Opto onsets at %.1f kHz: at most %.3f dB from 48 kHz\n", rate / 1000.0, apart);
+        require(apart <= 0.5, "an Opto onset sounds the same at every host rate");
+    }
+}
+
 struct OptoHarmonicMeasurement
 {
     float fundamentalDbfs = -120.0f;
@@ -5868,10 +5943,16 @@ void testGoldenVectors(int selectedMode = -1)
     // .039807227, peak .366986364 -> .385402024, both nearer the reference's .039997 and .401740; mode-4 RMS .057527512
     // -> .052062348, peak .508806050 -> .460520834, where the reference's peak is .433: 0.5 dB over, after 1.4.
     // Siblings unchanged, bound unchanged.
-    constexpr float expectedRms[] = {0.039807227f, 0.021684144f,
-                                     0.052062348f, 0.161433503f, 0.172472671f, 0.213454589f};
-    constexpr float expectedPeak[] = {0.385402024f, 0.349883616f,
-                                      0.460520834f, 0.349220395f, 0.349556237f, 0.820877731f};
+    // FET BLUE's element and amplifier are one curve of the knobs' gain, and its loop loses charge by where a sample lands
+    // (MultiCompFetBlueCellLaw.hpp, MultiCompFetCircuit.hpp; 2026-12-24): mode-4 RMS .052062348 -> .052156623, peak
+    // .460520834 -> .455457330, where the reference's peak is .433. Siblings unchanged, bound unchanged.
+    // FET BLACK's output stage holds a clipped onset as the reference does, and its loop is solved closer
+    // (MultiCompFetBlackBend.hpp, MultiCompFetCircuit.hpp; 2026-12-24): mode-1 RMS .039807227 -> .039779119, peak
+    // .385402024 -> .386699885, where the reference has .039997 and .401740. Siblings unchanged, bound unchanged.
+    constexpr float expectedRms[] = {0.039779119f, 0.021684144f,
+                                     0.052156623f, 0.161433503f, 0.172472671f, 0.213454589f};
+    constexpr float expectedPeak[] = {0.386699885f, 0.349883616f,
+                                      0.455457330f, 0.349220395f, 0.349556237f, 0.820877731f};
     std::puts("golden vectors: six JUCE-oracle modes, deterministic step/sine-burst RMS peak");
     for (size_t vectorIndex = 0; vectorIndex < std::size(modes); ++vectorIndex)
     {
@@ -14545,6 +14626,9 @@ void testFetDenseShallowLowFrequencyH3()
     // GR, H2 and H5 re-recorded 2026-12-23 for the circuit loop, which starts
     // to reduce later and more sharply (GR up to 0.81 dB less at the knee).
     // The H1 captures and every bound are unchanged.
+    // H2 re-recorded 2026-12-24 for the output stage fitted anew (up to 0.092 dB,
+    // at rest and at the knee). It halves this grid's worst H3 error, 0.232 to
+    // 0.114 dB; GR, H1 and H5 stayed within bound and keep their values.
     constexpr std::array<double, 33> baselineRawReductionDb{{
         -0.008682, -0.008682, -0.008682, -0.008682,
         -0.008682, -0.008682, -0.008682, -0.008682,
@@ -14570,15 +14654,15 @@ void testFetDenseShallowLowFrequencyH3()
         -16.846196166,
     }};
     constexpr std::array<double, 33> baselineH2RelativeDb{{
-        -68.460496349, -68.210802673, -67.961250390, -67.711513378,
-        -67.462198268, -67.212668188, -66.962966857, -66.713586381,
-        -66.464123042, -66.214678327, -65.965350301, -65.715875077,
-        -65.466651075, -65.217374977, -64.968122587, -64.734816854,
-        -64.631860340, -64.614788887, -64.615892584, -64.564589233,
-        -64.467115314, -64.307294024, -64.069681638, -63.776330014,
-        -63.428069695, -63.033213742, -62.605697882, -62.161351523,
-        -61.707486243, -61.250445994, -60.793629270, -60.338755928,
-        -59.891670531,
+        -68.389622241, -68.139625099, -67.890176805, -67.640436507,
+        -67.390801552, -67.141174638, -66.891353891, -66.641894170,
+        -66.392195712, -66.142595257, -65.893173405, -65.643580552,
+        -65.394046101, -65.144621363, -64.895123061, -64.661501763,
+        -64.556871248, -64.537397516, -64.534311031, -64.472437533,
+        -64.384329855, -64.258430816, -64.028252341, -63.737637718,
+        -63.392081044, -63.015007002, -62.586475178, -62.138687483,
+        -61.685830109, -61.236360580, -60.788630078, -60.331003254,
+        -59.880951640,
     }};
     // 127-tap wide audio oversampler: H5 here sits at -107..-66 dBc, at the float
     // and alias floor, so the control moved by up to 0.128 dB at the quietest
@@ -14785,40 +14869,43 @@ void testFetDenseBroadbandComplexH3()
     // controls verified closer to independent renders at the same rate.
     // Re-recorded 2026-12-23 for the circuit loop (GR up to 0.81 dB, at the
     // knee; H1 0.16, H2 0.60, H5 7.6); the captured H1 rows and bounds stay.
+    // H2 and H5 re-recorded 2026-12-24 for the output stage fitted anew: H2
+    // moved up to 0.100 dB, H5 up to 0.076. The worst H3 error went from 0.214
+    // to 0.167 dB and from 4.3 to 3.8 degrees; GR and H1 keep their values.
     constexpr std::array<Neighbour, 17> neighbours48{{
-        {0.042522, -18.555539628, -64.636976661, -123.457616758},
-        {0.351215, -18.269670871, -64.743915976, -102.006598581},
-        {2.334230, -16.848399243, -65.929964302, -91.658743214},
-        {6.885018, -15.405888037, -70.107900406, -83.101890728},
-        {9.058408, -14.981500467, -65.318060537, -77.146282937},
-        {11.796612, -14.333006413, -65.944164983, -80.084652280},
-        {13.997508, -13.939744286, -60.181663693, -75.630491161},
-        {16.760558, -13.321337450, -58.349798608, -79.032812845},
-        {18.932062, -12.904781204, -54.830193053, -74.599426995},
-        {21.707848, -12.310961004, -52.424832195, -78.185468284},
-        {23.846261, -11.873744530, -48.975856392, -73.766859790},
-        {26.622024, -11.307365379, -45.890643184, -77.571300658},
-        {28.720258, -10.854175665, -43.918481260, -73.247132177},
-        {31.132489, -10.341659600, -43.394309974, -73.013620863},
-        {31.476476, -10.302330576, -43.703764207, -77.167445821},
-        {33.520713, -9.830146967, -42.311842106, -72.671491417},
-        {34.658608, -9.630627409, -42.230815009, -76.713331833},
+        {0.042522, -18.555539628, -64.561858955, -123.431453285},
+        {0.351215, -18.269670871, -64.643610384, -102.008208441},
+        {2.334230, -16.848399243, -65.883033962, -91.660524865},
+        {6.885018, -15.405888037, -70.135631020, -83.102209895},
+        {9.058408, -14.981500467, -65.313347247, -77.146577386},
+        {11.796612, -14.333006413, -65.846815559, -80.085702084},
+        {13.997508, -13.939744286, -60.157151572, -75.626950991},
+        {16.760558, -13.321337450, -58.327360277, -79.031982414},
+        {18.932062, -12.904781204, -54.799473513, -74.598274051},
+        {21.707848, -12.310961004, -52.456996935, -78.184213276},
+        {23.846261, -11.873744530, -48.974591280, -73.762939094},
+        {26.622024, -11.307365379, -45.901318625, -77.570387635},
+        {28.720258, -10.854175665, -43.937946583, -73.222638811},
+        {31.132489, -10.341659600, -43.401133917, -72.976944397},
+        {31.476476, -10.302330576, -43.693924652, -77.091935593},
+        {33.520713, -9.830146967, -42.316128905, -72.669698719},
+        {34.658608, -9.630627409, -42.219449770, -76.740911912},
     }};
     // The first 2 H1 targets use matched UADx 1176 knee captures.
     constexpr std::array<Neighbour, 13> neighbours96{{
-        {0.041513, -18.551410813, -64.633098619, -124.362534544},
-        {2.329620, -16.829566769, -65.839971221, -91.586739102},
-        {6.888286, -15.409392091, -69.924816243, -83.354468743},
-        {9.055505, -14.978794786, -65.276692559, -77.123323269},
-        {11.801997, -14.338596891, -66.162412131, -80.302503638},
-        {16.763099, -13.324073634, -58.496519886, -79.147546424},
-        {18.927653, -12.900540453, -54.960015431, -74.609432710},
-        {21.708077, -12.311363852, -52.512289061, -78.231305860},
-        {26.620226, -11.305690661, -45.936291309, -77.558946832},
-        {28.721336, -10.855468408, -43.971655829, -73.413104936},
-        {31.472936, -10.298812476, -43.738748626, -77.098341004},
-        {33.523965, -9.833738026, -42.361726383, -72.909081958},
-        {34.654076, -9.625991161, -42.261018592, -76.687994327},
+        {0.041513, -18.551410813, -64.558009154, -124.353009637},
+        {2.329620, -16.829566769, -65.793841019, -91.587224282},
+        {6.888286, -15.409392091, -69.952849521, -83.355231130},
+        {9.055505, -14.978794786, -65.274627951, -77.123674911},
+        {11.801997, -14.338596891, -66.065404359, -80.304053569},
+        {16.763099, -13.324073634, -58.473716721, -79.147470023},
+        {18.927653, -12.900540453, -54.928848536, -74.609291505},
+        {21.708077, -12.311363852, -52.544740171, -78.232931372},
+        {26.620226, -11.305690661, -45.946860996, -77.561552834},
+        {28.721336, -10.855468408, -43.991213507, -73.395609415},
+        {31.472936, -10.298812476, -43.729050836, -77.054569609},
+        {33.523965, -9.833738026, -42.365898449, -72.904265284},
+        {34.654076, -9.625991161, -42.249633935, -76.701600693},
     }};
     constexpr float inputPosition = 0.8f;
     constexpr double inputGainDb = 38.603869;
@@ -17091,6 +17178,56 @@ void testFetBluePairsTimeAsTheReferenceDoes()
     std::printf("FET BLUE pairs: worst row %.2f dB rms (bound %.2f)\n", worst, fx::kPairBoundDb);
 }
 
+// The first milliseconds of a hit on two Ratio buttons with ATTACK at its slow stop, where the gain comes down while the
+// element still carries the whole hit: the output sample by sample against the reference's (fixtures: pairHits).
+void testFetBluePairsTakeAHitAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr int rest = 48000, apart = 24480, up = 48, level = 240, down = 192;
+    constexpr size_t pulses = 28, read = 6;   // -39 to 0 dBFS in steps of 3 dB, up and down; the last levels are read
+    const auto startOf = [&](size_t pulse) { return static_cast<size_t>(rest) + pulse * static_cast<size_t>(apart); };
+    std::vector<float> input(startOf(pulses), 0.0f);
+    for (size_t pulse = 0; pulse < pulses; ++pulse)
+        for (int i = 0; i < up + level + down; ++i)
+        {
+            const double shape = i < up ? 0.5 - 0.5 * std::cos(kFetBluePi * i / up)
+                               : i < up + level ? 1.0 : 0.5 + 0.5 * std::cos(kFetBluePi * (i - up - level) / down);
+            input[startOf(pulse) + static_cast<size_t>(i)] = static_cast<float>(
+                (pulse % 2 == 0 ? shape : -shape) * std::pow(10.0, 0.05 * (-39.0 + 3.0 * static_cast<double>(pulse / 2))));
+        }
+    double worst = 0.0;
+    for (size_t first = 0; first < fx::pairHits.size(); first += read)
+    {
+        FetBlueSetting setting;
+        setting.ratio = fx::pairHits[first].ratio;
+        setting.inputPosition = 0.7f; setting.attackPosition = 0.0f; setting.releasePosition = 0.8f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        const auto gain = [&](size_t pulse, int sample) {
+            const size_t at = startOf(pulse) + static_cast<size_t>(sample);
+            return at + static_cast<size_t>(latency) < output.size()
+                ? static_cast<double>(output[at + static_cast<size_t>(latency)]) / static_cast<double>(input[at]) : 0.0;
+        };
+        const double atRest = gain(0, up + level / 2);   // sample 168
+        for (size_t k = 0; k < read; ++k)
+        {
+            const auto& row = fx::pairHits[first + k];
+            const size_t pulse = 2 * static_cast<size_t>(std::lround((row.levelDbfs + 39.0f) / 3.0f)) + (row.negative ? 1 : 0);
+            require(row.ratio == setting.ratio && pulse < pulses, "the pair hits stand ratio by ratio, each on a pulse");
+            std::printf("FET BLUE pair %2d hit of %+.0f dBFS, %s:", row.ratio, row.levelDbfs, row.negative ? "down" : "up");
+            for (size_t at = 0; at < fx::pairHitSamples.size(); ++at)
+            {
+                const double db = 20.0 * std::log10(gain(pulse, fx::pairHitSamples[at]) / atRest), off = db - row.gainsDb[at];
+                std::printf(" %+.2f (%+.2f)", db, off);
+                worst = std::isfinite(off) ? std::max(worst, std::abs(off)) : std::numeric_limits<double>::infinity();
+            }
+            std::printf("\n");
+        }
+    }
+    std::printf("FET BLUE pairs' hits: worst %.2f dB (bound %.2f)\n", worst, fx::kPairHitBoundDb);
+    require(worst <= fx::kPairHitBoundDb, "FET BLUE's button pairs take a hit at the slow Attack stop as the reference does");
+}
+
 // Headroom: a drive offset (its reduction curve moves 4 dB a step; the reference's rows at 8 and 24 dB).
 void testFetBlueHeadroomMovesTheDrive()
 {
@@ -17253,27 +17390,22 @@ void testFetBlueElementKeepsLargeCrests()
     require(worst <= fx::kElementCrestBoundDb, "FET BLUE's gain element passes crests far over the threshold as the reference's does");
 }
 
-// The element's curve never folds back: at every reduction and Ratio position a larger input gives a larger output, however
-// far over the settled levels the signal stands.
+// The curve of the element and its amplifier never folds back: at every reduction a larger input gives a larger output,
+// however far over the settled levels the signal stands.
 void testFetBlueElementNeverFoldsBack()
 {
     using Lane = duskaudio::lanes::Lane1;
     int checked = 0, falls = 0;
-    duskaudio::FetBlueElement element;
-    for (int knobs = -4; knobs <= 28; ++knobs)   // the excess: -0.2 to 1.4, past what Attack and Release ask for
+    for (float reductionDb = -2.5f; reductionDb < 45.0f; reductionDb += 0.017f)   // from under its first knot to over its last
     {
-        element.setExcess(0.05f * static_cast<float>(knobs));
-        for (float reductionDb = -2.5f; reductionDb < 45.0f; reductionDb += 0.17f)   // from under its first knot to over its last
+        float previous = duskaudio::FetBlueCurve::bend<Lane>(-24.0f, reductionDb);
+        for (int i = -2399; i <= 2400; ++i)
         {
-            float previous = element.bend<Lane>(-24.0f, reductionDb);
-            for (int i = -1199; i <= 1200; ++i)
-            {
-                const float y = element.bend<Lane>(0.02f * static_cast<float>(i), reductionDb);
-                ++checked;
-                // (Level where it is held; a rounding step is not a fall.)
-                falls += !(y >= previous - 2.0e-6f * std::abs(previous));
-                previous = y;
-            }
+            const float y = duskaudio::FetBlueCurve::bend<Lane>(0.01f * static_cast<float>(i), reductionDb);
+            ++checked;
+            // (Level where it is held; a rounding step is not a fall.)
+            falls += !(y >= previous - 2.0e-6f * std::abs(previous));
+            previous = y;
         }
     }
     std::printf("FET BLUE element's curve: %d steps, %d of them down\n", checked, falls);
@@ -17353,33 +17485,142 @@ void testFetOnsetMatchesReference()
     require(worst < 1.0 && worstRow < 0.4, "both FET modes start to reduce as the references do");
 }
 
-// Nor does the curve ahead of FET BLACK's Output, at any Ratio position or reduction.
-void testFetBlackColourNeverFoldsBack()
+// FET BLACK's curve ahead of Output does fold back: driven past its negative crest the output drops a little and is held
+// there. What the reference holds at All, however hard a tone drives it, by the reduction (single tones, 2026-12-24, each
+// level good to 0.3%). The curve that stopped at the crest held 3.6% too much at rest on that side.
+void testFetBlackColourHoldsAsTheReferenceDoes()
 {
     using Voice = duskaudio::FetBlackVoice;
     using Lane = duskaudio::lanes::Lane1;
-    int checked = 0, falls = 0;
-    for (int ratio = 0; ratio < Voice::kRatios; ++ratio)
-    {
+    struct Held { double reductionDb, negative, positive; };
+    constexpr std::array<Held, 16> reference{{
+        {0.0, 2.3175, 2.733}, {0.4, 2.386, 2.795}, {0.8, 2.466, 2.863}, {1.2, 2.503, 2.895}, {1.6, 2.514, 2.896},
+        {2.0, 2.495, 2.891}, {2.8, 2.437, 2.872}, {3.6, 2.365, 2.829}, {4.8, 2.266, 2.772}, {6.0, 2.225, 2.749},
+        {7.2, 2.236, 2.758}, {8.8, 2.297, 2.795}, {10.4, 2.369, 2.837}, {12.0, 2.410, 2.861}, {14.0, 2.421, 2.867},
+        {16.4, 2.383, 2.849}}};
+    const auto settingsAt = [](int ratio) {
         duskaudio::FetControls controls;
         controls.ratio = ratio;
         float inputDb = 0.0f, outputDb = 0.0f;
-        const Voice::Settings settings = Voice::settings(controls, 1.0, inputDb, outputDb);
-        for (int tenth = 0; tenth <= 400; ++tenth)
+        return Voice::settings(controls, 1.0, inputDb, outputDb);
+    };
+    const auto nepers = [](double db) { return db / duskaudio::fetCircuit::Loop::kDbPerNeper; };
+    // In units of the level the loop holds, as the table is.
+    const auto output = [](const Voice::Settings& settings, double x, double reduction) {
+        return Voice::colour<Lane>(settings, x / settings.scale, reduction) / settings.inverse; };
+
+    const Voice::Settings all = settingsAt(Voice::kRatios - 1);
+    double sum = 0.0, worst = 0.0;
+    for (const Held& row : reference)
+        for (const double side : {-1.0, 1.0})
         {
-            const double reduction = 0.1 * tenth / duskaudio::fetCircuit::Loop::kDbPerNeper;
-            double previous = Voice::colour<Lane>(settings, -6.0, reduction);
-            for (int i = -1199; i <= 1200; ++i)
-            {
-                const double y = Voice::colour<Lane>(settings, 0.005 * i, reduction);
-                ++checked;
-                falls += !(y >= previous - 1.0e-6);
-                previous = y;
-            }
+            const double held = side < 0.0 ? row.negative : row.positive;
+            const double off = side * output(all, 20.0 * side, nepers(row.reductionDb)) / held - 1.0;
+            sum += off * off;
+            worst = std::max(worst, std::abs(off));
         }
+    const double rms = std::sqrt(sum / (2.0 * reference.size()));
+    double crest = 0.0;
+    for (int i = 0; i <= 8000; ++i) crest = std::max(crest, -output(all, -0.001 * i, 0.0));
+    const double restFall = 1.0 + output(all, -20.0, 0.0) / crest;
+    std::printf("FET BLACK's held levels at All: %.2f%% rms off, worst %.2f%%; at rest the negative side falls %.2f%% off its "
+                "crest\n", 100.0 * rms, 100.0 * worst, 100.0 * restFall);
+    require(std::isfinite(rms) && rms <= 0.012 && worst <= 0.026,
+            "FET BLACK's colour holds a clipped signal at the reference's levels");
+    require(restFall >= 0.025, "FET BLACK's colour falls back from its negative crest at rest, as the reference does");
+
+    // Nowhere does it fall back further than that, or change a signal's polarity.
+    int checked = 0;
+    double fall = 0.0;
+    bool keepsPolarity = true;
+    for (int ratio = 0; ratio < Voice::kRatios; ++ratio)
+    {
+        const Voice::Settings settings = settingsAt(ratio);
+        for (int tenth = 0; tenth <= 400; ++tenth)
+            for (const double side : {-1.0, 1.0})
+            {
+                double highest = 0.0;
+                for (int i = 1; i <= 1200; ++i)
+                {
+                    const double y = side * output(settings, 0.005 * i * side, nepers(0.1 * tenth));
+                    ++checked;
+                    highest = std::max(highest, y);
+                    fall = std::max(fall, 1.0 - y / highest);
+                    keepsPolarity = keepsPolarity && y > 0.0;
+                }
+            }
     }
-    std::printf("FET BLACK colour: %d steps, %d of them down\n", checked, falls);
-    require(checked > 1000000 && falls == 0, "FET BLACK's colour never turns a rising signal down");
+    std::printf("FET BLACK colour: %d points, largest fall from a crest %.2f%%\n", checked, 100.0 * fall);
+    require(checked > 1000000 && keepsPolarity && fall <= 0.04,
+            "FET BLACK's colour never falls back further than the reference's");
+}
+
+// What a charging sample loses at All gives the ripple of the reduction under low notes its shape. Two pairs of tones
+// rise from -48 to 0 dBFS in 10 s each, 61 + 97 Hz and 43 + 71 Hz, at the slow Attack stop, Input .6: what the second pair
+// leaves between 1.5 and 6 kHz, dB in 200 ms from 17 s on, every 0.4 s, on the reference (2026-12-24). Without the loss it
+// comes out up to 1.3 dB short.
+void testFetBlackAllLosesChargeAsTheReferenceDoes()
+{
+    constexpr std::array<float, 14> reference{{-99.86f, -99.16f, -97.40f, -96.53f, -95.90f, -95.94f, -95.54f,
+                                               -95.49f, -94.67f, -95.37f, -95.99f, -95.65f, -94.69f, -95.64f}};
+    constexpr double rate = 48000.0, pi = 3.14159265358979323846;
+    constexpr int block = 256, rise = 480000, read = 9600, firstBin = 300, lastBin = 1200;   // 5 Hz a bin
+    constexpr std::array<int, 2> starts{{72000, 600000}};
+    constexpr std::array<std::array<double, 2>, 2> pairs{{{{61.0, 97.0}}, {{43.0, 71.0}}}};
+    std::vector<float> input(static_cast<size_t>(starts[1] + rise), 0.0f);
+    for (size_t pair = 0; pair < pairs.size(); ++pair)
+        for (int i = 0; i < rise; ++i)
+        {
+            const double t = i / rate;
+            const double level = std::pow(10.0, 0.05 * (-48.0 + 4.8 * t)) * std::min(1.0, (rise - i) / 480.0) / 1.8;
+            input[static_cast<size_t>(starts[pair] + i)] = static_cast<float>(
+                level * (std::sin(2.0 * pi * pairs[pair][0] * t) + 0.8 * std::sin(2.0 * pi * pairs[pair][1] * t)));
+        }
+
+    MultiCompDSP dsp;
+    prepareReferenceFet(dsp, rate, block, 0.6f, 0.625915527f, 4);
+    dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(0.0f));
+    dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(0.665954590f));
+    dsp.prepare(rate, block);
+    std::vector<float> output(input.size() + block);
+    std::array<float, block> quiet{};
+    for (size_t at = 0; at + block <= input.size(); at += block)
+    {
+        const float* inputs[] = {input.data() + at, quiet.data()};
+        std::array<float, block> other{};
+        float* outputs[] = {output.data() + at, other.data()};
+        dsp.processBlock(inputs, outputs, 2, block);
+    }
+
+    const int latency = dsp.getLatencySamples();
+    double sum = 0.0, worst = 0.0;
+    std::printf("FET BLACK All, 1.5 to 6 kHz under two rising low tones:");
+    for (size_t k = 0; k < reference.size(); ++k)
+    {
+        const float* from = output.data() + 816000 + 19200 * static_cast<int>(k) + latency;
+        double power = 0.0, window = 0.0;
+        std::vector<double> held(read);
+        for (int i = 0; i < read; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * pi * i / read);
+            held[static_cast<size_t>(i)] = w * from[i];
+            window += w * w;
+        }
+        for (int bin = firstBin; bin < lastBin; ++bin)
+        {
+            const double turn = 2.0 * std::cos(2.0 * pi * bin / read);
+            double one = 0.0, two = 0.0;
+            for (const double x : held) { const double now = x + turn * one - two; two = one; one = now; }
+            power += one * one + two * two - turn * one * two;
+        }
+        const double db = 10.0 * std::log10(2.0 * power / (read * window)), off = db - reference[k];
+        std::printf(" %+.2f", off);
+        sum += off * off;
+        worst = std::isfinite(off) ? std::max(worst, std::abs(off)) : std::numeric_limits<double>::infinity();
+    }
+    const double rms = std::sqrt(sum / static_cast<double>(reference.size()));
+    std::printf(" dB off, rms %.2f, worst %.2f\n", rms, worst);
+    require(worst <= 0.2 && rms <= 0.1, "FET BLACK's All leaves the reference's ripple on low notes");
 }
 
 // Past its fitted table the amplifier holds its end values, so driving it harder never takes level away or turns
@@ -17649,6 +17890,8 @@ int main(int argc, char** argv)
         testOptoSoftKneeParity();
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-onset") == 0)
+    { testOptoLoudOnsetFromEitherHalfWave(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--opto-reset") == 0)
     {
         testOptoResetClearsSpectralAndEventState();
@@ -17667,19 +17910,25 @@ int main(int argc, char** argv)
         testFetBlueElementColoursAsTheReferenceDoes();
         testFetBlueElementKeepsLargeCrests();
         testFetBlueElementNeverFoldsBack();
-        testFetBlackColourNeverFoldsBack();
+        testFetBlackColourHoldsAsTheReferenceDoes();
+        testFetBlackAllLosesChargeAsTheReferenceDoes();
         testFetOnsetMatchesReference();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
         testFetBlueSettlesAtTheSlowStop();
         testFetBlueReleasesWithoutDeepening();
         testFetBluePairsTimeAsTheReferenceDoes();
+        testFetBluePairsTakeAHitAsTheReferenceDoes();
         std::puts("Multi-Comp FET BLUE reference tests: PASS");
         return 0;
     }
     // Also under --fet-blue and in the default run; separately reachable for their break-first proofs.
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-amplifier-hold") == 0)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-black-held") == 0)
+    { testFetBlackColourHoldsAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-black-loss") == 0)
+    { testFetBlackAllLosesChargeAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--rate-refresh") == 0)
     { testHardwareRateRefreshAfterOversamplingChange(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-no-ratio") == 0)
@@ -17690,6 +17939,8 @@ int main(int argc, char** argv)
     { testFetBlueElementKeepsLargeCrests(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pairs") == 0)
     { testFetBluePairsTimeAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pair-hits") == 0)
+    { testFetBluePairsTakeAHitAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--studio-vca") == 0)
     {
         testStudioVcaStaticsMatchReference();
@@ -18128,6 +18379,7 @@ static void runOptoGates()
     testOptoMeterMatchesOutputReduction();
     testOptoOverloadOrderingAndMonotonicity();
     testOptoSampleRateParity();
+    testOptoLoudOnsetFromEitherHalfWave();
     testOptoResetClearsSpectralAndEventState();
     testAtomicControlSnapshotsAreSingleLoad();
 }
@@ -18281,7 +18533,8 @@ static void runSwitchAndVoiceGates()
     testFetBlueElementColoursAsTheReferenceDoes();
     testFetBlueElementKeepsLargeCrests();
     testFetBlueElementNeverFoldsBack();
-    testFetBlackColourNeverFoldsBack();
+    testFetBlackColourHoldsAsTheReferenceDoes();
+    testFetBlackAllLosesChargeAsTheReferenceDoes();
     testFetOnsetMatchesReference();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
@@ -18289,6 +18542,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueSettlesAtTheSlowStop();
     testFetBlueReleasesWithoutDeepening();
     testFetBluePairsTimeAsTheReferenceDoes();
+    testFetBluePairsTakeAHitAsTheReferenceDoes();
 }
 
 static int runCoreTests(int argc, char** argv)

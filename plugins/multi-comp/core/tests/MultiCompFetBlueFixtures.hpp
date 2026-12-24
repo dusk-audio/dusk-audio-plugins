@@ -146,4 +146,43 @@ inline constexpr std::array<OnsetRow, 14> onsets{{
     {true, 9, 4, {{9.68f, 9.63f, 9.57f, 9.51f, 7.66f, 4.02f, -0.63f, -4.71f}}},
     {true, 10, 2, {{9.28f, 9.22f, 9.14f, 6.41f, 3.90f, 0.50f, -2.05f, -2.78f}}},
     {true, 10, 4, {{9.28f, 9.23f, 9.17f, 9.11f, 9.05f, 6.31f, 1.73f, -2.14f}}}}};
+
+// A hit on a button pair with ATTACK at its slow stop: flat pulses from rest at Input .7 and Release .8, 48 samples up,
+// 240 level and 192 down with raised cosines, up and down in turn, -39 to 0 dBFS in steps of 3 dB, .51 s apart. The gain
+// (dB re sample 168 of the first) at these samples of each: the element bends the first of them and the reduction sets
+// in under it.
+inline constexpr std::array<int, 5> pairHitSamples{{24, 60, 120, 240, 320}};
+struct PairHitRow { int ratio; float levelDbfs; bool negative; std::array<float, 5> gainsDb; };
+inline constexpr std::array<PairHitRow, 30> pairHits{{
+    {6, -12.0f, false, {{0.61f, -7.65f, -12.02f, -17.05f, -19.71f}}},
+    {6, -12.0f, true, {{0.90f, -7.47f, -12.45f, -17.89f, -20.58f}}},
+    {6, -6.0f, false, {{-3.06f, -12.04f, -16.55f, -21.95f, -24.89f}}},
+    {6, -6.0f, true, {{-3.07f, -12.42f, -17.52f, -23.28f, -26.01f}}},
+    {6, 0.0f, false, {{-8.24f, -16.31f, -21.33f, -26.92f, -29.98f}}},
+    {6, 0.0f, true, {{-9.08f, -17.36f, -22.96f, -28.72f, -31.47f}}},
+    {7, -12.0f, false, {{-0.48f, -9.02f, -12.95f, -17.70f, -20.30f}}},
+    {7, -12.0f, true, {{-1.35f, -8.95f, -13.39f, -18.56f, -21.13f}}},
+    {7, -6.0f, false, {{-4.74f, -13.74f, -17.51f, -22.63f, -25.51f}}},
+    {7, -6.0f, true, {{-7.31f, -14.14f, -18.61f, -24.11f, -26.50f}}},
+    {7, 0.0f, false, {{-10.64f, -17.98f, -22.31f, -27.71f, -30.72f}}},
+    {7, 0.0f, true, {{-13.38f, -19.72f, -24.18f, -29.77f, -32.48f}}},
+    {8, -12.0f, false, {{0.74f, -7.20f, -11.93f, -16.78f, -19.23f}}},
+    {8, -12.0f, true, {{1.08f, -7.08f, -12.34f, -17.53f, -20.12f}}},
+    {8, -6.0f, false, {{-1.00f, -11.91f, -16.58f, -21.75f, -24.31f}}},
+    {8, -6.0f, true, {{-2.49f, -12.25f, -17.49f, -22.89f, -25.46f}}},
+    {8, 0.0f, false, {{-7.17f, -16.32f, -21.35f, -26.68f, -29.39f}}},
+    {8, 0.0f, true, {{-8.57f, -17.34f, -22.93f, -28.33f, -30.85f}}},
+    {9, -12.0f, false, {{-0.33f, -8.14f, -12.53f, -17.21f, -19.63f}}},
+    {9, -12.0f, true, {{-0.92f, -8.07f, -12.92f, -17.96f, -20.47f}}},
+    {9, -6.0f, false, {{-4.32f, -13.32f, -17.23f, -22.15f, -24.82f}}},
+    {9, -6.0f, true, {{-6.88f, -13.69f, -18.33f, -23.56f, -26.07f}}},
+    {9, 0.0f, false, {{-10.26f, -17.73f, -22.08f, -27.19f, -30.00f}}},
+    {9, 0.0f, true, {{-12.94f, -19.28f, -23.93f, -29.26f, -31.69f}}},
+    {10, -12.0f, false, {{-0.57f, -5.05f, -11.12f, -15.27f, -17.25f}}},
+    {10, -12.0f, true, {{-1.60f, -7.81f, -11.33f, -15.86f, -17.88f}}},
+    {10, -6.0f, false, {{-4.99f, -12.44f, -15.92f, -20.16f, -22.32f}}},
+    {10, -6.0f, true, {{-7.55f, -13.86f, -16.88f, -21.42f, -23.59f}}},
+    {10, 0.0f, false, {{-10.94f, -17.05f, -20.72f, -25.33f, -27.34f}}},
+    {10, 0.0f, true, {{-13.46f, -19.91f, -22.41f, -27.10f, -29.28f}}}}};
+inline constexpr float kPairHitBoundDb = 0.2f;
 }

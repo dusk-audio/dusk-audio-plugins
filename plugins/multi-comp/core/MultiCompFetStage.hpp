@@ -89,6 +89,7 @@ struct FetBlackVoice
 
     static const fetCircuit::Ratio& ratio(int position) noexcept { return fetCircuit::kBlackRatios[static_cast<size_t>(position)]; }
     static bool compresses(int) noexcept { return true; }
+    static constexpr auto kSolver = fetCircuit::Loop::Solver::HalleySteps;
     static constexpr double kLetGoSeconds = 0.0;
 
     // All buttons rest further up the element's curve and play louder by it. Returns the settings; inputDb and outputDb may be
@@ -113,27 +114,21 @@ struct FetBlackVoice
         using D = typename L::D;
         namespace bend = fetBlackBend;
         constexpr double kLast = static_cast<double>(bend::kSteps) - 1.0e-6;
-        double held[bend::kValues][L::kLanes];
+        const D at = lanes::vmin(L::d(kLast), L::d(s.rest) + L::d(bend::kStepsPerDb * fetCircuit::Loop::kDbPerNeper) * reduction);
+        double held[L::kLanes][bend::kValues];
         for (int k = 0; k < L::kLanes; ++k)
         {
-            const double wanted = s.rest + bend::kStepsPerDb * fetCircuit::Loop::kDbPerNeper * L::lane(reduction, k);
-            const double at = wanted < kLast ? wanted : kLast;
-            const auto i = static_cast<size_t>(at);
-            const double way = at - static_cast<double>(i);
-            const bend::Values &here = bend::kGrid[i], &next = bend::kGrid[i + 1];
-            for (size_t v = 0; v < bend::kValues; ++v) held[v][k] = here[v] + way * (next[v] - here[v]);
+            const auto i = static_cast<size_t>(L::lane(at, k));
+            const double along = L::lane(at, k) - static_cast<double>(i);
+            const bend::Step& step = bend::kGrid[i];
+            for (size_t v = 0; v < bend::kValues; ++v) held[k][v] = step.here[v] + along * step.rise[v];
         }
-        const auto value = [&held](size_t v) noexcept { return fromLanes<L>(held[v]); };
+        const auto value = [&held](size_t v) noexcept {
+            if constexpr (L::kLanes == 1) return L::d(held[0][v]); else return L::d(held[0][v], held[1][v]); };
         const D x = lanes::vmin(lanes::vmax(y * L::d(s.scale), -value(bend::kPowers)), value(bend::kPowers + 1));
         D sum = value(bend::kPowers - 1);
         for (size_t v = bend::kPowers - 1; v-- > 0;) sum = sum * x + value(v);
         return (x + x * x * sum) * L::d(s.inverse);
-    }
-
-    template <class L>
-    static typename L::D fromLanes(const double* v) noexcept
-    {
-        if constexpr (L::kLanes == 1) return L::d(v[0]); else return L::d(v[0], v[1]);
     }
 };
 
@@ -167,13 +162,14 @@ struct FetBlueVoice
     static constexpr std::array<float, kRatios> kRatioGainsDb{{-0.1006f, -0.1002f, 0.0f, 0.1003f, -0.3004f, -0.0386f,
         1.2816f, 1.7017f, 1.7516f, 1.7517f, 1.3517f}};
 
-    // The amplifier's output stops dead at a ceiling. The ratio network loads the circuit by what the knobs ask of it: the
-    // higher they set the detector's gain, the lower the ceiling (as one over it, within 1% for the single buttons and 5%
-    // for the pairs with 20:1), and the more the element bends. That gain is 1 where both are None's, and this much at
-    // the nominal knobs, by Ratio. Read off pulses of up to four times full scale at 24 positions of Attack and Release.
-    static constexpr std::array<double, kRatios> kKnobGains{{1.0, 0.993, 1.016, 1.030, 1.059, 1.012, 1.065, 1.193, 1.018,
-        1.195, 1.258}};
-    static constexpr double kNegativeCeiling = 1.2000, kPositiveCeiling = 1.6514, kPositiveShare = 1.43;
+    // The ratio network loads the circuit by what the knobs ask of it: the higher they set the detector's gain, the more the
+    // element bends and the lower the amplifier's ceiling, both by the one factor. That gain is 1 where both are None's, and
+    // this much at the nominal knobs, by Ratio: with Attack anywhere, and in the detent at its slow stop.
+    static constexpr std::array<std::array<double, kRatios>, 2> kKnobGains{{
+        {{1.0000, 0.9945, 1.0227, 1.0225, 1.0499, 1.0030, 1.0661, 1.1888, 1.0219, 1.1860, 1.2327}},
+        {{1.0000, 0.9904, 1.0225, 1.0156, 1.0447, 0.9927, 1.0630, 1.1781, 1.0265, 1.1812, 1.2330}}}};
+    // None's ceilings: the output stops dead there.
+    static constexpr double kNegativeCeiling = 1.2000, kPositiveCeiling = 1.6514;
     // The input stops dead as well, both sides alike and at one over the same gain. Only Headroom or a signal over full
     // scale takes it there: 0 dBFS at INPUT's end stays 7 dB below at the reference's own Headroom.
     static constexpr double kInputCeiling = 192.0;
@@ -182,10 +178,8 @@ struct FetBlueVoice
     {
         bool bends = false;                   // None has the element switched out
         float drive = 1.0f, restDb = 0.0f;    // `restDb`: the reduction the element rests at
-        FetBlueElement element;
-        double positiveCeiling = kPositiveCeiling, negativeCeiling = -kNegativeCeiling;
         double inputCeiling = kInputCeiling;
-        double reference = 1.0, lineScale = 1.0;
+        double level = 1.0, lineScale = 1.0;
     };
 
     static const fetCircuit::Ratio& ratio(int position) noexcept
@@ -193,6 +187,7 @@ struct FetBlueVoice
         return fetCircuit::kBlueRatios[static_cast<size_t>(std::max(position, 1) - 1)];
     }
     static bool compresses(int position) noexcept { return position != kNone; }
+    static constexpr auto kSolver = fetCircuit::Loop::Solver::TwoNewtonSteps;
     // Without a RATIO button the reduction is gone this long after, whatever Release says: so the reference, at every
     // reduction from 7 to 22 dB (2026-12-24).
     static constexpr double kLetGoSeconds = 0.05;
@@ -207,22 +202,21 @@ struct FetBlueVoice
         outputDb -= headroomDb;
         const auto linear = [](float db) noexcept { return std::pow(10.0, static_cast<double>(db) / 20.0); };
         Settings s;
-        s.reference = linear(kAmplifierReferenceDb);
+        const double reference = linear(kAmplifierReferenceDb);
+        s.level = reference;
         s.lineScale = linear(-headroomDb);
         s.bends = compresses(c.ratio);
         if (s.bends)
         {
-            const double knobs = kKnobGains[static_cast<size_t>(c.ratio)] * knobGain;
+            const double knobs = kKnobGains[c.atSlo ? 1 : 0][static_cast<size_t>(c.ratio)] * knobGain;
             s.restDb = -ratioDb;
-            s.drive = static_cast<float>(linear(ratioDb));
-            s.element.setExcess(static_cast<float>(knobs - 1.0));
-            s.negativeCeiling = -kNegativeCeiling / knobs;
-            s.positiveCeiling = kPositiveCeiling - kPositiveShare * (kNegativeCeiling + s.negativeCeiling);
+            s.drive = static_cast<float>(linear(ratioDb) * knobs);
+            s.level /= knobs;
             s.inputCeiling = kInputCeiling / knobs;
         }
         else
             outputDb += ratioDb;
-        s.drive = static_cast<float>(s.drive / s.reference);
+        s.drive = static_cast<float>(s.drive / reference);
         return s;
     }
 
@@ -245,11 +239,13 @@ struct FetBlueVoice
     template <class L>
     static typename L::D colour(const Settings& s, typename L::D y, typename L::D reduction) noexcept
     {
-        auto x = L::toF(y) * L::f(s.drive);
+        const auto x = L::toF(y) * L::f(s.drive);
         if (s.bends)
-            x = s.element.template bend<L>(x, L::f(s.restDb) + L::toF(L::d(fetCircuit::Loop::kDbPerNeper) * reduction));
-        const auto stopped = lanes::vmin(lanes::vmax(amplifier<L>(L::toD(x)), L::d(s.negativeCeiling)), L::d(s.positiveCeiling));
-        return stopped * L::d(s.reference);
+        {
+            const auto reductionDb = L::f(s.restDb) + L::toF(L::d(fetCircuit::Loop::kDbPerNeper) * reduction);
+            return L::d(s.level) * L::toD(FetBlueCurve::bend<L>(x, reductionDb));
+        }
+        return L::d(s.level) * lanes::vmin(lanes::vmax(amplifier<L>(L::toD(x)), L::d(-kNegativeCeiling)), L::d(kPositiveCeiling));
     }
 };
 
@@ -518,9 +514,9 @@ private:
                     D partner = own;
                     if constexpr (Groups == 2) partner = K(b.link) * read[static_cast<size_t>(1 - g)];
                     else if constexpr (L::kLanes == 2) partner = K(b.link) * L::swap(own);
-                    loop.template advance<L>(d.loop, own, &partner);
+                    loop.template advance<L, Voice::kSolver>(d.loop, own, &partner);
                 }
-                else loop.template advance<L>(d.loop, own, nullptr);
+                else loop.template advance<L, Voice::kSolver>(d.loop, own, nullptr);
                 D gain = d.loop.gain, reduction = d.loop.reduction;
                 if (b.easing != nullptr)
                 {
