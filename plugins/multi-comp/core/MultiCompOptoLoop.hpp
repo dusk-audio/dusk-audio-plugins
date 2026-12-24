@@ -2,9 +2,10 @@
 // OPTO's cell: the feedback side chain and the photocell of the reference leveler, one circuit for every
 // position of Peak Reduction and both positions of Compress / Limit.
 //
-//   key  -> sub-audio high-pass -> x K(PR) (a g + b), g the gain of the step before
-//        -> grid conduction (one side of the wave, harder the nearer the knob is to its end)
-//        -> two shelves -> saturator -> two shelves -> |y| -> light
+//   key  -> sub-audio high-pass -> input element (MultiCompOptoElement.hpp, the same strength as on the audio)
+//        -> x K(PR) (a g + b), g the gain of the step before
+//        -> three filter sections -> dead zone -> one section -> hard clip -> two sections -> |y|
+//        -> light = L y^2 / (1 + |y| / Y)
 //   cell: free carriers N and three kinds of traps T1..T3
 //        N'  = light - K0 N - sum Ci N (1 - Ti / Mi) + sum Ei Ti
 //        Ti' = Ci N (1 - Ti / Mi) - Ei Ti
@@ -13,12 +14,11 @@
 // Compress feeds the cell's output back alone (a = 1, b = 0); Limit takes a part of the cell's input as well.
 // A stereo link is the brighter channel's light on both cells.
 //
-// The constants (MultiCompOptoLoopLaw.hpp) are fitted to the reference's gain read at every sample. The loop
-// runs at 88.2 / 96 kHz: at the mode rate, at every second phase of a 176.4 / 192 kHz one, or twice a host
-// sample when a 44.1 / 48 kHz host turns oversampling off (see OptoKeyDoubler). At half that rate the
-// saturator's harmonics fold and the reduction is off by up to a dB.
-//
-// The input element (MultiCompOptoElement.hpp) sits on the audio alone, ahead of the gain.
+// The structure was read off the light itself: the reference's gain is known at every sample, so the cell's equation
+// gives the light it must have had through each cycle of a settled tone, and one order of blocks alone reproduces those
+// waves from 30 Hz to 22 kHz at every knob position. The constants (MultiCompOptoLoopLaw.hpp) are then fitted to the
+// gain of the closed loop. The loop runs at 88.2 / 96 kHz: at the mode rate, at every second phase of a 176.4 /
+// 192 kHz one, or twice a host sample when a 44.1 / 48 kHz host turns oversampling off (see OptoKeyDoubler).
 #pragma once
 #include "MultiCompOptoElement.hpp"
 #include "MultiCompOptoLoopLaw.hpp"
@@ -27,7 +27,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstddef>
+#include <utility>
 
 namespace duskaudio
 {
@@ -59,56 +61,122 @@ inline double monotoneCubic(const std::array<double, N>& x, const std::array<dou
          + y[k + 1] * t * t * (3.0 - 2.0 * t) - slope(k + 1) * h(k) * t * t * u;
 }
 
-// The two curves of the side chain over even steps of the input's size, built once.
-class OptoLoopCurves
+// A digital filter section for an analogue one: the analogue poles mapped exactly, the numerator fitted to the analogue
+// response from 0 to 22 kHz (relative error, unity held at DC), so that nothing bends towards the top at any rate.
+template <int Taps, int Poles>
+struct OptoSection
+{
+    static_assert(Taps > Poles && Poles >= 1 && Poles <= 2, "one or two poles and at least one tap more");
+    std::array<double, Taps> b{};
+    std::array<double, Poles> a{};
+
+    OPTO_FORCE_INLINE double run(double x, std::array<double, Taps - 1>& z) const noexcept
+    {
+        const double y = b[0] * x + z[0];
+        for (int k = 1; k < Taps - 1; ++k)
+            z[static_cast<size_t>(k - 1)] = b[static_cast<size_t>(k)] * x + z[static_cast<size_t>(k)]
+                - (k <= Poles ? a[static_cast<size_t>(k - 1)] * y : 0.0);
+        z[Taps - 2] = b[Taps - 1] * x - (Taps - 1 <= Poles ? a[Poles - 1] * y : 0.0);
+        return y;
+    }
+};
+
+// Designs the sections. No allocation: the sampling rate can change under automated oversampling.
+class OptoSectionDesigner
 {
 public:
-    static constexpr int kPoints = 2049;
-    static constexpr double kSaturatorTop = 8.0, kLightTop = 4.0;   // both flat above
+    using Complex = std::complex<double>;
+    static constexpr int kPoints = 251;
 
-    static const OptoLoopCurves& shared()
+    explicit OptoSectionDesigner(double sampleRate) noexcept : step(1.0 / sampleRate)
     {
-        static const OptoLoopCurves curves;
-        return curves;
+        for (int k = 0; k < kPoints; ++k)
+        {
+            const double hz = k == 0 ? 0.0 : k <= 160 ? 5.0 * std::pow(4400.0, (k - 1) / 159.0) : 500.0 + (k - 161) * 21500.0 / 89.0;
+            s[static_cast<size_t>(k)] = {0.0, 2.0 * kPi * hz};
+            delay[static_cast<size_t>(k)] = std::exp(-s[static_cast<size_t>(k)] * step);
+        }
     }
-    // Linear between the points, the last one's value above (and for a size that is not a number).
-    OPTO_FORCE_INLINE static double read(const std::array<float, kPoints>& table, double perUnit, double size) noexcept
+    using Response = std::array<Complex, kPoints>;
+
+    // (gain s + w) / (s + w)
+    Response shelf(double hz, double gain) const noexcept
     {
-        const double at = std::min(static_cast<double>(kPoints - 1), size * perUnit);
-        const int k = std::min(static_cast<int>(at), kPoints - 2);
-        const double low = table[static_cast<size_t>(k)], high = table[static_cast<size_t>(k) + 1];
-        return low + (high - low) * (at - k);
+        Response r;
+        const double w = 2.0 * kPi * hz;
+        for (size_t k = 0; k < r.size(); ++k) r[k] = (gain * s[k] + w) / (s[k] + w);
+        return r;
     }
-    OPTO_FORCE_INLINE double saturated(double v) const noexcept
+    // (top p^2 + middle p + 1) / (p^2 + p / Q + 1), p = s / w
+    Response second(const optoLoopLaw::Second& q) const noexcept
     {
-        return std::copysign(read(saturator, (kPoints - 1) / kSaturatorTop, std::abs(v)), v);
+        Response r;
+        for (size_t k = 0; k < r.size(); ++k)
+        {
+            const Complex p = s[k] / (2.0 * kPi * q.hz);
+            r[k] = (q.top * p * p + q.middle * p + 1.0) / (p * p + p / q.q + 1.0);
+        }
+        return r;
     }
-    OPTO_FORCE_INLINE double lightOf(double y) const noexcept
+    std::array<double, 1> pole(double hz) const noexcept { return {{-std::exp(-2.0 * kPi * hz * step)}}; }
+    std::array<double, 2> poles(const optoLoopLaw::Second& q) const noexcept
     {
-        return read(light, (kPoints - 1) / kLightTop, std::abs(y));
+        const double w = 2.0 * kPi * q.hz * step, half = 0.5 * w / q.q, under = 1.0 - 0.25 / (q.q * q.q);
+        const double swing = under >= 0.0 ? std::cos(w * std::sqrt(under)) : std::cosh(w * std::sqrt(-under));
+        return {{-2.0 * std::exp(-half) * swing, std::exp(-2.0 * half)}};
+    }
+    // The section with these poles nearest to `target`; `target` leaves with what the section does not reach.
+    template <int Taps, int Poles>
+    OptoSection<Taps, Poles> fit(Response& target, const std::array<double, Poles>& a) const noexcept
+    {
+        constexpr auto n = static_cast<size_t>(Taps);
+        std::array<std::array<double, n + 1>, n> m{};
+        std::array<Complex, n> row;
+        const auto basis = [&](size_t k) noexcept {
+            Complex below = 1.0, power = 1.0;
+            for (const double c : a) { power *= delay[k]; below += c * power; }
+            row[0] = 1.0 / below;
+            for (size_t t = 1; t < n; ++t) row[t] = row[t - 1] * delay[k];
+        };
+        for (size_t k = 0; k < target.size(); ++k)
+        {
+            basis(k);
+            const double weight = (k == 0 ? 900.0 : 1.0) / std::norm(target[k]);
+            for (size_t i = 0; i < n; ++i)
+            {
+                for (size_t j = 0; j < n; ++j) m[i][j] += weight * (std::conj(row[i]) * row[j]).real();
+                m[i][n] += weight * (std::conj(row[i]) * target[k]).real();
+            }
+        }
+        for (size_t i = 0; i < n; ++i)   // Gauss-Jordan with pivoting
+        {
+            size_t p = i;
+            for (size_t r = i + 1; r < n; ++r) if (std::abs(m[r][i]) > std::abs(m[p][i])) p = r;
+            std::swap(m[i], m[p]);
+            for (size_t r = 0; r < n; ++r)
+            {
+                if (r == i) continue;
+                const double f = m[r][i] / m[i][i];
+                for (size_t c = i; c <= n; ++c) m[r][c] -= f * m[i][c];
+            }
+        }
+        OptoSection<Taps, Poles> section;
+        section.a = a;
+        for (size_t i = 0; i < n; ++i) section.b[i] = m[i][n] / m[i][i];
+        for (size_t k = 0; k < target.size(); ++k)
+        {
+            basis(k);
+            Complex reached = 0.0;
+            for (size_t i = 0; i < n; ++i) reached += section.b[i] * row[i];
+            target[k] /= reached;
+        }
+        return section;
     }
 
 private:
-    OptoLoopCurves()
-    {
-        fill(saturator, kSaturatorTop, optoLoopLaw::kSaturatorOctave, optoLoopLaw::kSaturatorLog);
-        fill(light, kLightTop, optoLoopLaw::kLightOctave, optoLoopLaw::kLightLog);
-    }
-    // ln of the output over log2 of the input; proportional below the first point.
-    template <size_t N>
-    static void fill(std::array<float, kPoints>& table, double top, const std::array<double, N>& octave,
-                     const std::array<double, N>& logOut)
-    {
-        const double first = std::exp2(octave.front());
-        for (int k = 0; k < kPoints; ++k)
-        {
-            const double size = top * k / (kPoints - 1);
-            table[static_cast<size_t>(k)] = static_cast<float>(size < first
-                ? std::exp(logOut.front()) * size / first
-                : std::exp(monotoneCubic(octave, logOut, std::log2(size))));
-        }
-    }
-    std::array<float, kPoints> saturator{}, light{};
+    static constexpr double kPi = 3.14159265358979323846;
+    double step;
+    Response s{}, delay{};
 };
 
 class OptoLoop
@@ -126,7 +194,7 @@ public:
         OptoSubsonicHighPass coupling;
         coupling.prepare(rate, kOptoPreHighPassHz, kOptoPreHighPassQ);
         highPass = coupling.coefficients();
-        for (size_t k = 0; k < shelves.size(); ++k) shelves[k] = Shelf(kShelfHz[k], kShelfGain[k], rate);
+        design(rate);
         const double dt = 1.0 / rate;
         lightStep = dt;
         recombine = kRecombination * dt;
@@ -198,29 +266,12 @@ public:
 
 private:
     static constexpr size_t kTraps = 3;
-    // First order, unity at DC, `gain` at the top.
-    struct Shelf
-    {
-        double b0 = 1.0, b1 = 0.0, a1 = 0.0;
-        Shelf() = default;
-        Shelf(double hz, double gain, double rate) noexcept
-        {
-            const double w = std::tan(3.14159265358979323846 * hz / rate);
-            b0 = (gain + w) / (1.0 + w);
-            b1 = (w - gain) / (1.0 + w);
-            a1 = (w - 1.0) / (1.0 + w);
-        }
-        OPTO_FORCE_INLINE double run(double x, double& z) const noexcept
-        {
-            const double y = b0 * x + z;
-            z = b1 * x - a1 * y;
-            return y;
-        }
-    };
     struct Cell
     {
         double coupling1 = 0.0, coupling2 = 0.0;
-        std::array<double, 4> shelf{};
+        std::array<double, 2> low{};
+        std::array<double, 1> rise{}, between{}, fast{}, slow{};
+        std::array<double, 4> treble{};
         double carriers = 0.0;
         std::array<double, kTraps> traps{};
         float gain = 1.0f;
@@ -235,10 +286,16 @@ private:
         c.coupling1 = highPass.b1 * x - highPass.a1 * coupled + c.coupling2;
         c.coupling2 = highPass.b2 * x - highPass.a2 * coupled;
         const double g = c.gain;
-        double v = drive * (limit ? kLimitOutput * g + kLimitInput : g) * coupled;
-        v -= conduction * std::max(v - kConductionAt, 0.0);
-        const double y = curves.saturated(shelves[1].run(shelves[0].run(v, c.shelf[0]), c.shelf[1]));
-        return curves.lightOf(shelves[3].run(shelves[2].run(y, c.shelf[2]), c.shelf[3]));
+        // The input element takes z / (1 + z) of what is over its kink, z its strength times the gain.
+        const double z = element * g, over = std::max(coupled - OptoInputElement::kThreshold, 0.0);
+        const double taken = coupled - over * z / (1.0 + z);
+        const double v = treble.run(rise.run(low.run(drive * (limit ? kLimitOutput * g + kLimitInput : g) * taken, c.low), c.rise), c.treble);
+        // Nothing below 1 - w, a straight line of slope 1 through 1 above 1 + w, a parabola between them.
+        const double size = std::abs(v), into = std::clamp(size - (1.0 - kDeadCorner), 0.0, 2.0 * kDeadCorner);
+        const double let = into * into * (0.25 / kDeadCorner) + std::max(size - (1.0 + kDeadCorner), 0.0);
+        const double clipped = std::clamp(between.run(std::copysign(let, v), c.between), -kClip, kClip);
+        const double y = std::abs(slow.run(fast.run(clipped, c.fast), c.slow));
+        return kLight * y * y / (1.0 + y * kLightBend);
     }
     OPTO_FORCE_INLINE void advance(Cell& c, double light) const noexcept
     {
@@ -258,21 +315,47 @@ private:
         cachedPr = peakReduction;
         const double pr = std::clamp(static_cast<double>(peakReduction), 0.0, 100.0);
         drive = monotoneCubic(optoLoopLaw::kKnob, optoLoopLaw::kDrive, pr);
-        conduction = 1.0 / (optoLoopLaw::kConductionTop + optoLoopLaw::kConductionPerStep * std::max(95.0 - pr, 0.0));
+        element = OptoInputElement::strengthAt(peakReduction);
+    }
+    void design(double rate) noexcept
+    {
+        using namespace optoLoopLaw;
+        const OptoSectionDesigner designer(rate);
+        auto ahead = designer.second(kLow);
+        low = designer.fit<3, 2>(ahead, designer.poles(kLow));
+        const auto add = [&ahead](const OptoSectionDesigner::Response& more) noexcept {
+            for (size_t k = 0; k < ahead.size(); ++k) ahead[k] *= more[k];
+        };
+        // Each section is fitted to its own response alone; the last one ahead of the dead zone also takes up what the
+        // first two have left.
+        auto next = designer.shelf(kRiseHz, kRiseGain);
+        rise = designer.fit<2, 1>(next, designer.pole(kRiseHz));
+        add(next);
+        add(designer.second(kTreble));
+        add(designer.shelf(kTrebleCutHz, 0.0));
+        treble = designer.fit<5, 2>(ahead, designer.poles(kTreble));
+        const auto single = [&designer](double hz, double gain) noexcept {
+            auto response = designer.shelf(hz, gain);
+            return designer.fit<2, 1>(response, designer.pole(hz));
+        };
+        between = single(kBetweenHz, kBetweenGain);
+        fast = single(kFastHz, kFastGain);
+        slow = single(kSlowHz, kSlowGain);
     }
 
     static constexpr double kKeyLimit = 256.0;
-    const OptoLoopCurves& curves = OptoLoopCurves::shared();
     std::array<Cell, kChannels> cells{};
     std::array<bool, kChannels> detectorPhase{};
     bool halfDetectorRate = false;
     float linkWeight = 0.0f;
     OptoSubsonicHighPass::Coefficients highPass{};
-    std::array<Shelf, 4> shelves{};
+    OptoSection<3, 2> low;
+    OptoSection<2, 1> rise, between, fast, slow;
+    OptoSection<5, 2> treble;
     double lightStep = 0.0, recombine = 0.0;
     std::array<double, kTraps> capture{}, emit{};
     float cachedPr = -1.0f;
-    double drive = 0.0, conduction = 0.0;
+    double drive = 0.0, element = 0.0;
 };
 
 // What turning Peak Reduction does to the audio with no compression at all: the knob loads the audio's own path, which

@@ -51,7 +51,14 @@ class OptoInputElement
 {
 public:
     static constexpr int kChannels = 2;
+    static constexpr double kThreshold = static_cast<double>(0.0503f);
 
+    // Z at a position of the knob, 0 to 100. The side chain's own path through the element uses it as well.
+    static float strengthAt(float peakReduction) noexcept
+    {
+        const double pr = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
+        return pr <= kInertPr ? 0.0f : kScale * optoElementStrength(static_cast<float>(pr));
+    }
     void setRate(double sr) noexcept { meterStep = 1.0 - std::exp(-(1.0 / sr) / 0.05); }
     void reset() noexcept { channels = {}; }
 
@@ -105,11 +112,11 @@ private:
     {
         cachedPr = peakReduction;
         const double pr = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
-        strength = pr <= kInertPr ? 0.0f : kScale * optoElementStrength(static_cast<float>(pr));
+        strength = strengthAt(peakReduction);
         depth = strength == 0.0f ? 0.0 : kBendDepth * std::clamp((0.80 - pr) * 5.0, 0.0, 1.0);
     }
 
-    static constexpr double kInertPr = static_cast<double>(0.1f), kThreshold = static_cast<double>(0.0503f);
+    static constexpr double kInertPr = static_cast<double>(0.1f);
     static constexpr float kScale = 0.896706104f;
     static constexpr double kBendDepth = 0.54975, kBendKnee = 0.52441, kBendTaper = 0.34303, kBendLight = 0.00704,
         kBendDark = 0.00492, kBendFold = 1.59454;
