@@ -18,7 +18,8 @@
 # release that follows goes through the normal window above.
 #
 #   early_access.sh plan TAG               -> GITHUB_OUTPUT early=true|false, members_only=true|false,
-#                                             public_on=YYYY-MM-DD (empty when members-only)
+#                                             public_on=YYYY-MM-DD (empty when members-only),
+#                                             draft=true|false (whether the release must stay a draft)
 #   early_access.sh notes BODY_FILE        -> append the Patreon section (+ public-on marker if early)
 #   early_access.sh mirror TAG BODY FILES… -> create the release in EARLY_ACCESS_REPO
 #   early_access.sh publish-due [TAG]      -> publish due drafts (or TAG now), merge website branches
@@ -66,6 +67,19 @@ already_released() {
   [ "$(printf '%s\n' "$count" | awk '{ s += $1 } END { print s + 0 }')" -gt 0 ]
 }
 
+# Whether publishing must leave a draft. An early release is one. The first MC-2 release waits for its owner, so it is
+# one whatever the early-access settings say, until it is public: a re-run of its tag then updates the public release
+# and must not take it back. When GitHub cannot be asked, it stays a draft.
+draft_for() {
+  local tag="$1" early="$2" is_draft=""
+  if [ "$early" = true ]; then echo true; return; fi
+  if [ "$tag" = "$MC2_TAG" ]; then
+    is_draft=$(gh release view "$tag" -R "${GITHUB_REPOSITORY:-}" --json isDraft --jq .isDraft 2>/dev/null) || is_draft=""
+    if [ "$is_draft" != false ]; then echo true; return; fi
+  fi
+  echo false
+}
+
 cmd_plan() {
   local tag="$1" days="${EARLY_ACCESS_DAYS:-0}" reason="" members_only=false
   [[ "$days" =~ ^[0-9]+$ ]] || days=0
@@ -87,6 +101,7 @@ cmd_plan() {
     out "early=false"
     out "members_only=false"
     out "public_on="
+    out "draft=$(draft_for "$tag" false)"
     return
   fi
   if [ "$members_only" = true ]; then
@@ -94,6 +109,7 @@ cmd_plan() {
     out "early=true"
     out "members_only=true"
     out "public_on="
+    out "draft=true"
     return
   fi
   local when
@@ -102,6 +118,7 @@ cmd_plan() {
   out "early=true"
   out "members_only=false"
   out "public_on=$when"
+  out "draft=true"
 }
 
 # The website branch that holds a release's site change, which is where its archives must take the

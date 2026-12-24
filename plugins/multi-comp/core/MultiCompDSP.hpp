@@ -126,6 +126,7 @@ private:
     static constexpr int kAutoGainTransitionMs = 50;
     static constexpr int kAutoGainMeasurementWindow = 64;
     static constexpr int kCrossoverRampMs = 20;
+    static constexpr int kKnobRampMs = 20;   // as the Mix ramps
     static constexpr int kCrossoverCoefficientInterval = 8;
     // The switch duck (switchDuck*): the fades, and the mute that covers the anti-alias path realigning on its
     // new factor (the longest disturbance measured over every factor-changing switch, 88.2-192 kHz, plus margin;
@@ -142,6 +143,22 @@ private:
         std::array<std::vector<float>, kMaxChannels>& scratch,
         const float* (&pointers)[kMaxChannels], int nCh, int nSamples) noexcept;
 
+    // DRIVE over a block: its curve, and its amount per host sample.
+    struct Drive
+    {
+        DistortionType type = DistortionType::Off;
+        const float* amounts = nullptr;
+        float operator()(float sample, int i) const noexcept
+        {
+            return type == DistortionType::Off ? sample : applyCoreDistortion(sample, type, amounts[i]);
+        }
+        void block(float* phases, int nSamples, int factor) const noexcept
+        {
+            if (type == DistortionType::Off) return;
+            for (int i = 0; i < nSamples; ++i)
+                for (int phase = 0; phase < factor; ++phase, ++phases) *phases = applyCoreDistortion(*phases, type, amounts[i]);
+        }
+    };
     void processRange(const float* const* in, const float* const* sidechain,
                       float* const* out, int nCh, int nSamples,
                       bool externalSidechain, bool autoMakeup,
@@ -149,35 +166,36 @@ private:
                       float digitalLookaheadMs);
     void processVcaRange(const float* const* in, const float* const* sidechain,
                          float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
-                         int hostSidechainDelay, float manualOutputDb,
-                         DistortionType distortionType, float distortionAmount) noexcept;
+                         int hostSidechainDelay, Drive drive) noexcept;
     void processOptoRange(const float* const* in, const float* const* sidechain,
-                          float* const* out, int nCh, int nSamples, bool external, float linkAmount,
-                          int linkMode, int hostSidechainDelay, float manualOutputDb,
-                          DistortionType distortionType, float distortionAmount) noexcept;
+                          float* const* out, int nCh, int nSamples, float linkAmount,
+                          int linkMode, int hostSidechainDelay, Drive drive) noexcept;
     void processFetRange(MultiCompMode mode, const float* const* in, const float* const* sidechain,
                          float* const* out, int nCh, int nSamples, bool external, float linkAmount,
-                         int linkMode, int factor, int hostSidechainDelay, float manualOutputDb,
-                         DistortionType distortionType, float distortionAmount) noexcept;
+                         int linkMode, int factor, int hostSidechainDelay, const float* inputMove,
+                         Drive drive) noexcept;
     void processStudioVcaRange(const float* const* in, const float* const* sidechain,
                                float* const* out, int nCh, int nSamples, bool external, float linkAmount,
-                               int linkMode, int hostSidechainDelay, float manualOutputDb,
-                               DistortionType distortionType, float distortionAmount) noexcept;
+                               int linkMode, int hostSidechainDelay, const float* inputMove, Drive drive) noexcept;
     void processDigitalRange(const float* const* in, const float* const* sidechain,
                              float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
-                             int factor, int hostSidechainDelay, float manualOutputDb,
-                             DistortionType distortionType, float distortionAmount) noexcept;
+                             int factor, int hostSidechainDelay, Drive drive) noexcept;
     void processBusRange(const float* const* in, const float* const* sidechain,
                          float* const* out, int nSamples, bool external, float linkAmount, int factor,
-                         int hostSidechainDelay, float manualOutputDb,
-                         DistortionType distortionType, float distortionAmount) noexcept;
+                         int hostSidechainDelay, Drive drive) noexcept;
+    void processBusChannels(const float* const* in, const float* const* sidechain,
+                            float* const* out, int nCh, int nSamples, bool external, int linkMode, int factor,
+                            int hostSidechainDelay, Drive drive) noexcept;
     void idleHostRateFeeds(const float* sc0, const float* sc1, int nSamples, int hostSidechainDelay,
-                           bool midSideDetector, bool idleBusFeed = true) noexcept;
+                           bool midSideDetector, bool idleKeyFeed = true) noexcept;
     void syncModeParameters(MultiCompMode mode, float digitalLookaheadMs) noexcept;
     void prepareLookahead(const float* const* in, const float* (&processingIn)[kMaxChannels],
                           int nCh, int nSamples, int delay);
     void processMultiband(const float* const* input, const float* const* sidechain,
-                          float* const* output, int nCh, int nSamples, int linkMode);
+                          float* const* output, int nCh, int nSamples, int linkMode, Drive drive);
+    float outputKnobDb(MultiCompMode mode) const noexcept;
+    float inputKnobDb(MultiCompMode mode) const noexcept;
+    static const float* knobMove(LinearRamp& ramp, float targetDb, std::vector<float>& curve, int nSamples) noexcept;
     std::array<float, 3> crossoverTargets() const noexcept;
     void prepareCrossovers() noexcept;
     void resetCrossovers() noexcept;
@@ -196,12 +214,22 @@ private:
     MultiCompMode currentMode() const noexcept;
     float globalMixTarget(MultiCompMode mode) const noexcept;
     // What a block runs in, as far as a switch is concerned: the mode, the Oversampling setting (0..2) and FET
-    // BLACK's Ratio position (its All position runs the feed-forward arm, every other one the loop).
+    // BLACK's Ratio position and Curve (All buttons have their own laws, and on the Measured curve their own arm).
     struct SwitchConfig
     {
         int mode = -1;
         int oversampling = 0;
         int fetRatio = 0;
+        int fetCurve = 0;
+        // How two channels run: 0 linked, 1 Mid-Side, 2 Dual Mono (one channel: 0). Only into or out of Mid-Side is
+        // a switch: between its encoder and its decoder every filter and delay holds the other layout's signals.
+        int linkMode = 0;
+        // Multiband's band buttons as it runs them (multibandButtons): on in bits 0..3, S in 4..7, B in 8..11.
+        unsigned bands = 0;
+        // DRIVE's curve (0 at an amount of 0, where none runs: the first percent bends the peaks already), and its
+        // amount, held with it. The amount on its own ramps (driveAmountRamp).
+        int drive = 0;
+        float driveAmount = 0.0f;
         // The lookaheads (ms, as their parameters hold them), held with the rest while a switch fades out: a preset
         // or INIT that writes Mode and Lookahead together moves every delay line at the switch, in silence, not at
         // the request. A lookahead change on its own is not a switch (switchChangesAudioPath): it applies at once,
@@ -209,11 +237,13 @@ private:
         float globalLookahead = 0.0f;
         float digitalLookahead = 0.0f;
     };
+    SwitchConfig requestedConfig(int nCh) const noexcept;
+    unsigned multibandButtons() const noexcept;
     bool switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
-    void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to, bool externalKey) noexcept;
+    void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept;
     // The chain Sidechain Listen hears in a mode (listenChainFor): the switch duck fades the listen path where it
     // changes (switchDuckListenChain).
-    int listenChainFor(int mode, bool externalKey) const noexcept;
+    int listenChainFor(int mode) const noexcept;
     // The furthest any path the duck fades is from silence: the wet path's position, and each armed dry path's.
     int switchDuckSilentAt() const noexcept;
     int reportedLatencyFor(const SwitchConfig& config) const noexcept;
@@ -243,20 +273,20 @@ private:
     double sampleRate = 48000.0;
     int maxBlock = 512;
     std::array<MultiCompAntiAliasing, kMaxChannels> oversamplers;
-    // OPTO detector feeds use the classic 47-tap upsampler on the host-rate
-    // sidechain (delayed by kHostSidechainAlignmentSamples): the cell's onset
-    // and silence laws were measured through that reconstruction, and its
-    // gain is applied to the wide-FIR audio path pre-gain (feed-forward), so
-    // this keeps every OPTO dynamic bit-identical while the audio path is flat.
-    // Detector feeds read only in OPTO (the first two) or BUS (the third);
-    // other modes leave them idle (LazyUpsampler).
-    LazyUpsampler<MultiCompOversampler> optoLinkedDetectorUpsampler;
+    // OPTO's detector feeds use the classic 47-tap upsampler on the host-rate sidechain (delayed by
+    // kHostSidechainAlignmentSamples); the loop's gain is applied to the wide-FIR audio path.
+    // keyOversamplers take the key up the audio's own filters, for BUS and for the FETs while they detect on a key
+    // (processFetRange). Other modes leave the feeds idle (LazyUpsampler).
     std::array<LazyUpsampler<MultiCompOversampler>, kMaxChannels> optoOwnDetectorUpsamplers;
-    std::array<LazyUpsampler<MultiCompAntiAliasing>, kMaxChannels> busExternalOversamplers;
+    std::array<LazyUpsampler<MultiCompAntiAliasing>, kMaxChannels> keyOversamplers;
     MultiCompTruePeakDetector truePeakDetector;
     bool truePeakActive = false;   // the detector ran last block (an idle one restarts from rest)
     std::array<MultiCompSidechainFilter, kMaxChannels> sidechainFilters;
-    bool lastVcaSidechainTilt = false;   // which sidechain path ran last block: VCA's response, else the high-pass
+    bool sidechainHPActive = false;   // the high-pass ran last block (an idle one restarts from rest)
+    // The sidechain EQ shapes this block's key: a shelf is off 0 dB, or was and has not run out. The detectors that read
+    // the audio itself take the key then.
+    bool sidechainShaped = false;
+    int shelfTailSamples = 0;   // what is left of the shelves' tail (MultiCompSidechainEQ::kTailSeconds)
     std::array<vcaLaw::OutputVoicing, kMaxChannels> vcaOutputVoicing;
     bool vcaVoicingActive = false;
     std::array<vcaLaw::LowFrequencyHighPass, kMaxChannels> vcaAudioCoupling;
@@ -283,12 +313,18 @@ private:
     std::array<std::array<std::vector<float>, kMaxChannels>, kMultiCompBands> bands, sidechainBands;
     std::array<std::vector<float>, kMultiCompBands> multibandTargets;   // one channel's gain targets per band
     std::vector<float> multibandOutputGains;
+    std::array<std::vector<float>, kMultiCompBands> bandMakeupMoves;   // a moving MAKE-UP's knobMove() per band
     std::array<std::vector<float>, kMaxChannels> processedSidechain;
+    std::array<std::vector<float>, kMaxChannels> truePeakKey;   // processedSidechain as True Peak hands it to a detector
     std::array<std::vector<float>, kMaxChannels> modeInput;
+    // The running mode's output gain in dB per host sample: its own knob, faded out while Auto Makeup is on.
+    // `outputDbSteady`: one value over the block. And DRIVE's amount, and a moving INPUT's knobMove().
+    std::vector<float> outputDbCurve, driveAmountCurve, inputMoveCurve;
+    bool outputDbSteady = true;
     // VCA block path (processVcaRange): each channel's detector feed, the
-    // output knob per host sample, and the cell gain per oversampled phase.
+    // output gain per host sample, and the cell gain per oversampled phase.
     std::array<std::vector<float>, kMaxChannels> vcaSidechain;
-    std::vector<float> vcaOutputDbCurve, vcaEnvelopes, vcaLawScratch, vcaOutputGains, vcaPhases;
+    std::vector<float> vcaGains, vcaOutputGains, vcaPhases;
     // The block paths' host-rate feeds (VCA, OPTO, FET): the aligned host
     // sidechains, then scratch.
     std::array<std::vector<float>, 3> vcaFeedScratch;
@@ -296,21 +332,17 @@ private:
     // (one mode runs per block).
     std::array<std::vector<float>, kMaxChannels> audioPhaseBlock, outputPhaseBlock;
     // OPTO block path (processOptoRange): the detector feeds per oversampled
-    // phase, what the pre-stage hands the stage, and the Gain knob per host
-    // sample.
-    std::array<std::vector<float>, kMaxChannels> optoOwnPhaseBlock, optoOwnFeed;
+    // phase, the audio behind the knob's load, what the pre-stage hands the
+    // stage, and the Gain knob per host sample.
+    std::array<std::vector<float>, kMaxChannels> optoOwnPhaseBlock, optoOwnFeed, optoLoadedAudio;
     std::array<OptoBandwidth, kMaxChannels> optoBandwidth;
-    std::vector<float> optoLinkedPhaseBlock, optoGainKnob;
+    std::vector<float> optoKeyScratch, optoGainKnob;
     std::array<std::vector<MultiCompModes::OptoStageFeed>, kMaxChannels> optoStageFeeds;
-    // FET block path (processFetRange): each channel's detector feed, the
-    // Output knob per host sample, and for the C6 loop each channel's detector
-    // feed and linked partner per oversampled phase.
-    std::array<std::vector<float>, kMaxChannels> fetSidechain, fetScPhases, fetPartnerPhases;
-    std::vector<float> fetOutputDbCurve;
-    // BUS block path (processBusRange): the external-detector feed per
-    // oversampled phase, and the makeup and Mix ramps per host sample.
-    std::array<std::vector<float>, kMaxChannels> busScPhases;
-    std::vector<float> busOutputDbCurve, busMixCurve;
+    // keyOversamplers' output per oversampled phase (BUS, and the FETs' key), and
+    // per host sample what FET BLACK's Transient divides the reduction by, what
+    // the FETs' colour follows (behind that of the blocks before) and BUS's Mix ramp.
+    std::array<std::vector<float>, kMaxChannels> keyPhases, fetEasing, fetFollowed;
+    std::vector<float> busMixCurve;
     // Studio VCA block path (processStudioVcaRange): each channel's detector level and gain per host sample, and the
     // linear makeup gain shared by both channels.
     std::array<std::vector<float>, kMaxChannels> studioVcaLevels, studioVcaGainCurves;
@@ -330,10 +362,9 @@ private:
     std::array<std::vector<float>, kMaxChannels> delayedInput;
     std::array<std::vector<float>, kMaxChannels> globalLookahead;
     std::array<int, kMaxChannels> globalLookaheadWrite{{0, 0}};
-    std::array<float, kMaxChannels> previousOversampledSidechain{{0.0f, 0.0f}};
-    std::array<bool, kMaxChannels> previousOversampledSidechainValid{{false, false}};
-    std::array<float, kMaxChannels> previousOptoOwnSidechain{{0.0f, 0.0f}};
-    std::array<bool, kMaxChannels> previousOptoOwnSidechainValid{{false, false}};
+    // DIGITAL's detector goes from the key's level at one host sample to the next: the last one of the block before.
+    std::array<float, kMaxChannels> digitalKeyEnd{{0.0f, 0.0f}};
+    std::array<bool, kMaxChannels> digitalKeyEndValid{{false, false}};
     // Host-rate sidechain delay that keeps the calibrated detector-to-audio
     // timing of the OPTO feeds and the FET link control under the wide audio
     // FIR (MultiCompAntiAliasing::kHostSidechainAlignmentSamples).
@@ -342,8 +373,7 @@ private:
                   "host sidechain ring must cover the alignment delay");
     std::array<std::array<float, kHostSidechainRing>, kMaxChannels> hostSidechainHistory{};
     int hostSidechainWrite = 0;
-    float delayHostSidechain(int channel, float value, int delay) noexcept;
-    std::array<float, kMultiCompBands * kMaxChannels> multibandEnvelopes{};
+    std::array<double, kMultiCompBands * kMaxChannels> multibandEnvelopes{};
     std::array<float, kMaxChannels> fetStartupInputPeak{{0.0f, 0.0f}};
     std::array<int, kMaxChannels> fetStartupActiveSamples{{0, 0}};
     std::array<int, kMaxChannels> fetStartupSilentSamples{{0, 0}};
@@ -360,6 +390,12 @@ private:
     LinearRamp bypassRamp;
     LinearRamp sidechainListenRamp;
     LinearRamp manualMakeupScaleRamp;
+    // The gain knobs in dB and DRIVE's amount (0..1), ramped so that a move within a mode does not play as a step at
+    // the next block: the running mode's output (outputKnobDb()) and input (inputKnobDb()), and Multiband's band
+    // MAKE-UPs. `knobsStart`: a mode was entered, and its knobs start where they are.
+    LinearRamp outputKnobRamp, inputKnobRamp, driveAmountRamp;
+    std::array<LinearRamp, kMultiCompBands> bandMakeupRamps;
+    bool knobsStart = true;
     MultiCompAutoGainMatcher autoGainMatcher;
     SmoothedValue autoGainSmoother;
     bool bypassSettled = false;
@@ -367,29 +403,27 @@ private:
     bool lastExternalSidechain = false;
     bool lastAutoMakeup = false;
     bool firstBlock = true;
-    int lastMode = -1;
-    int lastOversamplingSetting = 0;   // the Oversampling setting the last block ran with
-    int lastFetRatio = 0;              // FET BLACK's Ratio position the last block ran with
-    float lastGlobalLookahead = 0.0f;  // the lookaheads the last block ran with (ms)
-    float lastDigitalLookahead = 0.0f;
+    SwitchConfig lastConfig;           // what the last block ran in; mode -1: none since prepare() or reset()
+    SwitchConfig blockConfig;          // what this block runs in: the old one while a ducked switch fades it out
     unsigned switchDuckSwitches = 0;   // switches the duck has made (tests: MultiCompDSPTestAccess)
-    int blockFetRatio = 0;             // the Ratio position this block runs FET BLACK with (syncModeParameters)
     // A switch that changes the audio path (switchChangesAudioPath()) is ducked: every mode switch (owner ruling
     // 2026-11-05; until then only those that changed the anti-alias oversampler's factor or brought Opto's output
-    // stage in or out, ruling 2026-10-21), an Oversampling change that changes the mode's path, and FET BLACK's
-    // Ratio into or out of All. Instant, each replayed or skipped part of a delay line, restarted a filter from rest
-    // or swapped a running state for one at rest under the audio. The old configuration is held while the wet
-    // path fades out, the switch happens at silence, the realignment stays muted and the new configuration fades
-    // in (processBlockExternal). A switch that also moves a dry path fades it too (switchDuckDryMix and below).
+    // stage in or out, ruling 2026-10-21), an Oversampling change that changes the mode's path, FET BLACK's Ratio
+    // into or out of All, and its Curve at All, Mid-Side in or out, Multiband's band buttons and DRIVE's curve.
+    // Instant, each replayed or skipped part of a delay line, restarted a filter from rest, swapped a running state
+    // for one at rest or cut a band or a curve in under the audio. The old configuration is held while the wet path
+    // fades out, the switch happens at silence, the realignment stays muted and the new configuration
+    // fades in (processBlockExternal). A switch that also moves a dry path fades it too (switchDuckDryMix and below).
     SwitchConfig switchDuckHeld;   // the old configuration, processed while the fade runs; mode -1: none held
     int switchDuckPosition = 1;    // wet fade position in samples: 0 silent .. switchDuckFadeSamples full
     int switchDuckMuted = 0;       // samples still muted after the switch (switchMuteSamples)
     int switchDuckFadeSamples = 1;
     // The dry paths a switch moves, faded with the wet path until the duck is idle again, each from full gain where
     // it is armed (a request that retargets a fade can arm one mid-way) and on a position of its own, same scale:
-    // - Mix's dry (switchDuckDryPosition) when Multiband comes in or goes (its dry is the split-band sum) or the
+    // - Mix's dry (switchDuckDryPosition) when Multiband comes in, goes or splits anew (its dry is the band sum), the
     //   reported latency moves (a lookahead counts in one mode and not the other, or, without host latency padding,
-    //   any two base latencies);
+    //   any two base latencies), or its level does (the modes run different Mix controls, and Auto Makeup's gain,
+    //   which goes over the dry too, starts again at unity);
     // - the bypass and listen paths (switchDuckLatencyPosition) when the latency moves, since their delay lines then
     //   change length;
     // - the key going into the listen delay line (switchDuckListenPosition) when the chain Listen hears changes
@@ -418,6 +452,9 @@ private:
     LatencyPad multibandDryPad;
     int paddingHoldMode = -1;      // the mode whose padding a ducked switch keeps (holdPaddingThroughSwitch)
     int paddingHoldSamples = 0;    // samples it keeps it for
+    // Samples Mix and the Auto Makeup gain still run at the old mode's values after a mode switch, while the wet
+    // padding plays the last of its fade-out; then they start at the entered mode's. -1: no switch pending.
+    int oldGainSamples = -1;
     int autoGainHoldSamples = 0;
     double autoGainInputPower = 0.0;
     double autoGainOutputPower = 0.0;

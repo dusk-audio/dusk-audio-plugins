@@ -618,10 +618,11 @@ bool studioVcaEntry()
 // FET BLUE's Attack detent (ui_detail::fetAttackAtSlo, parseFetTimingText). The face must name SLO exactly where
 // the DSP takes it: the core reads the plain value the host position converts to through its position law,
 // duskaudio::fetAttackPositionFromMilliseconds (core MultiCompParams.hpp, pow(clamp((ms - min) / (max - min)), skew),
-// the one law both DSP sites read), and engages SLO at position 0. The descriptor carries that law's ends and skew
+// the one law both DSP sites read), and engages SLO up to duskaudio::kFetBlueSloEnd of it. The descriptor carries that law's ends and skew
 // (kFetAttackMinMs, kFetAttackMaxMs, kFetAttackSkew), and over every host position the face's test agrees with the
-// core's own law, not a copy of it. As on the reference, the detent is the stop alone: no interval snaps the slow
-// end's travel onto it (with JUCE's 0.01 ms interval the bottom 5.5 % of the travel read SLO). Typed entry takes the
+// core's own law, not a copy of it. The detent is as wide as the reference's, which plays the same samples from 0 to
+// 0.0045 of the travel and leaves it by 0.005: no interval snaps more of the slow end onto it (with the old 0.01 ms
+// interval the bottom 5.5 % of the travel read SLO). Typed entry takes the
 // detent's name, a dial reading, or nothing else.
 bool fetBlueSlo()
 {
@@ -642,10 +643,10 @@ bool fetBlueSlo()
         const bool face = ui_detail::fetAttackAtSlo(plain);
         atSlo += face ? 1 : 0;
         if (face) lastAtSlo = i;
-        disagree += face != (duskaudio::fetAttackPositionFromMilliseconds(plain) <= 0.0f) ? 1 : 0;
+        disagree += face != duskaudio::fetBlueAttackAtSlo(duskaudio::fetAttackPositionFromMilliseconds(plain)) ? 1 : 0;
     }
     const float detentEnd = static_cast<float>(lastAtSlo) / static_cast<float>(steps);
-    ok &= disagree == 0 && atSlo > 0 && detentEnd < 0.001f;
+    ok &= disagree == 0 && lastAtSlo + 1 == atSlo && detentEnd >= 0.0045f && detentEnd <= 0.005f;
     std::printf("FET BLUE SLO: %d of %d host positions at the detent (up to %.5f of the travel), %d disagreeing "
                 "with the core's law\n", atSlo, steps + 1, detentEnd, disagree);
 

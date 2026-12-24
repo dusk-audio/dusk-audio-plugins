@@ -133,9 +133,8 @@ python3 abx.py score OUT results.json
 ```
 
 Device specs (AU paths, parameter names, MC-2 mode and control indices, measured latencies) are in
-`references.py`; add a reference there, nowhere else. The exact-core lab used for OPTO (`greybox/gb_r14.py`,
-`gb_common.Cell`) wraps `OptoCell::setParams`; FET, VCA and BUS have no such hook yet, so their candidates
-go through `lab.py` (full DSP from a patched core copy, byte-exact baseline check) until one is added.
+`references.py`; add a reference there, nowhere else. Candidates of every mode go through `lab.py` (full DSP from
+a patched core copy, byte-exact baseline check).
 
 ## CPU gate for the original modes (#519, December 19, 2026)
 
@@ -266,6 +265,73 @@ Keep the historical readings below separate from current release measurements.
 | Studio VCA | Focusrite Red 3 Compressor | installed | Historical 2026-11-03 readings (verify the AU identity before reusing): music 0 of 540 cells over 1.00 dB (worst 0.254); 67 probe traces with no 5 ms frame over 1 dB (worst 0.938, onset samples) | Tiered ABX |
 | Digital | Original design | Native target and fixed Digital baseline | CPU gate above | Check mono and stereo reduction separately. |
 | Multiband | Original design | System four-band AU | CPU gate above | Check each band contributes to compression. |
+
+### December 2026: circuits instead of corrections
+
+Every analogue mode was solved again from the references' audio as a small circuit; the fitted correction tables went
+with it. This table replaces the baselines above for the modes it names. A cell is one of the survey's 30 clips at one
+setting (about a third of the settings were drawn at random and never used in a fit), its reading the rms level error of
+the critical band that differs most, over the frames in which that band is audible. "Was" is release 1.0.0.
+
+| Mode | Settings | Cells | Median, dB (was) | 95 % | 99 % | Worst | Over 1 dB (was) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| OPTO | 57 | 1,710 | 0.091 (0.363) | 0.49 | 1.31 | 3.38 (6.39) | 24, 1.4 % (250) |
+| FET BLACK | 110 | 3,300 | 0.021 (0.821) | 0.23 | 0.75 | 4.15 (18.7) | 21, 0.6 % (1,536) |
+| FET BLUE | 220 | 6,600 | 0.044 (1.507) | 0.35 | 1.03 | 7.85 (16.0) | 69, 1.0 % (3,873) |
+| VCA | 37 | 1,110 | 0.012 (0.034) | 0.22 | 0.51 | 1.34 (3.52) | 2, 0.2 % (17) |
+| BUS | 63 | 1,890 | 0.018 (0.078) | 0.17 | 0.34 | 1.21 (5.33) | 1, 0.1 % (51) |
+
+No cell under 1 dB went over it but one (VCA at Threshold 0: 0.79 to 1.09 dB). By more than 0.02 dB, 109 of the 14,610
+got worse: 6, 1, 12, 85 and 5 in the order of the table. The largest are FET BLUE at 5.48 to 7.85 and FET BLACK at 2.08
+to 2.39 dB; the rest stay under 0.7 dB or move by at most 0.3. FET BLUE's worst cells are two RATIO buttons with Attack at
+its slow stop, FET BLACK's are All with Attack near its slow end: bass and kick clips, in treble near the audibility limit.
+
+What each mode runs now:
+
+- **OPTO** (`core/MultiCompOptoLoop.hpp`, constants `MultiCompOptoLoopLaw.hpp`): one closed loop at 88.2 kHz or above.
+  Key, sub-audio high-pass, the knob's drive on the gain of the step before, input element, two sections, dead zone, a
+  section, hard symmetrical clip, two sections, light as the square of that up to a knee and in proportion above it, a
+  cell with three traps.
+- **FET BLACK / FET BLUE** (`MultiCompFetCircuit.hpp`, `MultiCompFetStage.hpp`): one feedback loop at the host rate, the
+  amplifiers' curves oversampled. FET BLACK's All on the Measured curve keeps a class of its own.
+- **BUS** (`MultiCompBusLaw.hpp`): a drive that is a straight line in amplitude, a resistor and a diode per channel into
+  one timing capacitor, releases that are ordinary resistor values.
+- **VCA** (`MultiCompVcaLaw.hpp`): one step of the mean square's logarithm per host sample; only DRIVE is oversampled.
+
+What read the circuits, worth using first next time (programs in the tools repo, `tests/programme_parity/knob_probe`):
+
+- **A constant-envelope pilot in the linked channel** (fs / 4, -60 dBFS): every sample's magnitude is the reference's
+  gain, so attack, release and the detector's waveform are read directly instead of through the audio. A level test that
+  reads a 1 ms window behind a cut-off tone reads the output filter's ringing instead: on 0.35 ms events it was off by
+  more than 1 dB where the gains agree within 0.3 dB.
+- **Solve what enters linearly.** An output curve or an averaged light law is a least-squares problem on music, not a fit.
+- **Tails outweigh onsets** in any fit on whole captures. Weighting the driven samples instead made music worse.
+
+Open on OPTO, after the hypotheses listed in the tools repo's `NOTES-LIGHT` were rejected one by one: at Peak Reduction
+75 to 100 the reference's detector crosses zero one or two samples earlier after a loud low half wave than the loop's.
+That leaves the loop 0.2 to 0.45 dB too deep 30 to 100 ms into loud 50 Hz bursts, 0.5 to 0.8 dB too deep behind a single
+loud 1 kHz cycle, and holds 16 of the readings over 1 dB (two kick clips, treble near -88 dBFS).
+
+The largest miss is a tone that starts on its negative half from silence. The detector is then held off, in the reference
+too, and the loop lets go 3 to 5 ms late. Out of 80 onsets (`polprobe.py` in the tools repo: 1 kHz and 100 Hz, both
+polarities, -0.25 to -8 dBFS, Peak Reduction 60 to 100 as the host sees it) the eight at 1 kHz, negative and Peak
+Reduction 95 or 100 are 2.5 to 6.8 dB too shallow between 4 and 25 ms. At 90 the worst is 0.9 dB, and every other onset
+is within 0.5 dB.
+
+The report-only parity groups fail 8 assertions, where release 1.0.0's first build failed none. That build was fitted to
+these fixtures; the circuits were fitted to the reference's gain and are the closer ones on music (table above). The
+bounds are unchanged:
+
+| Check | Bound | Reading |
+| --- | --- | --- |
+| Opto, high-drive attack and recovery | 1 dB | 5.9 dB: the negative onset above. Next worst 1.6 dB |
+| Opto, short-event charge | 0.75 dB | 1.8 dB on 0.35 ms events, where the test reads filter ringing; the gains agree within 0.3 dB. One 1 ms event reads 0.76 dB |
+| Opto, adjacent-lobe polarity | 0.5 dB at the event's end | 0.62 dB |
+| Opto, spread of three knob rows | 0.01 dB | over it, each row within 0.05 dB |
+| Opto, ratio arc at 40 dB overshoot | 0.10 dB | 0.11 dB |
+| Opto, settled surface, 126 cells | 0.50 dB | 0.507 dB in one |
+| FET Black, H5 of 100 Hz | 0.20 dB | 0.46 dB, 91 dB below the tone |
+| FET Black, dense H3 | 3 degrees, 0.20 dB between neighbours | 4.3 degrees, 0.23 dB |
 
 How a cell is counted (owner rulings 2026-11-03): a music cell fails when its L+R, L or R rms error is over
 1.00 dB (1.00 passes); the worst 50 ms window is reported, not gated; harmonic rows count at 1.00 dB in every mode;

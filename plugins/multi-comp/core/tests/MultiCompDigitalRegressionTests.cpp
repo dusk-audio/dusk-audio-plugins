@@ -358,10 +358,75 @@ void testAdaptiveLink()
     check(resetError < 1.0e-8 && reentryError < 1.0e-8 && std::abs(fresh.output[0][fresh.releaseAt + 4800]) > 1.0e-3f,
           "Adaptive Digital starts from rest after reset() and after re-entry from a Multiband block");
 }
+
+// The settled level (dBFS) of a tone through DIGITAL in one layout: linked, dual mono, Mid-Side, or a mono instance.
+double toneLevel(double hz, int factorSetting, int linkMode, float linkPercent, int channels, bool adaptive)
+{
+    constexpr double rate = 48000.0, pi = 3.14159265358979323846;
+    constexpr int block = 256, count = 48000, measure = 24000;
+    MultiCompDSP dsp;
+    dsp.setMode(static_cast<int>(MultiCompMode::Digital));
+    dsp.setOversampling(factorSetting);
+    dsp.setStereoLink(linkPercent);
+    dsp.setParameter(Parameter::StereoLinkMode, static_cast<float>(linkMode));
+    dsp.setParameter(Parameter::DigitalThreshold, -30.0f);
+    dsp.setParameter(Parameter::DigitalRatio, 4.0f);
+    // ADAPTIVE RELEASE runs the per-sample loop, off the block path one detector has: both must read alike.
+    dsp.setParameter(Parameter::DigitalAdaptive, adaptive ? 1.0f : 0.0f);
+    dsp.prepare(rate, block);
+    std::array<float, block> input{}, left{}, right{};
+    const float* in[] = {input.data(), input.data()};
+    float* out[] = {left.data(), right.data()};
+    double power = 0.0;
+    int measured = 0;
+    for (int start = 0; start < count; start += block)
+    {
+        for (int i = 0; i < block; ++i)
+            input[static_cast<size_t>(i)] = static_cast<float>(0.5 * std::sin(2.0 * pi * hz * (start + i) / rate));
+        dsp.processBlock(in, out, channels, block);
+        for (int i = 0; i < block; ++i)
+            if (start + i >= measure)
+            {
+                power += static_cast<double>(left[static_cast<size_t>(i)]) * left[static_cast<size_t>(i)];
+                ++measured;
+            }
+    }
+    return 10.0 * std::log10(2.0 * power / measured);
+}
+
+// The same signal compresses alike in every layout. Interpolating a signed key through its zero crossings read high
+// frequencies low wherever the link did not rectify it first: up to 2.9 dB less reduction near 18 kHz at 2X and 4X.
+// (Not at 4 or 12 kHz, whose zeros fall on samples at 48 kHz: there the signed key reads right by accident.)
+void testDigitalKeyIsRectifiedAlikeInEveryLayout()
+{
+    struct Layout { const char* name; int linkMode; float linkPercent; int channels; };
+    constexpr std::array<Layout, 4> layouts{{{"unlinked", 0, 0.0f, 2}, {"dual mono", 2, 100.0f, 2},
+                                             {"Mid-Side", 1, 100.0f, 2}, {"mono", 0, 100.0f, 1}}};
+    double worst = 0.0;
+    for (const bool adaptive : {false, true})
+        for (const int factorSetting : {0, 1, 2})
+            for (const double hz : {4100.0, 12100.0, 17900.0})
+            {
+                const double linked = toneLevel(hz, factorSetting, 0, 100.0f, 2, adaptive);
+                for (const auto& layout : layouts)
+                {
+                    const double level = toneLevel(hz, factorSetting, layout.linkMode, layout.linkPercent,
+                                                   layout.channels, adaptive);
+                    const double error = std::abs(level - linked);
+                    if (!(error < 0.05))
+                        std::printf("  %s, %.0f Hz, factor setting %d: %+.2f dBFS, linked %+.2f\n", layout.name, hz,
+                                    factorSetting, level, linked);
+                    worst = std::isfinite(error) ? std::max(worst, error) : 1.0e9;
+                }
+            }
+    std::printf("Digital layouts: worst %.3f dB off the linked pair\n", worst);
+    check(worst < 0.05, "Digital compresses the same signal alike linked, unlinked, dual mono, Mid-Side and mono");
+}
 } // namespace
 
 int main()
 {
+    testDigitalKeyIsRectifiedAlikeInEveryLayout();
     testAttackRange();
     testTimingChanges();
     testAdaptiveRateChange();

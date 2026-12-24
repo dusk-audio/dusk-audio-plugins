@@ -114,6 +114,22 @@ check "a prerelease of an unreleased plugin stays members-only" \
   "early=true members_only=true public_on=" "$(rplan 0 multi-comp-2-v1.1.0-alpha1 | oneline)"
 check "an unreachable GitHub keeps the first-release plan" \
   "early=true members_only=false public_on=2026-10-31" "$(FAKE_API_EXIT=1 rplan 0 multi-comp-2-v1.0.0 | oneline)"
+# Whether the release must stay a draft. FAKE_VIEW_DRAFT is what GitHub answers for this very tag's release.
+dplan() { # dplan PUBLISHED_COUNT IS_DRAFT TAG -> the plan's draft line
+  ( export GITHUB_REPOSITORY=o/plugins FAKE_PUBLISHED="$1" FAKE_VIEW_DRAFT="$2" GITHUB_OUTPUT=""
+    export EARLY_ACCESS_DAYS="${DAYS-14}" HAS_EARLY_TOKEN="${TOKEN-true}"
+    bash "$SCRIPT" plan "$3" | grep '^draft=' )
+}
+check "an early release is a draft" "draft=true" "$(dplan 0 "" multi-comp-2-v1.0.0)"
+check "the first MC-2 release stays a draft without early-access settings" "draft=true" \
+  "$(DAYS= dplan 0 "" multi-comp-2-v1.0.0)"
+check "the first MC-2 release stays a draft while it is one" "draft=true" \
+  "$(TOKEN=false dplan 0 true multi-comp-2-v1.0.0)"
+check "a re-run of the first MC-2 tag leaves its public release public" "draft=false" \
+  "$(dplan 1 false multi-comp-2-v1.0.0)"
+check "an update goes public" "draft=false" "$(dplan 1 "" ring-out-v1.2.0)"
+contains "the workflow takes the draft flag from the plan" "draft: \${{ steps.ea.outputs.draft != 'false' }}" \
+  "$(cat "$ROOT/.github/workflows/daf-build.yml")"
 : > "$GH_LOG"; rplan 0 multi-comp-2-v1.0.0 > /dev/null
 contains "the query counts the tag's own plugin" 'startswith("multi-comp-2-v")' "$(cat "$GH_LOG")"
 check "a plugin name ends before its version" "multi-comp-2" "$(bash -c "source <(sed -n '/^plugin_of()/p' '$SCRIPT'); plugin_of multi-comp-2-v1.0.0-alpha1")"

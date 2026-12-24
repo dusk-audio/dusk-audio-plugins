@@ -2,10 +2,17 @@
 // A window-free DAF host adapter runs the production editor and Dear ImGui's
 // real pointer interaction. No widget drawing or gesture code is copied here.
 #include "DearImGui/imgui.h"
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <vector>
 
 #define MULTICOMP_UI_TEST_HOST
@@ -137,16 +144,94 @@ struct Host
     }
     // The pointer at (x, y) on a face: every face is laid out on the 1120 x 380 canvas, so a face position is a canvas
     // position (each face's layout is in ui_detail). A negative position stays off the window.
-    void frame(float x = -100, float y = -100, bool down = false) { canvas(x, y, down); }
+    void frame(float x = -100, float y = -100, bool down = false, bool right = false) { canvas(x, y, down, right); }
     // The pointer at (x, y) on the 1120 x 380 canvas itself: the header, the mode row and the settings drawer (their
     // controls' positions: At below). An embedded editor's window starts at the header's foot (kCanvasTop).
-    void canvas(float x = -100, float y = -100, bool down = false)
+    void canvas(float x = -100, float y = -100, bool down = false, bool right = false)
     {
         ImGui::SetCurrentContext(context.context);
         auto& io = ImGui::GetIO();
         io.AddMousePosEvent(x, y - multicompp::ui_detail::kCanvasTop); io.AddMouseButtonEvent(0, down);
+        io.AddMouseButtonEvent(1, right);
         ImGui::NewFrame(); ui.draw(); ImGui::Render();
     }
+    void rightClick(float x, float y) { frame(x, y); frame(x, y, false, true); frame(x, y); frame(x, y); }
+    void doubleClick(float x, float y) { click(x, y); frame(x, y, true); frame(x, y); frame(x, y); }
+    void wheel(float x, float y, float notches)
+    {
+        frame(x, y);
+        ImGui::GetIO().AddMouseWheelEvent(0, notches);
+        frame(x, y); frame(x, y);
+    }
+    void type(const char* text, float x, float y)
+    {
+        ImGui::SetCurrentContext(context.context);
+        ImGui::GetIO().AddInputCharactersUTF8(text);
+        frame(x, y); frame(x, y);
+    }
+    void key(ImGuiKey pressed, float x, float y)
+    {
+        ImGui::SetCurrentContext(context.context);
+        ImGui::GetIO().AddKeyEvent(pressed, true); frame(x, y);
+        ImGui::GetIO().AddKeyEvent(pressed, false); frame(x, y);
+    }
+    bool popupOpen()
+    {
+        ImGui::SetCurrentContext(context.context);
+        return ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    }
+    // The text the last frame drew, read back from its glyphs' places in the font atlas: runs of characters, each
+    // with the canvas position it starts at. A space draws nothing, so the runs hold none.
+    struct Text { std::string text; float x, y; };
+    std::vector<Text> texts() const
+    {
+        ImGui::SetCurrentContext(context.context);
+        const auto place = [](float u, float v) {
+            return static_cast<int64_t>(std::lround(u * 65536.0f)) * 131072 + std::lround(v * 65536.0f);
+        };
+        struct Glyph { int64_t at; unsigned codepoint; };
+        std::vector<Glyph> glyphs;
+        for (const ImFont* font : ImGui::GetIO().Fonts->Fonts)
+            for (const ImFontGlyph& glyph : font->Glyphs)
+                if (glyph.Visible) glyphs.push_back({place(glyph.U0, glyph.V0), static_cast<unsigned>(glyph.Codepoint)});
+        std::sort(glyphs.begin(), glyphs.end(), [](const Glyph& a, const Glyph& b) { return a.at < b.at; });
+        std::vector<Text> runs;
+        const ImDrawData* const drawn = ImGui::GetDrawData();
+        for (int n = 0; n < drawn->CmdListsCount; ++n)
+        {
+            const auto& vertices = drawn->CmdLists[n]->VtxBuffer;
+            float right = -1.0e9f, top = -1.0e9f;
+            for (int i = 0; i + 3 < vertices.Size;)
+            {
+                const ImDrawVert &a = vertices[i], &b = vertices[i + 2];
+                const int64_t at = place(a.uv.x, a.uv.y);
+                const auto glyph = std::lower_bound(glyphs.begin(), glyphs.end(), at,
+                    [](const Glyph& g, int64_t wanted) { return g.at < wanted; });
+                if (glyph == glyphs.end() || glyph->at != at || b.uv.x <= a.uv.x || b.pos.x <= a.pos.x)
+                {
+                    ++i;
+                    continue;
+                }
+                const float gap = a.pos.x - right;
+                if (runs.empty() || std::abs(a.pos.y - top) > 14.0f || gap < -4.0f || gap > 10.0f)
+                    runs.push_back({"", a.pos.x, a.pos.y + multicompp::ui_detail::kCanvasTop});
+                runs.back().text += static_cast<char>(glyph->codepoint);
+                right = b.pos.x; top = a.pos.y;
+                i += 4;
+            }
+        }
+        return runs;
+    }
+    // The last run holding `wanted` (popups draw last), at or below canvas height `top`.
+    static const Text* find(const std::vector<Text>& runs, std::string wanted, float top = -1.0e9f)
+    {
+        wanted.erase(std::remove(wanted.begin(), wanted.end(), ' '), wanted.end());
+        const Text* found = nullptr;
+        for (const Text& run : runs)
+            if (run.y >= top && run.text.find(wanted) != std::string::npos) found = &run;
+        return found;
+    }
+    bool shows(const char* wanted) const { return find(texts(), wanted) != nullptr; }
     void canvasClick(float x, float y) { canvas(x, y); canvas(x, y, true); canvas(x, y); }
     void canvasDrag(float x, float y)
     {
@@ -494,9 +579,12 @@ constexpr float driveY(int step) { return Drawer::segmentCentreY(Drawer::rowBBut
 constexpr int soft = 1, hard = 2, clip = 3;
 constexpr float midSideX = Drawer::linkModeX + 0.5f * Drawer::linkModeW;
 constexpr float midSideY = Drawer::segmentCentreY(Drawer::rowBButtonsY, 1, 0);
-constexpr float lowFreqX = Drawer::lowFreqX, lowFreqY = Drawer::rowAKnobY;
+constexpr float lowFreqX = Drawer::lowFreqX, highFreqX = Drawer::highFreqX, lowFreqY = Drawer::rowAKnobY;
 constexpr float truePeakX = 0.5f * (Drawer::processingToggleX0 + Drawer::processingToggleX1);
 constexpr float truePeakY = Drawer::rowAButtonsY + Drawer::rowPitch + 0.5f * Drawer::buttonH;
+constexpr float fourTimesX = Drawer::processingSegmentsX + 2.0f * (Drawer::processingSegmentW + Drawer::segmentGap)
+                             + 0.5f * Drawer::processingSegmentW;
+constexpr float oversamplingY = Drawer::rowAButtonsY + 0.5f * Drawer::buttonH;
 constexpr float closeX = 0.5f * (Drawer::closeX0 + Drawer::closeX1), closeY = Drawer::titleY + 0.5f * Drawer::buttonH;
 constexpr float designW = multicompp::ui_detail::kDesignWidth, designH = multicompp::ui_detail::kDesignHeight;
 // The scrim press in drawerKeysAndCorner(), (8, 300): left of the drawer's panel, inside the face area it covers.
@@ -561,8 +649,8 @@ void settingsDrawer()
 
 // The drawer against Escape, the external key and the resize grip, in canvas coordinates. With keyboard navigation
 // on, as DAF runs ImGui, Escape that cancels a held knob or closes the preset list is ImGui's: it used to close the
-// drawer too, since ImGui takes the press inside NewFrame, before the drawer sees it. TRUE PEAK in Multiband follows
-// the key the plugin has, not the one requested (the DSP ignores it without one). The resize grip works with the
+// drawer too, since ImGui takes the press inside NewFrame, before the drawer sees it. TRUE PEAK answers where the DSP
+// reads it, by the key the plugin has, not the one requested. The resize grip works with the
 // drawer open, whose window covers the grip's corner.
 void drawerKeysAndCorner()
 {
@@ -608,20 +696,43 @@ void drawerKeysAndCorner()
     check(listOpened && listClosed && openAfterList, "Escape that closes the preset list leaves the drawer open");
     check(closedByEscape, "Escape on its own closes the drawer");
 
-    Host key(7);
-    key.ui.instance = &key.ui.state;
-    key.ui.state.externalActive = false;
-    key.ui.parameter(externalKey, 1.0f);
-    key.canvasClick(At::settingsX, At::rowY);
-    key.canvasClick(At::truePeakX, At::truePeakY);                // key requested, none connected
-    const int requestedOnly = key.writes(truePeak);
-    key.ui.state.externalActive = true;
-    key.canvas();
-    key.canvasClick(At::truePeakX, At::truePeakY);                // key connected
-    const int connected = key.writes(truePeak);
-    std::printf("drawer TRUE PEAK in Multiband: key requested only -> %d writes, key connected -> %d\n",
-                requestedOnly, connected);
-    check(requestedOnly == 0 && connected > 0, "Multiband's TRUE PEAK follows the key the plugin has");
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+    {
+        Host key(mode);
+        key.ui.instance = &key.ui.state;
+        key.ui.state.externalActive = false;
+        key.ui.parameter(externalKey, 1.0f);
+        key.canvasClick(At::settingsX, At::rowY);
+        key.canvasClick(At::truePeakX, At::truePeakY);            // key requested, none connected
+        const int requestedOnly = key.writes(truePeak);
+        key.ui.state.externalActive = true;
+        key.canvas();
+        key.canvasClick(At::truePeakX, At::truePeakY);            // key connected
+        const int connected = key.writes(truePeak) - requestedOnly;
+        const auto engine = static_cast<duskaudio::MultiCompMode>(mode);
+        std::printf("drawer TRUE PEAK in mode %d: key requested only -> %d writes, key connected -> %d\n", mode,
+                    requestedOnly, connected);
+        check((requestedOnly > 0) == duskaudio::truePeakApplies(engine, false)
+                  && (connected > 0) == duskaudio::truePeakApplies(engine, true),
+              "TRUE PEAK answers where the detector reads it, by the key the plugin has");
+    }
+
+    // OVERSAMPLING answers where the mode runs at the oversampled rate; VCA oversamples DRIVE alone.
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+        for (const bool drive : {false, true})
+        {
+            constexpr uint32_t oversampling = pid(ParamId::Oversampling);
+            Host rate(mode);
+            rate.ui.parameter(distortion, drive ? 1.0f : 0.0f);
+            rate.canvasClick(At::settingsX, At::rowY);
+            rate.canvasClick(At::fourTimesX, At::oversamplingY);
+            const bool answered = rate.count(rate.ui.writes, oversampling, 2) > 0;
+            const auto engine = static_cast<duskaudio::MultiCompMode>(mode);
+            const bool runs = engine != duskaudio::MultiCompMode::StudioVCA && engine != duskaudio::MultiCompMode::Multiband
+                && (engine != duskaudio::MultiCompMode::VCA || drive);
+            std::printf("drawer OVERSAMPLING in mode %d, DRIVE %s: 4X answers %d\n", mode, drive ? "SOFT" : "OFF", answered);
+            check(answered == runs, "OVERSAMPLING answers where something runs at its rate");
+        }
 
     Host grip(0);
     grip.canvasClick(At::settingsX, At::rowY);
@@ -673,6 +784,245 @@ void numericOwnership()
     const int sibling = h.writes(band(1, 0));
     std::printf("numeric band change ownWrites=%d replacementWrites=%d\n", own, sibling);
     check(own == 1 && sibling == 0, "numeric entry commits to its original band before selection changes");
+}
+
+// The right button during a left drag, on every hardware face's knobs and BUS's switches: their context menu stays
+// closed. It took the held knob's active state without a release, so the drag's gesture was never closed. The menu
+// still opens on a right click of its own.
+void rightClickDuringDrag()
+{
+    using Bus = multicompp::ui_detail::BusFaceplateLayout;
+    std::vector<Control> table(hardwareControls.begin(), hardwareControls.end());
+    table.push_back({3, pid(ParamId::BusRatio), Bus::col1, Bus::row1Y});
+    table.push_back({3, pid(ParamId::BusAttack), Bus::col0, Bus::row2Y});
+    table.push_back({3, pid(ParamId::BusRelease), Bus::col1, Bus::row2Y});
+    for (const Control& c : table)
+    {
+        Host h(c.mode);
+        if (c.p == pid(ParamId::Mix)) h.ui.parameter(c.p, 50);
+        h.hold(c.x, c.y);
+        h.frame(c.x, c.y - 20, true, true); h.frame(c.x, c.y - 20, true); h.frame(c.x, c.y - 20, true);
+        const bool opened = h.popupOpen();
+        h.frame(c.x, c.y - 24, true); h.frame(c.x, c.y - 24); h.frame();
+        const bool closed = h.balanced(c.p);
+        h.rightClick(c.x, c.y);
+        std::printf("right click during a drag: mode=%d p=%u menu %d, gesture closed %d; on its own: menu %d\n",
+                    c.mode, c.p, opened, closed, h.popupOpen());
+        check(!opened && closed, "a right click during a drag leaves the drag's gesture whole");
+        check(h.popupOpen(), "a right click on its own opens the knob's menu");
+    }
+}
+
+// The headroom trims have seven positions, 4 dB apart: one wheel notch is one position.
+void headroomWheel()
+{
+    using Bus = multicompp::ui_detail::BusFaceplateLayout;
+    using Fet = multicompp::ui_detail::FetFaceplateLayout;
+    const Control trims[] = {{3, pid(ParamId::BusHeadroom), Bus::col2, Bus::row2Y},
+                             {4, pid(ParamId::FetBlueHeadroom), Fet::blueTrimX, Fet::blueHeadroomY}};
+    for (const Control& c : trims)
+    {
+        Host h(c.mode);
+        const float start = h.ui.state.parameters[c.p];
+        h.wheel(c.x, c.y, 1.0f);
+        const float up = h.ui.state.parameters[c.p];
+        h.wheel(c.x, c.y, -1.0f); h.wheel(c.x, c.y, -1.0f);
+        const float down = h.ui.state.parameters[c.p];
+        std::printf("headroom wheel mode=%d: %.0f, a notch up %.0f, two down %.0f\n", c.mode, start, up, down);
+        check(up == start + 1.0f && down == start - 1.0f, "a wheel notch moves a headroom trim by one position");
+    }
+}
+
+// Typed entry reads what the control prints, its unit included, and a decimal comma; the drawer's and the Digital and
+// Multiband faces' fields open with the printed value.
+void typedText()
+{
+    using Vca = multicompp::ui_detail::VcaFaceplateLayout;
+    using Bus = multicompp::ui_detail::BusFaceplateLayout;
+    struct Case { Control control; bool drawer; const char* text; float plain; };
+    const Case cases[] = {
+        {{6, pid(ParamId::DigitalThreshold), Modern::d(0), Modern::dRow1}, false, "-18 dB", -18.0f},
+        {{6, pid(ParamId::DigitalThreshold), Modern::d(0), Modern::dRow1}, false, "-3,5", -3.5f},
+        {{6, pid(ParamId::DigitalRatio), Modern::d(1), Modern::dRow1}, false, "8:1", 8.0f},
+        {{6, pid(ParamId::DigitalRelease), Modern::d(4), Modern::dRow1}, false, "250 ms", 250.0f},
+        {{6, pid(ParamId::DigitalMix), Modern::d(1), Modern::dRow2}, false, "50%", 50.0f},
+        {{7, band(0, 0), Modern::m(-1.5f), Modern::mRow1}, false, "-30 dB", -30.0f},
+        {{0, pid(ParamId::ScHighFreq), At::highFreqX, At::lowFreqY}, true, "10 kHz", 10000.0f},
+        {{0, pid(ParamId::ScHighFreq), At::highFreqX, At::lowFreqY}, true, "10k", 10000.0f},
+        {{0, pid(ParamId::ScLowFreq), At::lowFreqX, At::lowFreqY}, true, "120 Hz", 120.0f},
+        {{2, pid(ParamId::VcaThreshold), Vca::thresholdX, Vca::knobY}, false, "-12 dB", -12.0f},
+        {{2, pid(ParamId::VcaRatio), Vca::compressionX, Vca::knobY}, false, "INF", 100.0f},
+        {{2, pid(ParamId::VcaRatio), Vca::compressionX, Vca::knobY}, false, "20:1",
+         duskaudio::vcaLaw::compressPosition(20.0f)},
+        {{3, pid(ParamId::BusThreshold), Bus::col0, Bus::row1Y}, false, "-12 dB", -12.0f},
+        {{3, pid(ParamId::BusHeadroom), Bus::col2, Bus::row2Y}, false, "20 dB", 4.0f},
+    };
+    for (const Case& c : cases)
+    {
+        if (c.drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+        Host h(c.control.mode);
+        if (c.drawer) h.canvasClick(At::settingsX, At::rowY);
+        const float x = c.control.x, y = c.control.y;
+        if (c.drawer || c.control.mode >= 6) h.doubleClick(x, y);   // a hardware face's double click resets instead
+        else
+        {
+            h.rightClick(x, y);
+            const auto menu = h.texts();
+            const auto* const item = Host::find(menu, "Type value");
+            if (item != nullptr) { h.click(item->x + 10.0f, item->y + 6.0f); h.frame(x, y); h.frame(x, y); }
+        }
+        h.type(c.text, x, y); h.key(ImGuiKey_Enter, x, y); h.frame();
+        const float expected = multicompp::resolveParameter(static_cast<int>(c.control.p),
+            [&](const multicompp::Param& d) { return multicompp::plainToHost(d, c.plain); },
+            [&](const multicompp::BandParam& d, int) { return multicompp::plainToHost(d, c.plain); });
+        const float value = h.ui.state.parameters[c.control.p];
+        std::printf("typed p=%u \"%s\": writes=%d host value %.5f, wanted %.5f\n", c.control.p, c.text,
+                    h.writes(c.control.p), value, expected);
+        check(h.writes(c.control.p) == 1 && std::abs(value - expected) <= 1.0e-4f * std::max(1.0f, std::abs(expected)),
+              "a typed value with its printed unit is taken");
+    }
+    // What the field opens with: Enter on the untouched text is no edit, and the text is the printed one.
+    Host h(6);
+    h.ui.parameter(pid(ParamId::DigitalRelease), multicompp::plainToHost(
+        multicompp::kParams[pid(ParamId::DigitalRelease)], 1234.0f));
+    h.frame();
+    const bool printed = h.shows("1234 ms");
+    h.doubleClick(Modern::d(4), Modern::dRow1);
+    const auto open = h.texts();
+    const int copies = static_cast<int>(std::count_if(open.begin(), open.end(),
+        [](const Host::Text& run) { return run.text.find("1234ms") != std::string::npos; }));
+    h.key(ImGuiKey_Enter, Modern::d(4), Modern::dRow1); h.frame();
+    std::printf("typed entry opens with the printed value: printed %d, shown %d times while open, writes=%d\n", printed,
+                copies, h.writes(pid(ParamId::DigitalRelease)));
+    check(printed && copies == 2 && h.writes(pid(ParamId::DigitalRelease)) == 0,
+          "a field opens with the value printed under its knob, and Enter on it edits nothing");
+}
+
+// The VCA's Compression reads INF from where the ring ends, as the manual and the host's text do.
+void vcaCompressionReadout()
+{
+    using Vca = multicompp::ui_detail::VcaFaceplateLayout;
+    for (const float position : {98.8f, 100.0f})
+    {
+        Host h(2);
+        h.ui.parameter(pid(ParamId::VcaRatio), position);
+        h.frame(Vca::compressionX, Vca::knobY); h.frame(Vca::compressionX, Vca::knobY, true);
+        h.frame(Vca::compressionX, Vca::knobY, true);
+        const bool wrong = h.shows("inf");
+        const auto runs = h.texts();
+        const auto readings = std::count_if(runs.begin(), runs.end(),
+            [](const Host::Text& run) { return run.text == "INF"; });
+        std::printf("VCA Compression at %.1f: \"INF\" shown %d times (the ring's and the bubble's), \"inf\" %d\n",
+                    static_cast<double>(position), static_cast<int>(readings), wrong);
+        check(readings == 2 && !wrong, "the VCA's Compression bubble reads INF at the end of its travel");
+        h.frame(Vca::compressionX, Vca::knobY);
+    }
+}
+
+// Text typed and not entered when the host changes the mode, or disables the Multiband band it belongs to, is
+// dropped: it used to come back with the face and be written by the next click elsewhere, to the band shown then.
+void hostChangeDropsTypedText()
+{
+    const uint32_t threshold = pid(ParamId::DigitalThreshold), mode = pid(ParamId::Mode);
+    Host h(6);
+    h.doubleClick(Modern::d(0), Modern::dRow1);
+    h.type("-33.5", Modern::d(0), Modern::dRow1);
+    h.ui.parameter(mode, 3); h.frame(); h.frame();
+    h.ui.parameter(mode, 6); h.frame(); h.frame();
+    h.click(Modern::d(2), 0.5f * (Modern::dRow1 + Modern::dRow2)); h.frame();
+    const int writes = h.writes(threshold);
+    h.drag(Modern::d(0), Modern::dRow1);
+    std::printf("typed text across a host mode change: writes=%d, then a drag writes %d\n", writes, h.writes(threshold));
+    check(writes == 0, "text typed before a host mode change is not written after it");
+    check(h.writes(threshold) > 0, "the knob answers again after the host mode change");
+
+    Host bands(7);
+    bands.doubleClick(Modern::m(-1.5f), Modern::mRow1);
+    bands.type("-44", Modern::m(-1.5f), Modern::mRow1);
+    bands.ui.parameter(band(0, 7), 0); bands.frame(); bands.frame();     // the host disables LOW
+    bands.click(Modern::m(-1.5f), Modern::mRow1);                         // the same knob, LO-MID's now
+    bands.click(Modern::m(1.5f), 0.5f * (Modern::mRow1 + Modern::mRow2)); bands.frame();
+    std::printf("typed text for a band the host disables: LOW writes=%d, LO-MID writes=%d\n",
+                bands.writes(band(0, 0)), bands.writes(band(1, 0)));
+    check(bands.writes(band(0, 0)) == 0 && bands.writes(band(1, 0)) == 0,
+          "text typed for a band does not land on the band that replaces it");
+}
+
+// The preset box: a preset another editor saved or replaced is listed and loads as its file is now, a file with
+// Windows line ends included, and an edit put back shows the name again.
+void presetList(const std::filesystem::path& presets)
+{
+    const uint32_t threshold = pid(ParamId::VcaThreshold), autoMakeup = pid(ParamId::AutoMakeup);
+    multicompp::StateValues values{};
+    for (int i = 0; i < multicompp::kTotalParamCount; i = multicompp::nextControlParameter(i))
+        values[static_cast<size_t>(i)] = multicompp::resolveParameter(i,
+            [](const multicompp::Param& p) { return multicompp::hostDefault(p); },
+            [](const multicompp::BandParam& p, int) { return multicompp::hostDefault(p); });
+    const auto save = [&](const char* name, float thresholdDb) {
+        values[threshold] = thresholdDb;
+        return static_cast<bool>(duskdaf::writeUserPreset(presets, ".mcpreset", name,
+            [&](std::ostream& output) { output << "state=" << multicompp::encodeState(values) << '\n'; },
+            [](const std::filesystem::path& path) { return duskdaf::storedUserPresetName(path); }, true));
+    };
+    const auto load = [](Host& h, const char* name) {
+        h.canvasClick(560, 24); h.canvas(560, 24);
+        const auto runs = h.texts();
+        const Host::Text* const item = Host::find(runs, name, 44.0f);   // below the box, which shows the name in use
+        if (item != nullptr) h.canvasClick(item->x + 4.0f, item->y + 4.0f);
+        h.canvas();
+        return item != nullptr;
+    };
+    bool ready = save("Shared", -10.0f);
+    Host open(2);
+    ready = save("Shared", -40.0f) && save("Later one", -33.0f) && ready;
+    const bool later = load(open, "Later one");
+    const float laterDb = open.ui.state.parameters[threshold];
+    const bool shared = load(open, "Shared");
+    const float sharedDb = open.ui.state.parameters[threshold];
+    std::printf("preset list of an open editor: saved %d; Later one listed %d loads %.1f; Shared listed %d loads %.1f\n",
+                ready, later, static_cast<double>(laterDb), shared, static_cast<double>(sharedDb));
+    check(ready && later && laterDb == -33.0f, "an open editor lists a preset saved elsewhere");
+    check(shared && sharedDb == -40.0f, "an open editor loads a replaced preset as its file is now");
+
+    // The same file as Windows writes it in text mode.
+    const auto path = presets / "Shared.mcpreset";
+    std::string text;
+    {
+        std::ifstream input(path, std::ios::binary);
+        for (char c; input.get(c);) { if (c == '\n') text += '\r'; text += c; }
+    }
+    { std::ofstream output(path, std::ios::binary | std::ios::trunc); output << text; }
+    Host windows(2);
+    const bool listed = load(windows, "Shared");
+    std::printf("preset with CR LF line ends: %d CRs, listed %d, loads %.1f\n",
+                static_cast<int>(std::count(text.begin(), text.end(), '\r')), listed,
+                static_cast<double>(windows.ui.state.parameters[threshold]));
+    check(text.find('\r') != std::string::npos && listed && windows.ui.state.parameters[threshold] == -40.0f,
+          "a preset file with Windows line ends is listed and loads");
+
+    Host edited(0);
+    edited.canvas();
+    const bool before = edited.shows("Default");
+    edited.canvasClick(At::autoMakeupX, At::rowY); edited.canvas();
+    const bool changed = edited.shows("Custom");
+    edited.canvasClick(At::autoMakeupX, At::rowY); edited.canvas();
+    std::printf("preset box: Default %d; AUTO MAKEUP on: Custom %d; off again: Default %d (%d writes)\n", before, changed,
+                edited.shows("Default"), edited.writes(autoMakeup));
+    check(before && changed && edited.shows("Default") && !edited.shows("Custom"),
+          "an edit put back shows the preset's name again");
+}
+
+// A band meter back at rest reads 0.0 dB, not -0.0 dB.
+void bandMeterAtRest()
+{
+    Host h(7);
+    for (uint32_t b = 0; b < 4; ++b) h.ui.parameter(static_cast<uint32_t>(multicompp::kMeterBand0) + b, -6.0f);
+    for (int i = 0; i < 30; ++i) h.frame();
+    const bool moved = h.shows("-6.0 dB");
+    for (uint32_t b = 0; b < 4; ++b) h.ui.parameter(static_cast<uint32_t>(multicompp::kMeterBand0) + b, 0.0f);
+    for (int i = 0; i < 300; ++i) h.frame();
+    std::printf("band meters: -6.0 dB shown %d; at rest -0.0 dB shown %d\n", moved, h.shows("-0.0 dB"));
+    check(moved && !h.shows("-0.0 dB"), "a band meter at rest reads 0.0 dB");
 }
 
 // The mode row under a host's face mask (multiCompSetHostFaces), by its tabs' presses: the allowed modes' tabs from
@@ -801,8 +1151,32 @@ void defaultFontIsTheValueFace()
 }
 }
 
+// The editor reads and writes user presets under the home folder: an empty one of this run's own, so that no test sees
+// or touches the user's.
+struct OwnHome
+{
+    std::filesystem::path path = std::filesystem::temp_directory_path()
+        / ("multicomp-ui-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    OwnHome()
+    {
+        std::filesystem::create_directories(path);
+       #if defined(_WIN32)
+        _putenv_s("APPDATA", path.string().c_str());
+       #else
+        setenv("HOME", path.c_str(), 1);
+        unsetenv("XDG_CONFIG_HOME");
+       #endif
+    }
+    ~OwnHome()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+
 int main(int argc, char** argv)
 {
+    const OwnHome home;
     const char* only = argc > 1 ? argv[1] : "all";
     const auto run = [&](const char* name) { return std::strcmp(only, "all") == 0 || std::strcmp(only, name) == 0; };
     if (run("solo")) hiddenSolo();
@@ -821,6 +1195,13 @@ int main(int argc, char** argv)
     if (!embedded && run("drawer-keys")) drawerKeysAndCorner();
     if (embedded && run("embedded")) embeddedWindow();
     if (run("numeric")) numericOwnership();
+    if (run("right-click")) rightClickDuringDrag();
+    if (run("headroom-wheel")) headroomWheel();
+    if (run("typed-text")) typedText();
+    if (run("vca-readout")) vcaCompressionReadout();
+    if (run("typed-host-change")) hostChangeDropsTypedText();
+    if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));
+    if (run("band-meter")) bandMeterAtRest();
     if (run("host-faces")) hostFaces();
     if (run("restore")) restoredFace();
     if (run("default-font")) defaultFontIsTheValueFace();

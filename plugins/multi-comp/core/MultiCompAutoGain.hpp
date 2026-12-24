@@ -21,7 +21,6 @@ public:
     {
         meanSquareIn = 0.0;
         meanSquareOut = 0.0;
-        primed = false;
         currentGain = 1.0f;
     }
 
@@ -32,20 +31,15 @@ public:
 
         const double msIn = static_cast<double>(inRms) * inRms;
         const double msOut = static_cast<double>(outRms) * outRms;
-        if (!primed)
-        {
-            meanSquareIn = msIn;
-            meanSquareOut = msOut;
-            primed = true;
-        }
-        else
-        {
-            constexpr double windowSeconds = 2.0;
-            const double blockSeconds = static_cast<double>(numSamples) / sampleRate;
-            const double alpha = 1.0 - std::exp(-blockSeconds / windowSeconds);
-            meanSquareIn += alpha * (msIn - meanSquareIn);
-            meanSquareOut += alpha * (msOut - meanSquareOut);
-        }
+        // Both averages start at zero, so early on they read low, by one factor that their ratio cancels: from the
+        // first window the gain is that of all the audio so far, and every window weighs the same. Starting them on
+        // the first window's level instead let one unmatched window (the attack a compressor has not caught yet)
+        // hold the gain for seconds.
+        constexpr double windowSeconds = 2.0;
+        const double blockSeconds = static_cast<double>(numSamples) / sampleRate;
+        const double alpha = 1.0 - std::exp(-blockSeconds / windowSeconds);
+        meanSquareIn += alpha * (msIn - meanSquareIn);
+        meanSquareOut += alpha * (msOut - meanSquareOut);
 
         if (meanSquareIn <= 0.0 || meanSquareOut <= 0.0)
             return currentGain;
@@ -60,7 +54,6 @@ private:
     double sampleRate = 44100.0;
     double meanSquareIn = 0.0;
     double meanSquareOut = 0.0;
-    bool primed = false;
     float currentGain = 1.0f;
 };
 

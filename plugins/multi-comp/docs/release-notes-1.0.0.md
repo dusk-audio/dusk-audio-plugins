@@ -1,10 +1,9 @@
 # Multi-Comp 2 1.0.0 release notes
 
-**Candidate review, December 19, 2026.** The local follow-up to `1c8141a9` (#516)
-used framework `603fedff`. Release builds passed 33 required tests on macOS arm64,
-32 on Linux x86_64 and 25 on Windows x64 (23 plus the two new session tests).
-AU, CLAP and VST3 session restore also passed under x86_64 translation on macOS.
-These checks used development builds or #516 packages. Release approval is pending.
+**Candidate review, December 24, 2026.** The build tagged on December 20 (`78826fcf`) stays private. The candidate that
+replaces it rebuilds Opto, FET Black, FET Blue, VCA and Bus and carries the fixes listed below the divider. Every
+reading in the checklist that is dated before December 24 was taken on an older build, so repeat each check on the
+tag-built archives. Release approval is pending.
 
 Before tagging, confirm the framework revision again, stage the rebuilt manual PDF
 on the website branch used for packaging (#517) and clear the CPU gate for all eight
@@ -102,13 +101,9 @@ website publication process.
   callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
   DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
 - Recheck all four `MultiCompParity` groups on the release binaries (#474, #502).
-  On December 19 all four groups reported zero failed assertions on the candidate.
-  At 100 Hz, FET Black's worst fifth-harmonic error was 0.153 dB over 11 anchors.
-  The dense recovery test at 4:1 and 8:1 stayed within 0.138 dB at 48 and 96 kHz.
-  The four separate ALL cases at 50 ms stayed within 0.664 dB at 48 kHz.
-  The earlier high-drive burst sweep stayed within 0.992 dB across
-  2,940 readings. In the independent 1 kHz sweep at Gain 25, all 288 harmonic and balance
-  comparisons above the reference floor were within 0.966 dB. Recheck both on the release build.
+  The December 19 build failed none of their assertions. The December 24 candidate fails 8, six on Opto and two on
+  FET Black, while its error on music is several times smaller. The bounds stay as they were. The playbook lists the
+  eight with their size; a ninth, or a larger one, needs a look before the release.
   Keep timing and phase errors separate from the 1 dB level target.
   Keep historical audit counts separate from candidate results. The in-tree tests
   cover a different set of signals and settings.
@@ -148,6 +143,36 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 ### What's new since alpha 3
 
+- **OPTO, FET BLACK, FET BLUE, BUS and VCA follow their reference units more closely.** Each now models its
+  reference's circuit from measurements, where the alphas corrected an approximation with tables.
+  - OPTO is one feedback loop: the detector reads the audio behind the gain it sets. Low PEAK REDUCTION settings start
+    to work where the reference does, and the tone of heavy settings, the recovery after loud passages and low notes
+    with treble on top follow it more closely.
+  - FET BLACK and FET BLUE share one circuit. ALL, and two RATIO buttons pressed together, have timing of their own:
+    the reduction goes on growing behind a hit at slow releases and lets go at an almost constant rate. The distortion
+    of both amplifiers was measured again. FET BLUE is back at full level 50 ms after its last RATIO button is
+    released.
+  - BUS runs its reference's side chain. Loud kicks at the fast settings no longer come out too bright between 1 and
+    3 kHz.
+  - VCA averages in the log domain at the host rate, as its reference does. OVERSAMPLING only affects DRIVE there, and
+    is greyed out while DRIVE is off.
+- **Factory presets load at the level of the track.** Vocal Presence, Modern Pop Control, Room Nuke, Rock Bass Anchor,
+  Vintage Pinned Bass, Funk Rhythm Guitar, EDM Pump, Classic Drum Glue and Console-Style Glue also load at the depth the
+  manual describes. Several came out 20 to 40 dB too quiet, or held 11 to 23 dB of reduction where 1 to 4 was meant.
+- **Mode switches** start the entered mode at its own Mix, without the old mode's Auto Makeup and without audio left
+  from its last use. Auto Makeup no longer stays low for several seconds after playback starts.
+- **Fewer clicks.** MID-SIDE, MULTIBAND's band buttons and DRIVE's curve fade when they change. Output, input and
+  make-up gains and DRIVE's AMOUNT ramp over 20 ms, so typed values and automation do not click.
+- **TRUE PEAK** reads tones at their real peak (it read 2.1 to 2.3 dB high), and is greyed out where a mode does not
+  use it. An external key no longer opens the wrong MULTIBAND bands with it on.
+- **Sidechain.** The sidechain EQ's shelves act in FET BLACK, FET BLUE and STUDIO VCA on the track's own signal too. An
+  external key reaches OPTO and both FETs together with the audio; at 2X and 4X it acted up to 33 samples early.
+- **FET BLACK's TRANSIENT** eases the reduction only. It no longer deepens it after a hit or ripples on low notes.
+- **DIGITAL and MULTIBAND** no longer clip above full scale, and DIGITAL reads its key alike in every channel layout at
+  2X and 4X. DRIVE HARD no longer gets quieter past full scale.
+- **Typing and right-clicking.** Knobs take text such as "-18 dB", "8:1" or a decimal comma, and a right click during a
+  drag no longer leaves automation recording open. The preset list refreshes when it opens.
+- **LV2 hosts with small event buffers** no longer print a line every block.
 - **CLAP and AU reset.** A host reset clears the compressor and delay lines in place. CLAP no longer
   asks the host to restart the plug-in at the beginning of a bounce.
 - **SC Listen on session recall.** When the host restores the switch before the first audio block,
@@ -201,10 +226,9 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 - **FET Attack and Release read as their dials in your host.** Hosts showed them in milliseconds that were not
   times (Release "50 ms" was the slowest setting, about a second); AU, VST3 and CLAP hosts now show the same 1 to 7
   readings as the face, 7 the fastest, and take typed dial readings. LV2 hosts still show plain numbers.
-- **The FET factory presets do what their names say.** Vocal Presence, Modern Pop Control, Room Nuke, Rock Bass
-  Anchor, Funk Rhythm Guitar and EDM Pump all loaded with slow attack and release dials (about Attack 2, Release 1
-  to 2), so Room Nuke and EDM Pump did not pump. They now set the dials they were meant to: Room Nuke at Attack 6,
-  Release 7, for example.
+- **The FET factory presets do what their names say.** They loaded with slow attack and release dials (about Attack 2,
+  Release 1 to 2), so Room Nuke and EDM Pump did not pump. They now set the dials they were meant to: Room Nuke at
+  Attack 6, Release 7, for example.
 - **AU window handling.** Removing the plug-in while its window was still open could leave the window's
   timer reading a deleted instance. The window now detaches when the host removes the plug-in.
 - **Digital's lookahead lines up exactly** with the latency the host is told, at 2x and 4x oversampling as well;
@@ -214,7 +238,9 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 ### Sessions
 
-- Sessions saved with any alpha open in 1.0.0.
+- Sessions saved with any alpha open in 1.0.0 with their settings. OPTO, FET BLACK, FET BLUE, VCA and BUS can reduce by
+  a different amount than before, most of all FET BLACK at ALL, FET BLUE with two buttons, and OPTO below PEAK
+  REDUCTION 30. Check the meter and trim the first knob if it matters.
 - Sessions saved in Studio FET with alpha 1 or 2 reopen in FET Black with their FET settings in AU, VST3 and CLAP
   hosts. In LV2 hosts they reopen in FET Blue.
 - Studio VCA sessions from alpha 1 and 2 load with Auto Release off, so their Release knob still sets the release.
@@ -223,22 +249,26 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 #### Measured differences
 
-We compared the 1.0 candidate (`1c8141a9`, framework `603fedff`) with recorded reference
-signals on December 19, 2026. These are the largest differences in the specific tests
-below. The full set of music clips and settings has yet to be retested on this build.
+We compared the plugin with its reference units on 30 music clips, each at 37 to 220 settings per mode, at 48 kHz with
+OVERSAMPLING at 2X. Each reading is one clip at one setting, and gives the level error of the critical band that is
+furthest off. The typical reading is the median.
 
-- **Opto.** On short bursts, gain reduction differed by up to 0.539 dB on the examples
-  used for tuning and 0.658 dB on separate examples. During release the difference
-  reached 0.710 dB.
-- **FET Black.** With the Modern curve, ALL engaged and Release at its fastest,
-  MC-2 held up to 0.664 dB more reduction 50 ms after a hit or a series of hits.
-  In a separate 100 Hz tone test, the fifth harmonic differed by up to 0.153 dB
-  across 11 levels of gain reduction.
-- **FET Blue.** In the slow-release test the largest gain difference was 0.72 dB.
-- **VCA.** When a 1 kHz tone jumped in level, gain differed by up to 0.394 dB in the first cycle.
-- **Bus.** Across 240 measurements with an external key, gain reduction differed
-  by up to 0.305 dB.
-- **Studio VCA.** At 12 steady input and ratio settings, gain matched the reference
+| Mode | Readings | Typical | Over 1 dB | Worst |
+| --- | --- | --- | --- | --- |
+| OPTO | 1,710 | 0.09 dB | 24 | 3.4 dB |
+| FET BLACK | 3,300 | 0.02 dB | 21 | 4.2 dB |
+| FET BLUE | 6,600 | 0.04 dB | 69 | 7.9 dB |
+| VCA | 1,110 | 0.01 dB | 2 | 1.3 dB |
+| BUS | 1,890 | 0.02 dB | 1 | 1.2 dB |
+
+- **OPTO.** 16 of the 24 are on two kick drum clips, in treble about 88 dB below full scale. A single loud cycle
+  (1 ms at -4 dBFS or more) is reduced 0.5 to 0.8 dB too much. With PEAK REDUCTION at 100, a loud 1 kHz tone out of
+  silence that starts on its negative half is reduced up to 6.8 dB too little between 4 and 25 ms after its start. One
+  that starts on its positive half is within 0.2 dB.
+- **FET BLUE.** All 69 are with two RATIO buttons pressed, most of them with ATTACK at SLO, in quiet treble behind bass
+  and kick.
+- **FET BLACK.** All but one are at ALL. The fifth harmonic of a 100 Hz tone is up to 0.46 dB off, 91 dB below the tone.
+- **STUDIO VCA** was not part of this comparison. At 12 steady input and ratio settings its gain matched the reference
   to within 0.001 dB.
 
 #### Other known issues

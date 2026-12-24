@@ -31,6 +31,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -533,6 +534,119 @@ void testFactoryPresetOwnership()
                 && multicompp::coreParamIndex(MultiCompDSP::Parameter::SaturationMode) < 0,
             "JUCE-inert controls are absent from the DAF parameter table");
     std::puts("factory preset ownership: every active-mode control applied; machine/global controls untouched");
+}
+
+// Factory presets are starting points: on a track of the kind each one is for, peaking at -10 dBFS (the level the manual's
+// recipes name), a preset neither buries nor blasts it, and where the manual states a depth it loads near that depth.
+// The FET presets' OUTPUT positions had been copied as if they were decibels, and lost up to 34 dB here; the BUS
+// presets' thresholds came from another scale, and held 11 and 23 dB of reduction.
+void testFactoryPresetsSuitTheirProgramme()
+{
+    enum Programme { Voice, Drums, Bass, Guitar, FullMix };
+    constexpr double kTau = 6.283185307179586476925, kRate = 48000.0;
+    constexpr size_t kSamples = 750 * 256, kSettled = 188 * 256;   // 4 s, the first of them left out
+    const auto programme = [&](Programme kind) {
+        std::vector<double> x(kSamples);
+        const auto harmonics = [&](double f, double t, int count, double tilt) {
+            double sum = 0.0;
+            for (int h = 1; h <= count; ++h) sum += std::sin(kTau * f * h * t + 0.7 * h) / std::pow(h, tilt);
+            return sum;
+        };
+        const auto note = [](double t, double decay) { return std::min(1.0, t / 0.004) * std::exp(-t / decay); };
+        const auto normalise = [](std::vector<double>& y, double peak) {
+            double top = 0.0;
+            for (double v : y) top = std::max(top, std::abs(v));
+            for (double& v : y) v *= peak / top;
+        };
+        if (kind == Voice || kind == FullMix)       // sung syllables on a wandering pitch
+        {
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                const double t = static_cast<double>(i) / kRate;
+                const double syllable = std::pow(0.5 - 0.5 * std::cos(kTau * 2.5 * t), 0.7) * (0.6 + 0.4 * std::sin(kTau * 0.4 * t));
+                x[i] = syllable * harmonics(220.0, t + 0.0004 * std::sin(kTau * 5.0 * t), 11, 1.2);
+            }
+            normalise(x, 0.5);   // under the drums and the bass of the mix
+        }
+        if (kind == Drums || kind == FullMix)       // kick, snare and a room behind them
+        {
+            std::uint32_t seed = 7;
+            double room = 0.0;
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                const double t = static_cast<double>(i) / kRate, kick = std::fmod(t, 0.5), snare = std::fmod(t + 0.25, 0.5);
+                seed = seed * 1664525u + 1013904223u;
+                const double noise = static_cast<double>(seed >> 8) / 8388608.0 - 1.0;
+                room += 0.25 * (noise - room);
+                x[i] += std::exp(-kick / 0.09) * std::sin(kTau * (50.0 * kick + 2.0 * (1.0 - std::exp(-kick / 0.02))))
+                      + 0.6 * std::exp(-snare / 0.05) * (0.7 * noise + std::sin(kTau * 190.0 * snare)) + 0.1 * room;
+            }
+        }
+        if (kind == Bass || kind == FullMix)        // a plucked line
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                const double t = static_cast<double>(i) / kRate, at = std::fmod(t, 0.375);
+                const double f = 55.0 * std::pow(2.0, (static_cast<int>(t / 0.375) % 4) * 2.5 / 12.0);
+                x[i] += (kind == FullMix ? 0.5 : 1.0) * note(at, 0.35) * harmonics(f, at, 6, 1.0);
+            }
+        if (kind == Guitar)                         // muted chords in sixteenths
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                const double t = static_cast<double>(i) / kRate, at = std::fmod(t, 0.125);
+                const double accent = static_cast<int>(t / 0.125) % 3 == 0 ? 1.0 : 0.5;
+                for (double f : {164.8, 246.9, 329.6, 415.3}) x[i] += accent * note(at, 0.06) * harmonics(f, at, 6, 1.2);
+            }
+        normalise(x, std::pow(10.0, -10.0 / 20.0));
+        return std::vector<float>(x.begin(), x.end());
+    };
+    // `shallow` to `deep`: the reduction the manual gives as the preset's aim (dB, averaged over the programme).
+    struct Use { const char* name; Programme kind; double shallow = 0.0, deep = 100.0; };
+    constexpr std::array<Use, 13> uses{{{"Smooth Opto Vocal", Voice}, {"Vocal Presence", Voice}, {"Modern Pop Control", Voice},
+        {"Classic Drum Glue", Drums, 1.0, 4.0}, {"Room Nuke (FET All)", Drums}, {"Snare Snap", Drums},
+        {"Rock Bass Anchor", Bass, 4.0, 8.0}, {"Vintage Pinned Bass", Bass}, {"Acoustic Strum Tamer", Guitar},
+        {"Funk Rhythm Guitar", Guitar}, {"Console-Style Glue", FullMix, 1.0, 3.0}, {"Gentle Master", FullMix, 1.0, 5.0},
+        {"EDM Pump (115-130 BPM)", FullMix}}};
+    static_assert(uses.size() == duskaudio::kMultiCompPresets.size(), "every factory preset has its programme");
+    int unfit = 0;
+    for (size_t p = 0; p < uses.size(); ++p)
+    {
+        const auto& preset = duskaudio::kMultiCompPresets[p];
+        require(std::strcmp(preset.name, uses[p].name) == 0, "the programmes follow the preset list");
+        const std::vector<float> in = programme(uses[p].kind);
+        // Without Auto Makeup, which would level any preset: its own output control has to fit too, for whoever turns
+        // Auto Makeup off or takes an external key.
+        for (const bool autoMakeup : {false, true})
+        {
+            if (autoMakeup && !preset.autoMakeup) continue;
+            auto dsp = std::make_unique<MultiCompDSP>();
+            multicompp::forEachPresetParam(preset,
+                [&](multicompp::CoreParameter parameter, float value) { dsp->setParameter(parameter, value); },
+                [&](int band, int field, float value) { dsp->setMultibandParameter(band, static_cast<MultiCompDSP::MultibandParameter>(field), value); });
+            dsp->setParameter(multicompp::CoreParameter::AutoMakeup, autoMakeup ? 1.0f : 0.0f);
+            dsp->prepare(kRate, 256);
+            double before = 0.0, after = 0.0, reduction = 0.0;
+            for (size_t at = 0; at + 256 <= in.size(); at += 256)
+            {
+                std::array<float, 256> left{}, right{};
+                const float* from[] = {in.data() + at, in.data() + at};
+                float* to[] = {left.data(), right.data()};
+                dsp->processBlock(from, to, 2, 256);
+                if (at < kSettled) continue;
+                reduction -= dsp->getGainReduction() * 256.0 / static_cast<double>(kSamples - kSettled);
+                for (size_t i = 0; i < 256; ++i)
+                {
+                    before += static_cast<double>(in[at + i]) * in[at + i];
+                    after += static_cast<double>(left[i]) * left[i];
+                }
+            }
+            const double level = 10.0 * std::log10(after / before);
+            const bool fits = std::abs(level) < 6.0 && reduction >= uses[p].shallow && reduction <= uses[p].deep;
+            std::printf("%-24s%s level %+5.1f dB, reduction %4.1f dB%s\n", preset.name, autoMakeup ? " Auto Makeup" : "            ",
+                        level, reduction, fits ? "" : "  <-- UNFIT");
+            if (!fits) ++unfit;
+        }
+    }
+    require(unfit == 0, "every factory preset loads near its programme's level and at the depth the manual gives it");
 }
 
 void testHostProgramChangeAppliesBandParameters()
@@ -1711,6 +1825,9 @@ void testFetTimingHostText()
     };
     require(std::string_view(attackDescriptor.unit).empty() && std::string_view(releaseDescriptor.unit).empty(),
             "FET Attack and FET Release carry no unit: their values place the dials, they are not times");
+    for (const auto id : {multicompp::ParamId::FetInput, multicompp::ParamId::FetOutput})
+        require(std::string_view(multicompp::kParams[static_cast<size_t>(id)].unit).empty(),
+                "FET Input and FET Output carry no unit: their values place the knobs, they are not gains");
     require(releaseDescriptor.min == duskaudio::kFetReleaseMinMs && releaseDescriptor.max == duskaudio::kFetReleaseMaxMs
                 && releaseDescriptor.min == 50.0f && releaseDescriptor.max == 1100.0f
                 && !multicompp::hasSkew(releaseDescriptor),
@@ -1998,6 +2115,7 @@ int main(int argc, char** argv)
     testParameterIntervals();
     testStrictStateValidationAndRoundTrip();
     testFactoryPresetOwnership();
+    testFactoryPresetsSuitTheirProgramme();
     testHostProgramChangeAppliesBandParameters();
     testHostProgramChangeUpdatesUiMirror();
     testPresetIdentityFollowsPresetOwnership();
