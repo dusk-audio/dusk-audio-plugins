@@ -428,7 +428,7 @@ void testDriveSwitchIsDucked()
 // low tone, which would show far above its own spectrum, and ends on what the knob's new position plays by itself.
 void testKnobsMoveWithoutAnEdge()
 {
-    constexpr size_t kMove = kBlock * 188, kEnd = kBlock * 563;
+    static constexpr size_t kMove = kBlock * 188, kEnd = kBlock * 563;
     constexpr double kAmplitude = 0.0631;
     struct Case { const char* name; MultiCompMode mode; P control; float from, to; Setup set; double amplitude = kAmplitude; };
     const Setup none = {};

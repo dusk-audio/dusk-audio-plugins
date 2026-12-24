@@ -840,7 +840,7 @@ void prepareOptoDynamicsDsp(MultiCompDSP& dsp, float peakReduction,
 // quarter at a time from where the reference leaves the signal alone.
 void testOptoPeakReductionHasNoStep()
 {
-    constexpr int block = 256, read = 38400, count = 48000;
+    static constexpr int block = 256, read = 38400, count = 48000;
     constexpr double hz = 100.0;
     const auto level = [&](float peakReduction) {
         MultiCompDSP dsp;
@@ -885,7 +885,7 @@ void testOptoLightReductionHarmonics()
         {35.0f, false, -6.0f, -49.97}, {20.0f, true, 0.0f, -30.53}, {25.0f, true, -6.0f, -40.69},
         {25.0f, true, 0.0f, -37.83}, {30.0f, true, -6.0f, -44.97}, {30.0f, true, 0.0f, -44.69},
         {35.0f, true, -6.0f, -50.95}};
-    constexpr int block = 256, readStart = 16800, readLength = 4800;
+    static constexpr int block = 256, readStart = 16800, readLength = 4800;
     const auto render = [&](float peakReduction, bool limit, float inputDbfs)
     {
         MultiCompDSP dsp;
@@ -3908,7 +3908,7 @@ void configureStrongCompression(MultiCompDSP& dsp, int mode)
 // carries a 50 ms average of what the input element takes, which decays over the same time.
 void testOptoChargesOnAfterStep()
 {
-    constexpr int rest = 12000, step = 8192, tail = 9000, total = rest + step + tail;
+    static constexpr int rest = 12000, step = 8192, tail = 9000, total = rest + step + tail;
     struct Window { int from, to; float reductionDb; };
     constexpr std::array<Window, 6> reference{{
         {0, 256, 22.55f}, {480, 528, 22.73f}, {1440, 1488, 22.89f}, {2880, 2928, 23.15f}, {4800, 4848, 23.38f},
@@ -7408,7 +7408,7 @@ void testOversamplingChangeIsDucked()
 void testFetAllButtonsSwitchIsDucked()
 {
     using duskaudio::MultiCompMode;
-    constexpr int kAll = 4, kAllMeasured = 5, kFourToOneMeasured = 6;   // the positions past the Ratio's own
+    static constexpr int kAll = 4, kAllMeasured = 5, kFourToOneMeasured = 6;   // the positions past the Ratio's own
     constexpr float kFetInputDb = 10.0f;
     const std::array<int, 11> positions{{0, kAll, 1, kAll, 3, 2, kAll, kAllMeasured, kAll, 0, kFourToOneMeasured}};
     const auto armOf = [](int position) { return position == kAll || position == kAllMeasured ? position : 0; };
@@ -7498,7 +7498,7 @@ void testSwitchDoesNotDetectOnReducedAudio()
         {"FET BLACK to BUS", Mode::FET, Mode::Bus, -54.0f, 40.0f},
         {"FET BLUE to BUS", Mode::FetBlue, Mode::Bus, -54.0f, 40.0f},
         {"VCA with DRIVE to FET BLACK All, Measured", Mode::VCA, Mode::FET, -36.0f, 20.0f}};
-    constexpr int block = 64, before = 48000 * 2 / block, after = 48000 / 5 / block;
+    static constexpr int block = 64, before = 48000 * 2 / block, after = 48000 / 5 / block;
     double worst = 0.0;
     for (const Case& c : cases)
         for (const float oversampling : {1.0f, 2.0f})
@@ -11544,7 +11544,7 @@ void testFetAllButtonsKneeTransition()
 void testFetAllButtonsTimeCourse()
 {
     constexpr double rate = 48000.0;
-    constexpr int blockSize = 256, windowSamples = 240;
+    static constexpr int blockSize = 256, windowSamples = 240;
     constexpr std::array<float, 10> burstTimes{{0.02f, 0.2f, 0.26f, 0.28f, 0.4f, 1.52f, 1.7f, 1.76f, 1.78f, 1.9f}};
     constexpr std::array<float, 7> holdTimes{{0.02f, 0.5f, 2.9f, 3.01f, 3.03f, 3.07f, 3.15f}};
     struct Setting
@@ -11635,7 +11635,7 @@ void testFetAllButtonsTimeCourse()
 void testFetAllButtonsHoldTheirLawWithTransient()
 {
     constexpr double rate = 48000.0;
-    constexpr int blockSize = 256, windowSamples = 4800, total = 480000 / blockSize * blockSize;
+    static constexpr int blockSize = 256, windowSamples = 4800, total = 480000 / blockSize * blockSize;
     std::vector<float> loop(static_cast<size_t>(total));
     std::uint32_t seed = 1;
     for (int i = 0; i < total; ++i)
@@ -11800,7 +11800,7 @@ void testFetTransientLeavesALowToneClean()
 void testFetTransientComesInWithoutAFalseHit()
 {
     constexpr double rate = 48000.0, tau = 2.0 * 3.14159265358979323846;
-    constexpr int kBlock = 240, kMove = 48000, kCount = 72000;
+    static constexpr int kBlock = 240, kMove = 48000, kCount = 72000;
     // The peak (dB) of each 5 ms from the move on: TRANSIENT from one amount to another, or FET BLACK entered then.
     const auto peaks = [&](double hz, int ratio, float before, float after, bool enter) {
         MultiCompDSP dsp;
@@ -17130,7 +17130,7 @@ void testFetBlueElementNeverFoldsBack()
 void testFetOnsetMatchesReference()
 {
     namespace fx = fetBlueFixtures;
-    constexpr int rate = 48000, block = 256, ramps = 30;
+    static constexpr int rate = 48000, block = 256, ramps = 30;
     // 0.06, 0.08, 0.11, 0.15, 0.2 of full scale in 0.25 to 8 ms each, a second apart as the reference heard them.
     constexpr std::array<float, 5> tops{{0.06f, 0.08f, 0.11f, 0.15f, 0.2f}};
     constexpr std::array<double, 6> rises{{0.25, 0.5, 1.0, 2.0, 4.0, 8.0}};
