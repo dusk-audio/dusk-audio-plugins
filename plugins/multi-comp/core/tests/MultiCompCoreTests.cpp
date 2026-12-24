@@ -1742,6 +1742,81 @@ void testOptoResetClearsSpectralAndEventState()
             "Opto reset clears spectral and event history on both active channels");
 }
 
+// Loud tones under full Peak Reduction from their first sample, 60 ms each and 2.4 s apart. The side chain's clip holds
+// the reduction back for about 10 ms when the first half wave is the one the input element leaves alone. The reduction
+// is read over 1 ms on the linked other channel, whose carrier at a quarter of the rate has the same size at every
+// sample. The figures are the reference's at 48 kHz, 4, 7, 10, 15 and 25 ms into each tone; other rates follow the
+// plug-in's own reading at 48 kHz.
+void testOptoLoudOnsetFromEitherHalfWave()
+{
+    struct Onset { double sign, levelDb; std::array<double, 5> reduction; };
+    static constexpr std::array<Onset, 5> kOnsets{{
+        {-1.0, -0.25, {{13.0, 16.8, 21.6, 26.8, 31.0}}},
+        {-1.0, -2.0, {{13.9, 18.2, 22.5, 26.9, 30.4}}},
+        {-1.0, -4.0, {{14.5, 19.0, 22.8, 26.4, 29.4}}},
+        {-1.0, -8.0, {{16.4, 20.4, 23.0, 25.4, 27.1}}},
+        {1.0, -0.25, {{23.6, 26.6, 28.4, 30.3, 32.4}}}}};
+    static constexpr std::array<double, 5> kMilliseconds{{4.0, 7.0, 10.0, 15.0, 25.0}};
+    using Readings = std::array<std::array<double, 5>, 5>;
+    const auto reductions = [](double rate) {
+        const auto samples = [rate](double milliseconds) { return static_cast<int>(std::lround(milliseconds * rate / 1000.0)); };
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, 100.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLink, 100.0f);
+        dsp.prepare(rate, 256);
+        const int lead = samples(200.0), each = samples(2460.0), total = lead + each * static_cast<int>(kOnsets.size());
+        std::vector<float> tone(static_cast<size_t>(total)), carrier(tone.size()), toneOut(tone.size()), carrierOut(tone.size());
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (int n = 0; n < samples(60.0); ++n)
+                tone[static_cast<size_t>(lead + each * static_cast<int>(k) + n)] = static_cast<float>(
+                    kOnsets[k].sign * std::pow(10.0, kOnsets[k].levelDb / 20.0) * std::sin(2.0 * std::acos(-1.0) * 1000.0 * n / rate));
+        for (size_t n = 0; n < carrier.size(); ++n) carrier[n] = n % 4 == 0 || n % 4 == 3 ? 0.001f : -0.001f;
+        for (int n = 0; n < total; n += 256)
+        {
+            const float* inputs[] = {tone.data() + n, carrier.data() + n};
+            float* outputs[] = {toneOut.data() + n, carrierOut.data() + n};
+            dsp.processBlock(inputs, outputs, 2, std::min(256, total - n));
+        }
+        const auto power = [&](int from) {
+            double sum = 0.0;
+            for (int n = from; n < from + samples(1.0); ++n)
+                sum += static_cast<double>(carrierOut[static_cast<size_t>(n)]) * carrierOut[static_cast<size_t>(n)];
+            return sum;
+        };
+        const int first = lead + dsp.getLatencySamples();
+        const double rest = power(first - samples(20.0));
+        Readings result{};
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (size_t m = 0; m < kMilliseconds.size(); ++m)
+                result[k][m] = 10.0 * std::log10(rest / power(first + each * static_cast<int>(k) + samples(kMilliseconds[m])));
+        return result;
+    };
+    const Readings base = reductions(48000.0);
+    double off = 0.0;
+    for (size_t k = 0; k < kOnsets.size(); ++k)
+    {
+        std::printf("Opto onset, first half wave %s, %.2f dBFS:", kOnsets[k].sign < 0.0 ? "down" : "up", kOnsets[k].levelDb);
+        for (size_t m = 0; m < kMilliseconds.size(); ++m)
+        {
+            const double error = base[k][m] - kOnsets[k].reduction[m];
+            off = std::max(off, std::isfinite(error) ? std::abs(error) : 1.0e9);
+            std::printf(" %.2f (%+.2f)", base[k][m], error);
+        }
+        std::printf(" dB\n");
+    }
+    require(off <= 1.0, "Opto takes a loud tone down as the reference does from either half wave");
+    for (const double rate : {44100.0, 88200.0, 96000.0, 176400.0, 192000.0})
+    {
+        const Readings now = reductions(rate);
+        double apart = 0.0;
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (size_t m = 0; m < kMilliseconds.size(); ++m)
+                apart = std::max(apart, std::isfinite(now[k][m]) ? std::abs(now[k][m] - base[k][m]) : 1.0e9);
+        std::printf("Opto onsets at %.1f kHz: at most %.3f dB from 48 kHz\n", rate / 1000.0, apart);
+        require(apart <= 0.5, "an Opto onset sounds the same at every host rate");
+    }
+}
+
 struct OptoHarmonicMeasurement
 {
     float fundamentalDbfs = -120.0f;
@@ -17649,6 +17724,8 @@ int main(int argc, char** argv)
         testOptoSoftKneeParity();
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-onset") == 0)
+    { testOptoLoudOnsetFromEitherHalfWave(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--opto-reset") == 0)
     {
         testOptoResetClearsSpectralAndEventState();
@@ -18128,6 +18205,7 @@ static void runOptoGates()
     testOptoMeterMatchesOutputReduction();
     testOptoOverloadOrderingAndMonotonicity();
     testOptoSampleRateParity();
+    testOptoLoudOnsetFromEitherHalfWave();
     testOptoResetClearsSpectralAndEventState();
     testAtomicControlSnapshotsAreSingleLoad();
 }
