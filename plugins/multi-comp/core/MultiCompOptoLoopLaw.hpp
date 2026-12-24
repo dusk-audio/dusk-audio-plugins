@@ -9,14 +9,14 @@ namespace duskaudio::optoLoopLaw
 // The side chain's gain at full Peak Reduction, over the dead zone's threshold, and what the knob takes off it in dB:
 // linear between nodes at kKnobFirst + k kKnobStep, the grid of the GAIN knob's table (kOptoGainTaper), silent up to
 // the first. The 35 knob positions measured lie on one such table.
-inline constexpr double kFullDrive = 489.31236, kKnobFirst = 5.416667, kKnobStep = 4.458333;
+inline constexpr double kFullDrive = 523.45641, kKnobFirst = 5.416667, kKnobStep = 4.458333;
 inline constexpr std::array<double, 22> kKnobDb{{
-    -462.5, -61.9849, -47.9917, -43.0142, -39.015, -35.9939, -33.5064, -30.0306,
-    -27.9976, -25.9883, -24.0564, -21.4924, -20.0354, -18.4021, -13.6992, -9.32975,
-    -6.50597, -4.71926, -2.36502, -1.07387, 0, 0}};
+    -462.5, -62.5708, -47.9919, -42.9638, -38.9807, -35.9679, -33.4655, -29.9725,
+    -27.9672, -25.9438, -23.9952, -21.4605, -19.9922, -18.3702, -13.6811, -9.30892,
+    -6.49332, -4.70117, -2.33857, -1.01768, 0, 0}};
 
 // How much of the side chain is the cell's output and how much its input in Limit; Compress is 1 and 0.
-inline constexpr double kLimitOutput = 0.99644, kLimitInput = 0.0369764;
+inline constexpr double kLimitOutput = 0.993891, kLimitInput = 0.0368528;
 
 // The knob's load on the audio (loadtab.py), from Peak Reduction 45 in steps of 5: zeros and poles, each as tan(pi f / 48 kHz) and Q.
 inline constexpr std::array<double, 11> kLoadZero{{
@@ -36,25 +36,25 @@ inline constexpr std::array<double, 11> kLoadPoleQ{{
 // order: a corner (the pole) and the gain above it.
 struct Second { double hz, q, middle, top; };
 // Ahead of the dead zone.
-inline constexpr Second kLow{226.81576, 0.50038941, 0.73880837, 0.056534226}, kTreble{9320.4481, 0.7120826, 1.0848991, 0.87413047};
-inline constexpr double kRiseHz = 3486.8025, kRiseGain = 8.2547459, kTrebleCutHz = 52500.94;
+inline constexpr Second kLow{194.504, 0.55847958, 0.81468955, 0.05105858}, kTreble{9563.0667, 0.70809395, 1.0911537, 0.88934184};
+inline constexpr double kRiseHz = 3689.4515, kRiseGain = 9.054776, kTrebleCutHz = 48606.087;
 // Between the dead zone and the clip, then behind the clip.
-inline constexpr double kBetweenHz = 108.39654, kBetweenGain = 0.6325784;
-inline constexpr double kFastHz = 2302.2595, kFastGain = 1.9906466, kSlowHz = 241.43423, kSlowGain = 4.6141768;
+inline constexpr double kBetweenHz = 81.969685, kBetweenGain = 0.54379307;
+inline constexpr double kFastHz = 2290.4816, kFastGain = 2.0706369, kSlowHz = 260.5092, kSlowGain = 4.5617306;
 
 // The dead zone: nothing up to its foot; from kCornerWidth above that, a line of slope 1 through its threshold (1); a
 // cubic between them, over the height above the foot, that meets both without a step or a kink. Then the clip.
-inline constexpr double kDeadFoot = 0.493521139, kCornerWidth = 0.937974144;
-inline constexpr double kCornerSquare = 0.405221107, kCornerCube = 0.0908643584, kClip = 2.2292594;
-// Light: kLight y^2 / (1 + y kLightBend).
-inline constexpr double kLight = 131.44001, kLightBend = 0.26269857;
+inline constexpr double kDeadFoot = 0.518654152, kCornerWidth = 0.961287641;
+inline constexpr double kCornerSquare = 0.517856553, kCornerCube = 0.00158060685, kClip = 2.3186555;
+// Light: kLight y^2 / (1 + (y / knee)^4)^(1/4), kLightKneeInverse = 1 / knee^2.
+inline constexpr double kLight = 76.839213, kLightKneeInverse = 0.043002996;
 
 // The photocell: recombination of free carriers, then each trap's capture, emission (per second) and capacity.
-inline constexpr double kRecombination = 28.724948;
+inline constexpr double kRecombination = 28.682647;
 inline constexpr std::array<double, 3> kCapture{{
-    50.956668, 20.220014, 0.35159229}};
+    50.686274, 20.128185, 0.24856556}};
 inline constexpr std::array<double, 3> kEmission{{
-    20.250728, 1.2601487, 0.00081297437}};
+    20.155401, 1.2618393, 0.00056600245}};
 inline constexpr std::array<double, 3> kTrapsInverse{{
-    0.087361724, 0.075043814, 0.076912691}};
+    0.088608813, 0.075416718, 0.097965568}};
 } // namespace duskaudio::optoLoopLaw

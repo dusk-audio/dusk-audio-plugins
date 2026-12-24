@@ -268,7 +268,9 @@ private:
         const double through = into * into * (kCornerSquare + kCornerCube * into) + std::max(size - kCornerWidth, 0.0);
         const double clipped = std::clamp(between.run(std::copysign(through, v), c.between), -kClip, kClip);
         const double y = std::abs(slow.run(fast.run(clipped, c.fast), c.slow));
-        return kLight * y * y / (1.0 + y * kLightBend);
+        // Light: the square of y up to a knee, in proportion to y above it.
+        const double square = y * y, past = square * kLightKneeInverse;
+        return kLight * square / std::sqrt(std::sqrt(1.0 + past * past));
     }
     OPTO_FORCE_INLINE void advance(Cell& c, double light) const noexcept
     {
