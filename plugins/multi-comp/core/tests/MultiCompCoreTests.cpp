@@ -13530,7 +13530,6 @@ void testFetStartupCeilingNeighbours()
     // and check that increasing Output still lets the crest rise. External
     // keys below use the original source-indexed table at both positions.
     constexpr double kCeilingTargetAtMinusSix = 2.7164;
-    constexpr double kCeilingTargetAtMinusThirty = 0.9677;
     FetStartupProbeConfig base;
     FetStartupProbeConfig atTarget = base;
     atTarget.driveDbfs = -6.0f;
@@ -13618,18 +13617,10 @@ void testFetStartupCeilingNeighbours()
     const double linkDelta = maximumDeltaOf(
         renderFetStartupProbe(unlinked).left, renderFetStartupProbe(linked).left);
 
-    // The external sidechain path is NOT bit-identical to the internal one even
-    // with the same programme on both -- that is a pre-existing property of the
-    // vintage gain staging, quantified below at Output 0.90 where this stage is
-    // switched off entirely (10.7 there against 4.9 with it on, so the stage
-    // narrows the difference rather than causing it).
-    //
-    // What must hold is WHICH input the ceiling reads. It runs after the audio
-    // reconstruction and takes its source peak from `fetStartupInput`, so with
-    // -6 dBFS audio it must keep the -6 dBFS target (2.7164) even when the
-    // sidechain is 24 dB quieter. Had it read the sidechain it would have
-    // selected the -30 dBFS row instead and clamped near 0.9677 -- a 9 dB
-    // difference, which is what makes this assertion able to fail.
+    // The first cycle's height is the amplifier's, set by the audio alone: the
+    // key acts later. With the sidechain 24 dB quieter the peak must stay where
+    // it is, within the 1 dB the onsets above are held to; a ceiling read from
+    // the sidechain would sit at the -30 dBFS target, 9 dB lower.
     FetStartupProbeConfig external = atTarget; external.externalSidechain = true;
     FetStartupProbeConfig externalFaded = external;
     externalFaded.outputPosition = 0.90f;
@@ -13660,19 +13651,8 @@ void testFetStartupCeilingNeighbours()
     require(linkDelta == 0.0,
             "startup ceiling is unchanged by the stereo link law for identical "
             "channels");
-    // A quiet sidechain leaves the compressor barely working, so the raw first
-    // cycle arrives around 19.1 and the 10 % knee passes a large excess: the
-    // clamped result is target + 0.1 * (19.1 - target), not the target itself.
-    // That makes this a three-way discriminator, and all three outcomes are
-    // separated by the bounds below:
-    //   no ceiling at all        -> about 19.1   (7.03x)
-    //   target read from the SC  -> about  2.78  (1.02x)  [-30 dBFS row, 0.9677]
-    //   target read from audio   -> about  4.36  (1.60x)  [ -6 dBFS row, 2.7164]
-    require(quietScRender.firstBurstPeak > 1.25 * kCeilingTargetAtMinusSix
-                && quietScRender.firstBurstPeak
-                    < 2.00 * kCeilingTargetAtMinusSix,
-            "startup ceiling selects its target from the AUDIO input, not from "
-            "a 24 dB quieter external sidechain");
+    require(std::abs(20.0 * std::log10(std::max(1.0e-12, quietScRender.firstBurstPeak) / externalRender.firstBurstPeak)) < 1.0,
+            "the FET onset's height comes from the audio input, not from a 24 dB quieter external sidechain");
 
     // 3. Lifecycle neighbours: prepare twice, reset, and a fresh instance must
     //    all agree, and leaving and re-entering FET must clear the state.
@@ -14200,16 +14180,15 @@ void testFetBroadbandHarmonicSurface()
     // referenceH2RelativeDb: the reference unit at Release .5, the Release measureFetHarmonics drives here, captured
     // 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture; previousErrorDb is
     // still what the pre-Wave-8 table read against that capture.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the two
-    // rows that had moved 0.02 dB or more (i0.8 at -24 and -12 dBFS); a tripwire for model changes, not a reference
-    // value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 6> points{{
         {0.2f, -36.0f,  -0.009, -84.249036, -0.2590},
-        {0.4f, -30.0f,   0.557, -65.372397, -1.3251},
-        {0.8f, -36.0f,   8.984, -70.061319, +3.1241},
-        {0.6f, -24.0f,  12.800, -64.049115, +5.1379},
-        {0.8f, -24.0f,  18.832, -55.723509, +3.7694},
-        {0.8f, -12.0f,  28.587, -44.246593, -0.4908}}};
+        {0.4f, -30.0f,   -0.0087, -65.372397, -1.3251},
+        {0.8f, -36.0f,   8.9401, -70.061319, +3.1241},
+        {0.6f, -24.0f,  12.7578, -64.049115, +5.1379},
+        {0.8f, -24.0f,  18.8437, -55.723509, +3.7694},
+        {0.8f, -12.0f,  28.6590, -44.246593, -0.4908}}};
 
     // Set by what it has to catch, not by taste. The table this replaced read
     // 5.14 dB high at the fourth point and 3.77 at the fifth; the campaign's
@@ -14259,22 +14238,19 @@ void testFetBroadbandOddHarmonicSurface()
         double referenceH3RelativeDb;
         double previousErrorDb;          // the constant -0.006 law
     };
-    // Internal model coordinates re-recorded with the accepted deep release law;
-    // native harmonic values and coordinate/harmonic bounds remain unchanged.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the four
-    // rows that had moved 0.02 dB or more (i0.8 at -24 to -6 dBFS); a tripwire for model changes, not a reference
-    // value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 10> points{{
-        {0.2f, -18.0f, 0.3543, -83.185967, +2.4514},
-        {0.8f, -48.0f, 1.0175, -78.547980, +1.5210},
-        {0.4f, -24.0f, 3.1455, -72.965816, +0.9981},
-        {0.4f, -18.0f, 7.7103, -68.541805, +0.3595},
-        {1.0f, -36.0f, 10.0111, -67.305299, +0.4806},
-        {0.8f, -30.0f, 13.9271, -66.683950, +1.9392},
-        {0.8f, -24.0f, 18.8314, -67.067362, +3.7122},
-        {0.8f, -18.0f, 23.7292, -67.007091, +5.1897},
-        {0.8f, -12.0f, 28.5869, -66.239258, +6.1158},
-        {0.8f,  -6.0f, 33.3708, -65.841835, +7.5232}}};
+        {0.2f, -18.0f, -0.0087, -83.185967, +2.4514},
+        {0.8f, -48.0f, 0.3512, -78.547980, +1.5210},
+        {0.4f, -24.0f, 3.1821, -72.965816, +0.9981},
+        {0.4f, -18.0f, 7.8076, -68.541805, +0.3595},
+        {1.0f, -36.0f, 10.0812, -67.305299, +0.4806},
+        {0.8f, -30.0f, 13.9975, -66.683950, +1.9392},
+        {0.8f, -24.0f, 18.9321, -67.067362, +3.7122},
+        {0.8f, -18.0f, 23.8463, -67.007091, +5.1897},
+        {0.8f, -12.0f, 28.7203, -66.239258, +6.1158},
+        {0.8f,  -6.0f, 33.5207, -65.841835, +7.5232}}};
 
     // The fitted table predicts 0.090 dB worst over all 36 scoreable dense
     // rows. 0.25 dB leaves 0.16 dB for render/fit error, is 4x tighter than the
@@ -14354,16 +14330,19 @@ void testFetDenseShallowLowFrequencyH3()
     // 0.40 dB, H5 up to 1.25 dB above -120 dBc (up to 2.6 dB on the floor rows,
     // which the floor rule below covers); GR and H1 stayed within 0.0003 dB and
     // keep their 2026-10-17 values.
+    // GR, H2 and H5 re-recorded 2026-12-23 for the circuit loop, which starts
+    // to reduce later and more sharply (GR up to 0.81 dB less at the knee).
+    // The H1 captures and every bound are unchanged.
     constexpr std::array<double, 33> baselineRawReductionDb{{
-        0.048090000, 0.070266000, 0.096089000, 0.125556000,
-        0.158694000, 0.195467000, 0.235950000, 0.280101000,
-        0.327880000, 0.379323000, 0.434426000, 0.493181000,
-        0.555649000, 0.621718000, 0.691535000, 0.765063000,
-        0.842171000, 0.922970000, 1.007411000, 1.095514000,
-        1.187264000, 1.282722000, 1.381761000, 1.484456000,
-        1.590957000, 1.701075000, 1.814825000, 1.932206000,
-        2.053218000, 2.177897000, 2.306217000, 2.438209000,
-        2.573831000,
+        -0.008682, -0.008682, -0.008682, -0.008682,
+        -0.008682, -0.008682, -0.008682, -0.008682,
+        -0.008682, -0.008682, -0.008682, -0.008682,
+        -0.008682, -0.008682, -0.008682, -0.003878,
+        0.041295, 0.117766, 0.214542, 0.325782,
+        0.448018, 0.579053, 0.717157, 0.861277,
+        1.010518, 1.164188, 1.321651, 1.482728,
+        1.646808, 1.813614, 1.982999, 2.154725,
+        2.328520,
     }};
     // H1 targets from -10.25 through -6 dB drive are matched UADx 1176
     // captures at 100 Hz and Release .5. Earlier rows keep the original snapshots.
@@ -14378,18 +14357,16 @@ void testFetDenseShallowLowFrequencyH3()
         -17.169700605, -17.087013128, -16.999570336, -16.921788272,
         -16.846196166,
     }};
-    // Refresh only H2 controls that moved beyond 0.02 dB and measured
-    // closer to independent renders. Keep GR, H1 and H5 unchanged.
     constexpr std::array<double, 33> baselineH2RelativeDb{{
-        -68.546032586, -68.288497992, -68.029712365, -67.769699859,
-        -67.508938927, -67.247107722, -66.984390012, -66.720850370,
-        -66.456416665, -66.191846142, -65.926226065, -65.660224223,
-        -65.444648689, -65.236977698, -65.036724458, -64.858901058,
-        -64.694293707, -64.488398537, -64.313192815, -64.303282339,
-        -64.235802576, -64.184036123, -64.052839504, -63.861550442,
-        -63.598671720, -63.240783395, -62.860153534, -62.368034464,
-        -61.835409397, -61.581524561, -60.816745876, -60.345659730,
-        -59.863295001,
+        -68.460496349, -68.210802673, -67.961250390, -67.711513378,
+        -67.462198268, -67.212668188, -66.962966857, -66.713586381,
+        -66.464123042, -66.214678327, -65.965350301, -65.715875077,
+        -65.466651075, -65.217374977, -64.968122587, -64.734816854,
+        -64.631860340, -64.614788887, -64.615892584, -64.564589233,
+        -64.467115314, -64.307294024, -64.069681638, -63.776330014,
+        -63.428069695, -63.033213742, -62.605697882, -62.161351523,
+        -61.707486243, -61.250445994, -60.793629270, -60.338755928,
+        -59.891670531,
     }};
     // 127-tap wide audio oversampler: H5 here sits at -107..-66 dBc, at the float
     // and alias floor, so the control moved by up to 0.128 dB at the quietest
@@ -14402,15 +14379,15 @@ void testFetDenseShallowLowFrequencyH3()
     // The low-band ripple now corrects H5 too. Refresh only the 14 affected
     // controls where a separate long-window render confirmed lower H5 error.
     constexpr std::array<double, 33> baselineH5RelativeDb{{
-        -150.184250075, -154.493473057, -156.818852101, -151.471155389,
-        -148.907509099, -143.693300930, -142.819396726, -139.632953422,
-        -137.572276706, -135.773712567, -133.504185513, -131.590727593,
-        -129.762809109, -128.126446776, -117.990643804, -102.002758990,
-        -96.715462247, -93.961086375, -90.045745655, -86.446834093,
-        -84.041958783, -82.789374022, -81.037683897, -79.529703664,
-        -78.191571332, -77.025366265, -76.043766769, -75.063439868,
-        -74.221632203, -73.698533776, -72.833098419, -72.158921885,
-        -71.488807295,
+        -148.942552739, -149.778603305, -150.532475449, -149.603758329,
+        -148.789246030, -150.995325885, -147.003654841, -148.964886249,
+        -148.846078779, -149.432814342, -150.131727605, -149.526449856,
+        -152.410706978, -149.411194318, -150.117321747, -123.510595688,
+        -103.618341632, -95.718002465, -90.914231556, -87.516114463,
+        -84.917401172, -82.824806536, -81.082820182, -79.597245207,
+        -78.306270670, -77.163867533, -76.142406005, -75.223867926,
+        -74.385741879, -73.617476486, -72.910382356, -72.255448159,
+        -71.643657480,
     }};
     constexpr float inputPosition = 0.8f;
     constexpr float inputGainDb = 38.603869f;
@@ -14594,40 +14571,42 @@ void testFetDenseBroadbandComplexH3()
     // refreshed, after verifying lower complex error against the H5 captures.
     // As on the shallow grid, the even-harmonic update moves only H2
     // controls verified closer to independent renders at the same rate.
+    // Re-recorded 2026-12-23 for the circuit loop (GR up to 0.81 dB, at the
+    // knee; H1 0.16, H2 0.60, H5 7.6); the captured H1 rows and bounds stay.
     constexpr std::array<Neighbour, 17> neighbours48{{
-        {0.846330, -18.555539628, -64.733591397, -116.554536425},
-        {1.001968, -18.269670871, -64.258575073, -101.945047760},
-        {2.585082, -16.848399243, -65.915616216, -91.489074121},
-        {6.901692, -15.421306350, -70.110546265, -83.135242411},
-        {8.990163, -14.911900936, -65.901551846, -77.090779860},
-        {11.861432, -14.396672708, -65.897651503, -80.021208943},
-        {13.918957, -13.859392458, -60.749181007, -75.712093502},
-        {16.808748, -13.368677435, -58.309110216, -78.965703457},
-        {18.832028, -12.802548301, -55.215513701, -74.584895850},
-        {21.735912, -12.338201913, -52.584091744, -78.131362411},
-        {23.730309, -11.755597186, -49.472219814, -73.773578132},
-        {26.624241, -11.308674453, -46.122566765, -77.534249714},
-        {28.587508, -10.716416646, -44.356411274, -73.295776336},
-        {30.991660, -10.195735497, -43.238051010, -73.038925652},
-        {31.451905, -10.276733980, -43.394197275, -77.001723716},
-        {33.372190, -9.673668439, -42.711553716, -72.779619937},
-        {34.616144, -9.585632681, -42.694097087, -76.656336747},
+        {0.042522, -18.555539628, -64.636976661, -123.457616758},
+        {0.351215, -18.269670871, -64.743915976, -102.006598581},
+        {2.334230, -16.848399243, -65.929964302, -91.658743214},
+        {6.885018, -15.405888037, -70.107900406, -83.101890728},
+        {9.058408, -14.981500467, -65.318060537, -77.146282937},
+        {11.796612, -14.333006413, -65.944164983, -80.084652280},
+        {13.997508, -13.939744286, -60.181663693, -75.630491161},
+        {16.760558, -13.321337450, -58.349798608, -79.032812845},
+        {18.932062, -12.904781204, -54.830193053, -74.599426995},
+        {21.707848, -12.310961004, -52.424832195, -78.185468284},
+        {23.846261, -11.873744530, -48.975856392, -73.766859790},
+        {26.622024, -11.307365379, -45.890643184, -77.571300658},
+        {28.720258, -10.854175665, -43.918481260, -73.247132177},
+        {31.132489, -10.341659600, -43.394309974, -73.013620863},
+        {31.476476, -10.302330576, -43.703764207, -77.167445821},
+        {33.520713, -9.830146967, -42.311842106, -72.671491417},
+        {34.658608, -9.630627409, -42.230815009, -76.713331833},
     }};
     // The first 2 H1 targets use matched UADx 1176 knee captures.
     constexpr std::array<Neighbour, 13> neighbours96{{
-        {0.846309, -18.551410813, -64.734096081, -116.739053972},
-        {2.585125, -16.829566769, -65.916143685, -91.466226133},
-        {6.901361, -15.421257574, -70.110622171, -83.164063912},
-        {8.990847, -14.912876624, -65.876579598, -77.257425779},
-        {11.860670, -14.396187393, -65.897047802, -80.100000035},
-        {16.808876, -13.369083935, -58.308830859, -79.002888245},
-        {18.831187, -12.801997270, -55.207936337, -74.648473088},
-        {21.735602, -12.338169281, -52.584168122, -78.099367236},
-        {26.624411, -11.309131044, -46.122647036, -77.469390459},
-        {28.586695, -10.715872010, -44.354960801, -73.316686744},
-        {31.451788, -10.276890400, -43.394255104, -76.965666037},
-        {33.370636, -9.672308310, -42.710309512, -72.812749448},
-        {34.617082, -9.586892387, -42.694157091, -76.666534393},
+        {0.041513, -18.551410813, -64.633098619, -124.362534544},
+        {2.329620, -16.829566769, -65.839971221, -91.586739102},
+        {6.888286, -15.409392091, -69.924816243, -83.354468743},
+        {9.055505, -14.978794786, -65.276692559, -77.123323269},
+        {11.801997, -14.338596891, -66.162412131, -80.302503638},
+        {16.763099, -13.324073634, -58.496519886, -79.147546424},
+        {18.927653, -12.900540453, -54.960015431, -74.609432710},
+        {21.708077, -12.311363852, -52.512289061, -78.231305860},
+        {26.620226, -11.305690661, -45.936291309, -77.558946832},
+        {28.721336, -10.855468408, -43.971655829, -73.413104936},
+        {31.472936, -10.298812476, -43.738748626, -77.098341004},
+        {33.523965, -9.833738026, -42.361726383, -72.909081958},
+        {34.654076, -9.625991161, -42.261018592, -76.687994327},
     }};
     constexpr float inputPosition = 0.8f;
     constexpr double inputGainDb = 38.603869;
@@ -14849,34 +14828,31 @@ void testFetLowFrequencyOddHarmonicSurface()
         double referenceH3RelativeDb;
         double previousErrorDb;          // the constant -0.0058 T3 term
     };
-    // Internal model coordinates re-recorded with the accepted deep release law;
-    // native harmonic values and coordinate/harmonic bounds remain unchanged.
     // referenceH3RelativeDb, 100 Hz rows: the reference unit at Release .5, the Release this test drives them at,
     // captured 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture;
     // previousErrorDb is still what the constant term read against that capture. The 1 kHz guard rows drive Release
     // .66595459 and keep their capture at that Release.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the ten
-    // rows that had moved 0.02 dB or more (the seven 100 Hz rows from i0.7 -46 to i0.8 -30 dBFS in table order; 1 kHz
-    // i0.4 -9, i0.8 -24 and -12 dBFS); a tripwire for model changes, not a reference value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 18> points{{
         {100.0, 0.3f, -30.0f, -0.0087, -92.202142, +0.5559},
-        {100.0, 0.7f, -46.0f, 0.2709, -84.454143, +0.7112},
-        {100.0, 0.6f, -42.0f, 0.5837, -81.587764, +4.9007},
-        {100.0, 0.3f, -24.0f, 0.7765, -80.190916, +5.5109},
-        {100.0, 0.9f, -48.0f, 1.4427, -72.072476, -0.2529},
-        {100.0, 0.2f, -12.0f, 2.6069, -64.915361, -1.4289},
-        {100.0, 0.8f, -36.0f, 8.9706, -55.093522, +0.0783},
-        {100.0, 0.8f, -30.0f, 13.8994, -53.295327, +2.3465},
-        {100.0, 0.8f, -18.0f, 23.6915, -51.454582, +0.6235},
-        {100.0, 0.9f,  -7.5f, 33.1003, -50.405527, -0.4754},
-        {100.0, 1.0f,  -6.0f, 34.3368, -50.382845, -0.5075},
-        {1000.0, 0.4f, -30.0f, 0.5570, -81.411229, -0.0501},
-        {1000.0, 0.6f, -36.0f, 3.2494, -72.802041, -0.0073},
-        {1000.0, 0.8f, -36.0f, 8.9865, -67.758380, -0.0895},
-        {1000.0, 0.8f, -30.0f, 13.9271, -66.683950, +0.0055},
-        {1000.0, 0.4f,  -9.0f, 15.1118, -66.685792, -0.0476},
-        {1000.0, 0.8f, -24.0f, 18.8314, -67.067362, +0.0040},
-        {1000.0, 0.8f, -12.0f, 28.5869, -66.239258, -0.0394}}};
+        {100.0, 0.7f, -46.0f, -0.0087, -84.454143, +0.7112},
+        {100.0, 0.6f, -42.0f, -0.0087, -81.587764, +4.9007},
+        {100.0, 0.3f, -24.0f, 0.0201, -80.190916, +5.5109},
+        {100.0, 0.9f, -48.0f, 0.8607, -72.072476, -0.2529},
+        {100.0, 0.2f, -12.0f, 2.4188, -64.915361, -1.4289},
+        {100.0, 0.8f, -36.0f, 8.9390, -55.093522, +0.0783},
+        {100.0, 0.8f, -30.0f, 13.8877, -53.295327, +2.3465},
+        {100.0, 0.8f, -18.0f, 23.7569, -51.454582, +0.6235},
+        {100.0, 0.9f,  -7.5f, 33.1971, -50.405527, -0.4754},
+        {100.0, 1.0f,  -6.0f, 34.4361, -50.382845, -0.5075},
+        {1000.0, 0.4f, -30.0f, -0.0087, -81.411229, -0.0501},
+        {1000.0, 0.6f, -36.0f, 3.3047, -72.802041, -0.0073},
+        {1000.0, 0.8f, -36.0f, 9.0584, -67.758380, -0.0895},
+        {1000.0, 0.8f, -30.0f, 13.9975, -66.683950, +0.0055},
+        {1000.0, 0.4f,  -9.0f, 15.1961, -66.685792, -0.0476},
+        {1000.0, 0.8f, -24.0f, 18.9321, -67.067362, +0.0040},
+        {1000.0, 0.8f, -12.0f, 28.7203, -66.239258, -0.0394}}};
 
     constexpr double kLowFrequencyBoundDb = 0.75;
     constexpr double kBroadbandGuardDb = 0.98;
@@ -14934,21 +14910,20 @@ void testFetLowFrequencyFifthHarmonicSurface()
     // referenceH5RelativeDb: the reference unit at Release .5, the Release measureFetHarmonics drives here, captured
     // 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture; previousErrorDb is
     // still what the constant term read against that capture.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the nine
-    // rows that had moved 0.02 dB or more (all but i0.9 -18 and i1.0 -6 dBFS); a tripwire for model changes, not a
-    // reference value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 11> points{{
-        {0.5f, -36.0f,  0.9484, -90.987147, +6.3542},
-        {0.8f, -48.0f,  0.9970, -88.884948, +5.2159},
-        {0.2f, -15.0f,  1.2018, -83.040411, +2.2414},
-        {0.8f, -46.0f,  1.8025, -75.539205, -0.7602},
-        {0.8f, -45.0f,  2.2973, -72.466079, -1.4404},
-        {0.6f, -36.0f,  3.2339, -69.007902, -1.1304},
-        {0.2f,  -6.0f,  6.9784, -63.150014, +0.0256},
-        {0.9f, -36.0f,  9.9393, -60.754836, +0.8281},
-        {0.8f, -30.0f, 13.8994, -59.678216, +2.7093},
-        {0.9f, -18.0f, 24.6525, -57.669255, +0.9463},
-        {1.0f,  -6.0f, 34.3368, -56.734153, +0.1356}}};
+        {0.5f, -36.0f,  0.1889, -90.987147, +6.3542},
+        {0.8f, -48.0f,  0.2485, -88.884948, +5.2159},
+        {0.2f, -15.0f,  0.5223, -83.040411, +2.2414},
+        {0.8f, -46.0f,  1.3630, -75.539205, -0.7602},
+        {0.8f, -45.0f,  2.0244, -72.466079, -1.4404},
+        {0.6f, -36.0f,  3.1743, -69.007902, -1.1304},
+        {0.2f,  -6.0f,  6.9750, -63.150014, +0.0256},
+        {0.9f, -36.0f,  9.9088, -60.754836, +0.8281},
+        {0.8f, -30.0f, 13.8877, -59.678216, +2.7093},
+        {0.9f, -18.0f, 24.7214, -57.669255, +0.9463},
+        {1.0f,  -6.0f, 34.4361, -56.734153, +0.1356}}};
 
     constexpr double kBoundDb = 0.20;
     double worstError = 0.0;
@@ -15003,20 +14978,19 @@ void testFetBroadbandFifthHarmonicSurface()
         double referenceH5RelativeDb;
         double previousErrorDb;          // after the fitted low-T5 path
     };
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the six
-    // rows that had moved 0.02 dB or more (i0.7 -36 dBFS and the five from i0.6 -18 dBFS on); a tripwire for model
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
     // changes, not a reference value.
     constexpr std::array<Point, 10> points{{
-        {0.2f, -12.0f,  2.6305, -86.169521, -3.5774},
-        {0.6f, -36.0f,  3.2496, -84.117415, -3.7298},
-        {0.7f, -36.0f,  5.0584, -80.818005, -3.7525},
-        {0.8f, -36.0f,  8.9830, -77.202513, -3.6191},
-        {0.4f, -12.0f, 12.6634, -75.951320, -3.5684},
-        {0.6f, -18.0f, 17.7074, -74.841900, -3.6337},
-        {0.6f, -12.0f, 22.6102, -73.960898, -3.7055},
-        {0.6f,  -6.0f, 27.4795, -73.353275, -3.7455},
-        {0.8f,  -9.0f, 30.9908, -73.005279, -3.7882},
-        {0.8f,  -6.0f, 33.3708, -72.684400, -3.9067}}};
+        {0.2f, -12.0f,  2.5541, -86.169521, -3.5774},
+        {0.6f, -36.0f,  3.3047, -84.117415, -3.7298},
+        {0.7f, -36.0f,  5.2288, -80.818005, -3.7525},
+        {0.8f, -36.0f,  9.0584, -77.202513, -3.6191},
+        {0.4f, -12.0f, 12.7260, -75.951320, -3.5684},
+        {0.6f, -18.0f, 17.8033, -74.841900, -3.6337},
+        {0.6f, -12.0f, 22.7236, -73.960898, -3.7055},
+        {0.6f,  -6.0f, 27.6091, -73.353275, -3.7455},
+        {0.8f,  -9.0f, 31.1325, -73.005279, -3.7882},
+        {0.8f,  -6.0f, 33.5207, -72.684400, -3.9067}}};
 
     constexpr double kBoundDb = 0.25;
     double worstError = 0.0;
@@ -15075,17 +15049,17 @@ void testFetLowFrequencyColourSurface()
     // referenceH2RelativeDb: the reference unit at Release .5, the Release measureFetHarmonics drives here, captured
     // 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture; previousErrorDb is
     // still what the pre-Wave-9 law read against that capture.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the five
-    // rows that had moved 0.02 dB or more (all but i0.2 -36 and i0.8 -24 dBFS; the paragraph above names anchors by
-    // their earlier coordinates); a tripwire for model changes, not a reference value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value. The paragraph above names anchors
+    // by their earlier coordinates.
     constexpr std::array<Point, 7> points{{
         {0.2f, -36.0f,  -0.009, -84.247797, -0.0168},
-        {0.8f, -48.0f,   0.997, -64.590317, +1.1667},
-        {0.8f, -45.0f,   2.297, -60.547523, -1.9758},
-        {0.2f,  -6.0f,   6.978, -52.019404, -0.6102},
-        {0.6f, -24.0f,  12.773, -48.341409, +1.9464},
-        {0.8f, -24.0f,  18.791, -46.264563, +1.5999},
-        {0.8f,  -6.0f,  33.346, -40.123754, -0.4610}}};
+        {0.8f, -48.0f,   0.2485, -64.590317, +1.1667},
+        {0.8f, -45.0f,   2.0244, -60.547523, -1.9758},
+        {0.2f,  -6.0f,   6.9750, -52.019404, -0.6102},
+        {0.6f, -24.0f,  12.7538, -48.341409, +1.9464},
+        {0.8f, -24.0f,  18.8325, -46.264563, +1.5999},
+        {0.8f,  -6.0f,  33.4510, -40.123754, -0.4610}}};
 
     // Set by what it has to catch. The law this replaced read 2.07 dB out at
     // 100 Hz and 1.97 at the third anchor; the campaign's harmonic gate is
