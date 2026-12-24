@@ -73,7 +73,8 @@ struct Loop
     // can deliver.
     static constexpr double kMaximumDrive = 1.0e5;
 
-    static constexpr int kSolverSteps = 2;
+    // How charged() gets to the voltage. (FET BLUE keeps the two steps its tables were proved with.)
+    enum class Solver { TwoNewtonSteps, HalleySteps };
 
     // The knobs' own share: the detector's gain over its value at the nominal positions, which the colour reads too.
     double knobGain = 1.0;
@@ -135,7 +136,7 @@ struct Loop
     // had no knee towards the fast one (`straight`). So the references: their gain, read a sample at a time from hits of up
     // to 30 dB, is this within 0.02 dB from Attack .75 up and within 0.1 below, with one resistor for FET BLACK's four
     // single Ratios (2026-12-23).
-    template <class L>
+    template <class L, Solver Method>
     typename L::D charged(typename L::D over, typename L::D volts, typename L::D x, typename L::D node) const noexcept
     {
         using D = typename L::D;
@@ -150,20 +151,43 @@ struct Loop
         // Up to 1 V there is no law, and the voltage follows outright.
         const D flat = K(0.5) * (held + level);
         const auto below = flat < K(1.0);
-        // Past that, Newton's method on the voltage's logarithm, down from where it would go if only the law took the rise.
-        const D goal = lanes::lanemath::log(level) + nepers<L>(x);
-        const D law = vmax(goal - lanes::lanemath::log(vmax(twice, K(2.0)) - held), K(0.0));
+        // Past that, the voltage's logarithm, down from where it would go if only the law took the rise.
+        const D start = nepers<L>(x), goal = lanes::lanemath::log(level) + start;
+        const D from = vmax(twice, K(2.0)), aboveStart = from - held;
+        const D law = vmax(goal - lanes::lanemath::log(aboveStart), K(0.0));
         D at = L::sel(law < K(lineOffset), lanes::vsqrt(law * K(1.0 / kneeCurve)), (law + K(lineOffset)) * K(1.0 / slope));
-        for (int i = 0; i < kSolverSteps; ++i)
+        if constexpr (Method == Solver::TwoNewtonSteps)
+            for (int i = 0; i < 2; ++i)
+            {
+                const D v = K(2.0) * lanes::lanemath::exp(at), above = v - held;
+                at = at + (goal - nepers<L>(at) - lanes::lanemath::log(above)) / (bend(at) + v / above);
+            }
+        else
         {
-            const D v = K(2.0) * lanes::lanemath::exp(at), above = v - held;
-            at = at + (goal - nepers<L>(at) - lanes::lanemath::log(above)) / (bend(at) + v / above);
+            // Or from where the tangent leads, if that is lower. From there one step that counts with the curvature is
+            // enough, but for the few samples of a hit where it still moves the reduction by a quarter of a dB: they take
+            // another. That is within 8e-4 dB of the exact voltage's reduction on synthetic music at every Ratio of FET
+            // BLACK, two steps of Newton's within 8e-3.
+            constexpr double kFarNepers = 0.03;
+            const D rise = vmax(law - start, K(0.0));
+            at = vmin(at, vmax(x, K(0.0)) + rise * aboveStart / (bend(x) * aboveStart + from));
+            const auto stepFrom = [&](D here) noexcept {
+                const D v = K(2.0) * lanes::lanemath::exp(here), above = v - held;
+                const D miss = goal - nepers<L>(here) - lanes::lanemath::log(above), steepness = bend(here) * above + v;
+                const D curvature = L::sel(here < K(kneeNepers), K(2.0 * kneeCurve), K(0.0)) * above * above - v * held;
+                const D square = steepness * steepness;
+                return K(2.0) * miss * steepness * above / vmax(K(2.0) * square + miss * curvature, square);
+            };
+            const D step = stepFrom(at);
+            at = at + step;
+            const auto far = lanes::vabs(step) * K(slope) > K(kFarNepers);
+            if (L::any(far)) at = at + L::sel(far, stepFrom(at), K(0.0));
         }
         return vmax(L::sel(below, flat / volts, lanes::lanemath::exp(at - x)), K(1.0));
     }
 
     // One sample: `own` and `partner` are what the detectors read ahead of the gain (partner null: unlinked).
-    template <class L>
+    template <class L, Solver Method>
     void advance(State<L>& s, typename L::D own, const typename L::D* partner) const noexcept
     {
         using D = typename L::D;
@@ -184,7 +208,7 @@ struct Loop
         if (L::any(charging))
         {
             const D over = L::sel(charging, level * gain / need, K(1.0));
-            const D charge = K(2.0) * volts * (charged<L>(over, volts, x, node) - K(1.0));
+            const D charge = K(2.0) * volts * (charged<L, Method>(over, volts, x, node) - K(1.0));
             const D room = vmax(K(maximumCharge) - memory - node, K(0.0));
             node = node + L::sel(charging, vmin(charge, room), K(0.0));
             volts = K(bias) + K(0.5) * (node + memory);

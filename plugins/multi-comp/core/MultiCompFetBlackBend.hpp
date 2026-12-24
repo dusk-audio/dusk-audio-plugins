@@ -94,15 +94,16 @@ inline constexpr std::array<Row, 54> kRows{{
 }};
 
 // The powers, `lowest` and `highest` at even steps from the first row to the last, straight between the rows. Read straight
-// between the steps.
+// between the steps, each of which has the way to the next with it.
 inline constexpr double kStepsPerDb = 5.0;
 inline constexpr std::size_t kSteps = static_cast<std::size_t>((kRows.back().reductionDb - kRows.front().reductionDb) * kStepsPerDb + 0.5);
 using Values = std::array<double, kValues>;
-constexpr std::array<Values, kSteps + 1> gridOf(const std::array<Row, kRows.size()>& rows)
+struct Step { Values here, rise; };
+constexpr std::array<Step, kSteps + 1> gridOf(const std::array<Row, kRows.size()>& rows)
 {
     const auto value = [&rows](std::size_t k, std::size_t v) {
         return v < kPowers ? rows[k].powers[v] : v == kPowers ? rows[k].lowest : rows[k].highest; };
-    std::array<Values, kSteps + 1> grid{};
+    std::array<Step, kSteps + 1> grid{};
     std::size_t k = 0;
     for (std::size_t i = 0; i <= kSteps; ++i)
     {
@@ -110,8 +111,10 @@ constexpr std::array<Values, kSteps + 1> gridOf(const std::array<Row, kRows.size
         while (k + 2 < rows.size() && at > rows[k + 1].reductionDb) ++k;
         const double t = (at - rows[k].reductionDb) / (rows[k + 1].reductionDb - rows[k].reductionDb);
         for (std::size_t v = 0; v < kValues; ++v)
-            grid[i][v] = value(k, v) * (1.0 - t) + value(k + 1, v) * t;
+            grid[i].here[v] = value(k, v) * (1.0 - t) + value(k + 1, v) * t;
     }
+    for (std::size_t i = 0; i < kSteps; ++i)
+        for (std::size_t v = 0; v < kValues; ++v) grid[i].rise[v] = grid[i + 1].here[v] - grid[i].here[v];
     return grid;
 }
 inline constexpr auto kGrid = gridOf(kRows);

@@ -89,6 +89,7 @@ struct FetBlackVoice
 
     static const fetCircuit::Ratio& ratio(int position) noexcept { return fetCircuit::kBlackRatios[static_cast<size_t>(position)]; }
     static bool compresses(int) noexcept { return true; }
+    static constexpr auto kSolver = fetCircuit::Loop::Solver::HalleySteps;
     static constexpr double kLetGoSeconds = 0.0;
 
     // All buttons rest further up the element's curve and play louder by it. Returns the settings; inputDb and outputDb may be
@@ -113,27 +114,21 @@ struct FetBlackVoice
         using D = typename L::D;
         namespace bend = fetBlackBend;
         constexpr double kLast = static_cast<double>(bend::kSteps) - 1.0e-6;
-        double held[bend::kValues][L::kLanes];
+        const D at = lanes::vmin(L::d(kLast), L::d(s.rest) + L::d(bend::kStepsPerDb * fetCircuit::Loop::kDbPerNeper) * reduction);
+        double held[L::kLanes][bend::kValues];
         for (int k = 0; k < L::kLanes; ++k)
         {
-            const double wanted = s.rest + bend::kStepsPerDb * fetCircuit::Loop::kDbPerNeper * L::lane(reduction, k);
-            const double at = wanted < kLast ? wanted : kLast;
-            const auto i = static_cast<size_t>(at);
-            const double way = at - static_cast<double>(i);
-            const bend::Values &here = bend::kGrid[i], &next = bend::kGrid[i + 1];
-            for (size_t v = 0; v < bend::kValues; ++v) held[v][k] = here[v] + way * (next[v] - here[v]);
+            const auto i = static_cast<size_t>(L::lane(at, k));
+            const double along = L::lane(at, k) - static_cast<double>(i);
+            const bend::Step& step = bend::kGrid[i];
+            for (size_t v = 0; v < bend::kValues; ++v) held[k][v] = step.here[v] + along * step.rise[v];
         }
-        const auto value = [&held](size_t v) noexcept { return fromLanes<L>(held[v]); };
+        const auto value = [&held](size_t v) noexcept {
+            if constexpr (L::kLanes == 1) return L::d(held[0][v]); else return L::d(held[0][v], held[1][v]); };
         const D x = lanes::vmin(lanes::vmax(y * L::d(s.scale), -value(bend::kPowers)), value(bend::kPowers + 1));
         D sum = value(bend::kPowers - 1);
         for (size_t v = bend::kPowers - 1; v-- > 0;) sum = sum * x + value(v);
         return (x + x * x * sum) * L::d(s.inverse);
-    }
-
-    template <class L>
-    static typename L::D fromLanes(const double* v) noexcept
-    {
-        if constexpr (L::kLanes == 1) return L::d(v[0]); else return L::d(v[0], v[1]);
     }
 };
 
@@ -192,6 +187,7 @@ struct FetBlueVoice
         return fetCircuit::kBlueRatios[static_cast<size_t>(std::max(position, 1) - 1)];
     }
     static bool compresses(int position) noexcept { return position != kNone; }
+    static constexpr auto kSolver = fetCircuit::Loop::Solver::TwoNewtonSteps;
     // Without a RATIO button the reduction is gone this long after, whatever Release says: so the reference, at every
     // reduction from 7 to 22 dB (2026-12-24).
     static constexpr double kLetGoSeconds = 0.05;
@@ -518,9 +514,9 @@ private:
                     D partner = own;
                     if constexpr (Groups == 2) partner = K(b.link) * read[static_cast<size_t>(1 - g)];
                     else if constexpr (L::kLanes == 2) partner = K(b.link) * L::swap(own);
-                    loop.template advance<L>(d.loop, own, &partner);
+                    loop.template advance<L, Voice::kSolver>(d.loop, own, &partner);
                 }
-                else loop.template advance<L>(d.loop, own, nullptr);
+                else loop.template advance<L, Voice::kSolver>(d.loop, own, nullptr);
                 D gain = d.loop.gain, reduction = d.loop.reduction;
                 if (b.easing != nullptr)
                 {
