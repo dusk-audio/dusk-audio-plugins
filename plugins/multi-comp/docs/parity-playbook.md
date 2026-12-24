@@ -312,6 +312,27 @@ Open on OPTO, after the hypotheses listed in the tools repo's `NOTES-LIGHT` were
 That leaves the loop 0.2 to 0.45 dB too deep 30 to 100 ms into loud 50 Hz bursts, 0.5 to 0.8 dB too deep behind a single
 loud 1 kHz cycle, and holds 16 of the readings over 1 dB (two kick clips, treble near -88 dBFS).
 
+The largest miss is a tone that starts on its negative half from silence. The detector is then held off, in the reference
+too, and the loop lets go 3 to 5 ms late. Out of 80 onsets (`polprobe.py` in the tools repo: 1 kHz and 100 Hz, both
+polarities, -0.25 to -8 dBFS, Peak Reduction 60 to 100 as the host sees it) the eight at 1 kHz, negative and Peak
+Reduction 95 or 100 are 2.5 to 6.8 dB too shallow between 4 and 25 ms. At 90 the worst is 0.9 dB, and every other onset
+is within 0.5 dB.
+
+The report-only parity groups fail 8 assertions, where release 1.0.0's first build failed none. That build was fitted to
+these fixtures; the circuits were fitted to the reference's gain and are the closer ones on music (table above). The
+bounds are unchanged:
+
+| Check | Bound | Reading |
+| --- | --- | --- |
+| Opto, high-drive attack and recovery | 1 dB | 5.9 dB: the negative onset above. Next worst 1.6 dB |
+| Opto, short-event charge | 0.75 dB | 1.8 dB on 0.35 ms events, where the test reads filter ringing; the gains agree within 0.3 dB |
+| Opto, adjacent-lobe polarity | 0.5 dB at the event's end | 0.62 dB |
+| Opto, spread of three knob rows | 0.01 dB | over it, each row within 0.05 dB |
+| Opto, ratio arc at 40 dB overshoot | 0.10 dB | 0.11 dB |
+| Opto, settled surface, 126 cells | 0.50 dB | 0.507 dB in one |
+| FET Black, H5 of 100 Hz | 0.20 dB | 0.46 dB, 91 dB below the tone |
+| FET Black, dense H3 | 3 degrees, 0.20 dB between neighbours | 4.3 degrees, 0.23 dB |
+
 How a cell is counted (owner rulings 2026-11-03): a music cell fails when its L+R, L or R rms error is over
 1.00 dB (1.00 passes); the worst 50 ms window is reported, not gated; harmonic rows count at 1.00 dB in every mode;
 two-tone IMD and the slow sweep stay a 2 dB report for OPTO. Tools: `kit/latency.py`, `kit/gates.py`,
