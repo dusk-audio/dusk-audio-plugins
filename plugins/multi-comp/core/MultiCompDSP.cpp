@@ -292,6 +292,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     vcaAudioCouplingActive = false;
     vcaVoicingActive = false;
     for (auto& f : sidechainEQ) f.prepare(sampleRate);
+    shelfTailSamples = 0;
     for (auto& band : bands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& band : sidechainBands) for (auto& v : band) v.assign(static_cast<size_t>(maxBlock), 0.0f);
     for (auto& v : multibandTargets) v.assign(static_cast<size_t>(maxBlock), 1.0f);
@@ -430,6 +431,7 @@ void MultiCompDSP::reset()
     vcaAudioCouplingActive = false;
     vcaVoicingActive = false;
     for (auto& f : sidechainEQ) f.reset();
+    shelfTailSamples = 0;
     resetCrossovers();
     for (auto& band : bands) for (auto& v : band) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& band : sidechainBands) for (auto& v : band) std::fill(v.begin(), v.end(), 0.0f);
@@ -960,6 +962,10 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             processedSidechain[ch][static_cast<size_t>(i)] = sidechainEQ[ch].process(sample);
         }
     }
+    const bool shelvesFlat = sidechainEQ[0].isFlat();
+    sidechainShaped = !shelvesFlat || shelfTailSamples > 0;
+    shelfTailSamples = shelvesFlat ? std::max(0, shelfTailSamples - nSamples)
+                                   : static_cast<int>(MultiCompSidechainEQ::kTailSeconds * sampleRate);
     truePeakDetector.setQuality(params.truePeakQuality.load(std::memory_order_relaxed) == 1
                                     ? MultiCompTruePeakDetector::Quality::High8x
                                     : MultiCompTruePeakDetector::Quality::Standard4x);
@@ -2358,7 +2364,7 @@ void MultiCompDSP::processStudioVcaRange(const float* const* in, const float* co
     // Each channel's detector level and gain. A fully linked pair whose gain computers agree (from a reset on, they
     // do) computes one gain for both. In the Mid-Side layout processBlock has encoded the audio, not the key: encode
     // it the same way (into the feed scratch, free once idleHostRateFeeds has run).
-    const bool keyed = external || !sidechainEQ[0].isFlat();
+    const bool keyed = external || sidechainShaped;
     const float* detector0 = keyed ? sc0 : in[0];
     const float* detector1 = nCh > 1 ? (keyed ? sc1 : in[1]) : detector0;
     if (keyed && midSideDetector)
@@ -2515,7 +2521,7 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
     const float* outputDb = outputDbCurve.data();
     // The detectors read the driven audio itself unless the key is another signal, or the track's own shaped by the
     // sidechain EQ.
-    const bool keyed = external || !sidechainEQ[0].isFlat();
+    const bool keyed = external || sidechainShaped;
     const bool circuit = MultiCompModes::fetCircuitRuns(mode, modeParams);
     idleHostRateFeeds(sc0, sc1, nSamples, hostSidechainDelay, midSideDetector, circuit || !keyed);
     float* key[kMaxChannels] = {keyPhases[0].data(), keyPhases[1].data()};

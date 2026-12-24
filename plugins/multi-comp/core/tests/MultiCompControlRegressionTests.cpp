@@ -109,7 +109,7 @@ constexpr Detector kDetectors[] = {{"OPTO", MultiCompMode::Opto}, {"FET BLACK 4"
     {"FET BLACK 20", MultiCompMode::FET, 3.0f}, {"FET BLACK ALL", MultiCompMode::FET, 4.0f},
     {"FET BLACK ALL MEASURED", MultiCompMode::FET, 4.0f, 1.0f}, {"VCA", MultiCompMode::VCA}, {"BUS", MultiCompMode::Bus},
     {"FET BLUE", MultiCompMode::FetBlue}, {"STUDIO VCA", MultiCompMode::StudioVCA}, {"DIGITAL", MultiCompMode::Digital}};
-std::unique_ptr<MultiCompDSP> detecting(const Detector& c, const Setup& setup)
+std::unique_ptr<MultiCompDSP> detecting(const Detector& c, const Setup& setup, double rate = kRate)
 {
     return playing(c.mode, [&](MultiCompDSP& d) {
         d.setParameter(P::OptoPeakReduction, 60.0f);
@@ -127,7 +127,7 @@ std::unique_ptr<MultiCompDSP> detecting(const Detector& c, const Setup& setup)
         d.setParameter(P::DigitalAttack, 1.0f);
         d.setParameter(P::DigitalRatio, 4.0f);
         setup(d);
-    });
+    }, rate);
 }
 
 // Every mode compressing hard enough to give Auto Makeup several dB to do, but the three the switches enter idle.
@@ -791,6 +791,89 @@ void testSidechainShelvesReachEveryDetector()
     check("a shelf leaves 0 dB without a step", step < 0.05);
 }
 
+// A shelf that goes back to 0 dB runs out in the key as it does for an external one, for the detectors that read the
+// audio itself while both are flat. They went over to it at once: up to 1.7 dB off for the 5 ms behind the change, with an
+// edge.
+// (Not FET BLACK's Measured arm, whose external key is 0.2 dB off at any setting of the shelves.)
+void testAShelfBackAtZeroRunsOut()
+{
+    constexpr size_t kChange = kBlock * 188;   // behind a peak of the tone, where the low shelf holds the most
+    const Stereo in = tone(60.0, 0.3, kChange + 4 * kBlock);
+    double worst = 0.0;
+    for (const auto& c : kDetectors)
+    {
+        if (c.mode != MultiCompMode::FET && c.mode != MultiCompMode::FetBlue && c.mode != MultiCompMode::StudioVCA) continue;
+        if (c.fetCurve != 0.0f) continue;
+        for (const P shelf : {P::ScLowGain, P::ScHighGain})
+            for (const float gain : {-12.0f, 12.0f})
+            {
+                Stereo out[2];
+                for (int external = 0; external < 2; ++external)
+                {
+                    const auto dsp = detecting(c, [&](MultiCompDSP& d) {
+                        d.setParameter(P::ExternalSidechain, static_cast<float>(external));
+                        d.setParameter(P::FetAttack, 0.02f);
+                        d.setParameter(P::StudioVcaAttack, 0.3f);
+                        d.setParameter(shelf, gain);
+                    });
+                    out[external] = play(*dsp, in, [&](size_t at) { if (at == kChange) dsp->setParameter(shelf, 0.0f); },
+                                         external != 0 ? &in : nullptr);
+                }
+                const double before = peakDb(out[1][0], kChange - kRate / 10, kChange);
+                const double off = 20.0 * std::log10(largestDifference(out[0], out[1], kChange) + 1.0e-15) - before;
+                std::printf("%-22s %s GAIN %+.0f dB to 0: %.1f dB under the tone off an external key\n", c.name,
+                            shelf == P::ScLowGain ? "LOW" : "HIGH", gain, -off);
+                worst = std::max(worst, std::pow(10.0, off / 20.0));
+            }
+    }
+    check("a shelf that goes back to 0 dB runs out in the key", worst < 1.0e-3);
+
+    // A new start in the middle of that has nothing left to run out.
+    bool afresh = true;
+    for (const auto& c : kDetectors)
+    {
+        const auto used = detecting(c, [](MultiCompDSP& d) { d.setParameter(P::ScLowGain, 12.0f); });
+        play(*used, in);
+        used->setParameter(P::ScLowGain, 0.0f);
+        play(*used, tone(60.0, 0.3, kBlock));
+        used->prepare(kRate, kBlock);
+        afresh = afresh && play(*used, in) == play(*detecting(c, [](MultiCompDSP&) {}), in);
+    }
+    check("a shelf's tail does not outlast a new start", afresh);
+}
+
+// The corner of a shelf at 0 dB changes nothing, at any rate. A flat high shelf can round and then always holds a little
+// (5e-6 at a 2.5 kHz corner and 192 kHz); taken for the tail of a shelf that was off 0 dB, that switched FET BLACK's
+// Measured arm between the key and the audio from block to block, 67 dB under this audio.
+void testAFlatShelfsCornerChangesNothing()
+{
+    double worst = -300.0;
+    for (const double rate : {48000.0, 96000.0, 192000.0})
+    {
+        // Two tones that go loud and soft, the right channel 3 dB down: the detectors keep moving.
+        Stereo in = tone(300.0, 0.3, static_cast<size_t>(rate) / kBlock * kBlock, rate);
+        const Stereo second = tone(1370.0, 0.2, in[0].size(), rate);
+        for (size_t i = 0; i < in[0].size(); ++i)
+        {
+            const float level = std::fmod(static_cast<double>(i) / rate, 0.25) < 0.1 ? 1.0f : 0.2f;
+            in[0][i] = level * (in[0][i] + second[0][i]);
+            in[1][i] = 0.7f * in[0][i];
+        }
+        for (const auto& c : kDetectors)
+        {
+            Stereo out[2];
+            for (int low = 0; low < 2; ++low)
+                out[low] = play(*detecting(c, [&](MultiCompDSP& d) { d.setParameter(P::ScHighFreq, low != 0 ? 2500.0f : 8000.0f); },
+                                           rate), in);
+            const double off = 20.0 * std::log10(largestDifference(out[0], out[1]) + 1.0e-15) - peakDb(out[0][0], 0, in[0].size());
+            if (off > -100.0) std::printf("%-22s %3.0f kHz: %.1f dB under the audio\n", c.name, rate / 1000.0, -off);
+            worst = std::max(worst, off);
+        }
+    }
+    std::printf("A flat shelf's corner: %.1f dB under the audio at most\n", -worst);
+    check("the corner of a shelf at 0 dB changes nothing", worst < -100.0);
+}
+
 // The sidechain EQ and TRUE PEAK move both channels of a fully linked pair alike. FET BLACK's All buttons played them to
 // the quieter channel only.
 void testKeyControlsKeepTheImage()
@@ -849,6 +932,8 @@ int main(int argc, char** argv)
     if (selected("--aliased")) testAliasedBuffersPlayAsSeparateOnes();
     if (selected("--key-timing")) testExternalKeyDetectsWithTheAudio();
     if (selected("--key-shelves")) testSidechainShelvesReachEveryDetector();
+    if (selected("--key-shelf-tail")) testAShelfBackAtZeroRunsOut();
+    if (selected("--key-shelf-corner")) testAFlatShelfsCornerChangesNothing();
     if (selected("--key-image")) testKeyControlsKeepTheImage();
     if (ran == 0)
     {

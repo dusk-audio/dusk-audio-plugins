@@ -380,6 +380,8 @@ public:
     void reset() noexcept { low.reset(); high.reset(); }
     // Both shelves at 0 dB: the key passes as it is.
     bool isFlat() const noexcept { return lowGain == 0.0f && highGain == 0.0f; }
+    // How long a shelf set back to 0 dB still sounds: the low one at its lowest corner, 60 Hz, is down 138 dB by then.
+    static constexpr double kTailSeconds = 0.06;
 
     // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
     // below unity. A flat key skips that response; otherwise only an exact

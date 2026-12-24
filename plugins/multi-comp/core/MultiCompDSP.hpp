@@ -283,6 +283,10 @@ private:
     bool truePeakActive = false;   // the detector ran last block (an idle one restarts from rest)
     std::array<MultiCompSidechainFilter, kMaxChannels> sidechainFilters;
     bool sidechainHPActive = false;   // the high-pass ran last block (an idle one restarts from rest)
+    // The sidechain EQ shapes this block's key: a shelf is off 0 dB, or was and has not run out. The detectors that read
+    // the audio itself take the key then.
+    bool sidechainShaped = false;
+    int shelfTailSamples = 0;   // what is left of the shelves' tail (MultiCompSidechainEQ::kTailSeconds)
     std::array<vcaLaw::OutputVoicing, kMaxChannels> vcaOutputVoicing;
     bool vcaVoicingActive = false;
     std::array<vcaLaw::LowFrequencyHighPass, kMaxChannels> vcaAudioCoupling;
