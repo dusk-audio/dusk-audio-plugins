@@ -36,6 +36,8 @@
 #define DAF_PLUGIN_WANT_PROGRAMS 1
 #define DAF_PLUGIN_WANT_STATE 1
 #define DAF_PLUGIN_WANT_FULL_STATE 1
+// The size LV2's event ports ask the host for: the state goes out in one message of more than 2 KB.
+#define DAF_PLUGIN_MINIMUM_BUFFER_SIZE 8192
 #define DAF_UI_USE_CUSTOM           1
 #define DAF_UI_CUSTOM_INCLUDE_PATH  "DearImGui.hpp"
 #define DAF_UI_CUSTOM_WIDGET_TYPE   DGL_NAMESPACE::ImGuiTopLevelWidget

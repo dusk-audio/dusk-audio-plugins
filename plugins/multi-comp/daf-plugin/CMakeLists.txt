@@ -25,9 +25,6 @@ dusk_daf_embed_font(kMcFontRegular
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options(-ffp-contract=off)
 endif()
-# The plugin and its tests use the published cell constants. Standalone
-# fitting tools compile the core separately and can replace them at runtime.
-add_compile_definitions(MULTICOMP_FIXED_OPTO_CALIBRATION=1)
 daf_add_plugin(multi-comp-2
   TARGETS clap vst3 lv2 jack au
   # Keep MONOLITHIC: the UI uses the same-process meter bridge and LV2 must
@@ -56,7 +53,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/dsp")
   target_compile_features(MultiCompCoreTest PRIVATE cxx_std_17)
   add_test(NAME MultiCompCore COMMAND MultiCompCoreTest)
-  foreach(regression IN ITEMS DigitalRegression ModernRegression)
+  foreach(regression IN ITEMS DigitalRegression ModernRegression ControlRegression)
     add_executable(MultiComp${regression}Test
       ../core/tests/MultiComp${regression}Tests.cpp ../core/MultiCompDSP.cpp)
     target_include_directories(MultiComp${regression}Test PRIVATE
@@ -124,7 +121,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME MultiCompNonFinite COMMAND MultiCompNonFiniteTest)
 
   add_executable(MultiCompPluginLayerTest
-    MultiCompPluginLayerTests.cpp)
+    MultiCompPluginLayerTests.cpp ../core/MultiCompDSP.cpp)
   target_include_directories(MultiCompPluginLayerTest PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core"
@@ -235,6 +232,10 @@ if(NOT CMAKE_CROSSCOMPILING)
              COMMAND MultiCompSessionRestoreTest --vst3 "$<TARGET_FILE:multi-comp-2-vst3>")
     add_test(NAME MultiCompClapSessionRestore
              COMMAND MultiCompSessionRestoreTest --clap "$<TARGET_FILE:multi-comp-2-clap>")
+    add_test(NAME MultiCompVst3QuitWithoutShutdown
+             COMMAND MultiCompSessionRestoreTest --vst3-quit "$<TARGET_FILE:multi-comp-2-vst3>")
+    add_test(NAME MultiCompClapQuitWithoutShutdown
+             COMMAND MultiCompSessionRestoreTest --clap-quit "$<TARGET_FILE:multi-comp-2-clap>")
     if(APPLE)
       target_link_libraries(MultiCompSessionRestoreTest PRIVATE
         "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreFoundation")

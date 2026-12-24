@@ -289,7 +289,7 @@ private:
 // Designed and run in float, the shelf missed its own response by up to 0.03 dB at 48 kHz, 0.17 dB at 192, 0.77 dB at
 // 384 and 8.9 dB at 768; designed in double with the coefficients rounded to float, still 0.56 and 3.98 dB. With double
 // coefficients and state it holds within 2e-7 dB at every rate to 768 kHz. The high shelf's corner (2 kHz and up) is
-// far enough above that its float design stays within 1e-3 dB at all of them. Normalised by division, so at 0 dB the
+// far enough above that float coefficients cost it under 1e-3 dB there. Normalised by division, so at 0 dB the
 // section is the exact identity (b0 = 1, b1 = a1, b2 = a2), as the float design is at the default 100 Hz.
 inline BiquadCoeffsDouble sidechainLowShelfCoeffs(double fs, float frequency, float gainDb) noexcept
 {
@@ -308,6 +308,15 @@ inline BiquadCoeffsDouble sidechainLowShelfCoeffs(double fs, float frequency, fl
     const double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw);
     const double a2 = (A + 1.0) + (A - 1.0) * cosw - sqA2a;
     return {b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0};
+}
+
+// The sidechain EQ's high shelf, S = 1. Its corner reaches 16 kHz at the host rate, where a bilinear shelf squeezes the
+// rise against Nyquist (3.6 dB off the analogue shelf at 20 kHz at a 44.1 kHz rate): matched to the analogue magnitude
+// instead. At 0 dB the shelf is flat.
+inline BiquadCoeffs sidechainHighShelfCoeffs(double fs, float frequency, float gainDb) noexcept
+{
+    return gainDb != 0.0f ? Biquad::matchedShelf(fs, frequency, gainDb, std::sqrt(0.5), true)
+                          : Biquad::shelfSlope1(fs, frequency, gainDb, true);
 }
 
 // The sidechain EQ's low shelf section: TDF-II in double, DoubleBiquad's arithmetic, with the state exposed so the
@@ -364,11 +373,15 @@ public:
         if (std::abs(f - highFrequency) > 0.001f || std::abs(g - highGain) > 0.001f)
         {
             highFrequency = f; highGain = g;
-            high.setCoeffs(Biquad::shelfSlope1(sampleRate, f, g, true));
+            high.setCoeffs(sidechainHighShelfCoeffs(sampleRate, f, g));
         }
     }
     float process(float input) noexcept { return high.process(low.process(input)); }
     void reset() noexcept { low.reset(); high.reset(); }
+    // Both shelves at 0 dB: the key passes as it is.
+    bool isFlat() const noexcept { return lowGain == 0.0f && highGain == 0.0f; }
+    // How long a shelf set back to 0 dB still sounds: the low one at its lowest corner, 60 Hz, is down 138 dB by then.
+    static constexpr double kTailSeconds = 0.06;
 
     // At 0 dB the float high shelf can round a0 * (1 / a0) one ulp
     // below unity. A flat key skips that response; otherwise only an exact
@@ -381,7 +394,7 @@ public:
             const auto state = section.state();
             return c.b0 == 1 && c.b1 == c.a1 && c.b2 == c.a2 && state.first == 0 && state.second == 0;
         };
-        if (allowFlatKey && lowGain == 0.0f && highGain == 0.0f)
+        if (allowFlatKey && isFlat())
         {
             const auto lo = low.state();
             const auto hi = high.state();
@@ -453,51 +466,78 @@ private:
     Biquad high;
 };
 
+// FET BLACK's TRANSIENT: what the reduction (dB) is divided by, at least 1, while a hit stands out over what came before
+// it (a fast envelope over a slow one).
 class MultiCompTransientShaper
 {
 public:
     void prepare(double rate) noexcept
     {
-        sampleRate = rate > 0.0 ? rate : 44100.0;
-        setRate(sampleRate);
+        setRate(rate);
         reset();
     }
 
     void setRate(double rate) noexcept
     {
-        sampleRate = rate > 0.0 ? rate : 44100.0;
-        fastAttack = std::exp(-1.0f / (0.0005f * static_cast<float>(sampleRate)));
-        fastRelease = std::exp(-1.0f / (0.020f * static_cast<float>(sampleRate)));
-        slowAttack = std::exp(-1.0f / (0.010f * static_cast<float>(sampleRate)));
-        slowRelease = std::exp(-1.0f / (0.100f * static_cast<float>(sampleRate)));
-        holdSamples = static_cast<int>(0.005f * static_cast<float>(sampleRate));
+        const float sampleRate = static_cast<float>(rate > 0.0 ? rate : 44100.0);
+        const auto coefficient = [sampleRate](float seconds) noexcept { return std::exp(-1.0f / (seconds * sampleRate)); };
+        fastAttack = coefficient(0.0005f);
+        fastRelease = coefficient(0.020f);
+        slowAttack = coefficient(0.010f);
+        slowRelease = coefficient(0.100f);
+        divisorRelease = coefficient(0.030f);
+        fadeSamples = std::max(1, static_cast<int>(0.050f * sampleRate));
     }
 
-    float process(float input, int channel, float sensitivity) noexcept
+    // The divisor with TRANSIENT at `amount` (0 to 100). It ripples with the cycle of a low tone, so it is for a
+    // reduction that has the gain cell's timing still ahead of it.
+    float process(float input, int channel, float amount) noexcept
     {
-        if (channel < 0 || channel >= 2) return 1.0f;
-        auto& state = channels[static_cast<size_t>(channel)];
+        auto& state = channels[static_cast<size_t>(channel & 1)];
         const float absolute = std::abs(input);
         state.fast = absolute > state.fast ? fastAttack * state.fast + (1.0f - fastAttack) * absolute
                                             : fastRelease * state.fast + (1.0f - fastRelease) * absolute;
         state.slow = absolute > state.slow ? slowAttack * state.slow + (1.0f - slowAttack) * absolute
                                            : slowRelease * state.slow + (1.0f - slowRelease) * absolute;
-        if (absolute > state.peak) { state.peak = absolute; state.hold = holdSamples; }
-        else if (state.hold > 0) --state.hold;
-        else state.peak *= 0.9995f;
+        float share = std::clamp(amount / 100.0f, 0.0f, 1.0f);
+        if (state.warmUp > 0)
+        {
+            --state.warmUp;
+            share *= std::max(0.0f, 1.0f - static_cast<float>(state.warmUp) / static_cast<float>(fadeSamples));
+        }
         const float ratio = state.slow > 0.0001f ? state.fast / state.slow : 1.0f;
-        const float amount = std::clamp(sensitivity / 100.0f, 0.0f, 1.0f);
-        return ratio > 1.0f ? 1.0f + std::min((ratio - 1.0f) * 2.0f, 2.0f) * amount : 1.0f;
+        return ratio > 1.0f ? 1.0f + std::min((ratio - 1.0f) * 2.0f, 2.0f) * share : 1.0f;
+    }
+
+    // The same for a reduction that goes straight onto the audio: up in 0.5 ms and down over 30 ms, which holds it over
+    // the cycle of a low note without holding it over the body of a hit. A 50 Hz tone at -12 dBFS and TRANSIENT 100 has
+    // 1.8 % distortion (0.9 % at 0); with the ripple left in, 11.6 %.
+    float processSmoothed(float input, int channel, float amount) noexcept
+    {
+        const float target = process(input, channel, amount);
+        float& divisor = channels[static_cast<size_t>(channel & 1)].divisor;
+        divisor = target + (divisor - target) * (target > divisor ? fastAttack : divisorRelease);
+        return divisor;
     }
 
     void reset() noexcept { for (auto& state : channels) state = Channel{}; }
 
+    // Instead of process() while TRANSIENT is at 0, and where the mode is entered. Envelopes that start from rest in the
+    // middle of the signal read it as a hit: from here they follow it for 50 ms before they act, then fade in over 50.
+    void idle() noexcept
+    {
+        for (auto& state : channels)
+        {
+            state = Channel{};
+            state.warmUp = 2 * fadeSamples;
+        }
+    }
+
 private:
-    struct Channel { float fast = 0.0f, slow = 0.0f, peak = 0.0f; int hold = 0; };
-    double sampleRate = 44100.0;
+    struct Channel { float fast = 0.0f, slow = 0.0f, divisor = 1.0f; int warmUp = 0; };
     std::array<Channel, 2> channels{};
-    float fastAttack = 0.0f, fastRelease = 0.0f, slowAttack = 0.0f, slowRelease = 0.0f;
-    int holdSamples = 0;
+    float fastAttack = 0.0f, fastRelease = 0.0f, slowAttack = 0.0f, slowRelease = 0.0f, divisorRelease = 0.0f;
+    int fadeSamples = 1;
 };
 
 class MultiCompTruePeakDetector
@@ -537,20 +577,45 @@ private:
     int oversamplingFactor = 4;
     std::array<std::array<float, TAPS_PER_PHASE>, 4> coefficients4{};
     std::array<std::array<float, TAPS_PER_PHASE>, 8> coefficients8{};
+    // Each phase is a 12-tap Kaiser-windowed sinc (beta 6) that reads phase / phases of a sample after tap 5, scaled to
+    // unity gain at DC: with any other gain a steady level would read as another one.
+    static double bessel0(double x) noexcept
+    {
+        double sum = 1.0, term = 1.0;
+        for (int k = 1; k < 32; ++k)
+        {
+            term *= (x * 0.5 / k) * (x * 0.5 / k);
+            sum += term;
+        }
+        return sum;
+    }
+    template <size_t phases>
+    static std::array<std::array<float, TAPS_PER_PHASE>, phases> interpolator() noexcept
+    {
+        constexpr double pi = 3.14159265358979323846, beta = 6.0, half = TAPS_PER_PHASE * 0.5;
+        std::array<std::array<float, TAPS_PER_PHASE>, phases> table{};
+        for (size_t phase = 0; phase < phases; ++phase)
+        {
+            std::array<double, TAPS_PER_PHASE> taps{};
+            double sum = 0.0;
+            for (size_t i = 0; i < taps.size(); ++i)
+            {
+                const double t = static_cast<double>(i) - (half - 1.0)
+                    - static_cast<double>(phase) / static_cast<double>(phases);
+                const double window = bessel0(beta * std::sqrt(std::max(0.0, 1.0 - (t / half) * (t / half)))) / bessel0(beta);
+                taps[i] = (std::abs(t) < 1.0e-12 ? 1.0 : std::sin(pi * t) / (pi * t)) * window;
+                sum += taps[i];
+            }
+            for (size_t i = 0; i < taps.size(); ++i) table[phase][i] = static_cast<float>(taps[i] / sum);
+        }
+        return table;
+    }
     void initialize() noexcept
     {
-        coefficients4[0] = {{0.0000f,-0.0015f,0.0076f,-0.0251f,0.0700f,-0.3045f,0.9722f,0.3045f,-0.0700f,0.0251f,-0.0076f,0.0015f}};
-        coefficients4[1] = {{-0.0005f,0.0027f,-0.0105f,0.0330f,-0.1125f,0.7265f,0.7265f,-0.1125f,0.0330f,-0.0105f,0.0027f,-0.0005f}};
-        coefficients4[2] = {{0.0015f,-0.0076f,0.0251f,-0.0700f,0.3045f,0.9722f,-0.3045f,0.0700f,-0.0251f,0.0076f,-0.0015f,0.0000f}};
-        coefficients4[3] = {{-0.0010f,0.0055f,-0.0178f,0.0514f,-0.1755f,0.8940f,0.5260f,-0.0900f,0.0280f,-0.0092f,0.0023f,-0.0003f}};
-        coefficients8[0] = {{0.0000f,-0.0008f,0.0038f,-0.0126f,0.0350f,-0.1523f,0.9861f,0.1523f,-0.0350f,0.0126f,-0.0038f,0.0008f}};
-        coefficients8[1] = {{-0.0002f,0.0011f,-0.0045f,0.0147f,-0.0503f,0.3245f,0.9352f,0.0650f,-0.0175f,0.0063f,-0.0019f,0.0003f}};
-        coefficients8[2] = {{-0.0004f,0.0020f,-0.0078f,0.0245f,-0.0837f,0.5405f,0.8415f,-0.0180f,0.0030f,0.0000f,-0.0005f,0.0000f}};
-        coefficients8[3] = coefficients4[1];
-        coefficients8[4] = {{0.0000f,-0.0005f,0.0000f,0.0030f,-0.0180f,0.8415f,0.5405f,-0.0837f,0.0245f,-0.0078f,0.0020f,-0.0004f}};
-        coefficients8[5] = {{0.0003f,-0.0019f,0.0063f,-0.0175f,0.0650f,0.9352f,0.3245f,-0.0503f,0.0147f,-0.0045f,0.0011f,-0.0002f}};
-        coefficients8[6] = {{0.0008f,-0.0038f,0.0126f,-0.0350f,0.1523f,0.9861f,0.1523f,-0.0350f,0.0126f,-0.0038f,0.0008f,0.0000f}};
-        coefficients8[7] = {{0.0005f,-0.0028f,0.0095f,-0.0270f,0.1050f,0.9650f,0.2380f,-0.0420f,0.0137f,-0.0042f,0.0010f,-0.0001f}};
+        static const auto four = interpolator<4>();   // built once, by the first prepare()
+        static const auto eight = interpolator<8>();
+        coefficients4 = four;
+        coefficients8 = eight;
     }
 };
 
@@ -561,6 +626,17 @@ inline float interpolateOversampledSidechain(float current, float next,
     const float position = static_cast<float>(std::clamp(phase, 0, factor - 1) + 1)
                          / static_cast<float>(factor);
     return current + (next - current) * position;
+}
+
+// The mid and the side of a left and a right signal, in their place.
+inline void encodeMidSide(float* left, float* right, int n) noexcept
+{
+    for (int i = 0; i < n; ++i)
+    {
+        const float l = left[i], r = right[i];
+        left[i] = (l + r) * 0.5f;
+        right[i] = (l - r) * 0.5f;
+    }
 }
 
 // Ring-buffer index arithmetic without a per-sample integer division. Both
@@ -712,6 +788,11 @@ public:
                 phases[i * phaseCount + phase] = fn(i, phase, phases[i * phaseCount + phase]);
         downsampleBlock(phases, n, output);
     }
+    // How many samples ago what stands in phase `k` of upsampleBlock()'s newest sample went in.
+    float upsamplingDelay(int k) const noexcept
+    {
+        return useClassic ? classicStage.upsamplingDelay(k) : oversampler.upsamplingDelay(k);
+    }
     // upsampleSample() / downsampleSample() for n samples; phases interleaved,
     // getFactor() per sample. downsampleBlock() consumes `phases`.
     void upsampleBlock(const float* input, int n, float* phases) noexcept
@@ -827,9 +908,9 @@ private:
     int phaseDelaySamples = 1, phaseWritePosition = 0;
 };
 
-// An upsample-only detector feed whose phases only some modes read (the BUS
-// sidechain, the OPTO detector feeds). While no one reads it, idle() records
-// the host sample instead of filtering it; the next upsampleSample() or factor
+// An upsample-only detector feed whose phases only some modes read (BUS's and
+// the FETs' key, the OPTO detector feeds). While no one reads it, idleBlock()
+// records the host samples instead of filtering them; the next upsampled block or factor
 // change first replays the record, so the filter history, and every phase it
 // hands out afterwards, is byte-identical to one that ran throughout.
 //
@@ -853,34 +934,21 @@ public:
         catchUp();
         upsampler.setFactor(factor);
     }
-    void upsampleSample(float input, float* phases) noexcept
-    {
-        catchUp();
-        upsampler.upsampleSample(input, phases);
-    }
-    // upsampleSample() for n samples (MultiCompOversampler only); room for
-    // `maxBlock` samples is reserved by reserveBlock().
+    // n samples up (MultiCompOversampler only); room for `maxBlock` samples is
+    // reserved by reserveBlock().
     void reserveBlock(int maxBlock) { blockScratch.assign(static_cast<size_t>(Upsampler::blockScratch(std::max(1, maxBlock))), 0.0f); }
     void upsampleBlock(const float* input, int n, float* phases) noexcept
     {
         catchUp();
         upsampler.upsampleBlock(input, n, phases, blockScratch.data());
     }
-    // upsampleSample() for n samples through an upsampler that keeps its own
-    // block scratch (MultiCompAntiAliasing).
+    // n samples up through an upsampler that keeps its own block scratch
+    // (MultiCompAntiAliasing).
     void upsampleOwnBlock(const float* input, int n, float* phases) noexcept
     {
         catchUp();
         upsampler.upsampleBlock(input, n, phases);
     }
-    void idle(float input) noexcept
-    {
-        if (upsampler.getFactor() == 1) return;
-        record[static_cast<size_t>(recordWrite)] = input;
-        recordWrite = (recordWrite + 1) & kRecordMask;
-        if (recorded < kRecord) ++recorded;
-    }
-    // idle() for each of n samples.
     void idleBlock(const float* input, int n) noexcept
     {
         if (upsampler.getFactor() == 1 || n <= 0) return;
@@ -908,47 +976,6 @@ private:
     int recordWrite = 0, recorded = 0;
 };
 
-class MultiCompLookupTables
-{
-public:
-    static constexpr int kAllButtonsSize = 512;
-    void prepare() noexcept
-    {
-        constexpr float points[][2] = {{0.0f,0.0f},{1.0f,0.9f},{2.0f,1.9f},{4.0f,3.85f},{6.0f,5.8f},
-                                       {8.0f,7.8f},{10.0f,9.8f},{15.0f,14.8f},{20.0f,19.7f},{30.0f,29.5f}};
-        for (int i = 0; i < kAllButtonsSize; ++i)
-        {
-            const float over = 30.0f * static_cast<float>(i) / static_cast<float>(kAllButtonsSize - 1);
-            modern[static_cast<size_t>(i)] = over < 1.0f ? over * (0.7f + over * 0.28f) : 0.98f + (over - 1.0f) * 0.99f;
-            modern[static_cast<size_t>(i)] = std::min(modern[static_cast<size_t>(i)], 30.0f);
-            float measuredReduction = 0.0f;
-            for (int p = 0; p < 9; ++p)
-                if (over >= points[p][0] && over <= points[p + 1][0])
-                {
-                    const float t = (over - points[p][0]) / (points[p + 1][0] - points[p][0]);
-                    measuredReduction = points[p][1] + t * (points[p + 1][1] - points[p][1]);
-                    break;
-                }
-            measured[static_cast<size_t>(i)] = over > 30.0f ? 29.5f : measuredReduction;
-        }
-    }
-
-    float getAllButtonsReduction(float overThresholdDb, bool measuredCurve) const noexcept
-    {
-        // std::clamp passes NaN through; this form sends it to 0 dB and is
-        // identical to the clamp for every other value.
-        const float over = overThresholdDb >= 0.0f ? std::min(overThresholdDb, 30.0f) : 0.0f;
-        const float index = over * static_cast<float>(kAllButtonsSize - 1) / 30.0f;
-        const int i0 = static_cast<int>(index), i1 = std::min(i0 + 1, kAllButtonsSize - 1);
-        const float fraction = index - static_cast<float>(i0);
-        const auto& curve = measuredCurve ? measured : modern;
-        return curve[static_cast<size_t>(i0)] + fraction * (curve[static_cast<size_t>(i1)] - curve[static_cast<size_t>(i0)]);
-    }
-
-private:
-    std::array<float, kAllButtonsSize> modern{}, measured{};
-};
-
 inline float applyCoreDistortion(float input, DistortionType type, float amount) noexcept
 {
     if (type == DistortionType::Off || amount <= 0.0f) return input;
@@ -958,8 +985,9 @@ inline float applyCoreDistortion(float input, DistortionType type, float amount)
     {
         float threshold = std::min(0.7f / (0.5f + amount * 0.5f), 0.95f);
         const float negThreshold = threshold * 0.9f;
-        if (wet > threshold) { const float diff = wet - threshold, n = diff / (1.0f - threshold); wet = threshold + diff / (1.0f + n * n); }
-        else if (wet < -negThreshold) { const float diff = std::abs(wet) - negThreshold, n = diff / (1.0f - negThreshold); wet = -negThreshold - diff / (1.0f + n * n); }
+        // The knee tops out at full scale and holds from there: past it, diff / (1 + n * n) falls again.
+        if (wet > threshold) { const float diff = std::min(wet, 1.0f) - threshold, n = diff / (1.0f - threshold); wet = threshold + diff / (1.0f + n * n); }
+        else if (wet < -negThreshold) { const float diff = std::min(std::abs(wet), 1.0f) - negThreshold, n = diff / (1.0f - negThreshold); wet = -negThreshold - diff / (1.0f + n * n); }
     }
     else if (type == DistortionType::Clip)
     {

@@ -38,7 +38,7 @@ void forEachPresetParam(const duskaudio::MultiCompPreset& preset,
             setParameter(P::OptoLimit, preset.limitMode ? 1.0f : 0.0f);
             break;
         case 1:
-            setParameter(P::FetInput, -preset.threshold);
+            setParameter(P::FetInput, 0.0f - preset.threshold);   // 0 stays 0: its readout would show -0 as "-0.0"
             setParameter(P::FetOutput, preset.makeup);
             setParameter(P::FetAttack, preset.attack);
             setParameter(P::FetRelease, preset.release);
@@ -50,7 +50,7 @@ void forEachPresetParam(const duskaudio::MultiCompPreset& preset,
         case 4:
             // FET BLUE shares Input, Output, Attack and Release with FET BLACK; Ratio, SC Filter and Headroom are
             // its own.
-            setParameter(P::FetInput, -preset.threshold);
+            setParameter(P::FetInput, 0.0f - preset.threshold);   // 0 stays 0: its readout would show -0 as "-0.0"
             setParameter(P::FetOutput, preset.makeup);
             setParameter(P::FetAttack, preset.attack);
             setParameter(P::FetRelease, preset.release);

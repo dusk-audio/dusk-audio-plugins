@@ -34,7 +34,6 @@ public:
     {
         meanSquareIn = 0.0;
         meanSquareOut = 0.0;
-        primed = false;
         currentGain = 1.0f;
         skippedSeconds = 0.0;
         measuredSeconds = 0.0;
@@ -57,19 +56,12 @@ public:
 
         const double msIn = static_cast<double>(inRms) * inRms;
         const double msOut = static_cast<double>(outRms) * outRms;
-        if (!primed)
-        {
-            meanSquareIn = msIn;
-            meanSquareOut = msOut;
-            primed = true;
-        }
-        else
-        {
-            const double windowSeconds = std::min(measuredSeconds / kWindowGrowth, kWindowSeconds);
-            const double alpha = 1.0 - std::exp(-blockSeconds / windowSeconds);
-            meanSquareIn += alpha * (msIn - meanSquareIn);
-            meanSquareOut += alpha * (msOut - meanSquareOut);
-        }
+        // Both averages start at zero, so early on they read low, by one factor that their ratio cancels: the first
+        // window measured weighs no more than the window's length gives it.
+        const double windowSeconds = std::min(measuredSeconds / kWindowGrowth, kWindowSeconds);
+        const double alpha = 1.0 - std::exp(-blockSeconds / windowSeconds);
+        meanSquareIn += alpha * (msIn - meanSquareIn);
+        meanSquareOut += alpha * (msOut - meanSquareOut);
 
         if (meanSquareIn <= 0.0 || meanSquareOut <= 0.0)
             return currentGain;
@@ -84,7 +76,6 @@ private:
     double sampleRate = 44100.0;
     double meanSquareIn = 0.0;
     double meanSquareOut = 0.0;
-    bool primed = false;
     float currentGain = 1.0f;
     double skippedSeconds = 0.0;
     double measuredSeconds = 0.0;

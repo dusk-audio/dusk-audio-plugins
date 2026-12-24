@@ -133,9 +133,8 @@ python3 abx.py score OUT results.json
 ```
 
 Device specs (AU paths, parameter names, MC-2 mode and control indices, measured latencies) are in
-`references.py`; add a reference there, nowhere else. The exact-core lab used for OPTO (`greybox/gb_r14.py`,
-`gb_common.Cell`) wraps `OptoCell::setParams`; FET, VCA and BUS have no such hook yet, so their candidates
-go through `lab.py` (full DSP from a patched core copy, byte-exact baseline check) until one is added.
+`references.py`; add a reference there, nowhere else. Candidates of every mode go through `lab.py` (full DSP from
+a patched core copy, byte-exact baseline check).
 
 ## Per-mode starting state
 
@@ -153,6 +152,79 @@ Both point back to the cell's light-dependent time step. A term that is zero on 
 | FET BLUE | second measured FET reference | installed | `fet_ae/` in the tools repo; fixtures `MultiCompFetBlueFixtures.hpp`. Baseline 2026-11-03: 13 readings over 1.00 dB, counted per table, all the Release-1 short-event release: FIT probes 6 of 65 (worst 1.70 dB), Release-1 event table 6 of 64 (worst 2.45 dB, 50 ms after a 20 ms hit at 20:1), music 1 of 1,800 (held out, 1.149 dB by the per-channel gate); `--fet-blue` gate rows 0 of 16 (worst 0.72) and SC screen within its bound. Parked 2026-10-30, reopened by the owner 2026-11-03 | Kill test of a hold-length memory on the release time (2026-11-03) |
 | Studio VCA | measured studio VCA reference | installed | Baseline 2026-11-03 (fresh renders on the installed AU): music 0 of 540 cells over 1.00 dB (worst 0.254); 67 probe traces with no 5 ms frame over 1 dB (worst 0.938, onset samples) | Tiered ABX |
 | Digital, Multiband | none | | | Not parity targets |
+
+### December 2026: circuits instead of corrections
+
+Every analogue mode was solved again from the references' audio as a small circuit; the fitted correction tables went
+with it. This table replaces the baselines above for the modes it names. A cell is one of the survey's 30 clips at one
+setting (about a third of the settings were drawn at random and never used in a fit), its reading the rms level error of
+the critical band that differs most, over the frames in which that band is audible. "Was" is release 1.0.0's first build.
+Studio VCA was not changed; this is its first survey.
+
+| Mode | Settings | Cells | Median, dB (was) | 95 % | 99 % | Worst | Over 1 dB (was) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| OPTO | 57 | 1,710 | 0.076 (0.363) | 0.42 | 0.98 | 3.39 (6.39) | 16, 0.9 % (250) |
+| FET BLACK | 110 | 3,300 | 0.021 (0.821) | 0.18 | 0.44 | 1.15 (18.7) | 3, 0.1 % (1,536) |
+| FET BLUE | 220 | 6,600 | 0.026 (1.507) | 0.21 | 0.44 | 1.33 (16.0) | 6, 0.1 % (3,873) |
+| VCA | 37 | 1,110 | 0.012 (0.034) | 0.22 | 0.51 | 1.34 (3.52) | 2, 0.2 % (17) |
+| BUS | 63 | 1,890 | 0.018 (0.078) | 0.17 | 0.34 | 1.21 (5.33) | 1, 0.1 % (51) |
+| Studio VCA | 55 | 1,650 | 0.044 (unchanged) | 0.20 | 0.35 | 0.99 | 0 |
+
+No cell under 1 dB went over it but one (VCA at Threshold 0: 0.79 to 1.09 dB). By more than 0.02 dB, 108 of the 14,610
+that 1.0.0 was read on got worse: 9, 0, 9, 85 and 5 in the order of the table, by 0.35 dB at most.
+
+What is left over 1 dB:
+
+- **OPTO:** 11 cells of two kick clips and five at Peak Reduction 17.5. The worst has Gain at maximum and sits 51 dB below
+  full scale; the other 15 are in treble 84 to 107 dB below it.
+- **FET BLACK:** one kick clip, twice at All and once at 12:1.
+- **FET BLUE:** two RATIO buttons, five of the six with Attack at its slow stop, in treble near the audibility limit.
+
+What each mode runs now:
+
+- **OPTO** (`core/MultiCompOptoLoop.hpp`, constants `MultiCompOptoLoopLaw.hpp`): one closed loop at 88.2 kHz or above.
+  Key, sub-audio high-pass, the knob's drive on the gain of the step before, input element, two sections, dead zone, a
+  section whose capacitor is clipped hard and symmetrically, two sections, light as the square of that up to a knee and
+  in proportion above it, a cell with three traps.
+- **FET BLACK / FET BLUE** (`MultiCompFetCircuit.hpp`, `MultiCompFetStage.hpp`): one feedback loop at the host rate, the
+  amplifiers' curves oversampled. FET BLUE's element and amplifier are one curve scaled by the knobs' gain. On FET BLUE
+  and on FET BLACK's All every charging sample loses a little charge, by the reduction it lands on (tables in steps of
+  1/80 dB). FET BLACK's All on the Measured curve keeps a class of its own.
+- **BUS** (`MultiCompBusLaw.hpp`): a drive that is a straight line in amplitude, a resistor and a diode per channel into
+  one timing capacitor, releases that are ordinary resistor values.
+- **VCA** (`MultiCompVcaLaw.hpp`): one step of the mean square's logarithm per host sample; only DRIVE is oversampled.
+
+What read the circuits, worth using first next time (programs in the tools repo, `tests/programme_parity/knob_probe`):
+
+- **A constant-envelope pilot in the linked channel** (fs / 4, -60 dBFS): every sample's magnitude is the reference's
+  gain, so attack, release and the detector's waveform are read directly instead of through the audio. A level test that
+  reads a 1 ms window behind a cut-off tone reads the output filter's ringing instead: on 0.35 ms events it was off by
+  more than 1 dB where the gains agree within 0.3 dB.
+- **Solve what enters linearly.** An output curve or an averaged light law is a least-squares problem on music, not a fit.
+- **Tails outweigh onsets** in any fit on whole captures. Weighting the driven samples instead made music worse.
+
+Three mistakes the pilot and hits out of 3 s of true silence turned up on 2026-12-24, each worth a check on any new mode:
+
+- **OPTO's clip sat in the wrong place.** It limits the capacitor inside the section behind the dead zone, not what leaves
+  it. Loud 1 kHz tones that start on their negative half were up to 6.8 dB too shallow for 4 to 25 ms, and what followed
+  a single loud cycle 0.5 to 1.7 dB too deep. All 80 measured onsets are within 0.5 dB now.
+- **The pilot holds the FETs' node up by 0.05 V**, which hides where a Ratio's threshold and rest lie. Read those off hits
+  out of silence without it. It mattered for FET BLUE's pairs and not for FET BLACK.
+- **An amplifier can fall back past its crest.** FET BLACK's negative side comes to 2.41, falls to 2.32 and is held there.
+  Ours stopped at the crest: up to 4.2 dB in one treble band on clipped onsets at All.
+
+Still open: OPTO reduces a 5 kHz tone near full scale up to 1.2 dB too much. FET BLACK's single Ratios may lose charge as All
+does; that was not measured.
+
+The report-only parity groups fail 3 assertions, where release 1.0.0's first build failed none. That build was fitted to
+these fixtures; the circuits were fitted to the reference's gain and are the closer ones on music (table above). The
+bounds are unchanged:
+
+| Check | Bound | Reading |
+| --- | --- | --- |
+| Opto, short-event charge | 0.75 dB | 1.7 dB on 0.35 ms events, where the test reads filter ringing; the gains agree within 0.3 dB. From 1 ms up the worst is 0.13 dB |
+| FET Black, H5 of 100 Hz | 0.20 dB | 0.46 dB, 91 dB below the tone |
+| FET Black, dense H3 | 3 degrees | 3.8 degrees at one drive |
 
 How a cell is counted (owner rulings 2026-11-03): a music cell fails when its L+R, L or R rms error is over
 1.00 dB (1.00 passes); the worst 50 ms window is reported, not gated; harmonic rows count at 1.00 dB in every mode;

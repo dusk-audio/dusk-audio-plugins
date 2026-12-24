@@ -52,36 +52,22 @@ struct MultiCompDSPTestAccess
         return 20.0f * std::log10(std::max(dsp.autoGainSmoother.value(), 1.0e-9f));
     }
 
-    // The vintage FET envelope gain, in dB, straight off the mode state --
-    // NOT the published meter, which is smoothed and clamped. `processFET`
-    // indexes `fetBroadbandK2` at `-gainToDecibels(envelope + 0.001f)`, so the
-    // raw envelope is the only way to read that lookup's own argument.
-    static float fetEnvelopeGainDb(const MultiCompDSP& dsp, int channel) noexcept
-    {
-        return dsp.modes.fetColourGainReduction(channel);
-    }
-
-    static float fetNetGainReductionDb(const MultiCompDSP& dsp,
-                                       int channel) noexcept
+    // The FET mode's gain (dB) straight off the mode state, not the published meter, which is smoothed and clamped.
+    static float fetGainReductionDb(const MultiCompDSP& dsp, int channel) noexcept
     {
         return dsp.modes.gainReduction(MultiCompMode::FET, channel);
     }
 
-    static std::array<float, 2> fetRecoveryGains(
-        const MultiCompDSP& dsp) noexcept
-    {
-        return {{dsp.modes.fetPostBurstRecoveryGain(0),
-                 dsp.modes.fetPostBurstRecoveryGain(1)}};
-    }
-
-    // A fault arising inside a stage, the output recovery's remaining trigger (no sub-ceiling input overflows a
-    // mode since FET BLUE replaced Studio FET): FET BLUE's low section loses its corner, so its next output sample
-    // is NaN. Between blocks only, as setFetDynamicsParams requires.
+    // A fault arising inside a stage, the output recovery's remaining trigger (no sub-ceiling input overflows a mode):
+    // both of FET BLUE's channels take one sample that is not a number, which its filters keep, so its next output
+    // sample is NaN. Between blocks only.
     static void faultFetBlue(MultiCompDSP& dsp) noexcept
     {
-        auto params = FetDynamicsParams::fromArray(kFetBlueDynamicsDefaults);
-        params.lfHpFrequency = std::numeric_limits<float>::quiet_NaN();
-        dsp.modes.setFetDynamicsParams(params, 1);
+        float bad[2]{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
+        float past[2][MultiCompModes::kFetPast + 1]{};
+        float* audio[]{&bad[0], &bad[1]};
+        float* followed[]{past[0], past[1]};
+        dsp.modes.reduceFetBlock(MultiCompMode::FetBlue, 2, dsp.params, 0.0f, 1, audio, nullptr, nullptr, followed);
     }
 
     static void setFetStartupState(
@@ -135,10 +121,11 @@ static bool optoStageMatchesSamples(MultiCompModes& modes)
         constexpr int frames = 67;
         modes.prepare(48000.0, frames, factor);
         OptoStageOversampler stage;
-        stage.configure(factor, optoStageLatencyHost(48000.0), factor > 1);
+        // At 1x the key's doubler has already delayed the audio by part of the stage's latency.
+        const int waited = modes.optoKeyDoubled() ? OptoKeyDoubler::kDelay : 0;
+        stage.configure(factor, optoStageLatencyHost(48000.0) - waited, factor > 1);
         OptoSubsonicHighPass highPass;
         highPass.prepare(48000.0 * factor, kOptoPostHighPassHz, kOptoPostHighPassQ);
-        OptoStageDelay settled, meter;
         int t = 0;
         for (int n : {1, 3, 4, 31, 32, 67, 5, 64, 37})
         {
@@ -148,15 +135,10 @@ static bool optoStageMatchesSamples(MultiCompModes& modes)
             {
                 auto& feed = feeds[k];
                 feed.input = 0.23f * std::cos(0.21f * t);
-                // Start each correction after both delay lines contain only ones.
                 feed.muted = t == 42 || t == 80;
-                if (t == 86) feed.settledGain = 0.5f;
-                if (t == 154) feed.meterGain = 0.75f;
                 const float shaped = stage.process(feed.muted ? 0.0f : feed.input, optocurve::OutputCurve{});
                 const float filtered = highPass.process(shaped);
-                const float a = settled.process(feed.settledGain, stage.delaySamples());
-                const float b = meter.process(feed.meterGain, stage.delaySamples());
-                expected[k] = feed.muted ? 0.0f : filtered * a * b;
+                expected[k] = feed.muted ? 0.0f : filtered;
                 peak = std::max(peak, std::abs(expected[k]));
             }
             modes.optoStageBlock(0, feeds, n, actual);
@@ -854,6 +836,109 @@ void prepareOptoDynamicsDsp(MultiCompDSP& dsp, float peakReduction,
     dsp.prepare(48000.0, 256);
 }
 
+// PEAK REDUCTION starts to act without a step: a hot low tone, where the cell reduces most, with the knob moved by a
+// quarter at a time from where the reference leaves the signal alone.
+void testOptoPeakReductionHasNoStep()
+{
+    static constexpr int block = 256, read = 38400, count = 48000;
+    constexpr double hz = 100.0;
+    const auto level = [&](float peakReduction) {
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, peakReduction);
+        double power = 0.0;
+        for (int pos = 0; pos < count; pos += block)
+        {
+            float input[block], output[block];
+            for (int i = 0; i < block; ++i)
+                input[i] = static_cast<float>(std::sin(2.0 * kPi * hz * (pos + i) / 48000.0));
+            const float* in[]{input};
+            float* out[]{output};
+            dsp.processBlock(in, out, 1, block);
+            for (int i = 0; i < block; ++i)
+                if (pos + i >= read) power += static_cast<double>(output[i]) * output[i];
+        }
+        return 10.0 * std::log10(2.0 * power / (count - read));
+    };
+    const double untouched = level(0.0f), at10 = level(10.0f);
+    double previous = at10, step = 0.0;
+    float where = 10.0f;
+    for (float peakReduction = 10.25f; peakReduction <= 20.0f; peakReduction += 0.25f)
+    {
+        const double now = level(peakReduction);
+        if (!(std::abs(now - previous) <= step)) { step = std::abs(now - previous); where = peakReduction; }
+        previous = now;
+    }
+    std::printf("opto low PEAK REDUCTION, 100 Hz at 0 dBFS: 10 moves the level by %.4f dB, 20 by %.2f; a quarter turns it "
+                "by %.2f dB at most (at %.2f)\n", at10 - untouched, previous - untouched, step, static_cast<double>(where));
+    require(std::abs(at10 - untouched) < 0.001, "Opto leaves the signal alone at Peak Reduction 10");
+    require(step < 1.0, "Opto's Peak Reduction has no step where it starts to act");
+}
+
+void testOptoLightReductionHarmonics()
+{
+    // A 1 kHz tone from rest, read over 100 ms around 0.4 s at the Gain knob's 25: the reference's third harmonic
+    // at light reduction, where the cell's own curvature makes it and the gain ripple hardly adds to it.
+    struct Row { float peakReduction; bool limit; float inputDbfs; double thirdDbc; };
+    constexpr Row rows[]{
+        {20.0f, false, 0.0f, -30.05}, {25.0f, false, -6.0f, -40.40}, {25.0f, false, 0.0f, -36.78},
+        {30.0f, false, -12.0f, -50.75}, {30.0f, false, -6.0f, -44.35}, {30.0f, false, 0.0f, -43.09},
+        {35.0f, false, -6.0f, -49.97}, {20.0f, true, 0.0f, -30.53}, {25.0f, true, -6.0f, -40.69},
+        {25.0f, true, 0.0f, -37.83}, {30.0f, true, -6.0f, -44.97}, {30.0f, true, 0.0f, -44.69},
+        {35.0f, true, -6.0f, -50.95}};
+    static constexpr int block = 256, readStart = 16800, readLength = 4800;
+    const auto render = [&](float peakReduction, bool limit, float inputDbfs)
+    {
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, peakReduction);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoLimit, limit ? 1.0f : 0.0f);
+        const double amplitude = std::pow(10.0, inputDbfs / 20.0);
+        std::array<double, 2> sine{}, cosine{};
+        const int first = readStart + dsp.getLatencySamples();
+        for (int pos = 0; pos < first + readLength; pos += block)
+        {
+            float input[block], output[block];
+            for (int i = 0; i < block; ++i)
+                input[i] = static_cast<float>(amplitude * std::sin(2.0 * kPi * 1000.0 * (pos + i) / 48000.0));
+            const float* in[]{input};
+            float* out[]{output};
+            dsp.processBlock(in, out, 1, block);
+            for (int i = 0; i < block; ++i)
+            {
+                const int t = pos + i - first;
+                if (t < 0 || t >= readLength) continue;
+                const double window = 0.5 - 0.5 * std::cos(2.0 * kPi * (t + 0.5) / readLength);
+                for (size_t h = 0; h < 2; ++h)
+                {
+                    const double phase = 2.0 * kPi * 1000.0 * (h == 0 ? 1.0 : 3.0) * t / 48000.0;
+                    sine[h] += window * output[i] * std::sin(phase);
+                    cosine[h] += window * output[i] * std::cos(phase);
+                }
+            }
+        }
+        const double fundamental = std::hypot(sine[0], cosine[0]);
+        return std::array<double, 2>{20.0 * std::log10(fundamental * 4.0 / readLength) - inputDbfs,
+                                     20.0 * std::log10(std::hypot(sine[1], cosine[1]) / fundamental)};
+    };
+    for (const auto& row : rows)
+    {
+        const double third = render(row.peakReduction, row.limit, row.inputDbfs)[1];
+        std::printf("opto light reduction: limit=%d PR=%.0f input %.0f dBFS third harmonic %.2f dBc reference %.2f\n",
+                    row.limit ? 1 : 0, row.peakReduction, row.inputDbfs, third, row.thirdDbc);
+        require(std::abs(third - row.thirdDbc) < 1.0,
+                "Opto's third harmonic at light reduction follows the reference within 1 dB");
+    }
+    // The reference starts to compress a full-scale tone at Peak Reduction 15 and leaves it alone at 10.
+    for (const bool limit : {false, true})
+    {
+        const double loss = render(0.0f, limit, 0.0f)[0] - render(15.0f, limit, 0.0f)[0];
+        const double reference = limit ? 0.868 : 0.723;
+        std::printf("opto light reduction: limit=%d PR=15 full-scale reduction %.3f dB reference %.3f\n",
+                    limit ? 1 : 0, loss, reference);
+        require(std::abs(loss - reference) < 0.25, "Opto starts to compress at Peak Reduction 15 as the reference does");
+    }
+}
+
 constexpr int kOptoPedestalEventTraceStartMs = -5;
 constexpr int kOptoPedestalEventTraceStopMs = 400;
 constexpr size_t kOptoPedestalEventTracePoints
@@ -1508,72 +1593,60 @@ void testOptoSoftKneeParity()
     std::printf("opto soft knee: worst %.6f dB\n", worst);
 }
 
-#if defined(__aarch64__)
-void testOptoIndependentLanes()
+// The bend of a lit cell takes at most 1 / 1.59454 of its input either way, whatever the level and the reduction: past
+// that the output would change sign inside a half wave. It is below 0 only between .043 and .073 dB of reduction.
+void testOptoBendStaysBounded()
 {
-    using Cell = duskaudio::OptoCell;
-    using Pair = duskaudio::lanes::Lane2;
-    Cell cell;
-    cell.setRate(96000.0f);
-    bool independent = true;
-    for (int loud : {0, 1})
-    {
-        const int quiet = 1 - loud;
-        cell.reset();
-        const auto key = loud == 0 ? Pair::f(-0.65f, -0.16f) : Pair::f(-0.16f, -0.65f);
-        Cell::FrameT<Pair> onset{};
-        for (int i = 0; i < 6; ++i)
-            onset = cell.prepareLightT<Pair>(0, key, key, false, key, false, false, 90.0f);
-        const double active = Pair::lane(onset.reversalPower, loud);
-        const double idle = Pair::lane(onset.reversalPower, quiet);
-        std::printf("Opto reversal power active %.9g quiet %.9g\n", active, idle);
-        independent &= active > 0.0 && idle == 0.0;
-
-        // Prime unequal populations, then give both channels the same dark
-        // frame. Only one has enough stored charge to trigger a flash.
-        for (bool refill : {false, true})
+    double most = 0.0;
+    for (const float knob : {15.0f, 50.0f, 70.0f})
+        for (int k = 0; k <= 4000; ++k)
         {
-            cell.reset();
-            cell.prepareLight(0, 0, 0, 0, false, 0, false, false, refill ? 94.0f : 88.0f);
-            Cell::LightFrame initial{};
-            for (int i = 0; i < 16; ++i)
+            const float gain = std::pow(10.0f, -0.0005f * static_cast<float>(k) / 20.0f * (k < 1000 ? 1.0f : 20.0f));
+            for (double input = 0.01; input < 300.0; input *= 1.07)
             {
-                initial.light = initial.lawLight = initial.clockLight = 20000.0;
-                cell.advanceLight(loud, initial, false);
-                initial.light = initial.lawLight = initial.clockLight = refill ? 10000.0 : 1000.0;
-                cell.advanceLight(quiet, initial, false);
-            }
-            Cell scalar = cell;
-            Cell::LightFrame frame{};
-            frame.negativeOnset = refill ? 0.0 : 1.0;
-            frame.reversalPower = refill ? 0.021 : 0.010;
-            frame.refillCredit = 1.0;
-            frame.inputPower = 0.01f;
-            Cell::FrameT<Pair> pair{};
-            pair.negativeOnset = Pair::d(frame.negativeOnset);
-            pair.reversalPower = Pair::d(frame.reversalPower);
-            pair.refillCredit = Pair::d(frame.refillCredit);
-            pair.inputPower = Pair::f(frame.inputPower);
-            cell.advanceLightT<Pair>(0, pair, false);
-            for (int ch : {loud, quiet})
-            {
-                scalar.advanceLight(ch, frame, false);
-                std::printf("Opto flash refill %d channel %d paired %.9g scalar %.9g\n",
-                            refill, ch, cell.gain(ch), scalar.gain(ch));
-                independent &= std::abs(cell.gain(ch) - scalar.gain(ch)) < 1.0e-6f;
+                const double taken = duskaudio::OptoInputElement::bend(duskaudio::OptoInputElement::bendDepthAt(knob), input, gain) / input;
+                most = std::max(most, std::isfinite(taken) ? std::abs(taken) : 1.0e9);
             }
         }
-    }
-    require(independent, "Opto onset and flash gates apply independently to each channel");
+    std::printf("Opto bend: takes at most %.4f of its input\n", most);
+    require(most <= 0.6272, "the bend of a lit Opto cell stays inside its bound at every level and reduction");
 }
-#endif
 
-void testOptoReversalHistory()
+// Turning Peak Reduction sounds the same whatever the host's block size is: one pass in blocks of 512, one in 17.
+void testOptoKnobMovesAlikeInEveryBlockSize()
+{
+    constexpr int step = 8704, total = 6 * step;   // a multiple of both sizes
+    constexpr float positions[] = {30.0f, 95.0f, 40.0f, 70.0f, 55.0f, 100.0f};
+    const auto render = [&](int block) {
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, positions[0]);
+        dsp.prepare(48000.0, 512);
+        std::vector<float> in(static_cast<size_t>(total)), out(in.size());
+        for (int n = 0; n < total; ++n)
+            in[static_cast<size_t>(n)] = static_cast<float>(0.2 * std::sin(2.0 * kPi * 300.0 * n / 48000.0) + 0.2 * std::sin(2.0 * kPi * 9000.0 * n / 48000.0));
+        for (int n = 0; n < total; n += block)
+        {
+            if (n % step == 0) dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, positions[n / step]);
+            const float* inputs[] = {in.data() + n};
+            float* outputs[] = {out.data() + n};
+            dsp.processBlock(inputs, outputs, 1, block);
+        }
+        return out;
+    };
+    const std::vector<float> large = render(512), small = render(17);
+    double apart = 0.0;
+    for (size_t n = 0; n < large.size(); ++n) apart = std::max(apart, std::abs(static_cast<double>(large[n]) - small[n]));
+    std::printf("Opto knob in blocks of 512 and 17: %.3g apart at most\n", apart);
+    require(apart <= 1.0e-6, "a turned Peak Reduction moves alike in every block size");
+}
+
+void testOptoLinkedOnset()
 {
     // One side of a linked pair receives a partial 1 kHz cycle at 96 kHz.
-    duskaudio::OptoCell cell;
-    cell.setRate(96000.0f);
-    cell.setLinkWeight(1.0f);
+    duskaudio::OptoLoop loop;
+    loop.setRate(96000.0);
+    loop.setLinkWeight(1.0f);
     const auto run = [&](float peak)
     {
         std::array<float, 512> gain{};
@@ -1581,31 +1654,28 @@ void testOptoReversalHistory()
         for (size_t i = 0; i < gain.size(); ++i)
         {
             const float key = i < 88 ? peak * std::sin(2.0f * kPi * static_cast<float>(i) / 96.0f) : 0.0f;
-            const std::array<float, 2> detector{key, 0.0f};
-            const auto pair = cell.processLightPair({}, detector, true, detector, false, 87.0f);
+            const auto pair = loop.processPair({{key, 0.0f}}, false, 87.0f);
             gain[i] = pair[0];
             mismatch = std::max(mismatch, std::abs(pair[0] - pair[1]));
         }
         const float minimum = *std::min_element(gain.begin(), gain.end());
-        std::printf("Opto reversal peak %.2f minimum gain %.6f linked difference %.9g\n", peak, minimum, mismatch);
-        require(minimum < 0.5f && mismatch < 1.0e-6f,
-                "One-sided Opto reversals drive both linked channels equally");
+        std::printf("Opto linked onset peak %.2f minimum gain %.6f linked difference %.9g\n", peak, minimum, mismatch);
+        require(minimum < 0.5f && mismatch < 1.0e-6f, "a one-sided onset drives both linked Opto channels equally");
         return gain;
     };
-    cell.reset();
+    loop.reset();
     const auto fresh = run(0.66f);
-    cell.reset();
+    loop.reset();
     run(-0.66f);
-    cell.reset();
+    loop.reset();
     require(run(0.66f) == fresh, "Opto reset clears the first swing before the next burst");
 }
 
 void testOptoResetClearsSpectralAndEventState()
 {
-    testOptoReversalHistory();
-#if defined(__aarch64__)
-    testOptoIndependentLanes();
-#endif
+    testOptoLinkedOnset();
+    testOptoBendStaysBounded();
+    testOptoKnobMovesAlikeInEveryBlockSize();
     float worst = 0.0f, activePeak = 0.0f;
     for (const bool limit : {false, true})
     for (const double rate : {44100.0, 48000.0, 96000.0})
@@ -1670,6 +1740,81 @@ void testOptoResetClearsSpectralAndEventState()
     std::printf("opto reset: residual %.9g, fresh peak %.9g\n", worst, activePeak);
     require(worst == 0.0f && activePeak > 0.01f,
             "Opto reset clears spectral and event history on both active channels");
+}
+
+// Loud tones under full Peak Reduction from their first sample, 60 ms each and 2.4 s apart. The side chain's clip holds
+// the reduction back for about 10 ms when the first half wave is the one the input element leaves alone. The reduction
+// is read over 1 ms on the linked other channel, whose carrier at a quarter of the rate has the same size at every
+// sample. The figures are the reference's at 48 kHz, 4, 7, 10, 15 and 25 ms into each tone; other rates follow the
+// plug-in's own reading at 48 kHz.
+void testOptoLoudOnsetFromEitherHalfWave()
+{
+    struct Onset { double sign, levelDb; std::array<double, 5> reduction; };
+    static constexpr std::array<Onset, 5> kOnsets{{
+        {-1.0, -0.25, {{13.0, 16.8, 21.6, 26.8, 31.0}}},
+        {-1.0, -2.0, {{13.9, 18.2, 22.5, 26.9, 30.4}}},
+        {-1.0, -4.0, {{14.5, 19.0, 22.8, 26.4, 29.4}}},
+        {-1.0, -8.0, {{16.4, 20.4, 23.0, 25.4, 27.1}}},
+        {1.0, -0.25, {{23.6, 26.6, 28.4, 30.3, 32.4}}}}};
+    static constexpr std::array<double, 5> kMilliseconds{{4.0, 7.0, 10.0, 15.0, 25.0}};
+    using Readings = std::array<std::array<double, 5>, 5>;
+    const auto reductions = [](double rate) {
+        const auto samples = [rate](double milliseconds) { return static_cast<int>(std::lround(milliseconds * rate / 1000.0)); };
+        MultiCompDSP dsp;
+        prepareOptoDynamicsDsp(dsp, 100.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLink, 100.0f);
+        dsp.prepare(rate, 256);
+        const int lead = samples(200.0), each = samples(2460.0), total = lead + each * static_cast<int>(kOnsets.size());
+        std::vector<float> tone(static_cast<size_t>(total)), carrier(tone.size()), toneOut(tone.size()), carrierOut(tone.size());
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (int n = 0; n < samples(60.0); ++n)
+                tone[static_cast<size_t>(lead + each * static_cast<int>(k) + n)] = static_cast<float>(
+                    kOnsets[k].sign * std::pow(10.0, kOnsets[k].levelDb / 20.0) * std::sin(2.0 * std::acos(-1.0) * 1000.0 * n / rate));
+        for (size_t n = 0; n < carrier.size(); ++n) carrier[n] = n % 4 == 0 || n % 4 == 3 ? 0.001f : -0.001f;
+        for (int n = 0; n < total; n += 256)
+        {
+            const float* inputs[] = {tone.data() + n, carrier.data() + n};
+            float* outputs[] = {toneOut.data() + n, carrierOut.data() + n};
+            dsp.processBlock(inputs, outputs, 2, std::min(256, total - n));
+        }
+        const auto power = [&](int from) {
+            double sum = 0.0;
+            for (int n = from; n < from + samples(1.0); ++n)
+                sum += static_cast<double>(carrierOut[static_cast<size_t>(n)]) * carrierOut[static_cast<size_t>(n)];
+            return sum;
+        };
+        const int first = lead + dsp.getLatencySamples();
+        const double rest = power(first - samples(20.0));
+        Readings result{};
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (size_t m = 0; m < kMilliseconds.size(); ++m)
+                result[k][m] = 10.0 * std::log10(rest / power(first + each * static_cast<int>(k) + samples(kMilliseconds[m])));
+        return result;
+    };
+    const Readings base = reductions(48000.0);
+    double off = 0.0;
+    for (size_t k = 0; k < kOnsets.size(); ++k)
+    {
+        std::printf("Opto onset, first half wave %s, %.2f dBFS:", kOnsets[k].sign < 0.0 ? "down" : "up", kOnsets[k].levelDb);
+        for (size_t m = 0; m < kMilliseconds.size(); ++m)
+        {
+            const double error = base[k][m] - kOnsets[k].reduction[m];
+            off = std::max(off, std::isfinite(error) ? std::abs(error) : 1.0e9);
+            std::printf(" %.2f (%+.2f)", base[k][m], error);
+        }
+        std::printf(" dB\n");
+    }
+    require(off <= 1.0, "Opto takes a loud tone down as the reference does from either half wave");
+    for (const double rate : {44100.0, 88200.0, 96000.0, 176400.0, 192000.0})
+    {
+        const Readings now = reductions(rate);
+        double apart = 0.0;
+        for (size_t k = 0; k < kOnsets.size(); ++k)
+            for (size_t m = 0; m < kMilliseconds.size(); ++m)
+                apart = std::max(apart, std::isfinite(now[k][m]) ? std::abs(now[k][m] - base[k][m]) : 1.0e9);
+        std::printf("Opto onsets at %.1f kHz: at most %.3f dB from 48 kHz\n", rate / 1000.0, apart);
+        require(apart <= 0.5, "an Opto onset sounds the same at every host rate");
+    }
 }
 
 struct OptoHarmonicMeasurement
@@ -3728,6 +3873,36 @@ void testCrossoverFlatness()
     std::puts("LR4 standard magnitude flatness: 44.1/48/96 kHz, two 3-split configurations OK");
 }
 
+// The lowest corners at the highest host rates, where float coefficients put the poles off the corner they were
+// designed for: the split summed up to 0.73 dB off flat.
+void testCrossoverFlatnessAtHighRates()
+{
+    double worst = 0.0;
+    // with the corners where the float path was worst at each rate, while it ran that low
+    for (const double rate : {88200.0, 96000.0, 176400.0, 192000.0})
+        for (const float corner : {20.0f, 25.0f, 30.0f, 35.79f, 40.0f, 44.64f, 60.0f, 74.32f, 78.21f, 172.81f})
+            for (const double hz : {20.0, 30.0, 60.0})
+            {
+                DuskCrossover split;
+                split.prepare(rate, corner);
+                const int count = static_cast<int>(rate * 2.0), measure = static_cast<int>(rate);
+                double inPower = 0.0, outPower = 0.0;
+                for (int n = 0; n < count; ++n)
+                {
+                    const float x = static_cast<float>(0.25 * std::sin(2.0 * 3.14159265358979323846 * hz * n / rate));
+                    float low, high;
+                    split.processStandard(x, low, high);
+                    if (n < measure) continue;
+                    inPower += static_cast<double>(x) * x;
+                    outPower += static_cast<double>(low + high) * (low + high);
+                }
+                const double error = std::abs(10.0 * std::log10(outPower / inPower));
+                worst = std::isfinite(error) ? std::max(worst, error) : std::numeric_limits<double>::infinity();
+            }
+    std::printf("LR4 magnitude, corners of 20 to 173 Hz at 88.2 to 192 kHz: worst %.3f dB off flat\n", worst);
+    require(worst < 0.06, "a low crossover sums flat at 88.2 to 192 kHz");
+}
+
 void testStaticCurves()
 {
     const duskaudio::MultiCompMode modes[] = {
@@ -3803,6 +3978,60 @@ void configureStrongCompression(MultiCompDSP& dsp, int mode)
     }
 }
 
+// A one-sided step leaves a tail in the side chain's couplings, so the reference reduces more 170 ms after the step ends
+// than right behind its edge. Measured on the reference with a constant-envelope pilot (fs / 4, -60 dBFS) in the channel
+// linked to the step's: the mean gain over each window behind the edge. The reduction meter cannot show it: it also
+// carries a 50 ms average of what the input element takes, which decays over the same time.
+void testOptoChargesOnAfterStep()
+{
+    static constexpr int rest = 12000, step = 8192, tail = 9000, total = rest + step + tail;
+    struct Window { int from, to; float reductionDb; };
+    constexpr std::array<Window, 6> reference{{
+        {0, 256, 22.55f}, {480, 528, 22.73f}, {1440, 1488, 22.89f}, {2880, 2928, 23.15f}, {4800, 4848, 23.38f},
+        {7936, 8192, 23.56f}}};
+    const auto pilot = [](float peakReduction)
+    {
+        MultiCompDSP dsp;
+        dsp.prepare(48000.0, 256);
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, peakReduction);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::NoiseEnable, 0.0f);
+        const int latency = dsp.getLatencySamples();
+        std::vector<float> stepIn(static_cast<size_t>(total + 256)), pilotIn(stepIn.size()), a(stepIn.size()), b(stepIn.size());
+        for (int i = 0; i < static_cast<int>(stepIn.size()); ++i)
+        {
+            stepIn[static_cast<size_t>(i)] = i >= rest && i < rest + step ? 0.8f : 0.0f;
+            pilotIn[static_cast<size_t>(i)] = ((i & 3) < 2 ? 1.0e-3f : -1.0e-3f);
+        }
+        for (int at = 0; at + 256 <= static_cast<int>(stepIn.size()); at += 256)
+        {
+            const float* in[] = {stepIn.data() + at, pilotIn.data() + at};
+            float* out[] = {a.data() + at, b.data() + at};
+            dsp.processBlock(in, out, 2, 256);
+        }
+        b.erase(b.begin(), b.begin() + latency);
+        return b;
+    };
+    const auto open = pilot(0.0f), reduced = pilot(100.0f);
+    std::array<float, reference.size()> measured{};
+    for (size_t k = 0; k < reference.size(); ++k)
+    {
+        double gain = 0.0;
+        for (int i = reference[k].from; i < reference[k].to; ++i)
+        {
+            const size_t at = static_cast<size_t>(rest + step + i);
+            gain += std::abs(static_cast<double>(reduced[at]) / open[at]);
+        }
+        measured[k] = static_cast<float>(-20.0 * std::log10(gain / (reference[k].to - reference[k].from)));
+        std::printf("Opto after a step, %.1f ms: reference %.2f measured %.2f dB\n", reference[k].from / 48.0,
+                    reference[k].reductionDb, measured[k]);
+        require(std::abs(measured[k] - reference[k].reductionDb) < 0.5f,
+                "Opto's gain after a one-sided step follows the reference");
+    }
+    require(measured.back() > measured.front() + 0.5f, "Opto keeps charging after a one-sided step ends");
+}
+
 void testEnvelopeAndReset()
 {
     for (int mode = 0; mode < 8; ++mode)
@@ -3831,16 +4060,8 @@ void testEnvelopeAndReset()
         std::printf("envelope release: mode=%d attack=%.4f first=%.4f settled=%.4f\n",
                     mode, attackReduction, firstReleaseReduction, settledReleaseReduction);
         require(attackReduction < -0.5f, "envelope stimulus establishes gain reduction");
-        if (mode == static_cast<int>(duskaudio::MultiCompMode::Opto))
-        {
-            // A unipolar step leaves an input-coupling tail. The reference
-            // keeps charging after this step ends: reduction at 170 ms is
-            // greater than just after the edge. This comparison checks its
-            // direction, not an unobservable reference meter value.
-            require(settledReleaseReduction < firstReleaseReduction - 0.05f,
-                    "Opto unipolar coupling tail continues charging after the step");
-        }
-        else
+        // OPTO keeps charging after a one-sided step instead: testOptoChargesOnAfterStep() reads its gain on the audio.
+        if (mode != static_cast<int>(duskaudio::MultiCompMode::Opto))
             require(settledReleaseReduction > firstReleaseReduction + 0.05f,
                     "release returns toward unity at the configured time scale");
         dsp.reset();
@@ -4375,6 +4596,29 @@ void testTruePeakOversampledPhaseInterpolation()
     const float spread = maximum - minimum;
     std::printf("true-peak 4x detector phases: held spread 0; interpolated spread %.6f\n", spread);
     require(spread > 0.5f, "fast true-peak transient changes across oversampled detector phases");
+}
+
+// The interpolated points of a steady signal lie on it: none reads above its peak, at DC or up to 15 kHz.
+void testTruePeakReadsASteadyToneAtItsPeak()
+{
+    using Quality = duskaudio::MultiCompTruePeakDetector::Quality;
+    for (const auto quality : {Quality::Standard4x, Quality::High8x})
+        for (const double hz : {0.0, 100.0, 1000.0, 3000.0, 6000.0, 10000.0, 15000.0})
+        {
+            duskaudio::MultiCompTruePeakDetector detector;
+            detector.prepare();
+            detector.setQuality(quality);
+            const double step = 2.0 * 3.14159265358979323846 * hz / 48000.0, start = hz > 0.0 ? 0.31 : 1.5707963267948966;
+            float peak = 0.0f;
+            for (int i = 0; i < 24000; ++i)
+            {
+                const float reading = detector.processSample(static_cast<float>(0.5 * std::sin(step * i + start)), 0);
+                if (i >= 32) peak = std::max(peak, reading);
+            }
+            const double error = 20.0 * std::log10(static_cast<double>(peak) / 0.5);
+            std::printf("true peak %s, %5.0f Hz: %+.3f dB\n", quality == Quality::High8x ? "8X" : "4X", hz, error);
+            require(std::abs(error) < 0.2, "the true-peak detector reads a steady tone at its peak");
+        }
 }
 
 int detectorGainReductionOnset(int oversampling)
@@ -5686,11 +5930,29 @@ void testGoldenVectors(int selectedMode = -1)
     // mode-4 RMS .061227035 -> .059194174, peak unchanged; siblings unchanged, bound unchanged.
     // FET BLUE's creep element and the constants refitted with it (fbCreepShare, refit 8; 2026-10-29, owner's
     // approval): mode-4 RMS .059194174 -> .057669543, peak unchanged; siblings unchanged, bound unchanged.
-    // The independent 4:1 render has a first crest of 0.401740 and RMS of 0.039997.
-    constexpr float expectedRms[] = {0.041610885f, 0.021684144f,
-                                     0.057669543f, 0.161433503f, 0.172472671f, 0.213454589f};
-    constexpr float expectedPeak[] = {0.366986364f, 0.349883616f,
-                                      0.488671184f, 0.349220395f, 0.349556237f, 0.820877731f};
+    // FET BLUE's gain element bends the signal as the reference's does (MultiCompFetBlueCellLaw.hpp; 2026-12-22):
+    // mode-4 RMS .057669543 -> .057527512, peak .488671184 -> .508806050; siblings unchanged, bound unchanged. The
+    // same signal through the reference: the waveform left over falls from -16.4 to -16.6 dB in the first 4096
+    // samples and from -18.1 to -18.4 dB in the first 8192. The peak is the DC step's first sample, which the
+    // reference band-limits: there it stands 1.4 dB over the reference's, where it stood 1.0 dB over.
+    // Internal 4:1 now follows Output on the first crest. For this step the
+    // independent onset peak was 0.401740, previously 0.553540 in the core.
+    // The 4:1 attack and early gain curve moved this step/burst RMS
+    // toward the independent 0.039997 render. Keep the first crest guard.
+    // Both FET modes run the measured detector circuit (MultiCompFetCircuit.hpp; 2026-12-23): mode-1 RMS .041610885 ->
+    // .039807227, peak .366986364 -> .385402024, both nearer the reference's .039997 and .401740; mode-4 RMS .057527512
+    // -> .052062348, peak .508806050 -> .460520834, where the reference's peak is .433: 0.5 dB over, after 1.4.
+    // Siblings unchanged, bound unchanged.
+    // FET BLUE's element and amplifier are one curve of the knobs' gain, and its loop loses charge by where a sample lands
+    // (MultiCompFetBlueCellLaw.hpp, MultiCompFetCircuit.hpp; 2026-12-24): mode-4 RMS .052062348 -> .052156623, peak
+    // .460520834 -> .455457330, where the reference's peak is .433. Siblings unchanged, bound unchanged.
+    // FET BLACK's output stage holds a clipped onset as the reference does, and its loop is solved closer
+    // (MultiCompFetBlackBend.hpp, MultiCompFetCircuit.hpp; 2026-12-24): mode-1 RMS .039807227 -> .039779119, peak
+    // .385402024 -> .386699885, where the reference has .039997 and .401740. Siblings unchanged, bound unchanged.
+    constexpr float expectedRms[] = {0.039779119f, 0.021684144f,
+                                     0.052156623f, 0.161433503f, 0.172472671f, 0.213454589f};
+    constexpr float expectedPeak[] = {0.386699885f, 0.349883616f,
+                                      0.455457330f, 0.349220395f, 0.349556237f, 0.820877731f};
     std::puts("golden vectors: six JUCE-oracle modes, deterministic step/sine-burst RMS peak");
     for (size_t vectorIndex = 0; vectorIndex < std::size(modes); ++vectorIndex)
     {
@@ -5999,8 +6261,8 @@ float renderHighRateToneDb(duskaudio::MultiCompMode mode, double rate, float& pe
 // the detector phase carried from one callback to the next.
 void testOptoHighRateBandwidth()
 {
-    // Only the first tap has seen the impulse when the route changes. The
-    // delayed main lobe must agree with the destination route from startup.
+    // The route change fades out, mutes and fades in (512 samples at 192 kHz). The impulse right after it must play
+    // as through the destination route from startup: nothing of the old route is left in the path.
     const auto impulse = [](int from, int to) {
         constexpr int block = 128;
         MultiCompDSP dsp;
@@ -6013,10 +6275,12 @@ void testOptoHighRateBandwidth()
         std::array<std::array<float, block>, 2> result{};
         const float* in[]{left.data(), right.data()};
         float* out[]{result[0].data(), result[1].data()};
+        dsp.processBlock(in, out, 2, block);
+        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
+        for (int k = 0; k < 4; ++k) dsp.processBlock(in, out, 2, block);
         left.back() = 0.25f;
         dsp.processBlock(in, out, 2, block);
         left.back() = 0.0f;
-        dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
         dsp.processBlock(in, out, 2, block);
         return result;
     };
@@ -6037,7 +6301,7 @@ void testOptoHighRateBandwidth()
         std::printf("Opto route %d -> %d peak %.9g error %.9g\n", 1 - to, to, peak, error);
         routesMatch &= peak > 0.01f && error < 1.0e-5f;
     }
-    require(routesMatch, "Opto retains physical channel history across M/S switches");
+    require(routesMatch, "Opto plays the entered route alone after an M/S switch");
 
     const auto level = [](int rate, int setting, int audioHz, int keyHz) {
         constexpr int block = 127;
@@ -6149,6 +6413,12 @@ float gainReductionAfterLongRelease(duskaudio::MultiCompMode mode, double sample
     dsp.setParameter(MultiCompDSP::Parameter::DigitalThreshold, -45.0f);
     dsp.setParameter(MultiCompDSP::Parameter::DigitalRatio, 20.0f);
     dsp.setParameter(MultiCompDSP::Parameter::DigitalRelease, 5000.0f);
+    for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+    {
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -30.0f);
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 10.0f);
+        dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Release, 1000.0f);
+    }
     std::array<float, kBlock> left{}, outLeft{}, outRight{};
     const float* input[] = {left.data(), left.data()};
     float* output[] = {outLeft.data(), outRight.data()};
@@ -6176,7 +6446,7 @@ void testLongReleaseSettlesAtHighRates()
 {
     using duskaudio::MultiCompMode;
     for (const MultiCompMode mode : {MultiCompMode::FetBlue, MultiCompMode::StudioVCA,
-                                     MultiCompMode::Digital})
+                                     MultiCompMode::Digital, MultiCompMode::Multiband})
     {
         const float base = gainReductionAfterLongRelease(mode, 48000.0, 0);
         const float high = gainReductionAfterLongRelease(mode, 192000.0, 2);
@@ -7209,22 +7479,27 @@ void testOversamplingChangeIsDucked()
                 pathChanges);
 }
 
-// FET BLACK's All buttons run the feed-forward arm and every other Ratio the loop, so a Ratio change into or out of
-// All swapped a running state for another under the audio: a jump (alpha 3 known issue). It is ducked like a mode
-// switch, and the entered arm starts from rest (owner ruling 2026-11-05). At 48 and 96 kHz, 2x, blocks 32 and 256,
-// a tone into gain reduction (Input +10 dB) through 4:1 > All > 8:1 > All > 20:1 > 12:1 > All > 4:1: every change
-// into or out of All goes quiet and steps at most kModeSwitchClickBound times the larger of the two Ratios' own
-// largest steps; 20:1 > 12:1, loop to loop, stays instant (it never goes quiet); each change completes into the
-// entered Ratio's own render.
+// FET BLACK's All buttons run laws of their own, and on the Measured curve an arm of their own, so a Ratio change into
+// or out of All, or All's Curve, swapped a running state for another under the audio: a jump (alpha 3 known issue). It
+// is ducked like a mode switch, and the entered one starts from rest (owner ruling 2026-11-05). At 48 and 96 kHz, 2x,
+// blocks 32 and 256, a tone into gain reduction (Input +10 dB) through 4:1 > All > 8:1 > All > 20:1 > 12:1 > All > All
+// Measured > All > 4:1 > 4:1 Measured: every change into or out of All, or of its Curve, goes quiet and steps at most
+// kModeSwitchClickBound times the larger of the two positions' own largest steps; 20:1 > 12:1 and the Curve at 4:1,
+// which plays no part there, stay instant (they never go quiet); each change completes into the entered position's own
+// render.
 void testFetAllButtonsSwitchIsDucked()
 {
     using duskaudio::MultiCompMode;
-    constexpr int kAll = 4;
+    static constexpr int kAll = 4, kAllMeasured = 5, kFourToOneMeasured = 6;   // the positions past the Ratio's own
     constexpr float kFetInputDb = 10.0f;
-    const std::array<int, 8> ratios{{0, kAll, 1, kAll, 3, 2, kAll, 0}};
-    const auto setRatio = [](int ratio) {
-        return std::function<void(MultiCompDSP&)>([ratio](MultiCompDSP& dsp) {
+    const std::array<int, 11> positions{{0, kAll, 1, kAll, 3, 2, kAll, kAllMeasured, kAll, 0, kFourToOneMeasured}};
+    const auto armOf = [](int position) { return position == kAll || position == kAllMeasured ? position : 0; };
+    const auto setPosition = [](int position) {
+        return std::function<void(MultiCompDSP&)>([position](MultiCompDSP& dsp) {
+            const bool measured = position >= kAllMeasured;
+            const int ratio = position == kAllMeasured ? kAll : position == kFourToOneMeasured ? 0 : position;
             dsp.setParameter(MultiCompDSP::Parameter::FetRatio, static_cast<float>(ratio));
+            dsp.setParameter(MultiCompDSP::Parameter::FetCurve, measured ? 1.0f : 0.0f);
         });
     };
     float worstClick = 0.0f, worstSettled = 0.0f;
@@ -7232,33 +7507,34 @@ void testFetAllButtonsSwitchIsDucked()
     for (const double sampleRate : {48000.0, 96000.0})
     {
         const int segment = switchTestSegment(sampleRate);
-        const int total = segment * static_cast<int>(ratios.size());
+        const int total = segment * static_cast<int>(positions.size());
         const std::vector<float> input = modeSwitchTone(sampleRate, total);
-        std::array<std::vector<float>, 5> alone;
-        std::array<float, 5> ownStep{};
-        for (int ratio = 0; ratio < 5; ++ratio)
+        std::array<std::vector<float>, 7> alone;
+        std::array<float, 7> ownStep{};
+        for (int position = 0; position < 7; ++position)
         {
-            alone[static_cast<size_t>(ratio)] = renderParameterRequests(
+            alone[static_cast<size_t>(position)] = renderParameterRequests(
                 sampleRate, kOversampling2xSetting, 256, MultiCompMode::FET, {}, input, kFetInputDb,
-                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setRatio(ratio));
-            ownStep[static_cast<size_t>(ratio)] = largestStepBetween(alone[static_cast<size_t>(ratio)], 1, total);
+                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setPosition(position));
+            ownStep[static_cast<size_t>(position)]
+                = largestStepBetween(alone[static_cast<size_t>(position)], 1, total);
         }
         std::vector<ParameterRequest> requests;
-        for (size_t k = 1; k < ratios.size(); ++k)
-            requests.push_back({static_cast<int>(k) * segment, setRatio(ratios[k])});
+        for (size_t k = 1; k < positions.size(); ++k)
+            requests.push_back({static_cast<int>(k) * segment, setPosition(positions[k])});
         for (const int block : {32, 256})
         {
             const std::vector<float> out = renderParameterRequests(
                 sampleRate, kOversampling2xSetting, block, MultiCompMode::FET, requests, input, kFetInputDb,
-                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setRatio(ratios.front()));
+                ModeRenderHost::Core, ModeRenderPath::Wet, {}, setPosition(positions.front()));
             float chainClick = 0.0f, chainSettled = 0.0f;
-            for (size_t k = 1; k < ratios.size(); ++k)
+            for (size_t k = 1; k < positions.size(); ++k)
             {
-                const size_t from = static_cast<size_t>(ratios[k - 1]), to = static_cast<size_t>(ratios[k]);
+                const size_t from = static_cast<size_t>(positions[k - 1]), to = static_cast<size_t>(positions[k]);
                 const int request = static_cast<int>(k) * segment;
-                const bool throughAll = (ratios[k - 1] == kAll) != (ratios[k] == kAll);
+                const bool changesArm = armOf(positions[k - 1]) != armOf(positions[k]);
                 const bool quiet = wentQuietBetween(out, request, request + segment / 2);
-                if (throughAll)
+                if (changesArm)
                 {
                     ++allChanges;
                     if (!quiet) ++unducked;
@@ -7269,23 +7545,93 @@ void testFetAllButtonsSwitchIsDucked()
                     ++needlesslyDucked;
                 const float settled = largestDifferenceBetween(out, alone[to], request + segment / 2,
                                                                request + segment);
-                std::printf("FET All switch: %3.0f kHz block %3d ratio %zu>%zu: settled %.1e%s\n",
+                std::printf("FET All switch: %3.0f kHz block %3d position %zu>%zu: settled %.1e%s\n",
                             sampleRate / 1000.0, block, from, to, static_cast<double>(settled),
-                            throughAll ? (quiet ? " (ducked)" : " (NOT ducked)") : (quiet ? " (ducked!)" : ""));
+                            changesArm ? (quiet ? " (ducked)" : " (NOT ducked)") : (quiet ? " (ducked!)" : ""));
                 chainSettled = std::max(chainSettled, settled);
             }
-            std::printf("FET All switch: %3.0f kHz block %3d: changes into or out of All step at most %.2fx, "
+            std::printf("FET All switch: %3.0f kHz block %3d: changes into, out of or within All step at most %.2fx, "
                         "settled %.1e\n", sampleRate / 1000.0, block, chainClick, chainSettled);
             worstClick = std::max(worstClick, chainClick);
             worstSettled = std::max(worstSettled, chainSettled);
         }
     }
-    require(unducked == 0, "a FET BLACK Ratio change into or out of All is ducked");
-    require(needlesslyDucked == 0, "a FET BLACK Ratio change between loop ratios stays instant");
+    require(unducked == 0, "a FET BLACK Ratio change into or out of All, or of All's Curve, is ducked");
+    require(needlesslyDucked == 0, "a FET BLACK Ratio or Curve change between loop ratios stays instant");
     require(worstClick < kModeSwitchClickBound, "a FET BLACK Ratio change into or out of All does not click");
     require(worstSettled < kModeSwitchSettledTolerance, "a FET BLACK Ratio change completes into the entered Ratio");
-    std::printf("FET All switch: %d changes into or out of All ducked, worst step %.2fx, settled within %.1e\n",
+    std::printf("FET All switch: %d changes into, out of or within All ducked, worst step %.2fx, settled within %.1e\n",
                 allChanges, worstClick, worstSettled);
+}
+
+// A mode, or FET BLACK's arm, that is switched to must not start on what the one before it left in the anti-alias stages:
+// VCA with DRIVE and the FETs send those audio they have already reduced, at their own INPUT and Output, while the
+// entered detector reads the track. Its level 30 to 80 ms after the switch is that of the same mode entered from Studio
+// VCA, whose stages hold nothing but a delay.
+void testSwitchDoesNotDetectOnReducedAudio()
+{
+    using P = MultiCompDSP::Parameter;
+    using Mode = duskaudio::MultiCompMode;
+    struct Case { const char* name; Mode from, to; float peakDb, fetInput; };
+    constexpr Case cases[] = {
+        {"FET BLACK 4:1 to All, Measured", Mode::FET, Mode::FET, -36.0f, 20.0f},
+        {"FET BLACK 4:1 to All, Measured", Mode::FET, Mode::FET, -48.0f, 40.0f},
+        {"FET BLUE to FET BLACK All, Measured", Mode::FetBlue, Mode::FET, -36.0f, 20.0f},
+        {"FET BLACK to BUS", Mode::FET, Mode::Bus, -54.0f, 40.0f},
+        {"FET BLUE to BUS", Mode::FetBlue, Mode::Bus, -54.0f, 40.0f},
+        {"VCA with DRIVE to FET BLACK All, Measured", Mode::VCA, Mode::FET, -36.0f, 20.0f}};
+    static constexpr int block = 64, before = 48000 * 2 / block, after = 48000 / 5 / block;
+    double worst = 0.0;
+    for (const Case& c : cases)
+        for (const float oversampling : {1.0f, 2.0f})
+        {
+            const auto level = [&](Mode from) {
+                MultiCompDSP dsp;
+                dsp.setMode(static_cast<int>(from));
+                dsp.setParameter(P::Oversampling, oversampling);
+                dsp.setParameter(P::AutoMakeup, 0.0f);
+                dsp.setParameter(P::FetInput, c.fetInput);
+                dsp.setParameter(P::FetRelease, 50.0f);
+                dsp.setParameter(P::FetCurve, 1.0f);
+                dsp.setParameter(P::BusThreshold, -30.0f);
+                dsp.setParameter(P::BusRelease, 3.0f);
+                dsp.setParameter(P::VcaThreshold, 0.0f);
+                dsp.setParameter(P::VcaOutput, 20.0f);
+                dsp.setParameter(P::Distortion, c.from == Mode::VCA ? 1.0f : 0.0f);
+                dsp.setParameter(P::DistortionAmount, 30.0f);
+                dsp.prepare(48000.0, block);
+                std::array<float, block> left{}, right{}, l{}, r{};
+                double sum = 0.0;
+                int counted = 0;
+                for (int k = 0; k < before + after; ++k)
+                {
+                    if (k == before)
+                    {
+                        dsp.setMode(static_cast<int>(c.to));
+                        if (c.to == Mode::FET) dsp.setParameter(P::FetRatio, 4.0f);
+                    }
+                    for (int i = 0; i < block; ++i)
+                    {
+                        const double t = 2.0 * kPi * (k * block + i) / 48000.0;
+                        left[static_cast<size_t>(i)] = right[static_cast<size_t>(i)] = static_cast<float>(
+                            std::pow(10.0, c.peakDb / 20.0) * (0.6 * std::sin(110.0 * t) + 0.3 * std::sin(700.0 * t) + 0.1 * std::sin(3100.0 * t)));
+                    }
+                    const float* inputs[] = {left.data(), right.data()};
+                    float* outputs[] = {l.data(), r.data()};
+                    dsp.processBlock(inputs, outputs, 2, block);
+                    const int at = (k - before) * block;
+                    if (at < 1440 || at >= 3840) continue;
+                    for (const float v : l) sum += static_cast<double>(v) * v;
+                    counted += block;
+                }
+                return 10.0 * std::log10(sum / counted + 1.0e-30);
+            };
+            const double error = level(c.from) - level(Mode::StudioVCA);
+            worst = std::max(worst, std::abs(error));
+            std::printf("switch onto the track: %s at %.0f dBFS, setting %.0f: %+.3f dB\n", c.name, c.peakDb, oversampling, error);
+            require(std::abs(error) <= 0.5, "an entered mode does not detect on what the last one had reduced");
+        }
+    std::printf("switch onto the track: worst %.3f dB\n", worst);
 }
 
 // A switch between a mode a lookahead counts in (Digital and Multiband for Global Lookahead) and one it does not
@@ -8456,6 +8802,47 @@ void testSidechainLowShelfHoldsItsResponse()
     std::printf("sidechain low shelf: worst %.3e dB (bound %.0e); stereo block path bit-identical\n", worst, kBoundDb);
 }
 
+// The sidechain EQ's high shelf against the analogue S = 1 shelf it stands for, up to 20 kHz: a bilinear one is
+// squeezed against Nyquist, 3.6 dB off with its corner at 16 kHz in a 44.1 kHz session.
+void testSidechainHighShelfHoldsItsResponse()
+{
+    constexpr double pi = 3.14159265358979323846, kBoundDb = 1.3;
+    const auto analogueDb = [](double corner, double gainDb, double hz) {
+        const double A = std::pow(10.0, gainDb / 40.0), x = hz / corner, middle = 2.0 * A * x * x;
+        const double top = (1.0 - A * x * x) * (1.0 - A * x * x) + middle, bottom = (A - x * x) * (A - x * x) + middle;
+        return 10.0 * std::log10(A * A * top / bottom);
+    };
+    double worst = 0.0;
+    for (const double rate : {44100.0, 48000.0, 96000.0, 192000.0, 768000.0})
+    {
+        double rateWorst = 0.0;
+        for (const float corner : {2000.0f, 8000.0f, 16000.0f})
+            for (const float gainDb : {12.0f, -12.0f})
+                for (const double hz : {200.0, 2000.0, 5000.0, 10000.0, 15000.0, 20000.0})
+                {
+                    duskaudio::MultiCompSidechainEQ eq;
+                    eq.prepare(rate);
+                    eq.setHighShelf(corner, gainDb);   // the low shelf stays at its 0 dB default
+                    const int settle = static_cast<int>(rate * 0.01), measure = static_cast<int>(rate * 0.1);
+                    double inPower = 0.0, outPower = 0.0;
+                    for (int n = 0; n < settle + measure; ++n)
+                    {
+                        const float x = static_cast<float>(0.25 * std::sin(2.0 * pi * hz * n / rate + 0.3));
+                        const float y = eq.process(x);
+                        if (n < settle) continue;
+                        inPower += static_cast<double>(x) * x;
+                        outPower += static_cast<double>(y) * y;
+                    }
+                    const double error = 10.0 * std::log10(outPower / inPower) - analogueDb(corner, gainDb, hz);
+                    rateWorst = std::isfinite(error) ? std::max(rateWorst, std::abs(error))
+                                                     : std::numeric_limits<double>::infinity();
+                }
+        worst = std::max(worst, rateWorst);
+        std::printf("sidechain high shelf: %6.0f Hz worst %.3f dB off the analogue shelf\n", rate, rateWorst);
+    }
+    require(worst < kBoundDb, "the sidechain EQ's high shelf holds its response up to 20 kHz at every rate");
+}
+
 // Bus's own sidechain shelves run at the mode rate, in its feedback detector. The low shelf's effect on a 30 Hz tone
 // (the output level at +/-12 dB re the same render at 0 dB, where the shelf is bypassed) must not depend on the mode
 // rate it runs at: 48 kHz (48 kHz Off) and 192 / 384 / 768 kHz (192 kHz Off / 2x / 4x). The 0 dB renders themselves
@@ -8464,11 +8851,14 @@ void testSidechainLowShelfHoldsItsResponse()
 // -10.70 at 384 and -4.27 at 768. Bound: 0.02 dB. The spread alone passes a shelf that never runs (every effect 0),
 // so each effect must also move the level the way its gain asks, by at least kShelfActsDb: the shelf moves it by
 // about 10 dB, and only a shelf that does not act falls under 1.
-void testBusSidechainLowShelfAtEveryModeRate()
+// The high shelf's 16 kHz corner on a 20 kHz tone, which moves the level by about 7.5 dB: a bilinear shelf at 48 kHz
+// was up to 2.8 dB off the effect it has at 768 kHz, the matched one 0.9 dB.
+void checkBusSidechainShelfAtEveryModeRate(const char* name, MultiCompDSP::Parameter frequency,
+                                           MultiCompDSP::Parameter gain, float cornerHz, double toneHz, double kBoundDb)
 {
     constexpr double kShelfActsDb = 1.0;
     using Parameter = MultiCompDSP::Parameter;
-    const auto levelDb = [](double rate, int setting, float lowGainDb) {
+    const auto levelDb = [=](double rate, int setting, float shelfGainDb) {
         constexpr int kBlock = 512;
         MultiCompDSP dsp;
         dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Bus));
@@ -8477,8 +8867,8 @@ void testBusSidechainLowShelfAtEveryModeRate()
         dsp.setParameter(Parameter::AutoMakeup, 0.0f);
         dsp.setParameter(Parameter::SidechainHP, 0.0f);
         configureStrongCompression(dsp, static_cast<int>(duskaudio::MultiCompMode::Bus));
-        dsp.setParameter(Parameter::ScLowFreq, 60.0f);
-        dsp.setParameter(Parameter::ScLowGain, lowGainDb);
+        dsp.setParameter(frequency, cornerHz);
+        dsp.setParameter(gain, shelfGainDb);
         dsp.prepare(rate, kBlock);
         const int total = static_cast<int>(rate * 1.5), measureFrom = static_cast<int>(rate);
         std::array<float, kBlock> input{}, output{};
@@ -8490,7 +8880,7 @@ void testBusSidechainLowShelfAtEveryModeRate()
             const int n = std::min(kBlock, total - start);
             for (int i = 0; i < n; ++i)
                 input[static_cast<size_t>(i)] = static_cast<float>(
-                    0.25 * std::sin(2.0 * 3.14159265358979323846 * 30.0 * (start + i) / rate));
+                    0.25 * std::sin(2.0 * 3.14159265358979323846 * toneHz * (start + i) / rate));
             dsp.processBlock(in, out, 1, n);
             for (int i = 0; i < n; ++i)
                 if (start + i >= measureFrom)
@@ -8504,7 +8894,6 @@ void testBusSidechainLowShelfAtEveryModeRate()
     struct ModeRate { double hostRate; int setting; };
     constexpr std::array<ModeRate, 4> modeRates{{{48000.0, kOversamplingOffSetting}, {192000.0, kOversamplingOffSetting},
                                                 {192000.0, kOversampling2xSetting}, {192000.0, kOversampling4xSetting}}};
-    constexpr double kBoundDb = 0.02;
     int idle = 0;
     for (float gainDb : {12.0f, -12.0f})
     {
@@ -8515,20 +8904,32 @@ void testBusSidechainLowShelfAtEveryModeRate()
                 - levelDb(modeRate.hostRate, modeRate.setting, 0.0f);
             const int factor = modeRate.setting == kOversampling4xSetting ? 4
                 : modeRate.setting == kOversampling2xSetting ? 2 : 1;
-            // A boost into the detector compresses the 30 Hz tone harder (the level falls), a cut softer.
+            // A boost into the detector compresses the tone harder (the level falls), a cut softer.
             const bool acts = gainDb > 0.0f ? effect <= -kShelfActsDb : effect >= kShelfActsDb;
             if (!acts) ++idle;
-            std::printf("bus sidechain low shelf %+.0f dB @ 60 Hz: mode rate %6.0f Hz, 30 Hz level %+.4f dB re 0 dB%s\n",
-                        static_cast<double>(gainDb), modeRate.hostRate * factor, effect,
-                        acts ? "" : " (the shelf does not act)");
+            std::printf("bus sidechain %s shelf %+.0f dB @ %.0f Hz: mode rate %6.0f Hz, %.0f Hz level %+.4f dB re 0 dB%s\n",
+                        name, static_cast<double>(gainDb), static_cast<double>(cornerHz), modeRate.hostRate * factor, toneHz,
+                        effect, acts ? "" : " (the shelf does not act)");
             lowest = std::min(lowest, effect);
             highest = std::max(highest, effect);
         }
-        std::printf("bus sidechain low shelf %+.0f dB: spread over the mode rates %.4f dB (bound %.2f)\n",
-                    static_cast<double>(gainDb), highest - lowest, kBoundDb);
-        require(highest - lowest < kBoundDb, "Bus's sidechain low shelf acts the same at every mode rate to 768 kHz");
+        std::printf("bus sidechain %s shelf %+.0f dB: spread over the mode rates %.4f dB (bound %.2f)\n",
+                    name, static_cast<double>(gainDb), highest - lowest, kBoundDb);
+        require(highest - lowest < kBoundDb, "Bus's sidechain shelves act the same at every mode rate to 768 kHz");
     }
-    require(idle == 0, "Bus's sidechain low shelf moves the 30 Hz level the way its gain asks at every mode rate");
+    require(idle == 0, "Bus's sidechain shelves move the level the way their gain asks at every mode rate");
+}
+
+void testBusSidechainLowShelfAtEveryModeRate()
+{
+    checkBusSidechainShelfAtEveryModeRate("low", MultiCompDSP::Parameter::ScLowFreq, MultiCompDSP::Parameter::ScLowGain,
+                                          60.0f, 30.0, 0.02);
+}
+
+void testBusSidechainHighShelfAtEveryModeRate()
+{
+    checkBusSidechainShelfAtEveryModeRate("high", MultiCompDSP::Parameter::ScHighFreq, MultiCompDSP::Parameter::ScHighGain,
+                                          16000.0f, 20000.0, 1.0);
 }
 
 // The host sees one latency in every mode: each block's output is padded to the
@@ -10178,14 +10579,15 @@ FlatShelfCorners flatHighShelfCorners(double rate)
     return corners;
 }
 
-// The internal key skips its shelves while both are flat and at rest, except in Opto and at FET's Ratio All (whose
-// running outputs are unchanged) and on VCA's tilt path (which is unchanged). A 0 dB high shelf can round
-// a0 * (1 / a0) one ulp short of unity (the default 8 kHz one usually does at 48 kHz), so it matches a 0 dB shelf
-// whose coefficients are exactly unity only where the flat key is skipped. In their default settings FET, Bus and
+// The internal key skips its shelves while both are flat and at rest, except in Opto and at FET's Ratio All on the
+// Measured curve (whose running outputs are unchanged) and on VCA's tilt path (which is unchanged). A 0 dB high shelf
+// can round a0 * (1 / a0) one ulp short of unity (the default 8 kHz one usually does at 48 kHz), so it matches a 0 dB
+// shelf whose coefficients are exactly unity only where the flat key is skipped. In their default settings FET, Bus and
 // FET Blue detect without this key, so each mode then hands over to Digital, which reads it: a mode that ran the
 // inexact shelf leaves a tail that Digital cannot skip. Each case runs in stereo (both channels' shelves at once)
-// and in mono (the per-channel path). Only the internal key is skipped: the modes this skip newly covers keep both
-// shelves with an external key or True Peak, which each case turns off at the handover.
+// and in mono (the per-channel path). Only the internal key is skipped: with an external key every mode keeps both
+// shelves, and with True Peak those it acts in (Digital, but not FET, Bus and FET Blue, which detect the track without
+// it); each case turns either off at the handover.
 void testFlatKeySkipsInexactShelf()
 {
     using duskaudio::MultiCompMode;
@@ -10195,25 +10597,29 @@ void testFlatKeySkipsInexactShelf()
     constexpr int handover = 64;
     const FlatShelfCorners corners = flatHighShelfCorners(rate);
     enum class Gate { None, ExternalKey, TruePeak };
-    struct Case { MultiCompMode mode; const char* name; bool ratioAll; Gate gate; bool skipsFlatKey; };
+    enum class All { Off, Modern, Measured };   // FET BLACK's Ratio All, and its Curve
+    struct Case { MultiCompMode mode; const char* name; All all; Gate gate; bool skipsFlatKey; };
     const Case cases[]{
-        {MultiCompMode::Opto, "Opto", false, Gate::None, false},
-        {MultiCompMode::FET, "FET", false, Gate::None, true},
-        {MultiCompMode::VCA, "VCA", false, Gate::None, false},
-        {MultiCompMode::Bus, "Bus", false, Gate::None, true},
-        {MultiCompMode::FetBlue, "FET Blue", false, Gate::None, true},
-        {MultiCompMode::StudioVCA, "Studio VCA", false, Gate::None, true},
-        {MultiCompMode::Digital, "Digital", false, Gate::None, true},
-        {MultiCompMode::Multiband, "Multiband", false, Gate::None, true},
-        {MultiCompMode::FET, "FET All", true, Gate::None, false},
-        {MultiCompMode::FET, "FET external key", false, Gate::ExternalKey, false},
-        {MultiCompMode::Bus, "Bus external key", false, Gate::ExternalKey, false},
-        {MultiCompMode::FetBlue, "FET Blue external key", false, Gate::ExternalKey, false},
-        {MultiCompMode::FET, "FET True Peak", false, Gate::TruePeak, false},
-        {MultiCompMode::Bus, "Bus True Peak", false, Gate::TruePeak, false},
-        {MultiCompMode::FetBlue, "FET Blue True Peak", false, Gate::TruePeak, false}};
-    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 7,
-                  "every mode, then FET at Ratio All and both gates in each mode the skip newly covers");
+        {MultiCompMode::Opto, "Opto", All::Off, Gate::None, false},
+        {MultiCompMode::FET, "FET", All::Off, Gate::None, true},
+        {MultiCompMode::VCA, "VCA", All::Off, Gate::None, false},
+        {MultiCompMode::Bus, "Bus", All::Off, Gate::None, true},
+        {MultiCompMode::FetBlue, "FET Blue", All::Off, Gate::None, true},
+        {MultiCompMode::StudioVCA, "Studio VCA", All::Off, Gate::None, true},
+        {MultiCompMode::Digital, "Digital", All::Off, Gate::None, true},
+        {MultiCompMode::Multiband, "Multiband", All::Off, Gate::None, true},
+        {MultiCompMode::FET, "FET All", All::Modern, Gate::None, true},
+        {MultiCompMode::FET, "FET All, Measured", All::Measured, Gate::None, false},
+        {MultiCompMode::FET, "FET external key", All::Off, Gate::ExternalKey, false},
+        {MultiCompMode::Bus, "Bus external key", All::Off, Gate::ExternalKey, false},
+        {MultiCompMode::FetBlue, "FET Blue external key", All::Off, Gate::ExternalKey, false},
+        {MultiCompMode::FET, "FET True Peak", All::Off, Gate::TruePeak, true},
+        {MultiCompMode::Bus, "Bus True Peak", All::Off, Gate::TruePeak, true},
+        {MultiCompMode::FetBlue, "FET Blue True Peak", All::Off, Gate::TruePeak, true},
+        {MultiCompMode::Digital, "Digital True Peak", All::Off, Gate::TruePeak, false}};
+    static_assert(std::size(cases) == duskaudio::kMultiCompModes + 9,
+                  "every mode, then FET at Ratio All on both curves, both gates in FET, Bus and FET Blue, and True Peak "
+                  "where the key reaches it");
     const auto compress = [](MultiCompDSP& dsp, MultiCompMode mode) {
         switch (mode)
         {
@@ -10230,7 +10636,7 @@ void testFlatKeySkipsInexactShelf()
             case MultiCompMode::VCA: break;
         }
     };
-    for (const auto& [mode, name, ratioAll, gate, skipsFlatKey] : cases)
+    for (const auto& [mode, name, all, gate, skipsFlatKey] : cases)
         for (const int channels : {2, 1})
         {
             MultiCompDSP shelved, identity;
@@ -10238,9 +10644,10 @@ void testFlatKeySkipsInexactShelf()
             {
                 compress(*dsp, MultiCompMode::Digital);
                 compress(*dsp, mode);
-                if (ratioAll)
+                if (all != All::Off)
                 {
                     dsp->setParameter(P::FetRatio, 4.0f);
+                    dsp->setParameter(P::FetCurve, all == All::Measured ? 1.0f : 0.0f);
                     dsp->setParameter(P::StereoLink, 100.0f);
                     dsp->setParameter(P::StereoLinkMode, 0.0f);
                 }
@@ -10290,7 +10697,8 @@ void testFlatKeySkipsInexactShelf()
                     "the flat-key comparison compresses before and after the handover");
             require(equal == skipsFlatKey, skipsFlatKey
                         ? "a skipped flat internal key gives the same output whatever its shelf frequency"
-                        : "Opto, VCA, FET at Ratio All, an external key and True Peak keep the flat shelves' response");
+                        : "Opto, VCA, FET at Ratio All on the Measured curve, an external key and Digital's True Peak keep "
+                          "the flat shelves' response");
         }
 }
 
@@ -10483,7 +10891,7 @@ void testOptoExternalKeyRouting()
 void testOptoStereoDetectorIsolation()
 {
     duskaudio::MultiCompModes modes;
-    require(optoStageMatchesSamples(modes), "Opto block filter and delayed gains match individual samples");
+    require(optoStageMatchesSamples(modes), "Opto block filter matches individual samples");
     duskaudio::MultiCompParameterState parameters;
     modes.prepare(48000.0, 256, 1);
     parameters.optoPeakReduction.store(100.0f, std::memory_order_relaxed);
@@ -10518,16 +10926,16 @@ void testOptoStereoDetectorIsolation()
                     engine->setOptoLinkWeight(0.0f);
                     duskaudio::MultiCompModes::OptoStageFeed discard;
                     if (monoFirst)
-                        engine->optoPreStage(0.5f, 0, 0.5f, parameters, false, 0.5f, true, discard);
+                        engine->optoPreStage(0.5f, 0, 0.5f, parameters, discard);
                 }
                 for (int i = 0; i < 4096; ++i)
                 {
                     const std::array<float, 2> x{{0.8f * std::sin(0.13f * i), 0.04f * std::sin(0.053f * i)}};
                     duskaudio::MultiCompModes::OptoStageFeed actual[2], expected;
-                    pair.optoPreStagePair(x, x, parameters, false, x, actual[0], actual[1]);
+                    pair.optoPreStagePair(x, x, parameters, actual[0], actual[1]);
                     for (int ch = 0; ch < 2; ++ch)
                     {
-                        separate.optoPreStage(x[ch], ch, x[ch], parameters, false, x[ch], true, expected);
+                        separate.optoPreStage(x[ch], ch, x[ch], parameters, expected);
                         peak = std::max(peak, std::abs(expected.input));
                         if (actual[ch].input != expected.input) ++differences;
                     }
@@ -10572,8 +10980,7 @@ void testOptoStereoDetectorIsolation()
                 Feed expected[2];
                 const std::array<float, 2> key{{keys[0][k], keys[1][k]}};
                 parameters.optoGain.store(knobs[k / factor], std::memory_order_relaxed);
-                separate.optoPreStagePair({{audio[0][k], audio[1][k]}}, key, parameters, false, key,
-                                          expected[0], expected[1]);
+                separate.optoPreStagePair({{audio[0][k], audio[1][k]}}, key, parameters, expected[0], expected[1]);
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     peakInput = std::max(peakInput, std::abs(expected[ch].input));
@@ -10595,28 +11002,65 @@ void testHardwareRateRefreshAfterOversamplingChange()
         duskaudio::MultiCompMode::StudioVCA};
     duskaudio::MultiCompParameterState parameters;
     parameters.optoPeakReduction.store(0.0f, std::memory_order_relaxed);
-    parameters.fetInput.store(0.0f, std::memory_order_relaxed);
+    parameters.fetInput.store(10.0f, std::memory_order_relaxed);
+    parameters.studioVcaThreshold.store(-30.0f, std::memory_order_relaxed);
+
+    static constexpr int frames = 8192, block = 256;
+    std::vector<float> input(frames);
+    for (int i = 0; i < frames; ++i)
+        input[static_cast<size_t>(i)] = 0.2f * std::sin(2.0f * kPi * 997.0f * static_cast<float>(i) / 48000.0f);
+    // One channel at the host rate, the way MultiCompDSP runs the mode: the FET modes and Studio VCA a block at a time,
+    // the others sample by sample.
+    const auto render = [&](duskaudio::MultiCompModes& engine, duskaudio::MultiCompMode mode) {
+        std::vector<float> out(input);
+        const std::array<float, block> outputDb{};
+        std::array<float, block> easing{}, done{};
+        std::array<float, block + duskaudio::MultiCompModes::kFetPast> follow{};
+        const float late[4]{};
+        for (int at = 0; at < frames; at += block)
+        {
+            float* audio[]{out.data() + at};
+            if (mode == duskaudio::MultiCompMode::FET || mode == duskaudio::MultiCompMode::FetBlue)
+            {
+                float *ease[]{easing.data()}, *followed[]{follow.data()}, *results[]{done.data()};
+                engine.reduceFetBlock(mode, 1, parameters, 0.0f, block, audio, nullptr, ease, followed);
+                engine.finishFetBlock(mode, 1, block, 1, late, outputDb.data(), audio, followed, results);
+                std::copy(done.begin(), done.end(), audio[0]);
+            }
+            else if (mode == duskaudio::MultiCompMode::StudioVCA)
+            {
+                for (int i = 0; i < block; ++i) easing[static_cast<size_t>(i)] = std::abs(audio[0][i]);
+                engine.studioVcaGains(0, easing.data(), block, parameters, done.data());
+                for (int i = 0; i < block; ++i) audio[0][i] *= done[static_cast<size_t>(i)];
+            }
+            else
+                for (int i = 0; i < block; ++i)
+                    audio[0][i] = engine.process(mode, audio[0][i], 0, audio[0][i], parameters);
+        }
+        return out;
+    };
 
     for (const auto mode : hardwareModes)
     {
         duskaudio::MultiCompModes switched, fresh;
-        switched.prepare(48000.0, 256, 2);
+        switched.prepare(48000.0, block, 2);
         switched.setRate(48000.0, 1);
         switched.reset();
-        fresh.prepare(48000.0, 256, 1);
+        fresh.prepare(48000.0, block, 1);
         fresh.reset();
 
-        float maxDelta = 0.0f, signalPeak = 0.0f;
-        for (int i = 0; i < 8192; ++i)
+        const std::vector<float> a = render(switched, mode), b = render(fresh, mode);
+        float maxDelta = 0.0f, signalPeak = 0.0f, change = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i)
         {
-            const float input = 0.2f * std::sin(2.0f * kPi * 997.0f * static_cast<float>(i) / 48000.0f);
-            const float a = switched.process(mode, input, 0, input, parameters);
-            const float b = fresh.process(mode, input, 0, input, parameters);
-            maxDelta = std::max(maxDelta, std::abs(a - b));
-            signalPeak = std::max(signalPeak, std::max(std::abs(a), std::abs(b)));
+            const float delta = std::abs(a[i] - b[i]);
+            maxDelta = std::isfinite(delta) ? std::max(maxDelta, delta) : std::numeric_limits<float>::infinity();
+            signalPeak = std::max(signalPeak, std::max(std::abs(a[i]), std::abs(b[i])));
+            change = std::max(change, std::abs(b[i] - input[i]));
         }
-        std::printf("hardware rate refresh: mode=%d max_delta=%.9g\n", static_cast<int>(mode), maxDelta);
-        require(signalPeak > 1.0e-4f, "hardware rate-refresh comparison produces output");
+        std::printf("hardware rate refresh: mode=%d max_delta=%.9g, %.3g off the input\n", static_cast<int>(mode), maxDelta,
+                    change);
+        require(signalPeak > 1.0e-4f && change > 1.0e-3f, "hardware rate-refresh comparison runs the mode");
         require(maxDelta < 1.0e-7f, "oversampling rate switch matches freshly prepared hardware coefficients");
     }
 }
@@ -11540,9 +11984,9 @@ void testFetAbsoluteGainAnchors()
 
 void testFetMeasuredCurveAllButtons()
 {
-    // `processFET` reaches `fetAllProcessorCorrectionDb` only on the Modern
-    // curve. With Curve = Measured and ratio ALL it takes
-    // `lookupTables.getAllButtonsReduction()` instead, a different law, and the
+    // The feedback loop runs All only on the Modern curve. With Curve =
+    // Measured and ratio ALL the mode runs FetMeasuredAll instead, on
+    // `lookupTables.getAllButtonsReduction()`, a different law, and the
     // whole FET limiter campaign is pinned to Modern -- so nothing else in this file
     // or in the campaign exercises that arm. These are recorded regression
     // vectors, not reference parity: the reference unit was never rendered on
@@ -11607,28 +12051,24 @@ void testFetAllButtonsKneeTransition()
     // The All-buttons knee, against the reference unit's own 0.5 dB sweep at
     // Input 0.4 with Curve = Modern. `testFetAbsoluteGainAnchors` pins the
     // plateau far below the knee and `testFetMeasuredStaticSurface` pins one
-    // point far above it; between them sat the whole transition, sampled by
-    // nothing. The campaign's own All-buttons sweep steps 2 dB, which is
-    // exactly the knot spacing `fetAllProcessorCorrectionDb` used there, so it
-    // read one knot per row and could not see the segment interiors either: it
-    // reported 0.167 dB of error where a 0.5 dB sweep of the same operating
-    // point found 0.334 dB.
+    // point far above it; between them sits the whole transition. The
+    // campaign's own All-buttons sweep steps 2 dB, which once was exactly the
+    // knot spacing of the law, so it read one knot per row and could not see
+    // the segment interiors either: it reported 0.167 dB of error where a
+    // 0.5 dB sweep of the same operating point found 0.334 dB. The law is now
+    // the feedback loop's own (fetCircuit::kBlackRatios, the last set).
     //
     // Levels are the internal level the Input 0.4 law produces under the
     // pre-Wave-5 40.0 dB absolute input constant, which is the campaign's
     // labelling convention; the sources are what that convention implies.
     //
-    // The three `inNewSegment` rows are the only in-process guard on the
-    // [-8.145, -7.224] plateau extension. At Input 0.4 the detector sits
-    // 0.149329 dB below the label, so the campaign's 2 dB All-buttons sweep
-    // lands 0.0043 dB BELOW a knot on every row and samples no segment
-    // interior at all -- it cannot regress-detect a fault in the segment this
-    // table added. `probe_all_knee.py`'s 0.5 dB grid (and its --extra-levels,
-    // which measured the -7.7 and -7.3 reference points below) is the
-    // VST3-level guard for the same region; these are its in-process mirror,
-    // at detector fractions 0.32 / 0.54 / 0.76 of the segment.
+    // The three `justBelowKnee` rows are the only in-process guard on the
+    // last dB before the knee, which the campaign's 2 dB sweep steps over.
+    // `probe_all_knee.py`'s 0.5 dB grid (and its --extra-levels, which
+    // measured the -7.7 and -7.3 reference points below) is the VST3-level
+    // guard for the same region; these are its in-process mirror.
     constexpr float kInputGainDb = 40.0f - 20.790574f;
-    struct Point { float internalDb; float referenceOutputDbfs; bool inNewSegment; };
+    struct Point { float internalDb; float referenceOutputDbfs; bool justBelowKnee; };
     // referenceOutputDbfs and kReferenceSubKneeStepDb below: the reference unit at Release .5, the Release
     // renderReferenceFetRmsDb drives, captured 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the
     // Release .666 capture.
@@ -11639,55 +12079,371 @@ void testFetAllButtonsKneeTransition()
         {-6.0f, -16.816740f, false}}};
     std::array<float, 7> measured{};
     float worstError = 0.0f;
-    float worstSegmentError = 0.0f;
+    float worstBelowKneeError = 0.0f;
     for (size_t index = 0; index < points.size(); ++index)
     {
         measured[index] = renderReferenceFetRmsDb(
             points[index].internalDb - kInputGainDb, 0.4f, 0.625915527f, 4);
         const float error = measured[index] - points[index].referenceOutputDbfs;
         worstError = std::max(worstError, std::abs(error));
-        if (points[index].inNewSegment)
-            worstSegmentError = std::max(worstSegmentError, std::abs(error));
+        if (points[index].justBelowKnee)
+            worstBelowKneeError = std::max(worstBelowKneeError, std::abs(error));
         std::printf("FET All-buttons knee: internal %+.1f reference %.6f measured %.6f error %+.6f dB%s\n",
                     points[index].internalDb, points[index].referenceOutputDbfs,
                     measured[index], error,
-                    points[index].inNewSegment ? "  [plateau-extension interior]" : "");
+                    points[index].justBelowKnee ? "  [just below the knee]" : "");
     }
 
     // The sub-knee step is the mechanism itself, and it is scalar-immune: the
     // reference generates no reduction at all up to -7.5 dB internal, so a
     // 0.5 dB source step must come back as 0.499496 dB (0.499412 at Release
-    // .666). A correction table
-    // whose plateau ends at -8.145 instead of at the measured knee start
-    // returns 0.313541 here -- 0.186 dB of compression the reference does not
-    // produce -- while every absolute level in the row stays plausible, which
-    // is how it survived. Both bounds are set by that defect: 3.7x under it on
-    // the step and 4.2x under the 0.334 dB absolute error it caused.
+    // .666). A law whose knee starts at -8.145 instead of at the measured
+    // start returned 0.313541 here -- 0.186 dB of compression the reference
+    // does not produce -- while every absolute level in the row stayed
+    // plausible, which is how it survived. Both bounds are set by that defect:
+    // 3.7x under it on the step and 4.2x under the 0.334 dB absolute error it
+    // caused.
     constexpr float kReferenceSubKneeStepDb = 0.499496f;
     const float subKneeStep = measured[2] - measured[0];
     std::printf("FET All-buttons sub-knee 0.5 dB step: reference %+.6f measured %+.6f error %+.6f dB\n",
                 kReferenceSubKneeStepDb, subKneeStep,
                 subKneeStep - kReferenceSubKneeStepDb);
-    std::printf("FET All-buttons plateau-extension interior: worst %+.6f dB over 3 points\n",
-                worstSegmentError);
+    std::printf("FET All-buttons just below the knee: worst %+.6f dB over 3 points\n", worstBelowKneeError);
 
     // Checked first, and on a tighter bound than the transition as a whole, so
-    // that a fault in the plateau extension fails on the rows that sample it
-    // rather than on the higher-leverage rows above the knot.
-    require(worstSegmentError < 0.05f,
-            "vintage FET All-buttons plateau extension holds inside the segment no campaign sweep samples");
+    // that a knee that starts early fails on the rows that sample its start
+    // rather than on the higher-leverage rows above it.
+    require(worstBelowKneeError < 0.05f,
+            "vintage FET All-buttons reduces nothing just below the knee, where no campaign sweep samples");
     require(worstError < 0.08f,
             "vintage FET All-buttons knee transition matches the measured reference");
     require(std::abs(subKneeStep - kReferenceSubKneeStepDb) < 0.05f,
             "vintage FET All-buttons generates no reduction below the reference's knee start");
 }
 
-std::vector<float> renderReferenceFetProgramme(int blockSize)
+// FET BLACK's All buttons over time, against the reference unit (Curve = Modern, 1 kHz, Input .5, Output .626, from
+// rest; captured 2026-12-22 at 48 kHz): the gain over 5 ms from each of these times. Four 250 ms bursts at -6 dBFS over
+// a -36 dBFS floor, half a second apart, and a 3 s hold at -6 dBFS let go to -36 dBFS, at the nominal Attack and
+// Release and with each at its ends. The reduction lets go within milliseconds of a short burst at fast Release, and
+// ever more slowly the longer the level stays up; the arm All ran before the loop carried its laws stood 5 to 15 dB
+// lower 10 ms after the first burst. The gain moves by up to 0.7 dB a millisecond where it lets go, so those windows
+// have the wider bound.
+void testFetAllButtonsTimeCourse()
 {
-    constexpr int totalSamples = 96000;
+    constexpr double rate = 48000.0;
+    static constexpr int blockSize = 256, windowSamples = 240;
+    constexpr std::array<float, 10> burstTimes{{0.02f, 0.2f, 0.26f, 0.28f, 0.4f, 1.52f, 1.7f, 1.76f, 1.78f, 1.9f}};
+    constexpr std::array<float, 7> holdTimes{{0.02f, 0.5f, 2.9f, 3.01f, 3.03f, 3.07f, 3.15f}};
+    struct Setting
+    {
+        float attack, release;
+        std::array<float, 10> bursts;   // at burstTimes
+        std::array<float, 7> hold;      // at holdTimes
+    };
+    constexpr std::array<Setting, 5> settings{{
+        {0.5f, 0.66595459f, {{-2.29f, -2.65f, 3.74f, 12.52f, 19.16f, -4.40f, -4.62f, 0.27f, 7.85f, 19.16f}},
+            {{-2.30f, -3.25f, -5.94f, -1.91f, 4.45f, 14.14f, 19.16f}}},
+        {0.5f, 0.0f, {{-1.91f, -2.26f, -0.39f, 2.72f, 16.35f, -4.25f, -4.43f, -3.03f, -0.73f, 11.55f}},
+            {{-1.93f, -2.86f, -5.52f, -4.33f, -2.38f, 1.47f, 8.65f}}},
+        {0.5f, 1.0f, {{-2.06f, -2.43f, 18.58f, 19.16f, 19.16f, -4.05f, -4.29f, 15.82f, 19.16f, 19.16f}},
+            {{-2.06f, -3.04f, -5.80f, 12.16f, 19.12f, 19.11f, 19.10f}}},
+        {0.0f, 0.66595459f, {{-1.91f, -2.27f, 4.15f, 12.79f, 19.16f, -4.04f, -4.27f, 0.65f, 8.18f, 19.16f}},
+            {{-1.92f, -2.88f, -5.57f, -1.53f, 4.82f, 14.36f, 19.16f}}},
+        {1.0f, 0.66595459f, {{-1.29f, -1.63f, 4.71f, 13.15f, 19.16f, -3.37f, -3.57f, 1.28f, 8.72f, 19.16f}},
+            {{-1.29f, -2.21f, -4.90f, -0.91f, 5.42f, 14.70f, 19.16f}}},
+    }};
+    const auto isBurst = [](int sample) { return sample % 24000 < 12000; };
+    const auto isHold = [](int sample) { return sample < 3 * 48000; };
+    const auto gains = [&](const Setting& setting, double seconds, const auto& isHigh, const auto& times) {
+        MultiCompDSP dsp;
+        prepareReferenceFet(dsp, rate, blockSize, 0.5f, 0.625915527f, 4);
+        dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(setting.attack));
+        dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(setting.release));
+        const int total = static_cast<int>(seconds * rate) / blockSize * blockSize;
+        std::vector<float> input(static_cast<size_t>(total)), output(input.size());
+        const float high = duskaudio::decibelsToGain(-6.0f), low = duskaudio::decibelsToGain(-36.0f);
+        for (int n = 0; n < total; ++n)
+            input[static_cast<size_t>(n)] = (isHigh(n) ? high : low)
+                * static_cast<float>(std::sin(2.0 * duskaudio::kDuskPi * 1000.0 * (n % 48) / rate));
+        for (int offset = 0; offset < total; offset += blockSize)
+        {
+            const float* inputs[] = {input.data() + offset};
+            float* outputs[] = {output.data() + offset};
+            dsp.processBlock(inputs, outputs, 1, blockSize);
+        }
+        const auto power = [](const std::vector<float>& x, int from) {
+            double re = 0.0, im = 0.0;
+            for (int n = from; n < from + windowSamples; ++n)
+            {
+                const double phase = 2.0 * duskaudio::kDuskPi * (n % 48) / 48.0;
+                re += x[static_cast<size_t>(n)] * std::cos(phase);
+                im += x[static_cast<size_t>(n)] * std::sin(phase);
+            }
+            return re * re + im * im;
+        };
+        std::vector<float> result;
+        for (const float time : times)
+        {
+            const int from = static_cast<int>(std::lround(time * rate));
+            result.push_back(static_cast<float>(
+                10.0 * std::log10(power(output, from + dsp.getLatencySamples()) / power(input, from))));
+        }
+        return result;
+    };
+    float worstHeld = 0.0f, worstReleasing = 0.0f;
+    for (const Setting& setting : settings)
+    {
+        const std::vector<float> bursts = gains(setting, 2.0, isBurst, burstTimes);
+        const std::vector<float> hold = gains(setting, 3.2, isHold, holdTimes);
+        const auto compare = [&](const char* name, const auto& times, const std::vector<float>& measured,
+                                 const auto& reference, const auto& isHigh) {
+            std::printf("FET All over time, Attack %.2f Release %.2f, %s:", static_cast<double>(setting.attack),
+                        static_cast<double>(setting.release), name);
+            for (size_t i = 0; i < times.size(); ++i)
+            {
+                const float error = measured[i] - reference[i];
+                float& worst = isHigh(static_cast<int>(std::lround(times[i] * rate))) ? worstHeld : worstReleasing;
+                worst = std::max(worst, std::abs(error));
+                std::printf(" %.2f s %+.2f", static_cast<double>(times[i]), static_cast<double>(error));
+            }
+            std::printf(" dB off\n");
+        };
+        compare("bursts", burstTimes, bursts, setting.bursts, isBurst);
+        compare("hold", holdTimes, hold, setting.hold, isHold);
+    }
+    std::printf("FET All over time: worst %.2f dB while the level is up, %.2f dB while the reduction lets go\n",
+                static_cast<double>(worstHeld), static_cast<double>(worstReleasing));
+    require(worstHeld < 0.5f, "FET All buttons follow the reference through bursts and a hold");
+    require(worstReleasing < 1.0f, "FET All buttons let go as the reference does, after a burst and after a hold");
+}
+
+// All's law is one law, whatever TRANSIENT's first step: until the loop carried it, any TRANSIENT above 0 switched the
+// measured release off, and with it several dB of level. A kick and a noise burst every half second, 10 s, Input 20 dB.
+void testFetAllButtonsHoldTheirLawWithTransient()
+{
+    constexpr double rate = 48000.0;
+    static constexpr int blockSize = 256, windowSamples = 4800, total = 480000 / blockSize * blockSize;
+    std::vector<float> loop(static_cast<size_t>(total));
+    std::uint32_t seed = 1;
+    for (int i = 0; i < total; ++i)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const double t = i / rate, kick = std::fmod(t, 0.5), burst = std::fmod(t + 0.25, 0.5);
+        const double noise = static_cast<double>(seed >> 8) / 8388608.0 - 1.0;
+        const double phase = 2.0 * duskaudio::kDuskPi * (48.0 * kick + 2.2 * (1.0 - std::exp(-kick / 0.03)));
+        loop[static_cast<size_t>(i)] = static_cast<float>(
+            0.55 * (std::exp(-kick / 0.1) * std::sin(phase) + 0.45 * std::exp(-burst / 0.06) * noise));
+    }
+    std::array<std::vector<float>, 2> renders;
+    for (size_t on = 0; on < renders.size(); ++on)
+    {
+        MultiCompDSP dsp;
+        prepareReferenceFet(dsp, rate, blockSize, 2.0f / 3.0f, 0.625915527f, 4);
+        dsp.setParameter(MultiCompDSP::Parameter::FetTransient, on == 1 ? 0.02f : 0.0f);
+        renders[on].resize(static_cast<size_t>(total));
+        for (int offset = 0; offset < total; offset += blockSize)
+        {
+            const float* inputs[] = {loop.data() + offset};
+            float* outputs[] = {renders[on].data() + offset};
+            dsp.processBlock(inputs, outputs, 1, blockSize);
+        }
+    }
+    const auto levelDb = [](const std::vector<float>& x, int from) {
+        double power = 0.0;
+        for (int i = from; i < from + windowSamples; ++i)
+            power += static_cast<double>(x[static_cast<size_t>(i)]) * x[static_cast<size_t>(i)];
+        return 10.0 * std::log10(std::max(power / windowSamples, 1.0e-30));
+    };
+    double worst = 0.0;
+    int windows = 0;
+    for (int from = 0; from + windowSamples <= total; from += windowSamples)
+        if (levelDb(renders[0], from) > -60.0)
+        {
+            worst = std::max(worst, std::abs(levelDb(renders[1], from) - levelDb(renders[0], from)));
+            ++windows;
+        }
+    std::printf("FET All, TRANSIENT 0 against 0.02 %%: largest change of a 100 ms level %.3f dB over %d windows\n",
+                worst, windows);
+    require(windows > 50 && worst < 0.1, "the smallest TRANSIENT keeps FET All's law");
+}
+
+// FET BLACK with TRANSIENT at `amount`, everything else at rest; Curve Measured is the arm off the feedback loop.
+void prepareFetTransient(MultiCompDSP& dsp, int ratio, bool measured, float inputDb, float amount, int blockSize)
+{
+    using P = MultiCompDSP::Parameter;
+    dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FET));
+    dsp.setParameter(P::NoiseEnable, 0.0f);
+    dsp.setParameter(P::FetInput, inputDb);
+    dsp.setParameter(P::FetRatio, static_cast<float>(ratio));
+    dsp.setParameter(P::FetCurve, measured ? 1.0f : 0.0f);
+    dsp.setParameter(P::FetTransient, amount);
+    dsp.prepare(48000.0, blockSize);
+}
+
+// TRANSIENT lets the front of a hit through at every Ratio and does nothing else: the reduction gets no deeper, and the
+// passage after the hit keeps its level. Seen by the feedback loop, the eased reduction read as an overshoot, and the
+// loop charged up to twice as deep (-14.9 to -30.9 dB at 4:1), which pulled the passage after each hit down by 14.6 dB.
+void testFetTransientEasesTheReduction()
+{
+    constexpr double rate = 48000.0, tau = 2.0 * 3.14159265358979323846;
+    constexpr int kBlock = 32, kHit = 24000, kHits = 6;
+    // A kick every half second (the first half second without one) over a quiet 3 kHz tone.
+    std::vector<float> input(static_cast<size_t>(kHit * kHits));
+    for (size_t i = 0; i < input.size(); ++i)
+    {
+        const double t = static_cast<double>(i % kHit) / rate;
+        const double kick = i < kHit ? 0.0 : 0.708 * std::min(1.0, t / 0.001) * std::exp(-t / 0.060)
+            * std::sin(tau * (55.0 * t + 1.74 * (1.0 - std::exp(-t / 0.012))) + 0.6);
+        input[i] = static_cast<float>(kick + 0.0056 * std::sin(tau * 3000.0 * static_cast<double>(i) / rate));
+    }
+    for (int ratio = 0; ratio < 6; ++ratio)   // 5: All on the Measured curve
+    {
+        std::array<double, 2> hit{}, after{}, deepest{};
+        for (size_t on = 0; on < 2; ++on)
+        {
+            MultiCompDSP dsp;
+            prepareFetTransient(dsp, std::min(ratio, 4), ratio == 5, 0.0f, on != 0 ? 100.0f : 0.0f, kBlock);
+            const int from = 4 * kHit + dsp.getLatencySamples();
+            double peak = 0.0, re = 0.0, im = 0.0, reduction = 0.0;
+            std::array<float, kBlock> output{};
+            for (int start = 0; start < kHit * kHits; start += kBlock)
+            {
+                const float* in[] = {input.data() + start};
+                float* out[] = {output.data()};
+                dsp.processBlock(in, out, 1, kBlock);
+                if (start > 2 * kHit) reduction = std::min(reduction, static_cast<double>(dsp.getGainReduction()));
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    const int n = start + i - from;
+                    const double y = output[static_cast<size_t>(i)];
+                    if (n >= 0 && n < 1440) peak = std::max(peak, std::abs(y));
+                    if (n < 10080 || n >= 12000) continue;
+                    re += y * std::cos(tau * 3000.0 * n / rate);
+                    im += y * std::sin(tau * 3000.0 * n / rate);
+                }
+            }
+            hit[on] = 20.0 * std::log10(peak);
+            after[on] = 10.0 * std::log10(re * re + im * im);
+            deepest[on] = reduction;
+        }
+        std::printf("FET TRANSIENT 0 to 100, Ratio %d%s: front of a hit %+.2f dB, 210 ms after it %+.2f dB, deepest "
+                    "reduction %.2f to %.2f dB\n", std::min(ratio, 4), ratio == 5 ? " Measured" : "", hit[1] - hit[0],
+                    after[1] - after[0], deepest[0], deepest[1]);
+        require(hit[1] > hit[0] + 1.0, "FET TRANSIENT lets the front of a hit through");
+        require(deepest[1] > deepest[0] - 0.5, "FET TRANSIENT never deepens the reduction");
+        require(std::abs(after[1] - after[0]) < 0.5, "FET TRANSIENT leaves the passage after a hit alone");
+    }
+}
+
+// TRANSIENT on a held 50 Hz tone: its own two envelopes ripple with the tone, and the ripple must not reach the audio.
+void testFetTransientLeavesALowToneClean()
+{
+    constexpr double rate = 48000.0, hz = 50.0, tau = 2.0 * 3.14159265358979323846;
+    constexpr int kBlock = 256, kFrom = 48128, kCount = 19200;
+    double worst = 0.0;
+    for (const int ratio : {0, 1, 3, 4})
+    {
+        double still = 0.0;
+        for (const float amount : {0.0f, 25.0f, 100.0f})
+        {
+            MultiCompDSP dsp;
+            prepareFetTransient(dsp, ratio, false, 10.0f, amount, kBlock);
+            std::vector<double> settled;
+            std::array<float, kBlock> input{}, output{};
+            for (int start = 0; static_cast<int>(settled.size()) < kCount; start += kBlock)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                    input[static_cast<size_t>(i)] = static_cast<float>(0.2512 * std::sin(tau * hz * (start + i) / rate));
+                const float* in[] = {input.data()};
+                float* out[] = {output.data()};
+                dsp.processBlock(in, out, 1, kBlock);
+                if (start >= kFrom) settled.insert(settled.end(), output.begin(), output.end());
+            }
+            double fundamental = 0.0, harmonics = 0.0;
+            for (int order = 1; order <= 40; ++order)
+            {
+                double re = 0.0, im = 0.0;
+                for (int n = 0; n < kCount; ++n)
+                {
+                    re += settled[static_cast<size_t>(n)] * std::cos(tau * hz * order * n / rate);
+                    im += settled[static_cast<size_t>(n)] * std::sin(tau * hz * order * n / rate);
+                }
+                (order == 1 ? fundamental : harmonics) += re * re + im * im;
+            }
+            const double distortion = 100.0 * std::sqrt(harmonics / fundamental);
+            if (amount == 0.0f) still = distortion;
+            std::printf("FET TRANSIENT %3.0f, Ratio %d, 50 Hz: distortion %.2f %%\n", static_cast<double>(amount), ratio,
+                        distortion);
+            worst = std::isfinite(distortion) ? std::max(worst, distortion - still) : 1.0e9;
+        }
+    }
+    std::printf("FET TRANSIENT on a held 50 Hz tone: adds %.2f %% distortion at most\n", worst);
+    require(worst < 1.5, "FET TRANSIENT leaves a held low tone clean");
+}
+
+// TRANSIENT raised from 0, and FET BLACK entered with it up, while a tone holds: no hit, so the level stays between what
+// it is with TRANSIENT at 0 and with it up all along. Envelopes starting from rest read the tone's level as a hit, by up
+// to 8.7 dB where TRANSIENT was raised and 13.7 dB where the mode was entered.
+void testFetTransientComesInWithoutAFalseHit()
+{
+    constexpr double rate = 48000.0, tau = 2.0 * 3.14159265358979323846;
+    static constexpr int kBlock = 240, kMove = 48000, kCount = 72000;
+    // The peak (dB) of each 5 ms from the move on: TRANSIENT from one amount to another, or FET BLACK entered then.
+    const auto peaks = [&](double hz, int ratio, float before, float after, bool enter) {
+        MultiCompDSP dsp;
+        prepareFetTransient(dsp, std::min(ratio, 4), ratio == 5, 6.0f, before, kBlock);
+        if (enter) dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Digital));
+        std::vector<double> result;
+        std::array<float, kBlock> input{}, output{};
+        for (int start = 0; start < kCount; start += kBlock)
+        {
+            if (start == kMove)
+            {
+                dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FET));
+                dsp.setParameter(MultiCompDSP::Parameter::FetTransient, after);
+            }
+            for (int i = 0; i < kBlock; ++i)
+                input[static_cast<size_t>(i)] = static_cast<float>(0.2512 * std::sin(tau * hz * (start + i) / rate));
+            const float* in[] = {input.data()};
+            float* out[] = {output.data()};
+            dsp.processBlock(in, out, 1, kBlock);
+            if (start < kMove) continue;
+            double peak = 0.0;
+            for (const float y : output) peak = std::max(peak, std::abs(static_cast<double>(y)));
+            result.push_back(20.0 * std::log10(peak + 1.0e-9));
+        }
+        return result;
+    };
+    double worst = -100.0;
+    for (const double hz : {200.0, 1000.0})
+        for (const int ratio : {0, 3, 4, 5})   // 5: All on the Measured curve
+            for (const float amount : {25.0f, 100.0f})
+            {
+                const auto off = peaks(hz, ratio, 0.0f, 0.0f, false), up = peaks(hz, ratio, amount, amount, false);
+                for (const bool enter : {false, true})
+                {
+                    const auto without = peaks(hz, ratio, 0.0f, 0.0f, enter);
+                    const auto moved = peaks(hz, ratio, enter ? amount : 0.0f, amount, enter);
+                    double over = -100.0;
+                    // An entered mode is over its settled level for a while as it is: `without` against `off`.
+                    for (size_t i = 0; i < moved.size(); ++i)
+                        over = std::max(over, moved[i] - std::max(without[i], up[i] + without[i] - off[i]));
+                    if (!(over <= 1.0))
+                        std::printf("  %s, Ratio %d%s, TRANSIENT %.0f, %.0f Hz: %+.2f dB\n", enter ? "entered" : "raised",
+                                    std::min(ratio, 4), ratio == 5 ? " Measured" : "", static_cast<double>(amount), hz, over);
+                    worst = std::isfinite(over) ? std::max(worst, over) : 1.0e9;
+                }
+            }
+    std::printf("FET TRANSIENT comes in on a held tone: %+.2f dB over the level without a move at most\n", worst);
+    require(worst < 1.0, "FET TRANSIENT comes in without a false hit");
+}
+
+std::vector<float> renderReferenceFetProgramme(int blockSize, int ratio = 0, double sampleRate = 48000.0)
+{
+    const int totalSamples = static_cast<int>(2.0 * sampleRate);
     MultiCompDSP dsp;
-    prepareReferenceFet(dsp, 48000.0, blockSize);
-    std::vector<float> result(totalSamples);
+    prepareReferenceFet(dsp, sampleRate, blockSize, 0.8f, 0.625915527f, ratio);
+    std::vector<float> result(static_cast<size_t>(totalSamples));
     std::vector<float> input(static_cast<size_t>(blockSize));
     std::vector<float> output(static_cast<size_t>(blockSize));
     for (int offset = 0; offset < totalSamples; offset += blockSize)
@@ -11696,12 +12452,10 @@ std::vector<float> renderReferenceFetProgramme(int blockSize)
         for (int sample = 0; sample < count; ++sample)
         {
             const int absolute = offset + sample;
-            const float amplitude = absolute < 24000
-                ? duskaudio::decibelsToGain(-30.0f)
-                : absolute < 72000 ? duskaudio::decibelsToGain(-6.0f)
-                                   : duskaudio::decibelsToGain(-30.0f);
+            const double seconds = absolute / sampleRate;
+            const float amplitude = duskaudio::decibelsToGain(seconds >= 0.5 && seconds < 1.5 ? -6.0f : -30.0f);
             input[static_cast<size_t>(sample)] = amplitude * std::sin(
-                2.0f * kPi * 997.0f * static_cast<float>(absolute) / 48000.0f);
+                2.0f * kPi * 997.0f * static_cast<float>(absolute) / static_cast<float>(sampleRate));
         }
         const float* inputs[] = {input.data()};
         float* outputs[] = {output.data()};
@@ -11713,191 +12467,241 @@ std::vector<float> renderReferenceFetProgramme(int blockSize)
 
 void testFetBlockOutputRamp()
 {
-    // Compare the block loop with the independent per-phase entry point,
-    // including changes to both the feedback controls and the Output ramp.
+    // A block against the same samples handed over one at a time, and a stereo pair without a link against two channels
+    // on engines of their own: through knob, Ratio and Output changes, every kind of link, a key that comes and goes, a
+    // stretch in mono and, on FET BLACK, the Transient extension.
     using duskaudio::MultiCompMode;
     constexpr int frames = 127, factor = 4, phases = frames * factor;
-    for (int voice : {0, 1})
+    struct Buffers
     {
-        const auto mode = voice == 0 ? MultiCompMode::FET : MultiCompMode::FetBlue;
+        float audio[2][phases], key[2][phases], easing[2][phases], followed[2][phases + duskaudio::MultiCompModes::kFetPast],
+            up[2][phases], out[2][phases];
+    };
+    // What stands in a phase went into the oversampler this long before.
+    const float late[factor]{2.75f, 2.5f, 2.25f, 2.0f};
+    for (const auto mode : {MultiCompMode::FET, MultiCompMode::FetBlue})
+    {
+        const bool blue = mode == MultiCompMode::FetBlue;
         auto block = std::make_unique<duskaudio::MultiCompModes>();
         auto single = std::make_unique<duskaudio::MultiCompModes>();
-        for (auto* engine : {block.get(), single.get()})
-        {
+        std::array<std::unique_ptr<duskaudio::MultiCompModes>, 2> apart{
+            std::make_unique<duskaudio::MultiCompModes>(), std::make_unique<duskaudio::MultiCompModes>()};
+        for (auto* engine : {block.get(), single.get(), apart[0].get(), apart[1].get()})
             engine->prepare(48000.0, frames, factor);
-            engine->selectFetVoice(voice);
-        }
         duskaudio::MultiCompParameterState p;
         p.fetInput.store(15.0f);
         p.fetBlueHeadroom.store(4);
-        p.fetBlueScFilter.store(true);
-        float outputDb[frames], audio[2][phases], key[2][phases], rendered[2][phases]{};
-        const float* inputs[]{audio[0], audio[1]};
-        const float* keys[]{key[0], key[1]};
-        float partial[2][phases];
-        float* outputs[]{rendered[0], rendered[1]};
-        float maxDelta = 0.0f, peak = 0.0f, reduction = 0.0f;
-        for (int pass = 0; pass < 5; ++pass)
+        auto whole = std::make_unique<Buffers>(), one = std::make_unique<Buffers>(), own = std::make_unique<Buffers>();
+        struct Pass { int ratio; float attack, release, link, transient; bool keyed, filter; int channels; };
+        constexpr std::array<Pass, 8> passes{{{0, 0.1f, 600.0f, 0.0f, 0.0f, false, true, 2},
+            {1, 0.8f, 100.0f, 0.0f, 0.0f, true, true, 2}, {2, 0.1f, 600.0f, 0.0f, 100.0f, true, false, 2},
+            {4, 0.02f, 50.0f, 0.0f, 100.0f, false, true, 2}, {4, 0.02f, 50.0f, 1.0f, 100.0f, false, true, 2},
+            {3, 0.1f, 600.0f, 0.25f, 0.0f, true, false, 2}, {0, 0.1f, 600.0f, 1.0f, 0.0f, true, true, 1},
+            {2, 0.8f, 1100.0f, 1.0f, 0.0f, true, true, 2}}};
+        float outputDb[frames];
+        float sampleDelta = 0.0f, laneDelta = 0.0f, peak = 0.0f, reduction = 0.0f;
+        const auto worse = [](float& worst, float a, float b) {
+            const float delta = std::abs(a - b);
+            worst = std::isfinite(delta) ? std::max(worst, delta) : 1.0f;
+        };
+        for (size_t pass = 0; pass < passes.size(); ++pass)
         {
-            p.fetAttack.store(pass == 1 ? 0.8f : 0.1f);
-            p.fetRelease.store(pass == 1 ? 100.0f : 600.0f);
-            p.fetRatio.store(pass % 3);
-            p.fetBlueRatio.store(pass % 3 + 1);
-            for (int i = 0; i < frames; ++i)
-                outputDb[i] = pass == 1 ? 0.0f : -8.0f + 0.1f * i;
+            const Pass& c = passes[pass];
+            p.fetAttack.store(c.attack);
+            p.fetRelease.store(c.release);
+            p.fetRatio.store(c.ratio);
+            p.fetBlueRatio.store(c.ratio == 4 ? 10 : c.ratio + 1);
+            p.fetTransient.store(c.transient);
+            p.fetBlueScFilter.store(c.filter);
+            for (int i = 0; i < frames; ++i) outputDb[i] = pass == 1 ? 0.0f : -8.0f + 0.1f * static_cast<float>(i);
             for (int k = 0; k < phases; ++k)
             {
-                audio[0][k] = 0.15f * std::sin(0.07f * k);
-                audio[1][k] = 0.11f * std::cos(0.03f * k);
-                key[0][k] = 0.75f * std::sin(0.04f * k);
-                // A slow rise leaves a detector transient when the right key disconnects.
-                key[1][k] = pass == 2 ? 1.5f * k / phases : 0.45f * std::cos(0.06f * k);
-                partial[0][k] = key[1][k] * 0.25f;
-                partial[1][k] = key[0][k] * 0.25f;
+                const auto t = static_cast<float>(k);
+                whole->audio[0][k] = 0.15f * std::sin(0.07f * t);
+                whole->audio[1][k] = 0.11f * std::cos(0.03f * t);
+                whole->key[0][k] = 0.75f * std::sin(0.04f * t);
+                whole->key[1][k] = pass == 2 ? 1.5f * t / phases : 0.45f * std::cos(0.06f * t);
             }
-            // Leave full link and return to it with different filter histories.
-            // The per-phase path always advances each partner independently.
-            const float* partners[]{pass == 1 ? partial[0] : key[1], pass == 1 ? partial[1] : key[0]};
-            // Switch to mono during the filter tail, then restore stereo.
-            const int channels = pass == 3 ? 1 : 2;
-            block->processFetC6Block(channels, p, true, frames, factor, outputDb, inputs, keys,
-                                     channels == 1 ? nullptr : partners, outputs);
-            for (int k = 0; k < phases; ++k)
-            {
-                p.fetOutput.store(outputDb[k / factor]);
-                for (int ch = 0; ch < channels; ++ch)
+            *one = *whole;
+            *own = *whole;
+            // `at` samples into the buffers of channel `first` and up; held phases stand in for the oversampler's.
+            const auto run = [&](duskaudio::MultiCompModes& engine, Buffers& b, int first, int count, int at, int samples) {
+                float *audio[2], *key[2], *easing[2], *followed[2], *up[2], *out[2];
+                for (int ch = 0; ch < count; ++ch)
                 {
-                    single->setFetLinkPartner(ch, channels == 1 ? 0.0f : partners[ch][k]);
-                    const float expected = single->process(mode, inputs[ch][k], ch, keys[ch][k], p, 1.0f, true);
-                    const float delta = std::abs(rendered[ch][k] - expected);
-                    maxDelta = std::isfinite(delta) ? std::max(maxDelta, delta) : 1.0f;
-                    peak = std::max(peak, std::abs(rendered[ch][k]));
+                    const int from = first + ch;
+                    audio[ch] = b.audio[from] + at;
+                    key[ch] = b.key[from] + at;
+                    easing[ch] = b.easing[from] + at;
+                    followed[ch] = b.followed[from];
+                    up[ch] = b.up[from] + at * factor;
+                    out[ch] = b.out[from] + at * factor;
                 }
-            }
+                engine.reduceFetBlock(mode, count, p, c.link, samples, audio, c.keyed ? key : nullptr, easing, followed);
+                for (int ch = 0; ch < count; ++ch)
+                    for (int k = 0; k < samples * factor; ++k) up[ch][k] = audio[ch][k / factor];
+                engine.finishFetBlock(mode, count, samples, factor, late, outputDb + at, up, followed, out);
+            };
+            run(*block, *whole, 0, c.channels, 0, frames);
+            for (int i = 0; i < frames; ++i) run(*single, *one, 0, c.channels, i, 1);
+            const bool separate = pass < 4;   // no link so far
+            if (separate) for (int ch = 0; ch < 2; ++ch) run(*apart[static_cast<size_t>(ch)], *own, ch, 1, 0, frames);
+            for (int ch = 0; ch < c.channels; ++ch)
+                for (int k = 0; k < phases; ++k)
+                {
+                    worse(sampleDelta, whole->out[ch][k], one->out[ch][k]);
+                    if (separate) worse(laneDelta, whole->out[ch][k], own->out[ch][k]);
+                    peak = std::max(peak, std::abs(whole->out[ch][k]));
+                }
             reduction = std::min(reduction, block->gainReduction(mode, 0));
         }
-        std::printf("FET voice %d Output ramp peak %.9g GR %.6f delta %.9g\n", voice, peak, reduction, maxDelta);
-        require(peak > 0.01f && reduction < -1.0f && maxDelta < 1.0e-6f,
-                "FET block follows per-phase Output and feedback changes under compression");
+        std::printf("FET %s blocks: peak %.4g, GR %.3f dB, off the single samples %.3g, off channels on their own %.3g\n",
+                    blue ? "BLUE" : "BLACK", peak, reduction, sampleDelta, laneDelta);
+        require(peak > 0.01f && reduction < -1.0f && sampleDelta < 1.0e-6f && laneDelta < 1.0e-6f,
+                "a FET block is its samples one by one, and an unlinked pair two channels");
     }
 }
 
-// A 14 kHz tone exposes a 16 kHz fold when the two rectified peaks
-// are averaged before the charge threshold. Project whole cycles only.
-void testFetFourPhaseFoldback()
+// The references run their gain once a host sample: a steady 14 kHz tone comes back with what that gain's ripple folds to
+// at 48 kHz. Those lines are the references' own, no more and no less (recorded 2026-12-23, dB below the tone, at the end
+// of a second each at -20, -14 and -8 dBFS).
+void testFetRippleLines()
 {
     using P = MultiCompDSP::Parameter;
-    constexpr int rate = 48000, block = 127;
-    constexpr double radians = 2.0 * 3.14159265358979323846 / rate;
-    for (auto mode : {duskaudio::MultiCompMode::FET, duskaudio::MultiCompMode::FetBlue})
+    constexpr int rate = 48000, block = 127, window = 9600;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr std::array<int, 8> kiloHertz{{2, 6, 8, 12, 16, 18, 20, 22}};
+    struct Case { const char* name; duskaudio::MultiCompMode mode; float ratio, attack; std::array<double, 8> lines; };
+    const Case cases[]{
+        {"FET BLACK 4:1, Attack .5", duskaudio::MultiCompMode::FET, 0.0f, 0.5f, {{-89.7, -84.9, -83.1, -78.0, -78.6, -88.0, -84.2, -87.3}}},
+        {"FET BLACK All, Attack 1", duskaudio::MultiCompMode::FET, 4.0f, 1.0f, {{-67.4, -64.9, -63.1, -55.5, -56.1, -62.7, -64.7, -66.9}}},
+        {"FET BLUE 4:1, Attack 1", duskaudio::MultiCompMode::FetBlue, 2.0f, 1.0f, {{-85.4, -83.4, -81.9, -73.3, -74.0, -79.9, -83.0, -85.0}}},
+        {"FET BLUE 20:1, Attack .5", duskaudio::MultiCompMode::FetBlue, 4.0f, 0.5f, {{-83.8, -82.1, -80.3, -71.9, -72.4, -78.4, -81.6, -83.5}}}};
+    for (const auto& c : cases)
     {
         MultiCompDSP dsp;
-        dsp.setMode(static_cast<int>(mode));
+        dsp.setMode(static_cast<int>(c.mode));
         dsp.setOversampling(kOversampling4xSetting);
         dsp.setParameter(P::NoiseEnable, 0.0f);
-        dsp.setParameter(P::FetInput, 13.75f);
-        dsp.setParameter(P::FetOutput, 0.0f);
-        dsp.setParameter(P::FetRatio, 0.0f);
-        dsp.setParameter(P::FetBlueRatio, 1.0f);
-        dsp.setParameter(P::FetAttack, fetAttackPlain(0.5f));
+        dsp.setParameter(P::FetInput, 10.0f);
+        dsp.setParameter(P::FetOutput, 5.03662109375f);
+        dsp.setParameter(c.mode == duskaudio::MultiCompMode::FET ? P::FetRatio : P::FetBlueRatio, c.ratio);
+        dsp.setParameter(P::FetAttack, fetAttackPlain(c.attack));
         dsp.setParameter(P::FetRelease, fetReleasePlain(0.5f));
         dsp.setStereoLink(100.0f);
         dsp.prepare(rate, block);
-        double toneSin = 0.0, toneCos = 0.0, foldSin = 0.0, foldCos = 0.0;
-        const int end = rate + dsp.getLatencySamples();
+        std::vector<double> out;
+        const int end = 3 * rate + dsp.getLatencySamples();
         for (int offset = 0; offset < end; offset += block)
         {
-            float left[block], right[block], a[block], b[block];
-            const int count = std::min(block, end - offset);
-            for (int i = 0; i < count; ++i)
+            float in[block], left[block], right[block];
+            for (int i = 0; i < block; ++i)
             {
-                left[i] = static_cast<float>(0.4 * std::sin(radians * 14000 * (offset + i)));
-                right[i] = 0.5f * left[i];
+                const int at = offset + i;
+                const double level = std::pow(10.0, (-20.0 + 6.0 * std::min(at / rate, 2)) / 20.0);
+                in[i] = static_cast<float>(level * std::sin(2.0 * pi * 14000.0 / rate * at));
             }
-            const float* in[]{left, right};
-            float* out[]{a, b};
-            dsp.processBlock(in, out, 2, count);
-            for (int i = std::max(0, end - rate / 2 - offset); i < count; ++i)
-            {
-                const double phase = radians * (offset + i);
-                toneSin += a[i] * std::sin(14000 * phase);
-                toneCos += a[i] * std::cos(14000 * phase);
-                foldSin += a[i] * std::sin(16000 * phase);
-                foldCos += a[i] * std::cos(16000 * phase);
-            }
+            const float* ins[]{in, in};
+            float* outs[]{left, right};
+            dsp.processBlock(ins, outs, 2, block);
+            out.insert(out.end(), left, left + block);
         }
-        const double tone = std::hypot(toneSin, toneCos) * 4.0 / rate;
-        const double fold = std::hypot(foldSin, foldCos) * 4.0 / rate;
-        require(tone > 0.01, "FET 4x passes the 14 kHz test tone");
-        std::printf("FET 4x mode %d tone %.6f fold %.2f dBc\n",
-                    static_cast<int>(mode), tone, 20.0 * std::log10(fold / tone));
-        require(fold < 0.00005 * tone, "FET 4x keeps the 16 kHz fold below -86 dBc");
+        const auto line = [&](int kHz) {
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < window; ++i)
+            {
+                const double turn = 2.0 * pi * i / window, phase = 2.0 * pi * 1000.0 * kHz / rate * i;
+                const double x = out[static_cast<size_t>(end - window + i)] * (0.42 - 0.5 * std::cos(turn) + 0.08 * std::cos(2.0 * turn));
+                re += x * std::cos(phase);
+                im += x * std::sin(phase);
+            }
+            return std::hypot(re, im);
+        };
+        const double tone = line(14);
+        require(std::isfinite(tone) && tone > 1.0e-3, "a FET mode passes a 14 kHz tone");
+        double worst = 0.0;
+        std::printf("%s, 14 kHz:", c.name);
+        for (size_t k = 0; k < kiloHertz.size(); ++k)
+        {
+            const double level = 20.0 * std::log10(line(kiloHertz[k]) / tone);
+            std::printf(" %d kHz %.1f (%+.2f)", kiloHertz[k], level, level - c.lines[k]);
+            const double off = std::abs(level - c.lines[k]);
+            worst = std::isfinite(off) ? std::max(worst, off) : std::numeric_limits<double>::infinity();
+        }
+        std::printf("\n");
+        require(worst < 0.5, "a FET mode leaves its reference's own lines around a 14 kHz tone, within 0.5 dB");
     }
 }
 
 void testFetBlockSizeInvariance()
 {
-    const auto small = renderReferenceFetProgramme(64);
-    const auto large = renderReferenceFetProgramme(512);
-    float signalPeak = 0.0f;
-    float maximumDelta = 0.0f;
-    for (size_t sample = 0; sample < small.size(); ++sample)
+    for (const int ratio : {0, 4})
     {
-        signalPeak = std::max(signalPeak, std::abs(small[sample]));
-        maximumDelta = std::max(maximumDelta,
-                                std::abs(small[sample] - large[sample]));
+        const auto small = renderReferenceFetProgramme(64, ratio);
+        const auto large = renderReferenceFetProgramme(512, ratio);
+        float signalPeak = 0.0f;
+        float maximumDelta = 0.0f;
+        for (size_t sample = 0; sample < small.size(); ++sample)
+        {
+            signalPeak = std::max(signalPeak, std::abs(small[sample]));
+            maximumDelta = std::max(maximumDelta,
+                                    std::abs(small[sample] - large[sample]));
+        }
+        std::printf("FET block invariance, Ratio position %d: signal peak %.9g max delta %.9g\n",
+                    ratio, signalPeak, maximumDelta);
+        require(signalPeak > 0.01f && maximumDelta < 1.0e-6f,
+                "vintage FET programme timing is invariant between 64- and 512-sample blocks");
     }
-    std::printf("FET block invariance: signal peak %.9g max delta %.9g\n",
-                signalPeak, maximumDelta);
-    require(signalPeak > 0.01f && maximumDelta < 1.0e-6f,
-            "vintage FET programme timing is invariant between 64- and 512-sample blocks");
 }
 
 void testFetResetClearsProgrammeAndColourState()
 {
     constexpr int blockSize = 128;
-    MultiCompDSP reused;
-    MultiCompDSP fresh;
-    prepareReferenceFet(reused, 48000.0, blockSize);
-    prepareReferenceFet(fresh, 48000.0, blockSize);
-    std::array<float, blockSize> hot{}, scratch{}, reusedOut{}, freshOut{};
-    for (int block = 0; block < 500; ++block)
+    for (const int ratio : {0, 4})
     {
-        for (int sample = 0; sample < blockSize; ++sample)
-            hot[static_cast<size_t>(sample)] = 0.9f * std::sin(
-                2.0f * kPi * 100.0f * static_cast<float>(block * blockSize + sample)
-                / 48000.0f);
-        const float* inputs[] = {hot.data()};
-        float* outputs[] = {scratch.data()};
-        reused.processBlock(inputs, outputs, 1, blockSize);
-    }
-    reused.reset();
-    float maximumDelta = 0.0f;
-    float signalPeak = 0.0f;
-    for (int block = 0; block < 40; ++block)
-    {
-        for (int sample = 0; sample < blockSize; ++sample)
-            hot[static_cast<size_t>(sample)] = 0.2f * std::sin(
-                2.0f * kPi * 997.0f * static_cast<float>(block * blockSize + sample)
-                / 48000.0f);
-        const float* inputs[] = {hot.data()};
-        float* reusedOutputs[] = {reusedOut.data()};
-        float* freshOutputs[] = {freshOut.data()};
-        reused.processBlock(inputs, reusedOutputs, 1, blockSize);
-        fresh.processBlock(inputs, freshOutputs, 1, blockSize);
-        for (int sample = 0; sample < blockSize; ++sample)
+        MultiCompDSP reused;
+        MultiCompDSP fresh;
+        prepareReferenceFet(reused, 48000.0, blockSize, 0.8f, 0.625915527f, ratio);
+        prepareReferenceFet(fresh, 48000.0, blockSize, 0.8f, 0.625915527f, ratio);
+        std::array<float, blockSize> hot{}, scratch{}, reusedOut{}, freshOut{};
+        for (int block = 0; block < 500; ++block)
         {
-            signalPeak = std::max(signalPeak,
-                                  std::abs(freshOut[static_cast<size_t>(sample)]));
-            maximumDelta = std::max(maximumDelta, std::abs(
-                reusedOut[static_cast<size_t>(sample)]
-                - freshOut[static_cast<size_t>(sample)]));
+            for (int sample = 0; sample < blockSize; ++sample)
+                hot[static_cast<size_t>(sample)] = 0.9f * std::sin(
+                    2.0f * kPi * 100.0f * static_cast<float>(block * blockSize + sample)
+                    / 48000.0f);
+            const float* inputs[] = {hot.data()};
+            float* outputs[] = {scratch.data()};
+            reused.processBlock(inputs, outputs, 1, blockSize);
         }
+        reused.reset();
+        float maximumDelta = 0.0f;
+        float signalPeak = 0.0f;
+        for (int block = 0; block < 40; ++block)
+        {
+            for (int sample = 0; sample < blockSize; ++sample)
+                hot[static_cast<size_t>(sample)] = 0.2f * std::sin(
+                    2.0f * kPi * 997.0f * static_cast<float>(block * blockSize + sample)
+                    / 48000.0f);
+            const float* inputs[] = {hot.data()};
+            float* reusedOutputs[] = {reusedOut.data()};
+            float* freshOutputs[] = {freshOut.data()};
+            reused.processBlock(inputs, reusedOutputs, 1, blockSize);
+            fresh.processBlock(inputs, freshOutputs, 1, blockSize);
+            for (int sample = 0; sample < blockSize; ++sample)
+            {
+                signalPeak = std::max(signalPeak,
+                                      std::abs(freshOut[static_cast<size_t>(sample)]));
+                maximumDelta = std::max(maximumDelta, std::abs(
+                    reusedOut[static_cast<size_t>(sample)]
+                    - freshOut[static_cast<size_t>(sample)]));
+            }
+        }
+        std::printf("FET reset determinism, Ratio position %d: signal peak %.9g max delta %.9g\n",
+                    ratio, signalPeak, maximumDelta);
+        require(signalPeak > 0.01f && maximumDelta < 1.0e-7f,
+                "vintage FET reset clears programme, detector, and coloration state");
     }
-    std::printf("FET reset determinism: signal peak %.9g max delta %.9g\n",
-                signalPeak, maximumDelta);
-    require(signalPeak > 0.01f && maximumDelta < 1.0e-7f,
-            "vintage FET reset clears programme, detector, and coloration state");
 }
 
 void testFetInternalStereoLinkReference()
@@ -12471,8 +13275,8 @@ void testFetLoopStateLifecycle()
     constexpr int blockSize = 256;
     const auto envelope = [](const MultiCompDSP& dsp) noexcept {
         return std::array<float, 2>{{
-            duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0),
-            duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 1)}};
+            duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0),
+            duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 1)}};
     };
     const auto isClear = [](const std::array<float, 2>& gains) noexcept {
         return gains[0] == 0.0f && gains[1] == 0.0f;
@@ -13212,6 +14016,9 @@ void reportFetQuietChannelAttack()
 
 void testFetStartupStateLifecycleAndCounterSaturation()
 {
+    // All on the measured curve: the one FET BLACK setting whose onset correction these counters time.
+    constexpr int kAll = 4;
+    constexpr float kMeasuredCurve = 1.0f;
     constexpr std::array<float, 2> peaks{{0.25f, 0.75f}};
     constexpr std::array<int, 2> poisonedActiveSamples{{7, 11}};
     constexpr std::array<int, 2> poisonedSilentSamples{{13, 17}};
@@ -13226,7 +14033,7 @@ void testFetStartupStateLifecycleAndCounterSaturation()
     };
 
     MultiCompDSP dsp;
-    prepareReferenceFet(dsp, 48000.0, 64, 0.8f, 0.625915527f, 0);
+    prepareReferenceFet(dsp, 48000.0, 64, 0.8f, 0.625915527f, kAll, kMeasuredCurve);
     dsp.prepare(48000.0, 64);
 
     poisonState(dsp);
@@ -13264,7 +14071,7 @@ void testFetStartupStateLifecycleAndCounterSaturation()
     const auto afterBypass = duskaudio::MultiCompDSPTestAccess::fetStartupState(dsp);
 
     MultiCompDSP live;
-    prepareReferenceFet(live, 48000.0, 64, 0.8f, 0.625915527f, 0);
+    prepareReferenceFet(live, 48000.0, 64, 0.8f, 0.625915527f, kAll, kMeasuredCurve);
     live.prepare(48000.0, 64);
     live.setMode(static_cast<int>(duskaudio::MultiCompMode::FET));
     live.reset();
@@ -13484,7 +14291,6 @@ void testFetStartupCeilingNeighbours()
     // and check that increasing Output still lets the crest rise. External
     // keys below use the original source-indexed table at both positions.
     constexpr double kCeilingTargetAtMinusSix = 2.7164;
-    constexpr double kCeilingTargetAtMinusThirty = 0.9677;
     FetStartupProbeConfig base;
     FetStartupProbeConfig atTarget = base;
     atTarget.driveDbfs = -6.0f;
@@ -13572,18 +14378,10 @@ void testFetStartupCeilingNeighbours()
     const double linkDelta = maximumDeltaOf(
         renderFetStartupProbe(unlinked).left, renderFetStartupProbe(linked).left);
 
-    // The external sidechain path is NOT bit-identical to the internal one even
-    // with the same programme on both -- that is a pre-existing property of the
-    // vintage gain staging, quantified below at Output 0.90 where this stage is
-    // switched off entirely (10.7 there against 4.9 with it on, so the stage
-    // narrows the difference rather than causing it).
-    //
-    // What must hold is WHICH input the ceiling reads. It runs after the audio
-    // reconstruction and takes its source peak from `fetStartupInput`, so with
-    // -6 dBFS audio it must keep the -6 dBFS target (2.7164) even when the
-    // sidechain is 24 dB quieter. Had it read the sidechain it would have
-    // selected the -30 dBFS row instead and clamped near 0.9677 -- a 9 dB
-    // difference, which is what makes this assertion able to fail.
+    // The first cycle's height is the amplifier's, set by the audio alone: the
+    // key acts later. With the sidechain 24 dB quieter the peak must stay where
+    // it is, within the 1 dB the onsets above are held to; a ceiling read from
+    // the sidechain would sit at the -30 dBFS target, 9 dB lower.
     FetStartupProbeConfig external = atTarget; external.externalSidechain = true;
     FetStartupProbeConfig externalFaded = external;
     externalFaded.outputPosition = 0.90f;
@@ -13614,19 +14412,8 @@ void testFetStartupCeilingNeighbours()
     require(linkDelta == 0.0,
             "startup ceiling is unchanged by the stereo link law for identical "
             "channels");
-    // A quiet sidechain leaves the compressor barely working, so the raw first
-    // cycle arrives around 19.1 and the 10 % knee passes a large excess: the
-    // clamped result is target + 0.1 * (19.1 - target), not the target itself.
-    // That makes this a three-way discriminator, and all three outcomes are
-    // separated by the bounds below:
-    //   no ceiling at all        -> about 19.1   (7.03x)
-    //   target read from the SC  -> about  2.78  (1.02x)  [-30 dBFS row, 0.9677]
-    //   target read from audio   -> about  4.36  (1.60x)  [ -6 dBFS row, 2.7164]
-    require(quietScRender.firstBurstPeak > 1.25 * kCeilingTargetAtMinusSix
-                && quietScRender.firstBurstPeak
-                    < 2.00 * kCeilingTargetAtMinusSix,
-            "startup ceiling selects its target from the AUDIO input, not from "
-            "a 24 dB quieter external sidechain");
+    require(std::abs(20.0 * std::log10(std::max(1.0e-12, quietScRender.firstBurstPeak) / externalRender.firstBurstPeak)) < 1.0,
+            "the FET onset's height comes from the audio input, not from a 24 dB quieter external sidechain");
 
     // 3. Lifecycle neighbours: prepare twice, reset, and a fresh instance must
     //    all agree, and leaving and re-entering FET must clear the state.
@@ -13780,9 +14567,10 @@ void testFetStartupCeilingNeighbours()
 }
 
 // ---------------------------------------------------------------------------
-// Vintage-FET broadband H2 surface (`fetBroadbandK2`).
+// Vintage-FET broadband H2 surface: FetBlackVoice::kEven, which the settled second harmonic reads
+// (`fetBroadbandK2` in the notes below was the table they replaced).
 //
-// The table is indexed by the value `processFET` computes per sample as
+// The table was indexed by the value the old processor computed per sample as
 // `-gainToDecibels(envelope + 0.001f)` -- NOT by the settled output-referred
 // reduction the campaign's render probes report, and not by the published
 // meter. The +0.001 offset alone costs 0.087 dB at 20 dB of reduction, and the
@@ -13880,7 +14668,7 @@ FetHarmonicMeasurement measureFetHarmonics(double frequencyHz, float inputDbfs,
         if (offset + count > measureStart && offset < measureStop)
         {
             const float envelope = duskaudio::decibelsToGain(
-                duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0));
+                duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0));
             const double reduction = -static_cast<double>(
                 duskaudio::gainToDecibels(envelope + 0.001f));
             reductionSum += reduction;
@@ -13927,7 +14715,7 @@ struct FetDetectorMeasurement
 // Null-method diagnostic for the vintage detector's private transformer path.
 // The ordinary render and the external-sidechain render receive the same sine
 // as audio and detector input. Their audio path is therefore identical. The
-// only intended difference is at processFET's detector selection: internal
+// only intended difference is at the mode's detector selection: internal
 // reads inputTransformerFet, external reads the raw prepared sidechain. Reading
 // the mode envelope directly avoids attributing GR-dependent audio coloration
 // or harmonic energy to the detector.
@@ -13968,7 +14756,7 @@ FetDetectorMeasurement measureFetDetectorTransformer(
         if (sample < measureStart || sample >= measureStop)
             continue;
         const double reduction = -static_cast<double>(
-            duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0));
+            duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0));
         reductionSum += reduction;
         reductionMinimum = std::min(reductionMinimum, reduction);
         reductionMaximum = std::max(reductionMaximum, reduction);
@@ -14101,7 +14889,7 @@ void reportFetEnvelopeTrace()
                          std::abs(static_cast<double>(outRight))));
             if (n < loudFrom) continue;
             const float envelopeDb
-                = duskaudio::MultiCompDSPTestAccess::fetEnvelopeGainDb(dsp, 0);
+                = duskaudio::MultiCompDSPTestAccess::fetGainReductionDb(dsp, 0);
             std::uint32_t bits;
             std::memcpy(&bits, &envelopeDb, sizeof(bits));
             for (int byte = 0; byte < 4; ++byte)
@@ -14153,16 +14941,15 @@ void testFetBroadbandHarmonicSurface()
     // referenceH2RelativeDb: the reference unit at Release .5, the Release measureFetHarmonics drives here, captured
     // 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture; previousErrorDb is
     // still what the pre-Wave-8 table read against that capture.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the two
-    // rows that had moved 0.02 dB or more (i0.8 at -24 and -12 dBFS); a tripwire for model changes, not a reference
-    // value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 6> points{{
         {0.2f, -36.0f,  -0.009, -84.249036, -0.2590},
-        {0.4f, -30.0f,   0.557, -65.372397, -1.3251},
-        {0.8f, -36.0f,   8.984, -70.061319, +3.1241},
-        {0.6f, -24.0f,  12.800, -64.049115, +5.1379},
-        {0.8f, -24.0f,  18.832, -55.723509, +3.7694},
-        {0.8f, -12.0f,  28.587, -44.246593, -0.4908}}};
+        {0.4f, -30.0f,   -0.0087, -65.372397, -1.3251},
+        {0.8f, -36.0f,   8.9401, -70.061319, +3.1241},
+        {0.6f, -24.0f,  12.7578, -64.049115, +5.1379},
+        {0.8f, -24.0f,  18.8437, -55.723509, +3.7694},
+        {0.8f, -12.0f,  28.6590, -44.246593, -0.4908}}};
 
     // Set by what it has to catch, not by taste. The table this replaced read
     // 5.14 dB high at the fourth point and 3.77 at the fifth; the campaign's
@@ -14212,22 +14999,19 @@ void testFetBroadbandOddHarmonicSurface()
         double referenceH3RelativeDb;
         double previousErrorDb;          // the constant -0.006 law
     };
-    // Internal model coordinates re-recorded with the accepted deep release law;
-    // native harmonic values and coordinate/harmonic bounds remain unchanged.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the four
-    // rows that had moved 0.02 dB or more (i0.8 at -24 to -6 dBFS); a tripwire for model changes, not a reference
-    // value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 10> points{{
-        {0.2f, -18.0f, 0.3543, -83.185967, +2.4514},
-        {0.8f, -48.0f, 1.0175, -78.547980, +1.5210},
-        {0.4f, -24.0f, 3.1455, -72.965816, +0.9981},
-        {0.4f, -18.0f, 7.7103, -68.541805, +0.3595},
-        {1.0f, -36.0f, 10.0111, -67.305299, +0.4806},
-        {0.8f, -30.0f, 13.9271, -66.683950, +1.9392},
-        {0.8f, -24.0f, 18.8314, -67.067362, +3.7122},
-        {0.8f, -18.0f, 23.7292, -67.007091, +5.1897},
-        {0.8f, -12.0f, 28.5869, -66.239258, +6.1158},
-        {0.8f,  -6.0f, 33.3708, -65.841835, +7.5232}}};
+        {0.2f, -18.0f, -0.0087, -83.185967, +2.4514},
+        {0.8f, -48.0f, 0.3512, -78.547980, +1.5210},
+        {0.4f, -24.0f, 3.1821, -72.965816, +0.9981},
+        {0.4f, -18.0f, 7.8076, -68.541805, +0.3595},
+        {1.0f, -36.0f, 10.0812, -67.305299, +0.4806},
+        {0.8f, -30.0f, 13.9975, -66.683950, +1.9392},
+        {0.8f, -24.0f, 18.9321, -67.067362, +3.7122},
+        {0.8f, -18.0f, 23.8463, -67.007091, +5.1897},
+        {0.8f, -12.0f, 28.7203, -66.239258, +6.1158},
+        {0.8f,  -6.0f, 33.5207, -65.841835, +7.5232}}};
 
     // The fitted table predicts 0.090 dB worst over all 36 scoreable dense
     // rows. 0.25 dB leaves 0.16 dB for render/fit error, is 4x tighter than the
@@ -14307,16 +15091,22 @@ void testFetDenseShallowLowFrequencyH3()
     // 0.40 dB, H5 up to 1.25 dB above -120 dBc (up to 2.6 dB on the floor rows,
     // which the floor rule below covers); GR and H1 stayed within 0.0003 dB and
     // keep their 2026-10-17 values.
+    // GR, H2 and H5 re-recorded 2026-12-23 for the circuit loop, which starts
+    // to reduce later and more sharply (GR up to 0.81 dB less at the knee).
+    // The H1 captures and every bound are unchanged.
+    // H2 re-recorded 2026-12-24 for the output stage fitted anew (up to 0.092 dB,
+    // at rest and at the knee). It halves this grid's worst H3 error, 0.232 to
+    // 0.114 dB; GR, H1 and H5 stayed within bound and keep their values.
     constexpr std::array<double, 33> baselineRawReductionDb{{
-        0.048090000, 0.070266000, 0.096089000, 0.125556000,
-        0.158694000, 0.195467000, 0.235950000, 0.280101000,
-        0.327880000, 0.379323000, 0.434426000, 0.493181000,
-        0.555649000, 0.621718000, 0.691535000, 0.765063000,
-        0.842171000, 0.922970000, 1.007411000, 1.095514000,
-        1.187264000, 1.282722000, 1.381761000, 1.484456000,
-        1.590957000, 1.701075000, 1.814825000, 1.932206000,
-        2.053218000, 2.177897000, 2.306217000, 2.438209000,
-        2.573831000,
+        -0.008682, -0.008682, -0.008682, -0.008682,
+        -0.008682, -0.008682, -0.008682, -0.008682,
+        -0.008682, -0.008682, -0.008682, -0.008682,
+        -0.008682, -0.008682, -0.008682, -0.003878,
+        0.041295, 0.117766, 0.214542, 0.325782,
+        0.448018, 0.579053, 0.717157, 0.861277,
+        1.010518, 1.164188, 1.321651, 1.482728,
+        1.646808, 1.813614, 1.982999, 2.154725,
+        2.328520,
     }};
     // H1 targets from -10.25 through -6 dB drive are matched UADx 1176
     // captures at 100 Hz and Release .5. Earlier rows keep the original snapshots.
@@ -14331,18 +15121,16 @@ void testFetDenseShallowLowFrequencyH3()
         -17.169700605, -17.087013128, -16.999570336, -16.921788272,
         -16.846196166,
     }};
-    // Refresh only H2 controls that moved beyond 0.02 dB and measured
-    // closer to independent renders. Keep GR, H1 and H5 unchanged.
     constexpr std::array<double, 33> baselineH2RelativeDb{{
-        -68.546032586, -68.288497992, -68.029712365, -67.769699859,
-        -67.508938927, -67.247107722, -66.984390012, -66.720850370,
-        -66.456416665, -66.191846142, -65.926226065, -65.660224223,
-        -65.444648689, -65.236977698, -65.036724458, -64.858901058,
-        -64.694293707, -64.488398537, -64.313192815, -64.303282339,
-        -64.235802576, -64.184036123, -64.052839504, -63.861550442,
-        -63.598671720, -63.240783395, -62.860153534, -62.368034464,
-        -61.835409397, -61.581524561, -60.816745876, -60.345659730,
-        -59.863295001,
+        -68.389622241, -68.139625099, -67.890176805, -67.640436507,
+        -67.390801552, -67.141174638, -66.891353891, -66.641894170,
+        -66.392195712, -66.142595257, -65.893173405, -65.643580552,
+        -65.394046101, -65.144621363, -64.895123061, -64.661501763,
+        -64.556871248, -64.537397516, -64.534311031, -64.472437533,
+        -64.384329855, -64.258430816, -64.028252341, -63.737637718,
+        -63.392081044, -63.015007002, -62.586475178, -62.138687483,
+        -61.685830109, -61.236360580, -60.788630078, -60.331003254,
+        -59.880951640,
     }};
     // 127-tap wide audio oversampler: H5 here sits at -107..-66 dBc, at the float
     // and alias floor, so the control moved by up to 0.128 dB at the quietest
@@ -14355,15 +15143,15 @@ void testFetDenseShallowLowFrequencyH3()
     // The low-band ripple now corrects H5 too. Refresh only the 14 affected
     // controls where a separate long-window render confirmed lower H5 error.
     constexpr std::array<double, 33> baselineH5RelativeDb{{
-        -150.184250075, -154.493473057, -156.818852101, -151.471155389,
-        -148.907509099, -143.693300930, -142.819396726, -139.632953422,
-        -137.572276706, -135.773712567, -133.504185513, -131.590727593,
-        -129.762809109, -128.126446776, -117.990643804, -102.002758990,
-        -96.715462247, -93.961086375, -90.045745655, -86.446834093,
-        -84.041958783, -82.789374022, -81.037683897, -79.529703664,
-        -78.191571332, -77.025366265, -76.043766769, -75.063439868,
-        -74.221632203, -73.698533776, -72.833098419, -72.158921885,
-        -71.488807295,
+        -148.942552739, -149.778603305, -150.532475449, -149.603758329,
+        -148.789246030, -150.995325885, -147.003654841, -148.964886249,
+        -148.846078779, -149.432814342, -150.131727605, -149.526449856,
+        -152.410706978, -149.411194318, -150.117321747, -123.510595688,
+        -103.618341632, -95.718002465, -90.914231556, -87.516114463,
+        -84.917401172, -82.824806536, -81.082820182, -79.597245207,
+        -78.306270670, -77.163867533, -76.142406005, -75.223867926,
+        -74.385741879, -73.617476486, -72.910382356, -72.255448159,
+        -71.643657480,
     }};
     constexpr float inputPosition = 0.8f;
     constexpr float inputGainDb = 38.603869f;
@@ -14547,40 +15335,45 @@ void testFetDenseBroadbandComplexH3()
     // refreshed, after verifying lower complex error against the H5 captures.
     // As on the shallow grid, the even-harmonic update moves only H2
     // controls verified closer to independent renders at the same rate.
+    // Re-recorded 2026-12-23 for the circuit loop (GR up to 0.81 dB, at the
+    // knee; H1 0.16, H2 0.60, H5 7.6); the captured H1 rows and bounds stay.
+    // H2 and H5 re-recorded 2026-12-24 for the output stage fitted anew: H2
+    // moved up to 0.100 dB, H5 up to 0.076. The worst H3 error went from 0.214
+    // to 0.167 dB and from 4.3 to 3.8 degrees; GR and H1 keep their values.
     constexpr std::array<Neighbour, 17> neighbours48{{
-        {0.846330, -18.555539628, -64.733591397, -116.554536425},
-        {1.001968, -18.269670871, -64.258575073, -101.945047760},
-        {2.585082, -16.848399243, -65.915616216, -91.489074121},
-        {6.901692, -15.421306350, -70.110546265, -83.135242411},
-        {8.990163, -14.911900936, -65.901551846, -77.090779860},
-        {11.861432, -14.396672708, -65.897651503, -80.021208943},
-        {13.918957, -13.859392458, -60.749181007, -75.712093502},
-        {16.808748, -13.368677435, -58.309110216, -78.965703457},
-        {18.832028, -12.802548301, -55.215513701, -74.584895850},
-        {21.735912, -12.338201913, -52.584091744, -78.131362411},
-        {23.730309, -11.755597186, -49.472219814, -73.773578132},
-        {26.624241, -11.308674453, -46.122566765, -77.534249714},
-        {28.587508, -10.716416646, -44.356411274, -73.295776336},
-        {30.991660, -10.195735497, -43.238051010, -73.038925652},
-        {31.451905, -10.276733980, -43.394197275, -77.001723716},
-        {33.372190, -9.673668439, -42.711553716, -72.779619937},
-        {34.616144, -9.585632681, -42.694097087, -76.656336747},
+        {0.042522, -18.555539628, -64.561858955, -123.431453285},
+        {0.351215, -18.269670871, -64.643610384, -102.008208441},
+        {2.334230, -16.848399243, -65.883033962, -91.660524865},
+        {6.885018, -15.405888037, -70.135631020, -83.102209895},
+        {9.058408, -14.981500467, -65.313347247, -77.146577386},
+        {11.796612, -14.333006413, -65.846815559, -80.085702084},
+        {13.997508, -13.939744286, -60.157151572, -75.626950991},
+        {16.760558, -13.321337450, -58.327360277, -79.031982414},
+        {18.932062, -12.904781204, -54.799473513, -74.598274051},
+        {21.707848, -12.310961004, -52.456996935, -78.184213276},
+        {23.846261, -11.873744530, -48.974591280, -73.762939094},
+        {26.622024, -11.307365379, -45.901318625, -77.570387635},
+        {28.720258, -10.854175665, -43.937946583, -73.222638811},
+        {31.132489, -10.341659600, -43.401133917, -72.976944397},
+        {31.476476, -10.302330576, -43.693924652, -77.091935593},
+        {33.520713, -9.830146967, -42.316128905, -72.669698719},
+        {34.658608, -9.630627409, -42.219449770, -76.740911912},
     }};
     // The first 2 H1 targets use matched UADx 1176 knee captures.
     constexpr std::array<Neighbour, 13> neighbours96{{
-        {0.846309, -18.551410813, -64.734096081, -116.739053972},
-        {2.585125, -16.829566769, -65.916143685, -91.466226133},
-        {6.901361, -15.421257574, -70.110622171, -83.164063912},
-        {8.990847, -14.912876624, -65.876579598, -77.257425779},
-        {11.860670, -14.396187393, -65.897047802, -80.100000035},
-        {16.808876, -13.369083935, -58.308830859, -79.002888245},
-        {18.831187, -12.801997270, -55.207936337, -74.648473088},
-        {21.735602, -12.338169281, -52.584168122, -78.099367236},
-        {26.624411, -11.309131044, -46.122647036, -77.469390459},
-        {28.586695, -10.715872010, -44.354960801, -73.316686744},
-        {31.451788, -10.276890400, -43.394255104, -76.965666037},
-        {33.370636, -9.672308310, -42.710309512, -72.812749448},
-        {34.617082, -9.586892387, -42.694157091, -76.666534393},
+        {0.041513, -18.551410813, -64.558009154, -124.353009637},
+        {2.329620, -16.829566769, -65.793841019, -91.587224282},
+        {6.888286, -15.409392091, -69.952849521, -83.355231130},
+        {9.055505, -14.978794786, -65.274627951, -77.123674911},
+        {11.801997, -14.338596891, -66.065404359, -80.304053569},
+        {16.763099, -13.324073634, -58.473716721, -79.147470023},
+        {18.927653, -12.900540453, -54.928848536, -74.609291505},
+        {21.708077, -12.311363852, -52.544740171, -78.232931372},
+        {26.620226, -11.305690661, -45.946860996, -77.561552834},
+        {28.721336, -10.855468408, -43.991213507, -73.395609415},
+        {31.472936, -10.298812476, -43.729050836, -77.054569609},
+        {33.523965, -9.833738026, -42.365898449, -72.904265284},
+        {34.654076, -9.625991161, -42.249633935, -76.701600693},
     }};
     constexpr float inputPosition = 0.8f;
     constexpr double inputGainDb = 38.603869;
@@ -14802,34 +15595,31 @@ void testFetLowFrequencyOddHarmonicSurface()
         double referenceH3RelativeDb;
         double previousErrorDb;          // the constant -0.0058 T3 term
     };
-    // Internal model coordinates re-recorded with the accepted deep release law;
-    // native harmonic values and coordinate/harmonic bounds remain unchanged.
     // referenceH3RelativeDb, 100 Hz rows: the reference unit at Release .5, the Release this test drives them at,
     // captured 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture;
     // previousErrorDb is still what the constant term read against that capture. The 1 kHz guard rows drive Release
     // .66595459 and keep their capture at that Release.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the ten
-    // rows that had moved 0.02 dB or more (the seven 100 Hz rows from i0.7 -46 to i0.8 -30 dBFS in table order; 1 kHz
-    // i0.4 -9, i0.8 -24 and -12 dBFS); a tripwire for model changes, not a reference value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 18> points{{
         {100.0, 0.3f, -30.0f, -0.0087, -92.202142, +0.5559},
-        {100.0, 0.7f, -46.0f, 0.2709, -84.454143, +0.7112},
-        {100.0, 0.6f, -42.0f, 0.5837, -81.587764, +4.9007},
-        {100.0, 0.3f, -24.0f, 0.7765, -80.190916, +5.5109},
-        {100.0, 0.9f, -48.0f, 1.4427, -72.072476, -0.2529},
-        {100.0, 0.2f, -12.0f, 2.6069, -64.915361, -1.4289},
-        {100.0, 0.8f, -36.0f, 8.9706, -55.093522, +0.0783},
-        {100.0, 0.8f, -30.0f, 13.8994, -53.295327, +2.3465},
-        {100.0, 0.8f, -18.0f, 23.6915, -51.454582, +0.6235},
-        {100.0, 0.9f,  -7.5f, 33.1003, -50.405527, -0.4754},
-        {100.0, 1.0f,  -6.0f, 34.3368, -50.382845, -0.5075},
-        {1000.0, 0.4f, -30.0f, 0.5570, -81.411229, -0.0501},
-        {1000.0, 0.6f, -36.0f, 3.2494, -72.802041, -0.0073},
-        {1000.0, 0.8f, -36.0f, 8.9865, -67.758380, -0.0895},
-        {1000.0, 0.8f, -30.0f, 13.9271, -66.683950, +0.0055},
-        {1000.0, 0.4f,  -9.0f, 15.1118, -66.685792, -0.0476},
-        {1000.0, 0.8f, -24.0f, 18.8314, -67.067362, +0.0040},
-        {1000.0, 0.8f, -12.0f, 28.5869, -66.239258, -0.0394}}};
+        {100.0, 0.7f, -46.0f, -0.0087, -84.454143, +0.7112},
+        {100.0, 0.6f, -42.0f, -0.0087, -81.587764, +4.9007},
+        {100.0, 0.3f, -24.0f, 0.0201, -80.190916, +5.5109},
+        {100.0, 0.9f, -48.0f, 0.8607, -72.072476, -0.2529},
+        {100.0, 0.2f, -12.0f, 2.4188, -64.915361, -1.4289},
+        {100.0, 0.8f, -36.0f, 8.9390, -55.093522, +0.0783},
+        {100.0, 0.8f, -30.0f, 13.8877, -53.295327, +2.3465},
+        {100.0, 0.8f, -18.0f, 23.7569, -51.454582, +0.6235},
+        {100.0, 0.9f,  -7.5f, 33.1971, -50.405527, -0.4754},
+        {100.0, 1.0f,  -6.0f, 34.4361, -50.382845, -0.5075},
+        {1000.0, 0.4f, -30.0f, -0.0087, -81.411229, -0.0501},
+        {1000.0, 0.6f, -36.0f, 3.3047, -72.802041, -0.0073},
+        {1000.0, 0.8f, -36.0f, 9.0584, -67.758380, -0.0895},
+        {1000.0, 0.8f, -30.0f, 13.9975, -66.683950, +0.0055},
+        {1000.0, 0.4f,  -9.0f, 15.1961, -66.685792, -0.0476},
+        {1000.0, 0.8f, -24.0f, 18.9321, -67.067362, +0.0040},
+        {1000.0, 0.8f, -12.0f, 28.7203, -66.239258, -0.0394}}};
 
     constexpr double kLowFrequencyBoundDb = 0.75;
     constexpr double kBroadbandGuardDb = 0.98;
@@ -14887,21 +15677,20 @@ void testFetLowFrequencyFifthHarmonicSurface()
     // referenceH5RelativeDb: the reference unit at Release .5, the Release measureFetHarmonics drives here, captured
     // 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture; previousErrorDb is
     // still what the constant term read against that capture.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the nine
-    // rows that had moved 0.02 dB or more (all but i0.9 -18 and i1.0 -6 dBFS); a tripwire for model changes, not a
-    // reference value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value.
     constexpr std::array<Point, 11> points{{
-        {0.5f, -36.0f,  0.9484, -90.987147, +6.3542},
-        {0.8f, -48.0f,  0.9970, -88.884948, +5.2159},
-        {0.2f, -15.0f,  1.2018, -83.040411, +2.2414},
-        {0.8f, -46.0f,  1.8025, -75.539205, -0.7602},
-        {0.8f, -45.0f,  2.2973, -72.466079, -1.4404},
-        {0.6f, -36.0f,  3.2339, -69.007902, -1.1304},
-        {0.2f,  -6.0f,  6.9784, -63.150014, +0.0256},
-        {0.9f, -36.0f,  9.9393, -60.754836, +0.8281},
-        {0.8f, -30.0f, 13.8994, -59.678216, +2.7093},
-        {0.9f, -18.0f, 24.6525, -57.669255, +0.9463},
-        {1.0f,  -6.0f, 34.3368, -56.734153, +0.1356}}};
+        {0.5f, -36.0f,  0.1889, -90.987147, +6.3542},
+        {0.8f, -48.0f,  0.2485, -88.884948, +5.2159},
+        {0.2f, -15.0f,  0.5223, -83.040411, +2.2414},
+        {0.8f, -46.0f,  1.3630, -75.539205, -0.7602},
+        {0.8f, -45.0f,  2.0244, -72.466079, -1.4404},
+        {0.6f, -36.0f,  3.1743, -69.007902, -1.1304},
+        {0.2f,  -6.0f,  6.9750, -63.150014, +0.0256},
+        {0.9f, -36.0f,  9.9088, -60.754836, +0.8281},
+        {0.8f, -30.0f, 13.8877, -59.678216, +2.7093},
+        {0.9f, -18.0f, 24.7214, -57.669255, +0.9463},
+        {1.0f,  -6.0f, 34.4361, -56.734153, +0.1356}}};
 
     constexpr double kBoundDb = 0.20;
     double worstError = 0.0;
@@ -14956,20 +15745,19 @@ void testFetBroadbandFifthHarmonicSurface()
         double referenceH5RelativeDb;
         double previousErrorDb;          // after the fitted low-T5 path
     };
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the six
-    // rows that had moved 0.02 dB or more (i0.7 -36 dBFS and the five from i0.6 -18 dBFS on); a tripwire for model
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
     // changes, not a reference value.
     constexpr std::array<Point, 10> points{{
-        {0.2f, -12.0f,  2.6305, -86.169521, -3.5774},
-        {0.6f, -36.0f,  3.2496, -84.117415, -3.7298},
-        {0.7f, -36.0f,  5.0584, -80.818005, -3.7525},
-        {0.8f, -36.0f,  8.9830, -77.202513, -3.6191},
-        {0.4f, -12.0f, 12.6634, -75.951320, -3.5684},
-        {0.6f, -18.0f, 17.7074, -74.841900, -3.6337},
-        {0.6f, -12.0f, 22.6102, -73.960898, -3.7055},
-        {0.6f,  -6.0f, 27.4795, -73.353275, -3.7455},
-        {0.8f,  -9.0f, 30.9908, -73.005279, -3.7882},
-        {0.8f,  -6.0f, 33.3708, -72.684400, -3.9067}}};
+        {0.2f, -12.0f,  2.5541, -86.169521, -3.5774},
+        {0.6f, -36.0f,  3.3047, -84.117415, -3.7298},
+        {0.7f, -36.0f,  5.2288, -80.818005, -3.7525},
+        {0.8f, -36.0f,  9.0584, -77.202513, -3.6191},
+        {0.4f, -12.0f, 12.7260, -75.951320, -3.5684},
+        {0.6f, -18.0f, 17.8033, -74.841900, -3.6337},
+        {0.6f, -12.0f, 22.7236, -73.960898, -3.7055},
+        {0.6f,  -6.0f, 27.6091, -73.353275, -3.7455},
+        {0.8f,  -9.0f, 31.1325, -73.005279, -3.7882},
+        {0.8f,  -6.0f, 33.5207, -72.684400, -3.9067}}};
 
     constexpr double kBoundDb = 0.25;
     double worstError = 0.0;
@@ -15028,17 +15816,17 @@ void testFetLowFrequencyColourSurface()
     // referenceH2RelativeDb: the reference unit at Release .5, the Release measureFetHarmonics drives here, captured
     // 2026-11-03 (fet/fixture_truth/capture_release_half.py), replacing the Release .666 capture; previousErrorDb is
     // still what the pre-Wave-9 law read against that capture.
-    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-11-03 on main 92e1e201 (owner ruling) on the five
-    // rows that had moved 0.02 dB or more (all but i0.2 -36 and i0.8 -24 dBFS; the paragraph above names anchors by
-    // their earlier coordinates); a tripwire for model changes, not a reference value.
+    // reductionDb: MC-2's own envelope coordinate, re-recorded 2026-12-23 for the circuit loop; a tripwire for model
+    // changes, not a reference value. The paragraph above names anchors
+    // by their earlier coordinates.
     constexpr std::array<Point, 7> points{{
         {0.2f, -36.0f,  -0.009, -84.247797, -0.0168},
-        {0.8f, -48.0f,   0.997, -64.590317, +1.1667},
-        {0.8f, -45.0f,   2.297, -60.547523, -1.9758},
-        {0.2f,  -6.0f,   6.978, -52.019404, -0.6102},
-        {0.6f, -24.0f,  12.773, -48.341409, +1.9464},
-        {0.8f, -24.0f,  18.791, -46.264563, +1.5999},
-        {0.8f,  -6.0f,  33.346, -40.123754, -0.4610}}};
+        {0.8f, -48.0f,   0.2485, -64.590317, +1.1667},
+        {0.8f, -45.0f,   2.0244, -60.547523, -1.9758},
+        {0.2f,  -6.0f,   6.9750, -52.019404, -0.6102},
+        {0.6f, -24.0f,  12.7538, -48.341409, +1.9464},
+        {0.8f, -24.0f,  18.8325, -46.264563, +1.5999},
+        {0.8f,  -6.0f,  33.4510, -40.123754, -0.4610}}};
 
     // Set by what it has to catch. The law this replaced read 2.07 dB out at
     // 100 Hz and 1.97 at the third anchor; the campaign's harmonic gate is
@@ -15879,6 +16667,74 @@ void testVcaOutputHeadroom()
     requireParity(worstAbsolute < 0.01, "VCA preserves the reference VCA output headroom at +20 dB gain");
 }
 
+// DRIVE's HARD curve: past full scale its knee fell again, and a peak over it came out quieter than one at it.
+void testHardDriveIsMonotonic()
+{
+    double fall = 0.0;
+    for (int amount = 1; amount <= 100; ++amount)
+        for (const float sign : {1.0f, -1.0f})
+        {
+            float highest = 0.0f;
+            for (int i = 0; i <= 4000; ++i)
+            {
+                const float y = sign * duskaudio::applyCoreDistortion(sign * static_cast<float>(i) * 0.001f,
+                    duskaudio::DistortionType::Hard, static_cast<float>(amount) * 0.01f);
+                fall = std::max(fall, static_cast<double>(highest - y));
+                highest = std::max(highest, y);
+            }
+        }
+    std::printf("DRIVE HARD: the output falls by %.4f at most as the input rises to 4\n", fall);
+    require(fall < 1.0e-6, "DRIVE HARD never falls as its input rises");
+}
+
+// DIGITAL and MULTIBAND with nothing to compress: a gain and no more, on a signal over full scale and on one brought
+// there by OUTPUT. Digital clipped at +6 dBFS and Multiband limited from +3.5 dBFS (23 % distortion here).
+void testCleanModesKeepTheirHeadroom()
+{
+    using P = MultiCompDSP::Parameter;
+    constexpr int kBlock = 256;
+    constexpr double rate = 48000.0, hz = 1000.0, pi = 3.14159265358979323846, outDb = 12.0;
+    for (const auto mode : {duskaudio::MultiCompMode::Digital, duskaudio::MultiCompMode::Multiband})
+        for (const float outputDb : {0.0f, 18.0f})
+        {
+            MultiCompDSP dsp;
+            dsp.setMode(static_cast<int>(mode));
+            dsp.setParameter(P::DigitalRatio, 1.0f);
+            dsp.setParameter(P::DigitalOutput, outputDb);
+            dsp.setParameter(P::MbOutput, outputDb);
+            for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+                dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 1.0f);
+            dsp.prepare(rate, kBlock);
+            const double amplitude = std::pow(10.0, (outDb - outputDb) / 20.0);
+            const int from = 24000, count = 48000;
+            std::array<float, kBlock> input{}, left{}, right{};
+            const float* in[] = {input.data(), input.data()};
+            float* out[] = {left.data(), right.data()};
+            double re = 0.0, im = 0.0, power = 0.0;
+            for (int start = 0; start < from + count; start += kBlock)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                    input[static_cast<size_t>(i)] = static_cast<float>(amplitude * std::sin(2.0 * pi * hz * (start + i) / rate));
+                dsp.processBlock(in, out, 2, kBlock);
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    if (start + i < from || start + i >= from + count) continue;
+                    const double phase = 2.0 * pi * hz * (start + i) / rate, y = left[static_cast<size_t>(i)];
+                    re += y * std::cos(phase);
+                    im += y * std::sin(phase);
+                    power += y * y;
+                }
+            }
+            const double tone = 2.0 * (re * re + im * im) / count;   // the fundamental's share of `power`
+            const double level = 10.0 * std::log10(2.0 * power / count);
+            const double distortion = 100.0 * std::sqrt(std::max(0.0, power - tone) / tone);
+            std::printf("headroom, mode %d at 1:1, OUTPUT %+.0f dB: %+.3f dBFS (want %+.0f), distortion %.3f %%\n",
+                        static_cast<int>(mode), static_cast<double>(outputDb), level, outDb, distortion);
+            require(std::abs(level - outDb) < 0.05 && distortion < 0.1,
+                    "DIGITAL and MULTIBAND leave a signal over full scale clean");
+        }
+}
+
 void testPublishedGainReductionRange()
 {
     MultiCompDSP dsp;
@@ -15934,10 +16790,9 @@ std::string multiCompDspSource()
 
 void requireMultibandOutputSnapshotIsSingleLoad()
 {
+    // Loaded in outputKnobDb() alone, which processRange() calls once, ahead of either channel.
     const std::string source = multiCompDspSource();
-    const std::string multiband = sourceSection(source, "void MultiCompDSP::processMultiband(",
-                                                "std::array<float, 3> MultiCompDSP::crossoverTargets(");
-    require(occurrenceCount(multiband, "params.mbOutput.load") == 1,
+    require(occurrenceCount(source, "params.mbOutput.load") == 1 && occurrenceCount(source, "outputKnobDb(mode)") == 1,
             "multiband output gain is loaded exactly once per block");
 }
 
@@ -15953,18 +16808,29 @@ void testAtomicControlSnapshotsAreSingleLoad()
                                              "void MultiCompDSP::processMultiband(");
     const std::string lookahead = sourceSection(source, "void MultiCompDSP::prepareLookahead(",
                                                  "void MultiCompDSP::syncModeParameters(");
-    require(occurrenceCount(prepare, "params.oversampling.load") == 1,
-            "prepare snapshots oversampling exactly once");
-    require(occurrenceCount(block, "params.oversampling.load") == 1,
-            "audio block snapshots oversampling exactly once");
-    require(occurrenceCount(block, "params.globalLookahead.load") == 1
-                && occurrenceCount(block, "params.digitalLookahead.load") == 1,
-            "audio block snapshots both lookaheads exactly once");
-    require(occurrenceCount(range, "params.oversampling.load") == 0
-                && occurrenceCount(range, "params.digitalLookahead.load") == 0
-                && occurrenceCount(lookahead, "params.globalLookahead.load") == 0,
-            "processing helpers consume block snapshots without atomic re-reads");
-    std::puts("atomic snapshots: oversampling/global lookahead/Digital lookahead loaded once per block");
+    require(occurrenceCount(prepare, " = requestedConfig(") == 1, "prepare snapshots its configuration exactly once");
+    // What a switch holds while it fades out (SwitchConfig) is read in one place, once a block, and nowhere else: a
+    // stage that read its parameter itself would take the new value under the old audio.
+    const std::string config = sourceSection(source, "MultiCompDSP::SwitchConfig MultiCompDSP::requestedConfig(",
+                                             "unsigned MultiCompDSP::multibandButtons(");
+    const std::string multiband = sourceSection(source, "void MultiCompDSP::processMultiband(",
+                                                "std::array<float, 3> MultiCompDSP::crossoverTargets(");
+    require(occurrenceCount(block, " = requestedConfig(nCh);") == 1, "audio block snapshots its configuration exactly once");
+    bool readOnce = true, readElsewhere = false;
+    for (const char* load : {"params.oversampling.load", "params.globalLookahead.load", "params.digitalLookahead.load",
+                             "params.stereoLinkMode.load", "params.distortion.load", "params.distortionAmount.load",
+                             "params.fetRatio.load", "params.fetCurve.load", "multibandButtons()"})
+    {
+        readOnce = readOnce && occurrenceCount(config, load) == 1;
+        for (const std::string* section : {&prepare, &block, &range, &lookahead, &multiband})
+            readElsewhere = readElsewhere || occurrenceCount(*section, load) != 0;
+    }
+    for (const char* load : {"params.mbEnabled", "params.mbSolo", "params.mbBypass"})
+        for (const std::string* section : {&prepare, &block, &range, &lookahead, &multiband})
+            readElsewhere = readElsewhere || occurrenceCount(*section, load) != 0;
+    require(readOnce, "the configuration reads each of its parameters exactly once");
+    require(!readElsewhere, "prepare and processing consume the configuration without atomic re-reads");
+    std::puts("atomic snapshots: what a switch holds is loaded once per block, in requestedConfig()");
 }
 
 // Studio VCA against the reference studio VCA compressor's sample-accurate square-wave traces
@@ -16352,6 +17218,7 @@ static void runOptoParity()
     testOptoDenseProgrammeParity();
     testOptoLimitDynamics();
     testOptoMeasuredOnsets();
+    testOptoLightReductionHarmonics();
     testOptoThresholdOnlyCurveCollapse();
     testOptoLimitTopBrickWall();
     testOptoOverloadCompression();
@@ -16374,6 +17241,7 @@ static void runFetParity()
     testFetAllButtonsSettlingWindows();
     testFetAbsoluteGainAnchors();
     testFetAllButtonsKneeTransition();
+    testFetAllButtonsTimeCourse();
     testFetInternalStereoLinkReference();
     testFetDenseStereoPhaseParity();
     testFetDenseStartupRecoveryParity();
@@ -16421,7 +17289,7 @@ constexpr double kFetBluePi = 3.14159265358979323846;
 struct FetBlueSetting
 {
     float inputPosition = 0.375f;
-    int ratio = 2;          // FetVoice position: 0 None, 1 2:1, 2 4:1, 3 8:1, 4 20:1
+    int ratio = 2;          // FetBlueVoice position: 0 None, 1 2:1, 2 4:1, 3 8:1, 4 20:1
     int headroom = 3;       // 16 dB
     bool scFilter = false;
     float attackPosition = 0.5f, releasePosition = 0.66595459f;
@@ -16455,6 +17323,117 @@ std::vector<float> renderFetBlue(const FetBlueSetting& setting, const std::vecto
     }
     latency = dsp.getLatencySamples();
     return left;
+}
+
+// With its last RATIO button released FET BLUE is back at full level 50 ms later, as the reference is, from any reduction
+// and at any RELEASE. It held on to what it had for as long as RELEASE took: 15 dB half a second later at the slow end.
+void testFetBlueLetsGoWithoutARatio()
+{
+    using P = MultiCompDSP::Parameter;
+    constexpr int block = 64;
+    for (const double rate : {48000.0, 192000.0})
+        for (const int ratio : {1, 3, 4, 10})
+            for (const float release : {50.0f, 1100.0f})
+                for (const bool back : {false, true})   // 4:1 comes in again halfway
+                {
+                    const int change = static_cast<int>(rate) / block * block;
+                    const int again = change + static_cast<int>(0.025 * rate) / block * block;
+                    const int end = change + static_cast<int>(0.2 * rate) / block * block;
+                    std::array<std::vector<float>, 2> out;   // without a RATIO button from the start, and from the change on
+                    int latency = 0;
+                    for (size_t held = 0; held < 2; ++held)
+                    {
+                        MultiCompDSP dsp;
+                        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FetBlue));
+                        dsp.setParameter(P::NoiseEnable, 0.0f);
+                        dsp.setParameter(P::FetInput, 16.0f);
+                        dsp.setParameter(P::FetOutput, 0.0f);
+                        dsp.setParameter(P::FetRelease, release);
+                        dsp.setParameter(P::FetBlueRatio, held != 0 ? static_cast<float>(ratio) : 0.0f);
+                        dsp.prepare(rate, block);
+                        latency = dsp.getLatencySamples();
+                        for (int at = 0; at < end; at += block)
+                        {
+                            if (at == change) dsp.setParameter(P::FetBlueRatio, 0.0f);
+                            if (back && held != 0 && at == again) dsp.setParameter(P::FetBlueRatio, 2.0f);
+                            std::array<float, block> in, left, right;
+                            for (int i = 0; i < block; ++i)
+                                in[static_cast<size_t>(i)] = 0.25f * std::sin(2.0f * kPi * 1000.0f
+                                    * static_cast<float>(std::fmod((at + i) / rate, 1.0)));
+                            const float* ins[]{in.data(), in.data()};
+                            float* outs[]{left.data(), right.data()};
+                            dsp.processBlock(ins, outs, 2, block);
+                            require(left == right, "FET BLUE lets both channels go alike");
+                            out[held].insert(out[held].end(), left.begin(), left.end());
+                        }
+                    }
+                    // The gain over a period of the tone, against the same audio without a RATIO button.
+                    const int period = static_cast<int>(rate / 1000.0);
+                    const auto gain = [&](double seconds) {
+                        double power[2] = {0.0, 0.0};
+                        const int from = change + latency + static_cast<int>(seconds * rate);
+                        for (int i = 0; i < period; ++i)
+                            for (size_t held = 0; held < 2; ++held)
+                            {
+                                const double x = out[held][static_cast<size_t>(from + i)];
+                                power[held] += x * x;
+                            }
+                        return 10.0 * std::log10(power[1] / power[0]);
+                    };
+                    const double before = gain(-0.01), half = gain(0.0235), after = gain(0.051);
+                    double largestStep = 0.0, largestStepHeld = 0.0;
+                    for (int i = change + latency - 8; i < end; ++i)
+                    {
+                        const auto step = [&](size_t held) {
+                            return static_cast<double>(std::abs(out[held][static_cast<size_t>(i)] - out[held][static_cast<size_t>(i - 1)])); };
+                        largestStep = std::max(largestStep, step(1));
+                        largestStepHeld = std::max(largestStepHeld, step(0));
+                    }
+                    std::printf("FET BLUE from ratio position %2d to none%s, RELEASE %4.0f, %3.0f kHz: %+.2f dB before, %+.2f dB "
+                                "halfway, %+.2f dB after 51 ms, largest step %.2f of the tone's\n", ratio, back ? " and back" : "",
+                                release, rate / 1000.0, before, half, after, largestStep / largestStepHeld);
+                    require(before < -10.0, "FET BLUE compresses the tone it is to let go");
+                    require(half > before + 3.0 && half < -3.0, "FET BLUE lets go gradually without a RATIO button");
+                    if (!back) require(std::abs(after) < 0.05, "FET BLUE is back at full level 50 ms after its last RATIO button");
+                    require(largestStep < 1.05 * largestStepHeld, "FET BLUE lets go without a click");
+                }
+}
+
+// The same when the oversampling changes with the RATIO button.
+void testFetBlueLetsGoAtANewRate()
+{
+    static constexpr int block = 64;
+    float gain[2]{};
+    for (const int factor : {1, 2})   // the same one again, and a new one
+    {
+        duskaudio::MultiCompParameterState parameters;
+        parameters.fetInput.store(16.0f, std::memory_order_relaxed);
+        parameters.fetBlueRatio.store(3, std::memory_order_relaxed);
+        duskaudio::MultiCompModes engine;
+        engine.prepare(48000.0, block, 2);
+        engine.setRate(48000.0, 1);
+        engine.reset();
+        std::array<float, block> easing{};
+        std::array<float, block + duskaudio::MultiCompModes::kFetPast> follow{};
+        const auto play = [&](int from, int to) {
+            for (int at = from; at < to; at += block)
+            {
+                std::array<float, block> audio;
+                for (int i = 0; i < block; ++i)
+                    audio[static_cast<size_t>(i)] = 0.25f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>((at + i) % 48) / 48000.0f);
+                float *in[]{audio.data()}, *ease[]{easing.data()}, *followed[]{follow.data()};
+                engine.reduceFetBlock(duskaudio::MultiCompMode::FetBlue, 1, parameters, 0.0f, block, in, nullptr, ease, followed);
+            }
+        };
+        play(0, 48000);
+        const float held = engine.gainReduction(duskaudio::MultiCompMode::FetBlue, 0);
+        parameters.fetBlueRatio.store(0, std::memory_order_relaxed);
+        engine.setRate(48000.0, factor);
+        play(48000, 48000 + 2496);
+        gain[factor - 1] = engine.gainReduction(duskaudio::MultiCompMode::FetBlue, 0);
+        std::printf("FET BLUE to no ratio, oversampling 1x to %dx: %.2f dB before, %.2f dB after 52 ms\n", factor, held, gain[factor - 1]);
+        require(held < -10.0f && std::abs(gain[factor - 1]) < 0.05f, "FET BLUE lets go when the oversampling changes with the ratio");
+    }
 }
 
 // Sine steps at `hz`: `levels` dBFS each `seconds` long, after 0.5 s of silence.
@@ -16529,6 +17508,40 @@ void testFetBlueStaticsMatchReference()
     std::printf("FET BLUE statics: worst %.3f dB (bound %.2f)\n", worst, fx::kStaticsBoundDb);
 }
 
+// Attack at its slow stop: a sample there brings hardly more charge than FET BLUE loses of each (lostAt() in
+// MultiCompFetCircuit.hpp), so at some reductions the gain stays put until the level is up to 2.5 dB higher. A 1 kHz tone
+// at -26, -20, -14 and -8 dBFS, each held for 2.5 s: the output it settles at, within 0.1 dB of the reference (2026-12-23).
+void testFetBlueSettlesAtTheSlowStop()
+{
+    constexpr double seconds = 2.5;
+    struct Row { int ratio; std::array<double, 4> outputDb; };
+    constexpr std::array<Row, 3> reference{{{0, {{-18.171, -12.305, -6.632, -1.445}}},
+                                            {2, {{-22.881, -21.661, -20.671, -19.510}}},
+                                            {4, {{-20.378, -19.754, -19.253, -18.921}}}}};
+    const std::vector<float> levels{-26.0f, -20.0f, -14.0f, -8.0f};
+    std::vector<float> input = fetBlueSteps(1000.0, levels, seconds);
+    input.resize(input.size() + 9600, 0.0f);
+    for (const Row& row : reference)
+    {
+        FetBlueSetting setting;
+        setting.ratio = row.ratio; setting.inputPosition = 0.5f;
+        setting.attackPosition = 0.0f; setting.releasePosition = 0.5f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        for (size_t k = 0; k < levels.size(); ++k)
+        {
+            const size_t end = 24000 + (k + 1) * static_cast<size_t>(seconds * 48000.0);
+            double sum = 0.0;
+            for (size_t n = end - 9600; n < end - 4800; ++n) sum += static_cast<double>(output[n]) * output[n];
+            const double level = 10.0 * std::log10(2.0 * sum / 4800.0);
+            std::printf("FET BLUE slow stop: ratio position %d %+5.1f dBFS settles at %+8.3f dBFS, reference %+8.3f\n",
+                        row.ratio, levels[k], level, row.outputDb[k]);
+            require(std::abs(level - row.outputDb[k]) <= 0.1,
+                    "FET BLUE settles within 0.1 dB of the reference with Attack at its slow stop");
+        }
+    }
+}
+
 // Release from the slow end: after a burst the reduction lets go without deepening first (the reference's readings
 // at Release 0, where a tail population still filling from the fast charge deepened it by up to 1.2 dB). Mechanism:
 // 50 and 150 ms after the burst the reduction is no deeper than at its end, and 300 ms after it every ratio has let
@@ -16582,6 +17595,105 @@ void testFetBlueReleasesWithoutDeepening()
                 "FET BLUE lets go of its reduction within 300 ms of a burst's end at Release 0");
     }
     std::printf("FET BLUE release from the slow end: worst %.2f dB (bound %.2f)\n", worst, fx::kReleaseBoundDb);
+}
+
+// The timing of two Ratio buttons pressed together: how far the reduction still grows behind a hit, how it lets go, and
+// an onset out of silence, on a held-out capture (fixtures: pairTiming). Every row's readings lie within the cell bar
+// rms, and where the reference's reduction is still growing 50 ms behind the hit, so is the core's.
+void testFetBluePairsTimeAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr double hz = 2000.0;
+    std::vector<float> input;
+    for (const auto& segment : fx::pairProgramme)
+    {
+        const double amplitude = segment.levelDbfs < -200.0f ? 0.0 : std::pow(10.0, segment.levelDbfs / 20.0);
+        for (long left = std::lround(segment.seconds * 48000.0f); left > 0; --left)
+            input.push_back(static_cast<float>(
+                amplitude * std::sin(2.0 * kFetBluePi * hz * static_cast<double>(input.size()) / 48000.0)));
+    }
+    input.resize(input.size() + 4800, 0.0f);   // room for the latency behind the last frame
+    double worst = 0.0;
+    for (const auto& row : fx::pairTiming)
+    {
+        const auto& knobs = fx::pairKnobs[static_cast<size_t>(row.knobs)];
+        FetBlueSetting setting;
+        setting.ratio = row.ratio; setting.inputPosition = knobs.input;
+        setting.attackPosition = knobs.attack; setting.releasePosition = knobs.release;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        const auto frame = [&](size_t m) {
+            return 20.0 * std::log10(fetBlueLockIn(output, hz, 48 * m, 48 * m + 48, latency)
+                                     / fetBlueLockIn(input, hz, 48 * m, 48 * m + 48));
+        };
+        const double bed = frame(850);
+        double sum = 0.0;
+        std::array<double, fx::pairFramesMs.size()> gains{};
+        std::printf("FET BLUE pair %2d knobs %d:", row.ratio, row.knobs);
+        for (size_t k = 0; k < gains.size(); ++k)
+        {
+            gains[k] = frame(fx::pairFramesMs[k]) - bed;
+            sum += (gains[k] - row.gainsDb[k]) * (gains[k] - row.gainsDb[k]);
+            std::printf(" %+.2f (%+.2f)", gains[k], gains[k] - row.gainsDb[k]);
+        }
+        const double rms = std::sqrt(sum / static_cast<double>(gains.size()));
+        worst = std::max(worst, rms);
+        std::printf(" rms %.2f dB\n", rms);
+        require(rms <= fx::kPairBoundDb, "FET BLUE's button pairs time their reduction as the reference does");
+        require(row.gainsDb[1] > row.gainsDb[0] - 0.5f || gains[1] < gains[0],
+                "a button pair's reduction goes on growing behind a hit at a slow Release");
+    }
+    std::printf("FET BLUE pairs: worst row %.2f dB rms (bound %.2f)\n", worst, fx::kPairBoundDb);
+}
+
+// The first milliseconds of a hit on two Ratio buttons with ATTACK at its slow stop, where the gain comes down while the
+// element still carries the whole hit: the output sample by sample against the reference's (fixtures: pairHits).
+void testFetBluePairsTakeAHitAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr int rest = 48000, apart = 24480, up = 48, level = 240, down = 192;
+    constexpr size_t pulses = 28, read = 6;   // -39 to 0 dBFS in steps of 3 dB, up and down; the last levels are read
+    const auto startOf = [&](size_t pulse) { return static_cast<size_t>(rest) + pulse * static_cast<size_t>(apart); };
+    std::vector<float> input(startOf(pulses), 0.0f);
+    for (size_t pulse = 0; pulse < pulses; ++pulse)
+        for (int i = 0; i < up + level + down; ++i)
+        {
+            const double shape = i < up ? 0.5 - 0.5 * std::cos(kFetBluePi * i / up)
+                               : i < up + level ? 1.0 : 0.5 + 0.5 * std::cos(kFetBluePi * (i - up - level) / down);
+            input[startOf(pulse) + static_cast<size_t>(i)] = static_cast<float>(
+                (pulse % 2 == 0 ? shape : -shape) * std::pow(10.0, 0.05 * (-39.0 + 3.0 * static_cast<double>(pulse / 2))));
+        }
+    double worst = 0.0;
+    for (size_t first = 0; first < fx::pairHits.size(); first += read)
+    {
+        FetBlueSetting setting;
+        setting.ratio = fx::pairHits[first].ratio;
+        setting.inputPosition = 0.7f; setting.attackPosition = 0.0f; setting.releasePosition = 0.8f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        const auto gain = [&](size_t pulse, int sample) {
+            const size_t at = startOf(pulse) + static_cast<size_t>(sample);
+            return at + static_cast<size_t>(latency) < output.size()
+                ? static_cast<double>(output[at + static_cast<size_t>(latency)]) / static_cast<double>(input[at]) : 0.0;
+        };
+        const double atRest = gain(0, up + level / 2);   // sample 168
+        for (size_t k = 0; k < read; ++k)
+        {
+            const auto& row = fx::pairHits[first + k];
+            const size_t pulse = 2 * static_cast<size_t>(std::lround((row.levelDbfs + 39.0f) / 3.0f)) + (row.negative ? 1 : 0);
+            require(row.ratio == setting.ratio && pulse < pulses, "the pair hits stand ratio by ratio, each on a pulse");
+            std::printf("FET BLUE pair %2d hit of %+.0f dBFS, %s:", row.ratio, row.levelDbfs, row.negative ? "down" : "up");
+            for (size_t at = 0; at < fx::pairHitSamples.size(); ++at)
+            {
+                const double db = 20.0 * std::log10(gain(pulse, fx::pairHitSamples[at]) / atRest), off = db - row.gainsDb[at];
+                std::printf(" %+.2f (%+.2f)", db, off);
+                worst = std::isfinite(off) ? std::max(worst, std::abs(off)) : std::numeric_limits<double>::infinity();
+            }
+            std::printf("\n");
+        }
+    }
+    std::printf("FET BLUE pairs' hits: worst %.2f dB (bound %.2f)\n", worst, fx::kPairHitBoundDb);
+    require(worst <= fx::kPairHitBoundDb, "FET BLUE's button pairs take a hit at the slow Attack stop as the reference does");
 }
 
 // Headroom: a drive offset (its reduction curve moves 4 dB a step; the reference's rows at 8 and 24 dB).
@@ -16640,27 +17752,6 @@ void testFetBlueRatioGainsMatchReference()
 // The amplifier with the gain element out: gain change, H2 and H3 at 1 kHz.
 void testFetBlueAmplifierMatchesReference()
 {
-    // The reference binary search is constant between consecutive knots.
-    // Check both sides of every possible transition in either lookup.
-    const auto& knots = duskaudio::kFetBlueAmplifierBreaks;
-    int checked = 0, mismatches = 0;
-    const auto check = [&](float edge) {
-        constexpr float inf = std::numeric_limits<float>::infinity();
-        for (float x : {std::nextafter(edge, -inf), edge, std::nextafter(edge, inf)})
-        {
-            if (x <= knots.front() || x >= knots.back()) continue;
-            const int expected = static_cast<int>(std::upper_bound(knots.begin(), knots.end(), x) - knots.begin()) - 1;
-            ++checked;
-            if (duskaudio::fetBlueAmplifierSegment(x) != expected) ++mismatches;
-        }
-    };
-    for (float knot : knots) check(knot);
-    for (int octave = -8; octave < 4; ++octave)
-        for (int i : {-7, -6, -5, -4, 4, 5, 6, 7})
-            check(std::ldexp(static_cast<float>(i), octave - 2));
-    std::printf("FET BLUE amplifier segments: %d checks, %d mismatches\n", checked, mismatches);
-    require(checked > 400 && mismatches == 0, "Blue amplifier segments agree with binary search at every boundary");
-
     namespace fx = fetBlueFixtures;
     std::vector<float> levels;
     for (int level = -40; level <= 0; level += 4) levels.push_back(static_cast<float>(level));
@@ -16686,12 +17777,327 @@ void testFetBlueAmplifierMatchesReference()
     }
 }
 
+// The gain element's own distortion, at every Ratio position that has it in circuit: the second and third harmonics it
+// adds change size and sign with the reduction, against the amplifier's. An element that only turned the signal down
+// left 35 of the 50 rows over the bound, the worst by 10 dB.
+void testFetBlueElementColoursAsTheReferenceDoes()
+{
+    namespace fx = fetBlueFixtures;
+    const std::vector<float> levels{-32.0f, -24.0f, -16.0f, -8.0f, 0.0f};
+    const std::vector<float> input = fetBlueSteps(5000.0, levels, 0.6);
+    const auto shown = [](double dbc) { return std::max(dbc, static_cast<double>(fx::kElementFloorDbc)); };
+    double worst = 0.0;
+    int over = 0;
+    for (int ratio = 1; ratio <= 10; ++ratio)
+    {
+        FetBlueSetting setting; setting.ratio = ratio; setting.inputPosition = 0.5f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        for (const auto& row : fx::element)
+        {
+            if (row.ratio != ratio) continue;
+            const size_t k = static_cast<size_t>(std::lround((row.levelDbfs + 32.0f) / 8.0f));
+            const size_t end = 24000 + (k + 1) * 28800 - 960, from = end - 14400 + 960;
+            const double h1 = fetBlueLockIn(output, 5000.0, from, end, latency);
+            require(std::isfinite(h1) && h1 > 1.0e-5, "FET BLUE passes the tone its harmonics are measured on");
+            const double h2 = 20.0 * std::log10(fetBlueLockIn(output, 10000.0, from, end, latency) / h1);
+            const double h3 = 20.0 * std::log10(fetBlueLockIn(output, 15000.0, from, end, latency) / h1);
+            const double off = std::max(std::abs(shown(h2) - shown(row.h2Dbc)), std::abs(shown(h3) - shown(row.h3Dbc)));
+            std::printf("FET BLUE element: ratio position %2d %+5.1f dBFS H2 %6.1f dBc (reference %6.1f), H3 %6.1f dBc "
+                        "(%6.1f), %.2f dB off\n", ratio, row.levelDbfs, h2, row.h2Dbc, h3, row.h3Dbc, off);
+            worst = std::isfinite(off) ? std::max(worst, off) : std::numeric_limits<double>::infinity();
+            over += !(off <= fx::kElementBoundDb);
+        }
+    }
+    std::printf("FET BLUE element: %d of %zu rows over %.2f dB, worst %.2f dB\n", over, fx::element.size(),
+                fx::kElementBoundDb, worst);
+    require(over == 0, "FET BLUE's gain element adds the reference's second and third harmonics at every reduction");
+}
+
+// The element's curve at crests far over the settled levels, where the law read off settled tones takes too much away
+// unless its compressing term stops growing: up to 2 dB off at 2:1.
+void testFetBlueElementKeepsLargeCrests()
+{
+    namespace fx = fetBlueFixtures;
+    constexpr std::array<float, 6> peaks{{0.05f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f}};
+    constexpr double pi = 3.14159265358979323846;
+    constexpr int reach = 48, first = 24000, apart = 7200;
+    std::vector<float> input(static_cast<size_t>(first + 12 * apart), 0.0f);
+    for (int k = 0; k < 12; ++k)
+        for (int i = -reach; i <= reach; ++i)
+        {
+            const double t = i / 48000.0, w = t / 1.0e-4;
+            input[static_cast<size_t>(first + k * apart + i)] = static_cast<float>(
+                (k % 2 == 0 ? 1.0 : -1.0) * peaks[static_cast<size_t>(k / 2)] * std::cos(2.0 * pi * 2500.0 * t) * std::exp(-0.5 * w * w));
+        }
+    double worst = 0.0;
+    for (const auto& row : fx::elementCrests)
+    {
+        FetBlueSetting setting; setting.ratio = row.ratio; setting.inputPosition = 0.5f; setting.attackPosition = 0.0f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        std::array<double, 12> crest{};
+        for (int k = 0; k < 12; ++k)
+            for (int i = -4; i <= 4; ++i)
+                crest[static_cast<size_t>(k)] = std::max(crest[static_cast<size_t>(k)], (k % 2 == 0 ? 1.0 : -1.0)
+                    * static_cast<double>(output[static_cast<size_t>(first + k * apart + latency + i)]));
+        require(std::all_of(crest.begin(), crest.end(), [](double c) { return std::isfinite(c) && c > 1.0e-5; }),
+                "FET BLUE passes every crest");
+        for (int k = 2; k < 12; ++k)
+        {
+            const double gain = 20.0 * std::log10(crest[static_cast<size_t>(k)] / crest[static_cast<size_t>(k % 2)]
+                                                  * peaks[0] / peaks[static_cast<size_t>(k / 2)]);
+            const double reference = row.crestsDb[static_cast<size_t>(k - 2)];
+            std::printf("FET BLUE element: ratio position %d crest of %+.2f: %+.2f dB (reference %+.2f), %+.2f\n", row.ratio,
+                        (k % 2 == 0 ? 1.0f : -1.0f) * peaks[static_cast<size_t>(k / 2)], gain, reference, gain - reference);
+            const double off = std::abs(gain - reference);
+            worst = std::isfinite(off) ? std::max(worst, off) : std::numeric_limits<double>::infinity();
+        }
+    }
+    std::printf("FET BLUE element's crests: worst %.2f dB off\n", worst);
+    require(worst <= fx::kElementCrestBoundDb, "FET BLUE's gain element passes crests far over the threshold as the reference's does");
+}
+
+// The curve of the element and its amplifier never folds back: at every reduction a larger input gives a larger output,
+// however far over the settled levels the signal stands.
+void testFetBlueElementNeverFoldsBack()
+{
+    using Lane = duskaudio::lanes::Lane1;
+    int checked = 0, falls = 0;
+    for (float reductionDb = -2.5f; reductionDb < 45.0f; reductionDb += 0.017f)   // from under its first knot to over its last
+    {
+        float previous = duskaudio::FetBlueCurve::bend<Lane>(-24.0f, reductionDb);
+        for (int i = -2399; i <= 2400; ++i)
+        {
+            const float y = duskaudio::FetBlueCurve::bend<Lane>(0.01f * static_cast<float>(i), reductionDb);
+            ++checked;
+            // (Level where it is held; a rounding step is not a fall.)
+            falls += !(y >= previous - 2.0e-6f * std::abs(previous));
+            previous = y;
+        }
+    }
+    std::printf("FET BLUE element's curve: %d steps, %d of them down\n", checked, falls);
+    require(checked > 1000000 && falls == 0, "FET BLUE's gain element never turns a rising signal down");
+}
+
+// The first milliseconds of a hit: on a ramp from rest there is no carrier, so the gain can be read at every sample. With
+// one charging time through the knee the two-button pairs held on to 2 dB too much for 0.1 ms.
+void testFetOnsetMatchesReference()
+{
+    namespace fx = fetBlueFixtures;
+    static constexpr int rate = 48000, block = 256, ramps = 30;
+    // 0.06, 0.08, 0.11, 0.15, 0.2 of full scale in 0.25 to 8 ms each, a second apart as the reference heard them.
+    constexpr std::array<float, 5> tops{{0.06f, 0.08f, 0.11f, 0.15f, 0.2f}};
+    constexpr std::array<double, 6> rises{{0.25, 0.5, 1.0, 2.0, 4.0, 8.0}};
+    const auto startOf = [](int k) { return rate / 2 + k * rate; };
+    std::vector<float> input(static_cast<size_t>(startOf(ramps)), 0.0f);
+    for (int k = 0; k < ramps; ++k)
+    {
+        const int rise = static_cast<int>(std::lround(48.0 * rises[static_cast<size_t>(k % 6)])), hold = 144, fall = 96;
+        for (int i = 0; i < rise + hold + fall; ++i)
+        {
+            const double shape = i < rise ? static_cast<double>(i) / rise : i < rise + hold ? 1.0
+                : 0.5 + 0.5 * std::cos(3.14159265358979323846 * (i - rise - hold) / fall);
+            input[static_cast<size_t>(startOf(k) + i)] = static_cast<float>(-tops[static_cast<size_t>(k / 6)] * shape);
+        }
+    }
+    double worst = 0.0, worstRow = 0.0;
+    std::vector<float> output;
+    int latency = 0;
+    for (size_t at = 0; at < fx::onsets.size(); ++at)
+    {
+        const auto& row = fx::onsets[at];
+        if (at == 0 || row.blue != fx::onsets[at - 1].blue || row.ratio != fx::onsets[at - 1].ratio)
+        {
+            if (row.blue)
+            {
+                FetBlueSetting setting;
+                setting.inputPosition = 0.5f;
+                setting.ratio = row.ratio;
+                setting.releasePosition = 1.0f;
+                output = renderFetBlue(setting, input, latency);
+            }
+            else
+            {
+                MultiCompDSP dsp;
+                prepareReferenceFet(dsp, rate, block, 0.5f, 0.625915527f, row.ratio);
+                dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(1.0f));
+                dsp.prepare(rate, block);
+                latency = dsp.getLatencySamples();
+                output.assign(input.size(), 0.0f);
+                for (size_t from = 0; from < input.size(); from += block)
+                {
+                    const int count = static_cast<int>(std::min<size_t>(block, input.size() - from));
+                    const float* in[] = {input.data() + from};
+                    float* out[] = {output.data() + from};
+                    dsp.processBlock(in, out, 1, count);
+                }
+            }
+        }
+        const int start = startOf(24 + (row.riseMs == 2 ? 3 : 4));
+        double sum = 0.0;
+        for (size_t i = 0; i < fx::onsetMs.size(); ++i)
+        {
+            const auto n = static_cast<size_t>(start + std::lround(48.0f * fx::onsetMs[i]));
+            const double gain = 20.0 * std::log10(std::abs(static_cast<double>(output[n + static_cast<size_t>(latency)]) / input[n]));
+            const double error = std::isfinite(gain) ? gain - row.gainDb[i] : 100.0;
+            if (std::abs(error) > 0.25)
+                std::printf("  FET %s ratio position %d, %d ms, at %.2f ms: %+.2f dB\n", row.blue ? "BLUE" : "BLACK",
+                            row.ratio, row.riseMs, static_cast<double>(fx::onsetMs[i]), error);
+            sum += error * error;
+            worst = std::max(worst, std::abs(error));
+        }
+        worstRow = std::max(worstRow, std::sqrt(sum / static_cast<double>(fx::onsetMs.size())));
+    }
+    std::printf("FET onsets: worst moment %.2f dB off the reference, worst ramp %.2f dB rms\n", worst, worstRow);
+    require(worst < 1.0 && worstRow < 0.4, "both FET modes start to reduce as the references do");
+}
+
+// FET BLACK's curve ahead of Output does fold back: driven past its negative crest the output drops a little and is held
+// there. What the reference holds at All, however hard a tone drives it, by the reduction (single tones, 2026-12-24, each
+// level good to 0.3%). The curve that stopped at the crest held 3.6% too much at rest on that side.
+void testFetBlackColourHoldsAsTheReferenceDoes()
+{
+    using Voice = duskaudio::FetBlackVoice;
+    using Lane = duskaudio::lanes::Lane1;
+    struct Held { double reductionDb, negative, positive; };
+    constexpr std::array<Held, 16> reference{{
+        {0.0, 2.3175, 2.733}, {0.4, 2.386, 2.795}, {0.8, 2.466, 2.863}, {1.2, 2.503, 2.895}, {1.6, 2.514, 2.896},
+        {2.0, 2.495, 2.891}, {2.8, 2.437, 2.872}, {3.6, 2.365, 2.829}, {4.8, 2.266, 2.772}, {6.0, 2.225, 2.749},
+        {7.2, 2.236, 2.758}, {8.8, 2.297, 2.795}, {10.4, 2.369, 2.837}, {12.0, 2.410, 2.861}, {14.0, 2.421, 2.867},
+        {16.4, 2.383, 2.849}}};
+    const auto settingsAt = [](int ratio) {
+        duskaudio::FetControls controls;
+        controls.ratio = ratio;
+        float inputDb = 0.0f, outputDb = 0.0f;
+        return Voice::settings(controls, 1.0, inputDb, outputDb);
+    };
+    const auto nepers = [](double db) { return db / duskaudio::fetCircuit::Loop::kDbPerNeper; };
+    // In units of the level the loop holds, as the table is.
+    const auto output = [](const Voice::Settings& settings, double x, double reduction) {
+        return Voice::colour<Lane>(settings, x / settings.scale, reduction) / settings.inverse; };
+
+    const Voice::Settings all = settingsAt(Voice::kRatios - 1);
+    double sum = 0.0, worst = 0.0;
+    for (const Held& row : reference)
+        for (const double side : {-1.0, 1.0})
+        {
+            const double held = side < 0.0 ? row.negative : row.positive;
+            const double off = side * output(all, 20.0 * side, nepers(row.reductionDb)) / held - 1.0;
+            sum += off * off;
+            worst = std::max(worst, std::abs(off));
+        }
+    const double rms = std::sqrt(sum / (2.0 * reference.size()));
+    double crest = 0.0;
+    for (int i = 0; i <= 8000; ++i) crest = std::max(crest, -output(all, -0.001 * i, 0.0));
+    const double restFall = 1.0 + output(all, -20.0, 0.0) / crest;
+    std::printf("FET BLACK's held levels at All: %.2f%% rms off, worst %.2f%%; at rest the negative side falls %.2f%% off its "
+                "crest\n", 100.0 * rms, 100.0 * worst, 100.0 * restFall);
+    require(std::isfinite(rms) && rms <= 0.012 && worst <= 0.026,
+            "FET BLACK's colour holds a clipped signal at the reference's levels");
+    require(restFall >= 0.025, "FET BLACK's colour falls back from its negative crest at rest, as the reference does");
+
+    // Nowhere does it fall back further than that, or change a signal's polarity.
+    int checked = 0;
+    double fall = 0.0;
+    bool keepsPolarity = true;
+    for (int ratio = 0; ratio < Voice::kRatios; ++ratio)
+    {
+        const Voice::Settings settings = settingsAt(ratio);
+        for (int tenth = 0; tenth <= 400; ++tenth)
+            for (const double side : {-1.0, 1.0})
+            {
+                double highest = 0.0;
+                for (int i = 1; i <= 1200; ++i)
+                {
+                    const double y = side * output(settings, 0.005 * i * side, nepers(0.1 * tenth));
+                    ++checked;
+                    highest = std::max(highest, y);
+                    fall = std::max(fall, 1.0 - y / highest);
+                    keepsPolarity = keepsPolarity && y > 0.0;
+                }
+            }
+    }
+    std::printf("FET BLACK colour: %d points, largest fall from a crest %.2f%%\n", checked, 100.0 * fall);
+    require(checked > 1000000 && keepsPolarity && fall <= 0.04,
+            "FET BLACK's colour never falls back further than the reference's");
+}
+
+// What a charging sample loses at All gives the ripple of the reduction under low notes its shape. Two pairs of tones
+// rise from -48 to 0 dBFS in 10 s each, 61 + 97 Hz and 43 + 71 Hz, at the slow Attack stop, Input .6: what the second pair
+// leaves between 1.5 and 6 kHz, dB in 200 ms from 17 s on, every 0.4 s, on the reference (2026-12-24). Without the loss it
+// comes out up to 1.3 dB short.
+void testFetBlackAllLosesChargeAsTheReferenceDoes()
+{
+    constexpr std::array<float, 14> reference{{-99.86f, -99.16f, -97.40f, -96.53f, -95.90f, -95.94f, -95.54f,
+                                               -95.49f, -94.67f, -95.37f, -95.99f, -95.65f, -94.69f, -95.64f}};
+    constexpr double rate = 48000.0, pi = 3.14159265358979323846;
+    constexpr int block = 256, rise = 480000, read = 9600, firstBin = 300, lastBin = 1200;   // 5 Hz a bin
+    constexpr std::array<int, 2> starts{{72000, 600000}};
+    constexpr std::array<std::array<double, 2>, 2> pairs{{{{61.0, 97.0}}, {{43.0, 71.0}}}};
+    std::vector<float> input(static_cast<size_t>(starts[1] + rise), 0.0f);
+    for (size_t pair = 0; pair < pairs.size(); ++pair)
+        for (int i = 0; i < rise; ++i)
+        {
+            const double t = i / rate;
+            const double level = std::pow(10.0, 0.05 * (-48.0 + 4.8 * t)) * std::min(1.0, (rise - i) / 480.0) / 1.8;
+            input[static_cast<size_t>(starts[pair] + i)] = static_cast<float>(
+                level * (std::sin(2.0 * pi * pairs[pair][0] * t) + 0.8 * std::sin(2.0 * pi * pairs[pair][1] * t)));
+        }
+
+    MultiCompDSP dsp;
+    prepareReferenceFet(dsp, rate, block, 0.6f, 0.625915527f, 4);
+    dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(0.0f));
+    dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(0.665954590f));
+    dsp.prepare(rate, block);
+    std::vector<float> output(input.size() + block);
+    std::array<float, block> quiet{};
+    for (size_t at = 0; at + block <= input.size(); at += block)
+    {
+        const float* inputs[] = {input.data() + at, quiet.data()};
+        std::array<float, block> other{};
+        float* outputs[] = {output.data() + at, other.data()};
+        dsp.processBlock(inputs, outputs, 2, block);
+    }
+
+    const int latency = dsp.getLatencySamples();
+    double sum = 0.0, worst = 0.0;
+    std::printf("FET BLACK All, 1.5 to 6 kHz under two rising low tones:");
+    for (size_t k = 0; k < reference.size(); ++k)
+    {
+        const float* from = output.data() + 816000 + 19200 * static_cast<int>(k) + latency;
+        double power = 0.0, window = 0.0;
+        std::vector<double> held(read);
+        for (int i = 0; i < read; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * pi * i / read);
+            held[static_cast<size_t>(i)] = w * from[i];
+            window += w * w;
+        }
+        for (int bin = firstBin; bin < lastBin; ++bin)
+        {
+            const double turn = 2.0 * std::cos(2.0 * pi * bin / read);
+            double one = 0.0, two = 0.0;
+            for (const double x : held) { const double now = x + turn * one - two; two = one; one = now; }
+            power += one * one + two * two - turn * one * two;
+        }
+        const double db = 10.0 * std::log10(2.0 * power / (read * window)), off = db - reference[k];
+        std::printf(" %+.2f", off);
+        sum += off * off;
+        worst = std::isfinite(off) ? std::max(worst, std::abs(off)) : std::numeric_limits<double>::infinity();
+    }
+    const double rms = std::sqrt(sum / static_cast<double>(reference.size()));
+    std::printf(" dB off, rms %.2f, worst %.2f\n", rms, worst);
+    require(worst <= 0.2 && rms <= 0.1, "FET BLACK's All leaves the reference's ripple on low notes");
+}
+
 // Past its fitted table the amplifier holds its end values, so driving it harder never takes level away or turns
 // a crest over. Extended along its end pieces' tangents, the positive side turned down past the table and crossed
 // zero. Ratio None (the gain element out), Input fully clockwise, Output 0 dB, Headroom 28 dB (its maximum, the
 // hardest drive): a 1 kHz staircase from -24 to +12 dBFS in 3 dB steps, each step's settled part read. The output's
 // fundamental never falls as the input rises, and at the input's crests (n = 12 and 36 mod 48) the output keeps the
-// input's polarity.
+// input's polarity. The fundamental is read on a second staircase 3 Hz lower: 1 kHz divides the sample rate, so what
+// folds of a clipped 1 kHz tone lands on its fundamental, which then moves by 0.0005 dB either way.
 void testFetBlueAmplifierHoldsPastItsTable()
 {
     std::vector<float> levels;
@@ -16702,6 +18108,8 @@ void testFetBlueAmplifierHoldsPastItsTable()
     setting.ratio = 0; setting.inputPosition = 1.0f; setting.outputDb = 0.0f; setting.headroom = 6;
     int latency = 0;
     const std::vector<float> output = renderFetBlue(setting, input, latency);
+    constexpr double fundamentalHz = 299.0 * 48000.0 / 14400.0;   // 299 cycles in the samples each step is read over
+    const std::vector<float> rising = renderFetBlue(setting, fetBlueSteps(fundamentalHz, levels, seconds), latency);
     const size_t step = static_cast<size_t>(seconds * 48000.0);
     double previous = 0.0, worstFallDb = 0.0;
     float lowestPositiveCrest = std::numeric_limits<float>::infinity();
@@ -16710,7 +18118,7 @@ void testFetBlueAmplifierHoldsPastItsTable()
     {
         const size_t end = 24000 + (k + 1) * step - 960, from = end - 14400 + 960;
         requireStructure(end + static_cast<size_t>(latency) <= output.size(), "the staircase covers every read step");
-        const double fundamental = fetBlueLockIn(output, 1000.0, from, end, latency);
+        const double fundamental = fetBlueLockIn(rising, fundamentalHz, end - 14400, end, latency);
         float positiveCrest = std::numeric_limits<float>::infinity();
         float negativeCrest = -std::numeric_limits<float>::infinity();
         for (size_t n = from; n < end; ++n)
@@ -16754,6 +18162,62 @@ void testFetBlueScFilterTiltsTheDetector()
         require(std::abs(gain[1] - gain[0] - row.onMinusOffDb) <= fx::kScFilterBoundDb,
                 "FET BLUE's SC Filter tilts the detector as the reference's does");
     }
+}
+
+// The SC Filter's effect on the settled level of a -10 dBFS tone, in minus out (dB): 4:1, Input .5.
+double fetBlueScFilterEffectDb(double rate, int oversampling, double hz)
+{
+    using P = MultiCompDSP::Parameter;
+    constexpr int kBlock = 512;
+    std::array<double, 2> power{};
+    for (const bool on : {false, true})
+    {
+        MultiCompDSP dsp;
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::FetBlue));
+        dsp.setOversampling(oversampling);
+        dsp.setParameter(P::FetInput, 10.0f);
+        dsp.setParameter(P::FetBlueRatio, 2.0f);
+        dsp.setParameter(P::FetBlueScFilter, on ? 1.0f : 0.0f);
+        dsp.prepare(rate, kBlock);
+        const int count = static_cast<int>(rate * 1.2), measure = static_cast<int>(rate * 0.9);
+        std::array<float, kBlock> input{}, left{}, right{};
+        const float* in[] = {input.data(), input.data()};
+        float* out[] = {left.data(), right.data()};
+        for (int start = 0; start < count; start += kBlock)
+        {
+            const int n = std::min(kBlock, count - start);
+            for (int i = 0; i < n; ++i)
+                input[static_cast<size_t>(i)] = static_cast<float>(std::pow(10.0, -0.5)
+                    * std::sin(2.0 * kFetBluePi * hz * (start + i) / rate));
+            dsp.processBlock(in, out, 2, n);
+            for (int i = 0; i < n; ++i)
+                if (start + i >= measure)
+                    power[on ? 1 : 0] += static_cast<double>(left[static_cast<size_t>(i)]) * left[static_cast<size_t>(i)];
+        }
+    }
+    return 10.0 * std::log10(power[1] / power[0]);
+}
+
+// The same filter at every rate the voice runs at, against 48 kHz at 2X, where it was measured. Designed at each rate
+// on its own, its top shelf warped with the rate and the reduction moved by up to 2.1 dB.
+void testFetBlueScFilterHoldsAtEveryRate()
+{
+    double worst = 0.0;
+    for (const double hz : {100.0, 1000.0, 4100.0})
+    {
+        const double measured = fetBlueScFilterEffectDb(48000.0, kOversampling2xSetting, hz);
+        for (const double rate : {44100.0, 48000.0, 96000.0})
+            for (const int oversampling : {kOversamplingOffSetting, kOversampling2xSetting, kOversampling4xSetting})
+            {
+                const double effect = fetBlueScFilterEffectDb(rate, oversampling, hz);
+                std::printf("FET BLUE SC Filter %5.0f Hz at %5.0f Hz x%d: in minus out %+.2f dB (48 kHz x2 %+.2f)\n", hz, rate,
+                            1 << oversampling, effect, measured);
+                worst = std::isfinite(effect) ? std::max(worst, std::abs(effect - measured))
+                                              : std::numeric_limits<double>::infinity();
+            }
+    }
+    std::printf("FET BLUE SC Filter: worst %.2f dB off its 48 kHz x2 effect\n", worst);
+    require(worst < 0.5, "FET BLUE's SC Filter does the same at every rate and OVERSAMPLING setting");
 }
 
 static int runCoreTests(int argc, char** argv);
@@ -16812,6 +18276,27 @@ int main(int argc, char** argv)
     // The second alone, so its proof can show it failing on a core that fails the first before reaching it.
     if (argc == 2 && std::strcmp(argv[1], "--bus-sidechain-low-shelf") == 0)
     { testBusSidechainLowShelfAtEveryModeRate(); return 0; }
+    // Each also in the default run; separately reachable for its break-first proof.
+    if (argc == 2 && std::strcmp(argv[1], "--sidechain-high-shelf") == 0)
+    { testSidechainHighShelfHoldsItsResponse(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--bus-sidechain-high-shelf") == 0)
+    { testBusSidechainHighShelfAtEveryModeRate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--crossover-high-rates") == 0)
+    { testCrossoverFlatnessAtHighRates(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--drive-hard") == 0)
+    { testHardDriveIsMonotonic(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--clean-headroom") == 0)
+    { testCleanModesKeepTheirHeadroom(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-sc-filter-rates") == 0)
+    { testFetBlueScFilterHoldsAtEveryRate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-transient") == 0)
+    { testFetTransientEasesTheReduction(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-transient-low-tone") == 0)
+    { testFetTransientLeavesALowToneClean(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-transient-comes-in") == 0)
+    { testFetTransientComesInWithoutAFalseHit(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-low-reduction") == 0)
+    { testOptoPeakReductionHasNoStep(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-opto") == 0)
     { testOptoWideDetectorCharge(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--wide-vca") == 0)
@@ -16850,10 +18335,14 @@ int main(int argc, char** argv)
         reportFetQuietChannelAttack();
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-light-reduction") == 0)
+    { testOptoLightReductionHarmonics(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--hidden-controls") == 0)
     { testHiddenControlsStayOutOfModesWithoutThem(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--global-lookahead-scope") == 0)
     { testGlobalLookaheadOnlyInDigitalModes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-high-drive") == 0)
+    { testOptoHighDrivePolarity(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--opto-recovery") == 0)
     {
         testOptoRecoveryParity();
@@ -16869,6 +18358,8 @@ int main(int argc, char** argv)
         testOptoSoftKneeParity();
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--opto-onset") == 0)
+    { testOptoLoudOnsetFromEitherHalfWave(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--opto-reset") == 0)
     {
         testOptoResetClearsSpectralAndEventState();
@@ -16882,15 +18373,42 @@ int main(int argc, char** argv)
         testFetBlueHeadroomMovesTheDrive();
         testFetBlueRatioGainsMatchReference();
         testFetBlueAmplifierMatchesReference();
+        testFetBlueLetsGoWithoutARatio();
+        testFetBlueLetsGoAtANewRate();
+        testFetBlueElementColoursAsTheReferenceDoes();
+        testFetBlueElementKeepsLargeCrests();
+        testFetBlueElementNeverFoldsBack();
+        testFetBlackColourHoldsAsTheReferenceDoes();
+        testFetBlackAllLosesChargeAsTheReferenceDoes();
+        testFetOnsetMatchesReference();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
+        testFetBlueSettlesAtTheSlowStop();
         testFetBlueReleasesWithoutDeepening();
+        testFetBluePairsTimeAsTheReferenceDoes();
+        testFetBluePairsTakeAHitAsTheReferenceDoes();
         std::puts("Multi-Comp FET BLUE reference tests: PASS");
         return 0;
     }
-    // Also under --fet-blue and in the default run; separately reachable for its break-first proof.
+    // Also under --fet-blue and in the default run; separately reachable for their break-first proofs.
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-amplifier-hold") == 0)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-black-held") == 0)
+    { testFetBlackColourHoldsAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-black-loss") == 0)
+    { testFetBlackAllLosesChargeAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--rate-refresh") == 0)
+    { testHardwareRateRefreshAfterOversamplingChange(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-no-ratio") == 0)
+    { testFetBlueLetsGoWithoutARatio(); testFetBlueLetsGoAtANewRate(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element") == 0)
+    { testFetBlueElementColoursAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element-crests") == 0)
+    { testFetBlueElementKeepsLargeCrests(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pairs") == 0)
+    { testFetBluePairsTimeAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-blue-pair-hits") == 0)
+    { testFetBluePairsTakeAHitAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--studio-vca") == 0)
     {
         testStudioVcaStaticsMatchReference();
@@ -17001,9 +18519,21 @@ int main(int argc, char** argv)
         std::puts("Multi-Comp FET All-buttons knee test: PASS");
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-all-time") == 0)
+    {
+        testFetAllButtonsTimeCourse();
+        std::puts("Multi-Comp FET All-buttons time-course test: PASS");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-all-transient") == 0)
+    {
+        testFetAllButtonsHoldTheirLawWithTransient();
+        std::puts("Multi-Comp FET All-buttons TRANSIENT test: PASS");
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--fet-block") == 0)
     {
-        testFetFourPhaseFoldback();
+        testFetRippleLines();
         testFetBlockSizeInvariance();
         testFetBlockOutputRamp();
         std::puts("Multi-Comp FET block-size test: PASS");
@@ -17303,6 +18833,7 @@ int main(int argc, char** argv)
 
 static void runOptoGates()
 {
+    testOptoPeakReductionHasNoStep();
     testOptoDriveApplicability();
     testVcaSidechainTilt();
     testVcaLawParityGates();
@@ -17327,6 +18858,7 @@ static void runOptoGates()
     testOptoMeterMatchesOutputReduction();
     testOptoOverloadOrderingAndMonotonicity();
     testOptoSampleRateParity();
+    testOptoLoudOnsetFromEitherHalfWave();
     testOptoResetClearsSpectralAndEventState();
     testAtomicControlSnapshotsAreSingleLoad();
 }
@@ -17334,11 +18866,15 @@ static void runOptoGates()
 static void runFetGates()
 {
     testFetMeasuredCurveAllButtons();
-    testFetFourPhaseFoldback();
+    testFetRippleLines();
     testFetBlockSizeInvariance();
     testFetBlockOutputRamp();
     testFetResetClearsProgrammeAndColourState();
     testFetAllButtonsNativeLink();
+    testFetAllButtonsHoldTheirLawWithTransient();
+    testFetTransientEasesTheReduction();
+    testFetTransientLeavesALowToneClean();
+    testFetTransientComesInWithoutAFalseHit();
     testFetStereoLinkPhaseLaw();
     testFetLoopStateLifecycle();
     testFetAttackAcceleratesWithDrive();
@@ -17351,6 +18887,8 @@ static void runFetGates()
 
 static void runSignalGates()
 {
+    testHardDriveIsMonotonic();
+    testCleanModesKeepTheirHeadroom();
     testPublishedGainReductionRange();
     testAllModesAreMonoSafe();
     testOversamplingBlockSizeInvariance();
@@ -17369,6 +18907,7 @@ static void runSignalGates()
     testMultibandAutomationUsesOneStereoSnapshot();
     testOversampledDetectorHasNativeRateStepTiming();
     testTruePeakOversampledPhaseInterpolation();
+    testTruePeakReadsASteadyToneAtItsPeak();
     testCrossoverAutomationContinuity();
     testFourTimesHighFrequencyMixCoherence();
     testMultibandEnabledTopology();
@@ -17393,7 +18932,9 @@ static void runSignalGates()
     testOptoExternalKeyRouting();
     testPrepareAtDefaultRateAndFactor();
     testCrossoverFlatness();
+    testCrossoverFlatnessAtHighRates();
     testStaticCurves();
+    testOptoChargesOnAfterStep();
     testEnvelopeAndReset();
     testMixBypassAndBlockEdges();
     testBypassToggleResumesWithoutGlitch();
@@ -17423,7 +18964,9 @@ static void runSignalGates()
     testMultibandMixAlignment();
     testSidechainEq();
     testSidechainLowShelfHoldsItsResponse();
+    testSidechainHighShelfHoldsItsResponse();
     testBusSidechainLowShelfAtEveryModeRate();
+    testBusSidechainHighShelfAtEveryModeRate();
     testMultibandBypassAndZeroLatency();
     testHostLatencyIsConstantAcrossModes();
     testMultibandDryPaddedToHostLatency();
@@ -17439,6 +18982,7 @@ static void runSignalGates()
 
 static void runSwitchAndVoiceGates()
 {
+    testSwitchDoesNotDetectOnReducedAudio();
     testModeReentryStartsFromRest();
     testOversamplingRiseDoesNotReplayStaleAudio();
     testEveryModeSwitchIsDucked();
@@ -17469,9 +19013,21 @@ static void runSwitchAndVoiceGates()
     testFetBlueHeadroomMovesTheDrive();
     testFetBlueRatioGainsMatchReference();
     testFetBlueAmplifierMatchesReference();
+    testFetBlueLetsGoWithoutARatio();
+    testFetBlueLetsGoAtANewRate();
+    testFetBlueElementColoursAsTheReferenceDoes();
+    testFetBlueElementKeepsLargeCrests();
+    testFetBlueElementNeverFoldsBack();
+    testFetBlackColourHoldsAsTheReferenceDoes();
+    testFetBlackAllLosesChargeAsTheReferenceDoes();
+    testFetOnsetMatchesReference();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
+    testFetBlueScFilterHoldsAtEveryRate();
+    testFetBlueSettlesAtTheSlowStop();
     testFetBlueReleasesWithoutDeepening();
+    testFetBluePairsTimeAsTheReferenceDoes();
+    testFetBluePairsTakeAHitAsTheReferenceDoes();
 }
 
 static int runCoreTests(int argc, char** argv)

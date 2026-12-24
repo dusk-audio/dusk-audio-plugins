@@ -266,50 +266,58 @@ private:
     bool active = true;
 };
 
-// A fixed delay of the stage's latency for values computed at the mode rate.
-class OptoStageDelay
+// The Opto loop's key at twice the host rate, for a 44.1 / 48 kHz host with oversampling off, and the audio delayed to
+// meet it. The key goes up through the stage's half-band filter, which reads kDelay host samples ahead of what it
+// returns; the audio waits that long ahead of the gain instead of behind the output stage, whose latency covers it, so
+// the mode's latency stays what it is.
+class OptoKeyDoubler
 {
 public:
-    void reset() noexcept { line.fill(0.0f); write = 0; onesRun = 0; }
-    float process(float value, int delaySamples) noexcept
-    {
-        onesRun = value == 1.0f ? std::min(onesRun + 1, kLength) : 0;
-        line[static_cast<size_t>(write)] = value;
-        const int read = (write - std::clamp(delaySamples, 0, kLength - 1) + kLength) % kLength;
-        write = (write + 1) % kLength;
-        return line[static_cast<size_t>(read)];
-    }
-    // A ring full of ones is invariant under further unity input.
-    bool allOnes() const noexcept { return onesRun == kLength; }
+    static constexpr int kDelay = 5;
+    static_assert(kDelay <= kOptoStageLatencyHost, "the output stage's latency covers the key's");
 
-    // process() for n values, in place. Returns true when every value out is 1: the whole line held ones and
-    // only ones came in (the shipped state, where the delayed corrections are unity), which leaves `values`
-    // as it was and just advances the line.
-    bool processBlock(float* values, int n, int delaySamples) noexcept
+    void reset() noexcept { key.fill(0.0f); audio.fill(0.0f); }
+
+    // Of n host samples: keys[2 i + 1] is the key kDelay samples before keyIn[i], keys[2 i] half a sample before that,
+    // audioOut[i] the audio kDelay samples before audioIn[i]. `scratch` holds kHistory + n floats; no output may alias
+    // an input.
+    static constexpr int kHistory = 11;
+    void process(const float* keyIn, const float* audioIn, int n, float* keys, float* audioOut, float* scratch) noexcept
     {
-        if (n <= 0) return true;
-        if (onesRun == kLength && std::all_of(values, values + n, [](float v) noexcept { return v == 1.0f; }))
+        std::copy(key.begin(), key.end(), scratch);
+        std::copy_n(keyIn, n, scratch + kHistory);
+        for (int i = 0; i < n; ++i)
         {
-            write = (write + n) % kLength;
-            return true;
+            const float* now = scratch + kHistory + i;
+            float even = 0.0f;
+            for (int k = 0; k < 12; ++k) even += OptoStageOversampler::kEven[static_cast<size_t>(k)] * now[-k];
+            keys[2 * i] = 2.0f * even;
+            keys[2 * i + 1] = now[-kDelay];
         }
-        const int delay = std::clamp(delaySamples, 0, kLength - 1);
-        for (int k = 0; k < n; ++k)
-        {
-            onesRun = values[k] == 1.0f ? std::min(onesRun + 1, kLength) : 0;
-            line[static_cast<size_t>(write)] = values[k];
-            int read = write - delay;
-            if (read < 0) read += kLength;
-            write = write + 1 == kLength ? 0 : write + 1;
-            values[k] = line[static_cast<size_t>(read)];
-        }
-        return false;
+        std::copy_n(scratch + n, kHistory, key.begin());
+        std::copy(audio.begin(), audio.end(), scratch);
+        std::copy_n(audioIn, n, scratch + kDelay);
+        std::copy_n(scratch, n, audioOut);
+        std::copy_n(scratch + n, kDelay, audio.begin());
+    }
+
+    // The history alone, while the mode runs at another factor.
+    void idle(const float* keyIn, const float* audioIn, int n) noexcept
+    {
+        keep(key, keyIn, n);
+        keep(audio, audioIn, n);
     }
 
 private:
-    static constexpr int kLength = OptoStageOversampler::kMaxDelay + 1;
-    std::array<float, kLength> line{};
-    int write = 0;
-    int onesRun = 0;   // trailing values written that were exactly 1 (at most kLength: the whole line)
+    template <size_t N>
+    static void keep(std::array<float, N>& line, const float* in, int n) noexcept
+    {
+        const int taken = std::min(n, static_cast<int>(N));
+        std::copy(line.begin() + taken, line.end(), line.begin());
+        std::copy_n(in + n - taken, taken, line.end() - taken);
+    }
+
+    std::array<float, kHistory> key{};
+    std::array<float, kDelay> audio{};
 };
 } // namespace duskaudio

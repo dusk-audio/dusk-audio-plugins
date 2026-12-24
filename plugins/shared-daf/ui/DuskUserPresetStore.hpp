@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -61,14 +60,24 @@ inline std::filesystem::path userPresetDirectory(std::string_view productDirecto
     return base / "DuskAudio" / productDirectory / "presets";
 }
 
+// The <cctype> tests follow the host's locale: under a UTF-8 one, macOS calls single bytes of a letter outside ASCII
+// alphanumeric, and a file name built from them is refused.
+inline constexpr bool isAsciiSpace(char character) noexcept
+{
+    return character == ' ' || (character >= '\t' && character <= '\r');
+}
+inline constexpr bool isAsciiAlnum(char character) noexcept
+{
+    return (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z')
+        || (character >= 'a' && character <= 'z');
+}
+
 inline std::string normaliseUserPresetName(const char* rawName)
 {
     std::string name(rawName != nullptr ? rawName : "");
-    while (!name.empty()
-           && std::isspace(static_cast<unsigned char>(name.front())) != 0)
+    while (!name.empty() && isAsciiSpace(name.front()))
         name.erase(name.begin());
-    while (!name.empty()
-           && std::isspace(static_cast<unsigned char>(name.back())) != 0)
+    while (!name.empty() && isAsciiSpace(name.back()))
         name.pop_back();
     return name;
 }
@@ -77,9 +86,18 @@ inline std::string userPresetFilenameStem(const std::string& name)
 {
     std::string stem;
     stem.reserve(name.size());
-    for (const unsigned char character : name)
-        stem += std::isalnum(character) != 0 ? static_cast<char>(character) : '_';
+    for (const char character : name)
+        stem += isAsciiAlnum(character) ? character : '_';
     return stem.empty() ? std::string("Preset") : stem;
+}
+
+// One line of a preset file without its line ending. A file written or copied in Windows' text mode ends its lines in
+// CR LF, which no other platform strips.
+inline bool readPresetLine(std::istream& input, std::string& line)
+{
+    if (!std::getline(input, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
 }
 
 // Return only the display name. Format-specific readers remain responsible for
@@ -88,7 +106,7 @@ inline std::string storedUserPresetName(const std::filesystem::path& path)
 {
     std::ifstream input(path);
     std::string line;
-    while (std::getline(input, line))
+    while (readPresetLine(input, line))
         if (line.compare(0, 5, "name=") == 0)
             return line.substr(5);
     return {};
@@ -299,7 +317,7 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
     }
     if (staged.directory.empty()) return {};
     staged.file = staged.directory / "payload";
-    std::ofstream output(staged.file, std::ios::trunc);
+    std::ofstream output(staged.file, std::ios::trunc | std::ios::binary);
     if (!output)
         return {};
     output.imbue(std::locale::classic());

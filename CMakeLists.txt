@@ -67,7 +67,6 @@ option(BUILD_4K_EQ "Build 4K EQ plugin" ON)
 option(BUILD_MULTI_COMP "Build Multi-Comp plugin" ON)
 option(BUILD_HARMONIC_GENERATOR "Build Harmonic Generator plugin" OFF)  # Directory missing
 option(BUILD_TAPE_MACHINE "Build TapeMachine plugin" ON)
-option(BUILD_GROOVEMIND "Build GrooveMind plugin" ON)  # ML-based intelligent drummer
 option(BUILD_CONVOLUTION_REVERB "Build Convolution Reverb plugin" ON)
 option(BUILD_MULTI_Q "Build Multi-Q plugin" ON)
 option(BUILD_TAPE_ECHO "Build Tape Echo plugin" ON)
@@ -90,10 +89,6 @@ endif()
 
 if(BUILD_TAPE_MACHINE)
     add_subdirectory(plugins/TapeMachine)
-endif()
-
-if(BUILD_GROOVEMIND)
-    add_subdirectory(plugins/groovemind)
 endif()
 
 if(BUILD_CONVOLUTION_REVERB)
