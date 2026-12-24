@@ -705,10 +705,12 @@ struct BiquadLanes
 // at 20 to 30 Hz summed up to 0.73 dB off flat at 176.4 and 192 kHz), then onto
 // or past the unit circle (measured from a 352.8 kHz rate for 20 Hz corners,
 // and for most corners up to 500 Hz by 1.4 MHz). The float coefficients' Jury
-// margin, min(1 - a2, 1 + a1 + a2, 1 - a1 + a2), decides. The switch point of a
-// hundred float steps (100 * 2^-24) keeps the pair within 0.05 dB of flat, and
-// at 44.1 and 48 kHz leaves every corner from 20 Hz up on the float path,
-// sample for sample identical to Biquad.
+// margin, min(1 - a2, 1 + a1 + a2, 1 - a1 + a2), decides. The switch point of
+// six hundred float steps (600 * 2^-24) keeps an LR4 pair within 0.065 dB of flat
+// from 20 Hz up, at every corner from 20 to 500 Hz and every rate from 44.1 to
+// 192 kHz (a hundred steps left 0.36 dB, at a 78 Hz corner and 176.4 kHz). Above
+// it, which is from a corner of 42 Hz at 44.1 kHz and of 183 Hz at 192 kHz, the
+// float path runs, sample for sample identical to Biquad.
 class GuardedBiquad
 {
 public:
@@ -754,7 +756,7 @@ public:
     }
 
 private:
-    static constexpr double kMinFloatMargin = 100.0 / 16777216.0;
+    static constexpr double kMinFloatMargin = 600.0 / 16777216.0;
 
     void design(double fs, float freq, float Q, bool high) noexcept
     {

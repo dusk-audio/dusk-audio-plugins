@@ -2873,14 +2873,13 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
             BiquadLanes<2, 4> b;
             BiquadLanes<2, 4> c;
             BiquadLanes<2, 2> d;
-            if (first.copyToLanes(a, 0) && second.copyToLanes(b, 0) && phase01.copyToLanes(b, 2)
-                && third.copyToLanes(c, 0) && phase02.copyToLanes(c, 2) && phase12.copyToLanes(d, 0))
-            {
+            // The lowest split may have to run in double, by itself then.
+            const bool firstPacked = first.copyToLanes(a, 0);
+            const auto split = [&](const auto& lowest) {
                 for (int i = 0; i < nSamples; ++i)
                 {
-                    const float x = input[ch][i];
-                    float one[] = {x, x};
-                    processBranches(a, one);
+                    float one[] = {input[ch][i], input[ch][i]};
+                    lowest(one);
                     float two[] = {one[1], one[1], one[0], one[0]};
                     processBranches(b, two);
                     const float low = two[2] + two[3];
@@ -2893,7 +2892,17 @@ void MultiCompDSP::processMultiband(const float* const* input, const float* cons
                     bands[2][ch][i] = three[0];
                     bands[3][ch][i] = three[1];
                 }
-                first.restoreLanes(a, 0);
+            };
+            if (second.copyToLanes(b, 0) && phase01.copyToLanes(b, 2)
+                && third.copyToLanes(c, 0) && phase02.copyToLanes(c, 2) && phase12.copyToLanes(d, 0))
+            {
+                if (firstPacked)
+                {
+                    split([&](float (&one)[2]) { processBranches(a, one); });
+                    first.restoreLanes(a, 0);
+                }
+                else
+                    split([&](float (&one)[2]) { first.processStandard(one[0], one[0], one[1]); });
                 second.restoreLanes(b, 0);
                 phase01.restoreLanes(b, 2);
                 third.restoreLanes(c, 0);

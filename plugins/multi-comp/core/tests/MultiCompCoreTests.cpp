@@ -3803,8 +3803,9 @@ void testCrossoverFlatness()
 void testCrossoverFlatnessAtHighRates()
 {
     double worst = 0.0;
-    for (const double rate : {96000.0, 176400.0, 192000.0})
-        for (const float corner : {20.0f, 25.0f, 30.0f, 40.0f, 60.0f})
+    // with the corners where the float path was worst at each rate, while it ran that low
+    for (const double rate : {88200.0, 96000.0, 176400.0, 192000.0})
+        for (const float corner : {20.0f, 25.0f, 30.0f, 35.79f, 40.0f, 44.64f, 60.0f, 74.32f, 78.21f, 172.81f})
             for (const double hz : {20.0, 30.0, 60.0})
             {
                 DuskCrossover split;
@@ -3823,8 +3824,8 @@ void testCrossoverFlatnessAtHighRates()
                 const double error = std::abs(10.0 * std::log10(outPower / inPower));
                 worst = std::isfinite(error) ? std::max(worst, error) : std::numeric_limits<double>::infinity();
             }
-    std::printf("LR4 magnitude, corners of 20 to 60 Hz at 96 to 192 kHz: worst %.3f dB off flat\n", worst);
-    require(worst < 0.1, "a low crossover sums flat at 96 to 192 kHz");
+    std::printf("LR4 magnitude, corners of 20 to 173 Hz at 88.2 to 192 kHz: worst %.3f dB off flat\n", worst);
+    require(worst < 0.06, "a low crossover sums flat at 88.2 to 192 kHz");
 }
 
 void testStaticCurves()
