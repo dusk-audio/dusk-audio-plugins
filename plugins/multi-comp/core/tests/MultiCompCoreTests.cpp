@@ -121,7 +121,9 @@ static bool optoStageMatchesSamples(MultiCompModes& modes)
         constexpr int frames = 67;
         modes.prepare(48000.0, frames, factor);
         OptoStageOversampler stage;
-        stage.configure(factor, optoStageLatencyHost(48000.0), factor > 1);
+        // At 1x the key's doubler has already delayed the audio by part of the stage's latency.
+        const int waited = modes.optoKeyDoubled() ? OptoKeyDoubler::kDelay : 0;
+        stage.configure(factor, optoStageLatencyHost(48000.0) - waited, factor > 1);
         OptoSubsonicHighPass highPass;
         highPass.prepare(48000.0 * factor, kOptoPostHighPassHz, kOptoPostHighPassQ);
         int t = 0;
@@ -3850,6 +3852,60 @@ void configureStrongCompression(MultiCompDSP& dsp, int mode)
     }
 }
 
+// A one-sided step leaves a tail in the side chain's couplings, so the reference reduces more 170 ms after the step ends
+// than right behind its edge. Measured on the reference with a constant-envelope pilot (fs / 4, -60 dBFS) in the channel
+// linked to the step's: the mean gain over each window behind the edge. The reduction meter cannot show it: it also
+// carries a 50 ms average of what the input element takes, which decays over the same time.
+void testOptoChargesOnAfterStep()
+{
+    constexpr int rest = 12000, step = 8192, tail = 9000, total = rest + step + tail;
+    struct Window { int from, to; float reductionDb; };
+    constexpr std::array<Window, 6> reference{{
+        {0, 256, 22.55f}, {480, 528, 22.73f}, {1440, 1488, 22.89f}, {2880, 2928, 23.15f}, {4800, 4848, 23.38f},
+        {7936, 8192, 23.56f}}};
+    const auto pilot = [](float peakReduction)
+    {
+        MultiCompDSP dsp;
+        dsp.prepare(48000.0, 256);
+        dsp.setMode(static_cast<int>(duskaudio::MultiCompMode::Opto));
+        dsp.setParameter(MultiCompDSP::Parameter::OptoPeakReduction, peakReduction);
+        dsp.setParameter(MultiCompDSP::Parameter::OptoGain, 25.0f);
+        dsp.setParameter(MultiCompDSP::Parameter::NoiseEnable, 0.0f);
+        const int latency = dsp.getLatencySamples();
+        std::vector<float> stepIn(static_cast<size_t>(total + 256)), pilotIn(stepIn.size()), a(stepIn.size()), b(stepIn.size());
+        for (int i = 0; i < static_cast<int>(stepIn.size()); ++i)
+        {
+            stepIn[static_cast<size_t>(i)] = i >= rest && i < rest + step ? 0.8f : 0.0f;
+            pilotIn[static_cast<size_t>(i)] = ((i & 3) < 2 ? 1.0e-3f : -1.0e-3f);
+        }
+        for (int at = 0; at + 256 <= static_cast<int>(stepIn.size()); at += 256)
+        {
+            const float* in[] = {stepIn.data() + at, pilotIn.data() + at};
+            float* out[] = {a.data() + at, b.data() + at};
+            dsp.processBlock(in, out, 2, 256);
+        }
+        b.erase(b.begin(), b.begin() + latency);
+        return b;
+    };
+    const auto open = pilot(0.0f), reduced = pilot(100.0f);
+    std::array<float, reference.size()> measured{};
+    for (size_t k = 0; k < reference.size(); ++k)
+    {
+        double gain = 0.0;
+        for (int i = reference[k].from; i < reference[k].to; ++i)
+        {
+            const size_t at = static_cast<size_t>(rest + step + i);
+            gain += std::abs(static_cast<double>(reduced[at]) / open[at]);
+        }
+        measured[k] = static_cast<float>(-20.0 * std::log10(gain / (reference[k].to - reference[k].from)));
+        std::printf("Opto after a step, %.1f ms: reference %.2f measured %.2f dB\n", reference[k].from / 48.0,
+                    reference[k].reductionDb, measured[k]);
+        require(std::abs(measured[k] - reference[k].reductionDb) < 0.5f,
+                "Opto's gain after a one-sided step follows the reference");
+    }
+    require(measured.back() > measured.front() + 0.5f, "Opto keeps charging after a one-sided step ends");
+}
+
 void testEnvelopeAndReset()
 {
     for (int mode = 0; mode < 8; ++mode)
@@ -3878,16 +3934,8 @@ void testEnvelopeAndReset()
         std::printf("envelope release: mode=%d attack=%.4f first=%.4f settled=%.4f\n",
                     mode, attackReduction, firstReleaseReduction, settledReleaseReduction);
         require(attackReduction < -0.5f, "envelope stimulus establishes gain reduction");
-        if (mode == static_cast<int>(duskaudio::MultiCompMode::Opto))
-        {
-            // A unipolar step leaves an input-coupling tail. The reference
-            // keeps charging after this step ends: reduction at 170 ms is
-            // greater than just after the edge. This comparison checks its
-            // direction, not an unobservable reference meter value.
-            require(settledReleaseReduction < firstReleaseReduction - 0.05f,
-                    "Opto unipolar coupling tail continues charging after the step");
-        }
-        else
+        // OPTO keeps charging after a one-sided step instead: testOptoChargesOnAfterStep() reads its gain on the audio.
+        if (mode != static_cast<int>(duskaudio::MultiCompMode::Opto))
             require(settledReleaseReduction > firstReleaseReduction + 0.05f,
                     "release returns toward unity at the configured time scale");
         dsp.reset();
@@ -17830,6 +17878,7 @@ static void runSignalGates()
     testCrossoverFlatness();
     testCrossoverFlatnessAtHighRates();
     testStaticCurves();
+    testOptoChargesOnAfterStep();
     testEnvelopeAndReset();
     testMixBypassAndBlockEdges();
     testBypassToggleResumesWithoutGlitch();

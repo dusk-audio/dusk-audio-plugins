@@ -621,7 +621,7 @@ bool studioVcaEntry()
 // the one law both DSP sites read), and engages SLO up to duskaudio::kFetBlueSloEnd of it. The descriptor carries that law's ends and skew
 // (kFetAttackMinMs, kFetAttackMaxMs, kFetAttackSkew), and over every host position the face's test agrees with the
 // core's own law, not a copy of it. The detent is as wide as the reference's, which plays the same samples from 0 to
-// 0.0045 of the travel and leaves it by 0.005: no interval snaps more of the slow end onto it (with JUCE's 0.01 ms
+// 0.0045 of the travel and leaves it by 0.005: no interval snaps more of the slow end onto it (with the old 0.01 ms
 // interval the bottom 5.5 % of the travel read SLO). Typed entry takes the
 // detent's name, a dial reading, or nothing else.
 bool fetBlueSlo()
