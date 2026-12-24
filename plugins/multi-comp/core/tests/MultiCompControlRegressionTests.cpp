@@ -831,7 +831,12 @@ void testKeyControlsKeepTheImage()
 
 int main(int argc, char** argv)
 {
-    const auto selected = [&](const char* name) { return argc == 1 || (argc == 2 && std::strcmp(argv[1], name) == 0); };
+    int ran = 0;
+    const auto selected = [&](const char* name) {
+        const bool runs = argc == 1 || (argc == 2 && std::strcmp(argv[1], name) == 0);
+        ran += runs;
+        return runs;
+    };
     if (selected("--switch-makeup")) testSwitchLeavesTheOldMakeup();
     if (selected("--switch-mix")) testSwitchLandsOnTheEnteredMix();
     if (selected("--mid-side")) testMidSideSwitchIsDucked();
@@ -845,6 +850,11 @@ int main(int argc, char** argv)
     if (selected("--key-timing")) testExternalKeyDetectsWithTheAudio();
     if (selected("--key-shelves")) testSidechainShelvesReachEveryDetector();
     if (selected("--key-image")) testKeyControlsKeepTheImage();
+    if (ran == 0)
+    {
+        std::printf("Control regression: no such test, or more than one named\n");
+        return 2;
+    }
     std::printf("Control regression failures: %d\n", failures);
     return failures == 0 ? 0 : 1;
 }

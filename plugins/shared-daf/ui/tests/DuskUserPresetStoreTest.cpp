@@ -571,7 +571,9 @@ int namesOutsideAsciiAreSaved()
         {
             const auto saved = duskdaf::writeUserPreset(temporary.path / "presets", ".preset", name.c_str(),
                 [](std::ostream& output) { output << "value=1\n"; });
-            const bool ascii = std::all_of(saved.path.begin(), saved.path.end(),
+            // the file's own name: the temporary directory above it is the user's, and may be called anything
+            const std::string file = saved.path.substr(saved.path.find_last_of("/\\") + 1);
+            const bool ascii = !file.empty() && std::all_of(file.begin(), file.end(),
                 [](char c) { return static_cast<unsigned char>(c) < 0x80; });
             if (saved && saved.name == name && ascii) continue;
             std::cerr << "FAIL: \"" << name << "\" saves under its own name with LC_CTYPE " << locale << '\n';

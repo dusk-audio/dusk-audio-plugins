@@ -10453,28 +10453,65 @@ void testHardwareRateRefreshAfterOversamplingChange()
         duskaudio::MultiCompMode::StudioVCA};
     duskaudio::MultiCompParameterState parameters;
     parameters.optoPeakReduction.store(0.0f, std::memory_order_relaxed);
-    parameters.fetInput.store(0.0f, std::memory_order_relaxed);
+    parameters.fetInput.store(10.0f, std::memory_order_relaxed);
+    parameters.studioVcaThreshold.store(-30.0f, std::memory_order_relaxed);
+
+    static constexpr int frames = 8192, block = 256;
+    std::vector<float> input(frames);
+    for (int i = 0; i < frames; ++i)
+        input[static_cast<size_t>(i)] = 0.2f * std::sin(2.0f * kPi * 997.0f * static_cast<float>(i) / 48000.0f);
+    // One channel at the host rate, the way MultiCompDSP runs the mode: the FET modes and Studio VCA a block at a time,
+    // the others sample by sample.
+    const auto render = [&](duskaudio::MultiCompModes& engine, duskaudio::MultiCompMode mode) {
+        std::vector<float> out(input);
+        const std::array<float, block> outputDb{};
+        std::array<float, block> easing{}, done{};
+        std::array<float, block + duskaudio::MultiCompModes::kFetPast> follow{};
+        const float late[4]{};
+        for (int at = 0; at < frames; at += block)
+        {
+            float* audio[]{out.data() + at};
+            if (mode == duskaudio::MultiCompMode::FET || mode == duskaudio::MultiCompMode::FetBlue)
+            {
+                float *ease[]{easing.data()}, *followed[]{follow.data()}, *results[]{done.data()};
+                engine.reduceFetBlock(mode, 1, parameters, 0.0f, block, audio, nullptr, ease, followed);
+                engine.finishFetBlock(mode, 1, block, 1, late, outputDb.data(), audio, followed, results);
+                std::copy(done.begin(), done.end(), audio[0]);
+            }
+            else if (mode == duskaudio::MultiCompMode::StudioVCA)
+            {
+                for (int i = 0; i < block; ++i) easing[static_cast<size_t>(i)] = std::abs(audio[0][i]);
+                engine.studioVcaGains(0, easing.data(), block, parameters, done.data());
+                for (int i = 0; i < block; ++i) audio[0][i] *= done[static_cast<size_t>(i)];
+            }
+            else
+                for (int i = 0; i < block; ++i)
+                    audio[0][i] = engine.process(mode, audio[0][i], 0, audio[0][i], parameters);
+        }
+        return out;
+    };
 
     for (const auto mode : hardwareModes)
     {
         duskaudio::MultiCompModes switched, fresh;
-        switched.prepare(48000.0, 256, 2);
+        switched.prepare(48000.0, block, 2);
         switched.setRate(48000.0, 1);
         switched.reset();
-        fresh.prepare(48000.0, 256, 1);
+        fresh.prepare(48000.0, block, 1);
         fresh.reset();
 
-        float maxDelta = 0.0f, signalPeak = 0.0f;
-        for (int i = 0; i < 8192; ++i)
+        const std::vector<float> a = render(switched, mode), b = render(fresh, mode);
+        float maxDelta = 0.0f, signalPeak = 0.0f, change = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i)
         {
-            const float input = 0.2f * std::sin(2.0f * kPi * 997.0f * static_cast<float>(i) / 48000.0f);
-            const float a = switched.process(mode, input, 0, input, parameters);
-            const float b = fresh.process(mode, input, 0, input, parameters);
-            maxDelta = std::max(maxDelta, std::abs(a - b));
-            signalPeak = std::max(signalPeak, std::max(std::abs(a), std::abs(b)));
+            const float delta = std::abs(a[i] - b[i]);
+            maxDelta = std::isfinite(delta) ? std::max(maxDelta, delta) : std::numeric_limits<float>::infinity();
+            signalPeak = std::max(signalPeak, std::max(std::abs(a[i]), std::abs(b[i])));
+            change = std::max(change, std::abs(b[i] - input[i]));
         }
-        std::printf("hardware rate refresh: mode=%d max_delta=%.9g\n", static_cast<int>(mode), maxDelta);
-        require(signalPeak > 1.0e-4f, "hardware rate-refresh comparison produces output");
+        std::printf("hardware rate refresh: mode=%d max_delta=%.9g, %.3g off the input\n", static_cast<int>(mode), maxDelta,
+                    change);
+        require(signalPeak > 1.0e-4f && change > 1.0e-3f, "hardware rate-refresh comparison runs the mode");
         require(maxDelta < 1.0e-7f, "oversampling rate switch matches freshly prepared hardware coefficients");
     }
 }
@@ -12032,13 +12069,15 @@ void testFetRippleLines()
             return std::hypot(re, im);
         };
         const double tone = line(14);
+        require(std::isfinite(tone) && tone > 1.0e-3, "a FET mode passes a 14 kHz tone");
         double worst = 0.0;
         std::printf("%s, 14 kHz:", c.name);
         for (size_t k = 0; k < kiloHertz.size(); ++k)
         {
             const double level = 20.0 * std::log10(line(kiloHertz[k]) / tone);
             std::printf(" %d kHz %.1f (%+.2f)", kiloHertz[k], level, level - c.lines[k]);
-            worst = std::max(worst, std::abs(level - c.lines[k]));
+            const double off = std::abs(level - c.lines[k]);
+            worst = std::isfinite(off) ? std::max(worst, off) : std::numeric_limits<double>::infinity();
         }
         std::printf("\n");
         require(worst < 0.5, "a FET mode leaves its reference's own lines around a 14 kHz tone, within 0.5 dB");
@@ -17044,13 +17083,14 @@ void testFetBlueElementColoursAsTheReferenceDoes()
             const size_t k = static_cast<size_t>(std::lround((row.levelDbfs + 32.0f) / 8.0f));
             const size_t end = 24000 + (k + 1) * 28800 - 960, from = end - 14400 + 960;
             const double h1 = fetBlueLockIn(output, 5000.0, from, end, latency);
+            require(std::isfinite(h1) && h1 > 1.0e-5, "FET BLUE passes the tone its harmonics are measured on");
             const double h2 = 20.0 * std::log10(fetBlueLockIn(output, 10000.0, from, end, latency) / h1);
             const double h3 = 20.0 * std::log10(fetBlueLockIn(output, 15000.0, from, end, latency) / h1);
             const double off = std::max(std::abs(shown(h2) - shown(row.h2Dbc)), std::abs(shown(h3) - shown(row.h3Dbc)));
             std::printf("FET BLUE element: ratio position %2d %+5.1f dBFS H2 %6.1f dBc (reference %6.1f), H3 %6.1f dBc "
                         "(%6.1f), %.2f dB off\n", ratio, row.levelDbfs, h2, row.h2Dbc, h3, row.h3Dbc, off);
-            worst = std::max(worst, off);
-            over += off > fx::kElementBoundDb;
+            worst = std::isfinite(off) ? std::max(worst, off) : std::numeric_limits<double>::infinity();
+            over += !(off <= fx::kElementBoundDb);
         }
     }
     std::printf("FET BLUE element: %d of %zu rows over %.2f dB, worst %.2f dB\n", over, fx::element.size(),
@@ -17085,6 +17125,8 @@ void testFetBlueElementKeepsLargeCrests()
             for (int i = -4; i <= 4; ++i)
                 crest[static_cast<size_t>(k)] = std::max(crest[static_cast<size_t>(k)], (k % 2 == 0 ? 1.0 : -1.0)
                     * static_cast<double>(output[static_cast<size_t>(first + k * apart + latency + i)]));
+        require(std::all_of(crest.begin(), crest.end(), [](double c) { return std::isfinite(c) && c > 1.0e-5; }),
+                "FET BLUE passes every crest");
         for (int k = 2; k < 12; ++k)
         {
             const double gain = 20.0 * std::log10(crest[static_cast<size_t>(k)] / crest[static_cast<size_t>(k % 2)]
@@ -17092,7 +17134,8 @@ void testFetBlueElementKeepsLargeCrests()
             const double reference = row.crestsDb[static_cast<size_t>(k - 2)];
             std::printf("FET BLUE element: ratio position %d crest of %+.2f: %+.2f dB (reference %+.2f), %+.2f\n", row.ratio,
                         (k % 2 == 0 ? 1.0f : -1.0f) * peaks[static_cast<size_t>(k / 2)], gain, reference, gain - reference);
-            worst = std::max(worst, std::abs(gain - reference));
+            const double off = std::abs(gain - reference);
+            worst = std::isfinite(off) ? std::max(worst, off) : std::numeric_limits<double>::infinity();
         }
     }
     std::printf("FET BLUE element's crests: worst %.2f dB off\n", worst);
@@ -17524,6 +17567,8 @@ int main(int argc, char** argv)
     // Also under --fet-blue and in the default run; separately reachable for their break-first proofs.
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-amplifier-hold") == 0)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--rate-refresh") == 0)
+    { testHardwareRateRefreshAfterOversamplingChange(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element") == 0)
     { testFetBlueElementColoursAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-element-crests") == 0)
