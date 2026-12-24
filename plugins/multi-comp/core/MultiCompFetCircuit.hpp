@@ -181,8 +181,8 @@ struct Loop
             };
             const D step = stepFrom(at);
             at = at + step;
-            const auto far = lanes::vabs(step) * K(slope) > K(kFarNepers);
-            if (L::any(far)) at = at + L::sel(far, stepFrom(at), K(0.0));
+            const auto wide = lanes::vabs(step) * K(slope) > K(kFarNepers);
+            if (L::any(wide)) at = at + L::sel(wide, stepFrom(at), K(0.0));
         }
         return vmax(L::sel(below, flat / volts, lanes::lanemath::exp(at - x)), K(1.0));
     }

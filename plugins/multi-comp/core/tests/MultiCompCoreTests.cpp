@@ -17185,7 +17185,7 @@ void testFetBluePairsTakeAHitAsTheReferenceDoes()
     namespace fx = fetBlueFixtures;
     constexpr int rest = 48000, apart = 24480, up = 48, level = 240, down = 192;
     constexpr size_t pulses = 28, read = 6;   // -39 to 0 dBFS in steps of 3 dB, up and down; the last levels are read
-    const auto startOf = [](size_t pulse) { return static_cast<size_t>(rest) + pulse * static_cast<size_t>(apart); };
+    const auto startOf = [&](size_t pulse) { return static_cast<size_t>(rest) + pulse * static_cast<size_t>(apart); };
     std::vector<float> input(startOf(pulses), 0.0f);
     for (size_t pulse = 0; pulse < pulses; ++pulse)
         for (int i = 0; i < up + level + down; ++i)
