@@ -168,7 +168,7 @@ private:
                          float* const* out, int nCh, int nSamples, float linkAmount, int linkMode,
                          int hostSidechainDelay, Drive drive) noexcept;
     void processOptoRange(const float* const* in, const float* const* sidechain,
-                          float* const* out, int nCh, int nSamples, bool external, float linkAmount,
+                          float* const* out, int nCh, int nSamples, float linkAmount,
                           int linkMode, int hostSidechainDelay, Drive drive) noexcept;
     void processFetRange(MultiCompMode mode, const float* const* in, const float* const* sidechain,
                          float* const* out, int nCh, int nSamples, bool external, float linkAmount,

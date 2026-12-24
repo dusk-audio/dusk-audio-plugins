@@ -12,8 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
-#include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -133,11 +131,6 @@ inline D2 vabs(D2 a) noexcept { return {vabsq_f64(a.v)}; }
 inline F2 vabs(F2 a) noexcept { return {vabs_f32(a.v)}; }
 inline D2 vsqrt(D2 a) noexcept { return {vsqrtq_f64(a.v)}; }
 inline F2 vsqrt(F2 a) noexcept { return {vsqrt_f32(a.v)}; }
-inline M2 visfinite(D2 a) noexcept { return vabs(a) <= Lane2::d(1.79769313486231570815e308); }
-inline M2 visfinite(F2 a) noexcept { return vabs(a) <= Lane2::f(3.40282347e+38f); }
-// An upper bound on log2(x) for a positive normal x, read from its bits: the exponent plus the mantissa's fraction m,
-// plus 0.0861, the most log2(1 + m) exceeds m on [0, 1). Converting the bit pattern to float rounds it to 24 bits,
-// within 1e-5 of the exact value.
 // Four consecutive floats from each of two addresses as four two-lane values: out[j] = {a[j], b[j]}.
 inline void vtranspose4(const float* a, const float* b, F2* out) noexcept
 {
@@ -147,12 +140,6 @@ inline void vtranspose4(const float* a, const float* b, F2* out) noexcept
     out[1] = {vget_high_f32(low)};
     out[2] = {vget_low_f32(high)};
     out[3] = {vget_high_f32(high)};
-}
-inline F2 vlog2Above(F2 x) noexcept
-{
-    const float32x2_t bits = vcvt_f32_s32(vreinterpret_s32_f32(x.v));
-    return {vadd_f32(vmul_f32(vsub_f32(bits, vdup_n_f32(1065353216.0f)), vdup_n_f32(1.0f / 8388608.0f)),
-                     vdup_n_f32(0.0861f))};
 }
 #endif
 
@@ -167,16 +154,8 @@ inline double vabs(double a) noexcept { return std::abs(a); }
 inline float vabs(float a) noexcept { return std::abs(a); }
 inline double vsqrt(double a) noexcept { return std::sqrt(a); }
 inline float vsqrt(float a) noexcept { return std::sqrt(a); }
-inline bool visfinite(double a) noexcept { return std::isfinite(a); }
-inline bool visfinite(float a) noexcept { return std::isfinite(a); }
 inline void vtranspose4(const float* a, const float*, float* out) noexcept
 {
     for (int j = 0; j < 4; ++j) out[j] = a[j];
-}
-inline float vlog2Above(float x) noexcept
-{
-    std::int32_t bits;
-    std::memcpy(&bits, &x, sizeof bits);
-    return (static_cast<float>(bits) - 1065353216.0f) * (1.0f / 8388608.0f) + 0.0861f;
 }
 } // namespace duskaudio::lanes

@@ -470,11 +470,6 @@ public:
         return studioVcaCoefficients;
     }
 
-    // Opto's output-stage oversampling adds a constant latency (host samples).
-    int optoStageLatencySamples() const noexcept
-    {
-        return optoStageLatencyHost(fs);
-    }
     // The Oversampling setting's factor (1, 2 or 4). At a fast host it exceeds Opto's mode factor
     // (fixedRateModeFactor()); the output stage oversamples when the setting asks for it. Until it is set the stage
     // follows the mode factor.

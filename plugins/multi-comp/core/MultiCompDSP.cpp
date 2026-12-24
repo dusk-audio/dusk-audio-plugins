@@ -2079,7 +2079,7 @@ void MultiCompDSP::processRange(const float* const* in, const float* const* side
     if (mode == MultiCompMode::VCA)
         processVcaRange(in, sidechain, out, nCh, nSamples, linkAmount, linkMode, hostSidechainDelay, drive);
     if (mode == MultiCompMode::Opto)
-        processOptoRange(in, sidechain, out, nCh, nSamples, external, linkAmount, linkMode, hostSidechainDelay, drive);
+        processOptoRange(in, sidechain, out, nCh, nSamples, linkAmount, linkMode, hostSidechainDelay, drive);
     if (mode == MultiCompMode::FET || mode == MultiCompMode::FetBlue)
         processFetRange(mode, in, sidechain, out, nCh, nSamples, external, linkAmount, linkMode, actualOs,
                         hostSidechainDelay, inputMove, drive);
@@ -2641,7 +2641,7 @@ void MultiCompDSP::processFetRange(MultiCompMode mode, const float* const* in, c
 // stage sample by sample (it feeds back on itself), then the output stage and
 // the downsampler over the block.
 void MultiCompDSP::processOptoRange(const float* const* in, const float* const* sidechain,
-                                    float* const* out, int nCh, int nSamples, bool external,
+                                    float* const* out, int nCh, int nSamples,
                                     float linkAmount, int linkMode, int hostSidechainDelay, Drive drive) noexcept
 {
     if (nSamples <= 0) return;
