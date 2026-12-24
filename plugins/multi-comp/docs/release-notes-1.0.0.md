@@ -101,9 +101,9 @@ website publication process.
   callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
   DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
 - Recheck all four `MultiCompParity` groups on the release binaries (#474, #502).
-  The December 19 build failed none of their assertions. The December 24 candidate fails 8, six on Opto and two on
+  The December 19 build failed none of their assertions. The December 24 candidate fails 3, one on Opto and two on
   FET Black, while its error on music is several times smaller. The bounds stay as they were. The playbook lists the
-  eight with their size; a ninth, or a larger one, needs a look before the release.
+  three with their size; a fourth, or a larger one, needs a look before the release.
   Keep timing and phase errors separate from the 1 dB level target.
   Keep historical audit counts separate from candidate results. The in-tree tests
   cover a different set of signals and settings.
@@ -255,21 +255,19 @@ furthest off. The typical reading is the median.
 
 | Mode | Readings | Typical | Over 1 dB | Worst |
 | --- | --- | --- | --- | --- |
-| OPTO | 1,710 | 0.09 dB | 24 | 3.4 dB |
-| FET BLACK | 3,300 | 0.02 dB | 21 | 4.2 dB |
-| FET BLUE | 6,600 | 0.04 dB | 69 | 7.9 dB |
+| OPTO | 1,710 | 0.08 dB | 16 | 3.4 dB |
+| FET BLACK | 3,300 | 0.02 dB | 3 | 1.2 dB |
+| FET BLUE | 6,600 | 0.03 dB | 6 | 1.3 dB |
 | VCA | 1,110 | 0.01 dB | 2 | 1.3 dB |
 | BUS | 1,890 | 0.02 dB | 1 | 1.2 dB |
+| STUDIO VCA | 1,650 | 0.04 dB | 0 | 1.0 dB |
 
-- **OPTO.** 16 of the 24 are on two kick drum clips, in treble about 88 dB below full scale. A single loud cycle
-  (1 ms at -4 dBFS or more) is reduced 0.5 to 0.8 dB too much. With PEAK REDUCTION at 100, a loud 1 kHz tone out of
-  silence that starts on its negative half is reduced up to 6.8 dB too little between 4 and 25 ms after its start. One
-  that starts on its positive half is within 0.2 dB.
-- **FET BLUE.** All 69 are with two RATIO buttons pressed, most of them with ATTACK at SLO, in quiet treble behind bass
-  and kick.
-- **FET BLACK.** All but one are at ALL. The fifth harmonic of a 100 Hz tone is up to 0.46 dB off, 91 dB below the tone.
-- **STUDIO VCA** was not part of this comparison. At 12 steady input and ratio settings its gain matched the reference
-  to within 0.001 dB.
+- **OPTO.** The worst is a kick drum clip with GAIN at maximum. The other 15 are in treble 84 to 107 dB below full
+  scale, ten of them on kick drums and five with PEAK REDUCTION at 17.5. A loud 1 kHz tone out of silence is within
+  0.5 dB from its first millisecond. A 5 kHz tone near full scale is reduced up to 1.2 dB too much.
+- **FET BLUE.** All 6 are with two RATIO buttons pressed, five of them with ATTACK at SLO, in quiet treble.
+- **FET BLACK.** All 3 are on one kick drum clip, two at ALL and one at 12:1. The fifth harmonic of a 100 Hz tone is up
+  to 0.46 dB off, 91 dB below the tone.
 
 #### Other known issues
 
