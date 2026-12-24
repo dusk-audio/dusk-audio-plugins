@@ -582,6 +582,9 @@ constexpr float midSideY = Drawer::segmentCentreY(Drawer::rowBButtonsY, 1, 0);
 constexpr float lowFreqX = Drawer::lowFreqX, highFreqX = Drawer::highFreqX, lowFreqY = Drawer::rowAKnobY;
 constexpr float truePeakX = 0.5f * (Drawer::processingToggleX0 + Drawer::processingToggleX1);
 constexpr float truePeakY = Drawer::rowAButtonsY + Drawer::rowPitch + 0.5f * Drawer::buttonH;
+constexpr float fourTimesX = Drawer::processingSegmentsX + 2.0f * (Drawer::processingSegmentW + Drawer::segmentGap)
+                             + 0.5f * Drawer::processingSegmentW;
+constexpr float oversamplingY = Drawer::rowAButtonsY + 0.5f * Drawer::buttonH;
 constexpr float closeX = 0.5f * (Drawer::closeX0 + Drawer::closeX1), closeY = Drawer::titleY + 0.5f * Drawer::buttonH;
 constexpr float designW = multicompp::ui_detail::kDesignWidth, designH = multicompp::ui_detail::kDesignHeight;
 // The scrim press in drawerKeysAndCorner(), (8, 300): left of the drawer's panel, inside the face area it covers.
@@ -713,6 +716,23 @@ void drawerKeysAndCorner()
                   && (connected > 0) == duskaudio::truePeakApplies(engine, true),
               "TRUE PEAK answers where the detector reads it, by the key the plugin has");
     }
+
+    // OVERSAMPLING answers where the mode runs at the oversampled rate; VCA oversamples DRIVE alone.
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+        for (const bool drive : {false, true})
+        {
+            constexpr uint32_t oversampling = pid(ParamId::Oversampling);
+            Host rate(mode);
+            rate.ui.parameter(distortion, drive ? 1.0f : 0.0f);
+            rate.canvasClick(At::settingsX, At::rowY);
+            rate.canvasClick(At::fourTimesX, At::oversamplingY);
+            const bool answered = rate.count(rate.ui.writes, oversampling, 2) > 0;
+            const auto engine = static_cast<duskaudio::MultiCompMode>(mode);
+            const bool runs = engine != duskaudio::MultiCompMode::StudioVCA && engine != duskaudio::MultiCompMode::Multiband
+                && (engine != duskaudio::MultiCompMode::VCA || drive);
+            std::printf("drawer OVERSAMPLING in mode %d, DRIVE %s: 4X answers %d\n", mode, drive ? "SOFT" : "OFF", answered);
+            check(answered == runs, "OVERSAMPLING answers where something runs at its rate");
+        }
 
     Host grip(0);
     grip.canvasClick(At::settingsX, At::rowY);
