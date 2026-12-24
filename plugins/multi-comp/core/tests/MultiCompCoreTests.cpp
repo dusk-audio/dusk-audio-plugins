@@ -7428,6 +7428,76 @@ void testFetAllButtonsSwitchIsDucked()
                 allChanges, worstClick, worstSettled);
 }
 
+// A mode, or FET BLACK's arm, that is switched to must not start on what the one before it left in the anti-alias stages:
+// VCA with DRIVE and the FETs send those audio they have already reduced, at their own INPUT and Output, while the
+// entered detector reads the track. Its level 30 to 80 ms after the switch is that of the same mode entered from Studio
+// VCA, whose stages hold nothing but a delay.
+void testSwitchDoesNotDetectOnReducedAudio()
+{
+    using P = MultiCompDSP::Parameter;
+    using Mode = duskaudio::MultiCompMode;
+    struct Case { const char* name; Mode from, to; float peakDb, fetInput; };
+    constexpr Case cases[] = {
+        {"FET BLACK 4:1 to All, Measured", Mode::FET, Mode::FET, -36.0f, 20.0f},
+        {"FET BLACK 4:1 to All, Measured", Mode::FET, Mode::FET, -48.0f, 40.0f},
+        {"FET BLUE to FET BLACK All, Measured", Mode::FetBlue, Mode::FET, -36.0f, 20.0f},
+        {"FET BLACK to BUS", Mode::FET, Mode::Bus, -54.0f, 40.0f},
+        {"FET BLUE to BUS", Mode::FetBlue, Mode::Bus, -54.0f, 40.0f},
+        {"VCA with DRIVE to FET BLACK All, Measured", Mode::VCA, Mode::FET, -36.0f, 20.0f}};
+    constexpr int block = 64, before = 48000 * 2 / block, after = 48000 / 5 / block;
+    double worst = 0.0;
+    for (const Case& c : cases)
+        for (const float oversampling : {1.0f, 2.0f})
+        {
+            const auto level = [&](Mode from) {
+                MultiCompDSP dsp;
+                dsp.setMode(static_cast<int>(from));
+                dsp.setParameter(P::Oversampling, oversampling);
+                dsp.setParameter(P::AutoMakeup, 0.0f);
+                dsp.setParameter(P::FetInput, c.fetInput);
+                dsp.setParameter(P::FetRelease, 50.0f);
+                dsp.setParameter(P::FetCurve, 1.0f);
+                dsp.setParameter(P::BusThreshold, -30.0f);
+                dsp.setParameter(P::BusRelease, 3.0f);
+                dsp.setParameter(P::VcaThreshold, 0.0f);
+                dsp.setParameter(P::VcaOutput, 20.0f);
+                dsp.setParameter(P::Distortion, c.from == Mode::VCA ? 1.0f : 0.0f);
+                dsp.setParameter(P::DistortionAmount, 30.0f);
+                dsp.prepare(48000.0, block);
+                std::array<float, block> left{}, right{}, l{}, r{};
+                double sum = 0.0;
+                int counted = 0;
+                for (int k = 0; k < before + after; ++k)
+                {
+                    if (k == before)
+                    {
+                        dsp.setMode(static_cast<int>(c.to));
+                        if (c.to == Mode::FET) dsp.setParameter(P::FetRatio, 4.0f);
+                    }
+                    for (int i = 0; i < block; ++i)
+                    {
+                        const double t = 2.0 * kPi * (k * block + i) / 48000.0;
+                        left[static_cast<size_t>(i)] = right[static_cast<size_t>(i)] = static_cast<float>(
+                            std::pow(10.0, c.peakDb / 20.0) * (0.6 * std::sin(110.0 * t) + 0.3 * std::sin(700.0 * t) + 0.1 * std::sin(3100.0 * t)));
+                    }
+                    const float* inputs[] = {left.data(), right.data()};
+                    float* outputs[] = {l.data(), r.data()};
+                    dsp.processBlock(inputs, outputs, 2, block);
+                    const int at = (k - before) * block;
+                    if (at < 1440 || at >= 3840) continue;
+                    for (const float v : l) sum += static_cast<double>(v) * v;
+                    counted += block;
+                }
+                return 10.0 * std::log10(sum / counted + 1.0e-30);
+            };
+            const double error = level(c.from) - level(Mode::StudioVCA);
+            worst = std::max(worst, std::abs(error));
+            std::printf("switch onto the track: %s at %.0f dBFS, setting %.0f: %+.3f dB\n", c.name, c.peakDb, oversampling, error);
+            require(std::abs(error) <= 0.5, "an entered mode does not detect on what the last one had reduced");
+        }
+    std::printf("switch onto the track: worst %.3f dB\n", worst);
+}
+
 // A switch between a mode a lookahead counts in (Digital and Multiband for Global Lookahead) and one it does not
 // moves the latency every dry path is delayed by: the bypass, Listen and Mix-dry delay lines change length at the
 // switch, and instant they replayed or skipped the difference at full level, bypassed too. Into or out of Multiband
@@ -17961,6 +18031,7 @@ static void runSignalGates()
 
 static void runSwitchAndVoiceGates()
 {
+    testSwitchDoesNotDetectOnReducedAudio();
     testModeReentryStartsFromRest();
     testOversamplingRiseDoesNotReplayStaleAudio();
     testEveryModeSwitchIsDucked();

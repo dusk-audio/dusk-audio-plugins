@@ -1075,9 +1075,14 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             oldGainSamples = hostLatencyPadding ? getMaximumLatencyPaddingSamples() : 0;
             // The entered mode starts from rest (MultiCompModes::clearModeState).
             modes.clearModeState(mode);
+            // VCA and the FETs send the anti-alias stages what they have already reduced, at their own INPUT or Output:
+            // the entered mode must not detect on that.
+            const auto left = static_cast<MultiCompMode>(lastConfig.mode);
+            if (left == MultiCompMode::VCA || left == MultiCompMode::FET || left == MultiCompMode::FetBlue)
+                for (auto& os : oversamplers) os.reset();
             // Multiband runs none of the anti-alias stages, the detector feeds or the host sidechain alignment: they
             // still hold the audio from before it, which the entered mode must not start from.
-            if (lastConfig.mode == static_cast<int>(MultiCompMode::Multiband))
+            if (left == MultiCompMode::Multiband)
             {
                 for (auto& os : oversamplers) os.reset();
                 for (auto& upsampler : optoOwnDetectorUpsamplers) upsampler.reset();
@@ -1094,8 +1099,10 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
                     != fetBlackArm(lastConfig.fetRatio, lastConfig.fetCurve))
     {
         // FET BLACK's Ratio into or out of All, or All's Curve, changes the arm or the state it keeps: the entered one
-        // starts from rest, as an entered mode does. The switch was ducked to silence first.
+        // starts from rest, as an entered mode does, and so do the anti-alias stages: one arm sends them reduced
+        // audio, the other the input. The switch was ducked to silence first.
         modes.clearModeState(mode);
+        for (auto& os : oversamplers) os.reset();
     }
     if (lastConfig.mode >= 0 && (linkMode == 1) != (lastConfig.linkMode == 1))
     {
