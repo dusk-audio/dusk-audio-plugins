@@ -16679,6 +16679,40 @@ void testFetBlueStaticsMatchReference()
     std::printf("FET BLUE statics: worst %.3f dB (bound %.2f)\n", worst, fx::kStaticsBoundDb);
 }
 
+// Attack at its slow stop: a sample there brings hardly more charge than FET BLUE loses of each (lostAt() in
+// MultiCompFetCircuit.hpp), so at some reductions the gain stays put until the level is up to 2.5 dB higher. A 1 kHz tone
+// at -26, -20, -14 and -8 dBFS, each held for 2.5 s: the output it settles at, within 0.1 dB of the reference (2026-12-23).
+void testFetBlueSettlesAtTheSlowStop()
+{
+    constexpr double seconds = 2.5;
+    struct Row { int ratio; std::array<double, 4> outputDb; };
+    constexpr std::array<Row, 3> reference{{{0, {{-18.171, -12.305, -6.632, -1.445}}},
+                                            {2, {{-22.881, -21.661, -20.671, -19.510}}},
+                                            {4, {{-20.378, -19.754, -19.253, -18.921}}}}};
+    const std::vector<float> levels{-26.0f, -20.0f, -14.0f, -8.0f};
+    std::vector<float> input = fetBlueSteps(1000.0, levels, seconds);
+    input.resize(input.size() + 9600, 0.0f);
+    for (const Row& row : reference)
+    {
+        FetBlueSetting setting;
+        setting.ratio = row.ratio; setting.inputPosition = 0.5f;
+        setting.attackPosition = 0.0f; setting.releasePosition = 0.5f;
+        int latency = 0;
+        const std::vector<float> output = renderFetBlue(setting, input, latency);
+        for (size_t k = 0; k < levels.size(); ++k)
+        {
+            const size_t end = 24000 + (k + 1) * static_cast<size_t>(seconds * 48000.0);
+            double sum = 0.0;
+            for (size_t n = end - 9600; n < end - 4800; ++n) sum += static_cast<double>(output[n]) * output[n];
+            const double level = 10.0 * std::log10(2.0 * sum / 4800.0);
+            std::printf("FET BLUE slow stop: ratio position %d %+5.1f dBFS settles at %+8.3f dBFS, reference %+8.3f\n",
+                        row.ratio, levels[k], level, row.outputDb[k]);
+            require(std::abs(level - row.outputDb[k]) <= 0.1,
+                    "FET BLUE settles within 0.1 dB of the reference with Attack at its slow stop");
+        }
+    }
+}
+
 // Release from the slow end: after a burst the reduction lets go without deepening first (the reference's readings
 // at Release 0, where a tail population still filling from the fast charge deepened it by up to 1.2 dB). Mechanism:
 // 50 and 150 ms after the burst the reduction is no deeper than at its end, and 300 ms after it every ratio has let
@@ -17357,6 +17391,7 @@ int main(int argc, char** argv)
         testFetOnsetMatchesReference();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
+        testFetBlueSettlesAtTheSlowStop();
         testFetBlueReleasesWithoutDeepening();
         testFetBluePairsTimeAsTheReferenceDoes();
         std::puts("Multi-Comp FET BLUE reference tests: PASS");
@@ -17964,6 +17999,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();
     testFetBlueScFilterHoldsAtEveryRate();
+    testFetBlueSettlesAtTheSlowStop();
     testFetBlueReleasesWithoutDeepening();
     testFetBluePairsTimeAsTheReferenceDoes();
 }
