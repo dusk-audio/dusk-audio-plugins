@@ -1,169 +1,143 @@
 // Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
-// FET BLUE's gain element: how it bends the signal it turns down.
+// FET BLUE's gain element and the amplifier behind it: how the two bend the signal they turn down.
 //
-// With x its output, in the unit of the amplifier behind it (FetBlueVoice::amplifier), it hands on
+// They are one curve of the size and the reduction, out k = F(in k, reduction). The ratio network loads the circuit by the
+// gain k that the knobs ask of the detector (FetBlueVoice::kKnobGains), and that shrinks the whole curve by one factor:
+// wherever a loud pulse reaches the ceilings, over 40 positions of Attack and Release for each Ratio, they stand within
+// 1.1% of where k puts them, 0.4% rms. With a = |x|, F is
 //
-//     x (1 + level + a (slope + square a)),     a = |x|,
+//     x (1 + level) / (1 + a (first + a (second + a third))),
 //
-// with a `slope` and a `square` for each side. All follow the reduction, and each has a part that goes with the knobs'
-// gain over the one at which the ratio network does not load the circuit (`excess`), the gain that also lowers the
-// amplifier's ceiling. None has the element switched out.
+// with a `first`, `second` and `third` for each side, up to a ceiling, where it stops dead.
 //
 // The reference's curves are straight lines between fixed reductions, and turn there: a slow low note whose gain passes
 // one of them leaves a click 40 to 60 dB below it, each time, at the same reduction for every Ratio, Attack and Release.
-// The knots from 0.27 dB up are those (read off two low tones rising over 10 s at 50 settings, within 0.02 dB); below, the
-// curve turns faster than they can be told apart. Reductions count from the 4:1 button's gain at rest: a pair of buttons
-// that rests 1.8 dB higher stands 1.8 dB further up the curves.
+// The knots are those. From 0.27 dB up they were read off two low tones rising over 10 s at 50 settings, within 0.02 dB.
+// The seven below, which a pair of buttons passes and the first moment of a hit, were read off what a curve without them
+// left of the recordings below, in steps of 0.02 dB; under the first the curve stands still. Reductions count from the
+// 4:1 button's gain at rest: a pair of buttons that rests 1.8 dB higher starts 1.8 dB further up the table.
 //
-// The values were read off recordings of the reference on 2026-12-23, all together: half cycles and bursts out of
-// silence, onsets out of reduction, settled harmonics, the two rising tones, and 24 s of programme-like material at 60
-// random settings and as much again at the slow stop, every audible band of which counted alike.
+// The values were fitted on 2026-12-24 to recordings of the reference alone, with a quiet second tone on the other channel
+// that tells its reduction at every sample, so that nothing of the loop is in them: pulses and slow ramps up to full scale
+// and programme-like material at 160 settings, and loud pulses at 400. A larger sample never comes out smaller.
 #pragma once
 
 #include "MultiCompLanes.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 namespace duskaudio
 {
-struct FetBlueKnot
-{
-    struct Side { float slope, more, square, moreSquare; };   // `more` and `moreSquare`: what goes with the excess
-    float reductionDb;
-    Side positive, negative;
-    float level;
-};
-
-class FetBlueElement
+class FetBlueCurve
 {
 public:
-    void setExcess(float excess) noexcept
-    {
-        for (std::size_t k = 0; k < stretches.size(); ++k)
-        {
-            const auto ends = [&](const FetBlueKnot::Side FetBlueKnot::* side) noexcept {
-                const FetBlueKnot &from = kKnots[k], &to = kKnots[k + 1];
-                const auto at = [&](const FetBlueKnot& knot) noexcept {
-                    const FetBlueKnot::Side& s = knot.*side;
-                    return Values{s.slope + excess * s.more, s.square + excess * s.moreSquare, 1.0f + knot.level, knot.reductionDb};
-                };
-                Stretch stretch{at(from), at(to)};
-                for (std::size_t v = 0; v < kStart; ++v)
-                    stretch.perDb[v] = (stretch.perDb[v] - stretch.at[v]) / (to.reductionDb - from.reductionDb);
-                stretch.perDb[kStart] = 0.0f;
-                return stretch;
-            };
-            stretches[k] = {ends(&FetBlueKnot::positive), ends(&FetBlueKnot::negative)};
-        }
-    }
-
-    // One sample behind the element: `x` its output, `reductionDb` from the 4:1 button's gain at rest. A larger sample
-    // never comes out smaller: past a top of its polynomial the element stands at that top, as the reference's flat crests do.
+    // One sample: `x` the audio behind the gain times the knobs' gain, in the amplifier's unit, `reductionDb` from the
+    // 4:1 button's gain at rest.
     template <class L>
-    typename L::F bend(typename L::F x, typename L::F reductionDb) const noexcept
+    static typename L::F bend(typename L::F x, typename L::F reductionDb) noexcept
     {
         using F = typename L::F;
         const auto K = [](float v) noexcept { return L::f(v); };
-        const F at = lanes::vmin(lanes::vmax(reductionDb, K(kFirst)), K(kLast)), size = lanes::vabs(x);
+        const auto negative = x < K(0.0f);
+        const F at = lanes::vmin(lanes::vmax(reductionDb, K(kFirst)), K(kLast)),
+                size = lanes::vmin(lanes::vabs(x), L::sel(negative, K(kNegativeEnd), K(kPositiveEnd)));
         const Stretch &one = under(L::laneF(x, 0), L::laneF(at, 0)),
                       &other = L::kLanes == 1 ? one : under(L::laneF(x, L::kLanes - 1), L::laneF(at, L::kLanes - 1));
         F start[4], perDb[4];
         lanes::vtranspose4(one.at.data(), other.at.data(), start);
         lanes::vtranspose4(one.perDb.data(), other.perDb.data(), perDb);
-        const F past = at - start[kStart];
-        const auto value = [&](std::size_t v) noexcept { return start[v] + past * perDb[v]; };
-        const F slope = value(kSlope), square = value(kSquare), unit = value(kUnit);
-        const auto bent = [&](F s) noexcept { return s * (unit + s * (slope + s * square)); };
-        F y = lanes::vmax(bent(size), size * K(kLeast));
-        const auto large = size > K(kNoTopBelow);
-        if (L::any(large))
-        {
-            // The first size at which the slope, unit + 2 slope size + 3 square size^2, is nothing.
-            const F root = slope * slope - K(3.0f) * square * unit;
-            const F turn = lanes::vsqrt(lanes::vmax(root, K(0.0f))) - slope;
-            const auto pastTop = large && root > K(0.0f) && turn * size > unit;
-            if (L::any(pastTop)) y = L::sel(pastTop, lanes::vmax(y, bent(unit / turn)), y);
-        }
-        return L::sel(x < K(0.0f), -y, y);
+        const auto value = [&](std::size_t v) noexcept { return start[v] + at * perDb[v]; };
+        const F share = value(0) + size * (value(1) + size * (value(2) + size * value(3)));
+        const F below = lanes::vmin(at, K(0.0f));
+        const F stop = L::sel(negative, K(kNegativeStop) + (at - below) * K(kNegativeStopPerDb) + below * K(kNegativeStopPerDbBelow),
+                              K(kPositiveStop) + below * K(kPositiveStopPerDbBelow));
+        const F y = size / lanes::vmax(share, size * stop);
+        return L::sel(negative, -y, y);
     }
 
 private:
-    static constexpr std::array<FetBlueKnot, 71> kKnots{{
-        {-1.90f, {0.0932f, 0.4159f, 0.1093f, 0.1329f}, {0.1241f, 0.0758f, -0.0678f, -0.5046f}, 0.0005f},
-        {-1.75f, {0.2585f, 0.0140f, 0.0215f, -0.3448f}, {-0.0027f, 0.0433f, 0.1810f, -0.2216f}, 0.0f},
-        {-1.60f, {0.2666f, 0.0178f, 0.0236f, -0.3315f}, {0.0131f, 0.0415f, 0.1726f, -0.2307f}, 0.0f},
-        {-1.40f, {0.2615f, 0.0282f, 0.0341f, -0.3612f}, {-0.0004f, 0.0465f, 0.1999f, -0.2529f}, 0.0f},
-        {-1.20f, {0.2645f, 0.0245f, 0.0315f, -0.3416f}, {0.0061f, 0.0428f, 0.1736f, -0.2366f}, 0.0f},
-        {-1.00f, {0.2567f, 0.0276f, 0.0486f, -0.3363f}, {-0.0150f, 0.0424f, 0.2287f, -0.1553f}, 0.0003f},
-        {-0.80f, {0.2713f, 0.0249f, 0.0191f, -0.3568f}, {0.0129f, 0.0471f, 0.1708f, -0.1805f}, 0.0007f},
-        {-0.63f, {0.2446f, -0.0209f, -0.0003f, -0.3073f}, {-0.0033f, 0.0448f, 0.1887f, -0.1947f}, 0.0008f},
-        {-0.45f, {0.2133f, -0.0726f, -0.0242f, -0.2099f}, {0.0411f, 0.0518f, 0.1197f, -0.3088f}, 0.0010f},
-        {-0.30f, {0.1804f, -0.1088f, -0.0292f, -0.1996f}, {0.0441f, 0.0310f, 0.0486f, -0.2452f}, -0.0004f},
-        {-0.15f, {0.1256f, -0.1572f, -0.0274f, -0.0933f}, {0.0227f, 0.0121f, 0.1208f, -0.3008f}, 0.0f},
-        {0.00f, {0.0793f, -0.1832f, -0.0052f, -0.0913f}, {0.0296f, -0.0169f, 0.0016f, -0.2196f}, 0.0f},
-        {0.13f, {0.0504f, -0.2078f, -0.0115f, -0.0491f}, {0.0174f, -0.0358f, 0.0712f, -0.2332f}, 0.0f},
-        {0.27f, {0.0227f, -0.2303f, -0.0121f, -0.0051f}, {0.0188f, -0.0542f, 0.0002f, -0.1838f}, -0.0003f},
-        {0.53f, {0.0093f, -0.2253f, -0.0046f, -0.0303f}, {0.1391f, -0.0019f, -0.0897f, -0.4071f}, 0.0024f},
-        {0.87f, {-0.0334f, -0.2540f, 0.0131f, 0.0005f}, {0.1047f, -0.0549f, -0.0886f, -0.3162f}, 0.0028f},
-        {1.31f, {-0.0760f, -0.2941f, 0.0197f, 0.0410f}, {-0.0346f, -0.1492f, -0.0206f, -0.1350f}, 0.0022f},
-        {1.95f, {-0.1000f, -0.3129f, 0.0273f, 0.0629f}, {-0.0774f, -0.1710f, -0.0080f, -0.1025f}, 0.0035f},
-        {3.01f, {-0.1087f, -0.3184f, 0.0311f, 0.0642f}, {-0.0629f, -0.1878f, -0.0234f, -0.1004f}, 0.0054f},
-        {4.49f, {-0.1156f, -0.3252f, 0.0313f, 0.0715f}, {-0.0908f, -0.2037f, -0.0133f, -0.0602f}, 0.0052f},
-        {5.79f, {-0.1077f, -0.3208f, 0.0358f, 0.0724f}, {-0.0722f, -0.1966f, -0.0255f, -0.0985f}, 0.0060f},
-        {6.89f, {-0.0966f, -0.3152f, 0.0335f, 0.0697f}, {-0.0888f, -0.2020f, -0.0155f, -0.0819f}, 0.0058f},
-        {7.89f, {-0.0789f, -0.2997f, 0.0331f, 0.0523f}, {-0.1096f, -0.2058f, -0.0033f, -0.0679f}, 0.0049f},
-        {8.85f, {-0.0626f, -0.2865f, 0.0338f, 0.0396f}, {-0.1316f, -0.2021f, 0.0121f, -0.0626f}, 0.0034f},
-        {9.81f, {-0.0291f, -0.2665f, 0.0243f, 0.0198f}, {-0.1341f, -0.1936f, 0.0177f, -0.0734f}, 0.0019f},
-        {10.81f, {0.0039f, -0.2404f, 0.0220f, -0.0095f}, {-0.1169f, -0.1877f, 0.0048f, -0.0858f}, 0.0017f},
-        {11.87f, {0.0434f, -0.2134f, 0.0096f, -0.0374f}, {-0.1096f, -0.1695f, 0.0103f, -0.1140f}, 0.0011f},
-        {12.99f, {0.0907f, -0.1748f, -0.0004f, -0.0880f}, {-0.1010f, -0.1719f, -0.0032f, -0.1049f}, 0.0012f},
-        {14.15f, {0.1045f, -0.1422f, 0.0160f, -0.1243f}, {-0.0806f, -0.1467f, -0.0121f, -0.1513f}, 0.0008f},
-        {15.35f, {0.1682f, -0.1062f, -0.0283f, -0.1609f}, {-0.1017f, -0.1520f, 0.0129f, -0.1296f}, -0.0018f},
-        {16.51f, {0.1960f, -0.0724f, -0.0126f, -0.2035f}, {-0.0381f, -0.1313f, -0.0549f, -0.1800f}, -0.0017f},
-        {17.61f, {0.2292f, -0.0428f, -0.0238f, -0.2345f}, {-0.0495f, -0.1325f, -0.0393f, -0.1735f}, -0.0026f},
-        {18.63f, {0.2668f, 0.0056f, -0.0423f, -0.3083f}, {-0.0966f, -0.1382f, 0.0145f, -0.1444f}, -0.0033f},
-        {19.59f, {0.3105f, 0.0329f, -0.0613f, -0.3366f}, {-0.1071f, -0.1488f, 0.0259f, -0.1214f}, -0.0037f},
-        {20.47f, {0.2842f, 0.0288f, -0.0219f, -0.2993f}, {-0.1364f, -0.1663f, 0.0494f, -0.0847f}, -0.0037f},
-        {21.31f, {0.3100f, 0.0637f, -0.0264f, -0.3488f}, {-0.1526f, -0.1531f, 0.0843f, -0.1263f}, -0.0031f},
-        {22.09f, {0.4218f, 0.1529f, -0.0888f, -0.5326f}, {0.0168f, -0.0653f, -0.1757f, -0.3574f}, -0.0036f},
-        {22.83f, {0.2668f, 0.0415f, 0.0710f, -0.2067f}, {-0.2549f, -0.2233f, 0.2206f, 0.0859f}, -0.0042f},
-        {23.55f, {0.4426f, 0.1772f, -0.0864f, -0.5113f}, {-0.1058f, -0.1429f, -0.0089f, -0.1826f}, -0.0038f},
-        {24.23f, {0.4802f, 0.2341f, -0.0891f, -0.6085f}, {-0.1330f, -0.1215f, 0.0864f, -0.2046f}, -0.0050f},
-        {24.89f, {0.4893f, 0.2519f, -0.0655f, -0.6061f}, {-0.1759f, -0.1454f, 0.1615f, -0.1310f}, -0.0056f},
-        {25.53f, {0.4644f, 0.2299f, -0.0152f, -0.4845f}, {-0.2003f, -0.1780f, 0.1924f, -0.0482f}, -0.0061f},
-        {26.15f, {0.4758f, 0.2373f, 0.0059f, -0.4286f}, {-0.2100f, -0.1934f, 0.2072f, -0.0267f}, -0.0062f},
-        {26.77f, {0.5010f, 0.2672f, -0.0231f, -0.4824f}, {-0.2008f, -0.1885f, 0.1963f, -0.0737f}, -0.0064f},
-        {27.37f, {0.4299f, 0.2354f, 0.1599f, -0.2843f}, {-0.1648f, -0.1760f, 0.0784f, -0.1826f}, -0.0061f},
-        {27.95f, {0.4922f, 0.2651f, 0.0498f, -0.4061f}, {-0.2476f, -0.2097f, 0.2710f, -0.0528f}, -0.0064f},
-        {28.52f, {0.5214f, 0.2999f, 0.0353f, -0.4775f}, {-0.2405f, -0.2056f, 0.2619f, -0.0934f}, -0.0062f},
-        {29.07f, {0.5507f, 0.3092f, -0.0213f, -0.3971f}, {-0.2308f, -0.2188f, 0.1886f, -0.0197f}, -0.0064f},
-        {29.63f, {0.4886f, 0.2572f, 0.1800f, 0.0802f}, {-0.1774f, -0.2033f, -0.0178f, -0.1286f}, -0.0066f},
-        {30.17f, {0.4833f, 0.2710f, 0.2744f, 0.1499f}, {-0.1957f, -0.2085f, -0.0018f, -0.0273f}, -0.0065f},
-        {30.71f, {0.5772f, 0.3243f, 0.0051f, -0.0546f}, {-0.2685f, -0.2969f, 0.2115f, 0.4848f}, -0.0071f},
-        {31.23f, {0.4990f, 0.2856f, 0.3188f, 0.3342f}, {-0.2205f, -0.2295f, 0.0048f, -0.0607f}, -0.0074f},
-        {31.75f, {0.5977f, 0.3437f, 0.0225f, 0.0802f}, {-0.3061f, -0.2352f, 0.2925f, -0.0916f}, -0.0079f},
-        {32.27f, {0.5175f, 0.3253f, 0.3838f, 0.3050f}, {-0.2544f, -0.2235f, 0.0578f, -0.2467f}, -0.0080f},
-        {32.77f, {0.6377f, 0.4249f, 0.0550f, -0.2115f}, {-0.3359f, -0.2418f, 0.3280f, -0.1517f}, -0.0088f},
-        {33.27f, {0.5701f, 0.4215f, 0.3671f, 0.1168f}, {-0.2855f, -0.2116f, 0.0827f, -0.2397f}, -0.0088f},
-        {33.77f, {0.5915f, 0.4485f, 0.4465f, 0.1761f}, {-0.2947f, -0.2438f, -0.0161f, -0.3277f}, -0.0091f},
-        {34.27f, {0.7114f, 0.4763f, 0.0266f, 0.1094f}, {-0.4055f, -0.2876f, 0.3873f, -0.0348f}, -0.0099f},
-        {34.76f, {0.7331f, 0.4619f, 0.0463f, 0.3919f}, {-0.4380f, -0.3014f, 0.4781f, -0.0401f}, -0.0105f},
-        {35.25f, {0.7728f, 0.4640f, 0.0456f, 0.7935f}, {-0.4656f, -0.3303f, 0.5313f, 0.0440f}, -0.0109f},
-        {35.73f, {0.7108f, 0.4571f, 0.4691f, 1.3237f}, {-0.3880f, -0.3562f, 0.0326f, -0.0006f}, -0.0117f},
-        {36.21f, {0.8483f, 0.5106f, 0.0398f, 1.1469f}, {-0.4994f, -0.3796f, 0.3539f, 0.1841f}, -0.0118f},
-        {36.69f, {0.8771f, 0.5686f, 0.0347f, 0.9034f}, {-0.5553f, -0.4120f, 0.5239f, 0.1867f}, -0.0111f},
-        {37.17f, {0.7984f, 0.6193f, 0.6601f, 0.9992f}, {-0.5005f, -0.4886f, 0.1041f, 0.1177f}, -0.0110f},
-        {37.65f, {0.9360f, 0.6643f, 0.1756f, 0.5345f}, {-0.6272f, -0.5834f, 0.5704f, 0.8478f}, -0.0103f},
-        {38.11f, {0.8819f, 0.7328f, 0.6782f, 0.5792f}, {-0.5301f, -0.6454f, -0.1560f, 0.9240f}, -0.0113f},
-        {38.57f, {0.9136f, 0.8006f, 0.7177f, 0.4638f}, {-0.5606f, -0.7009f, -0.2106f, 1.0735f}, -0.0106f},
-        {39.05f, {0.9277f, 0.8678f, 0.7552f, 0.4036f}, {-0.6104f, -0.7306f, -0.1817f, 1.1091f}, -0.0087f},
-        {39.50f, {0.9631f, 0.8919f, 0.7789f, 0.3822f}, {-0.6104f, -0.7306f, -0.1817f, 1.1091f}, -0.0068f},
-        {40.40f, {1.2022f, 0.6345f, 0.5813f, 0.2803f}, {-0.6104f, -0.7306f, -0.1817f, 1.1091f}, -0.0086f},
-        {42.00f, {1.3441f, -0.0012f, 0.1932f, 0.0878f}, {-0.6104f, -0.7306f, -0.1817f, 1.1091f}, -0.0139f}
+    struct Knot
+    {
+        struct Side { float first, second, third; };
+        float reductionDb;
+        Side positive, negative;
+        float level;
+    };
+    // Past these the curves are at their ceilings, or level.
+    static constexpr float kPositiveEnd = 5.0f, kNegativeEnd = 2.9f;
+    // One over the ceilings: at 0 dB, and their rise per dB of reduction above it and below.
+    static constexpr float kPositiveStop = 0.596415f, kPositiveStopPerDbBelow = -0.004374f;
+    static constexpr float kNegativeStop = 0.822124f, kNegativeStopPerDb = 0.001578f,
+                           kNegativeStopPerDbBelow = 0.011815f;
+    static constexpr std::array<Knot, 65> kKnots{{
+        {-0.89f, {-0.0306f, 0.1259f, -0.0146f}, {-0.0119f, 0.0323f, 0.0185f}, -0.0002f},
+        {-0.77f, {-0.0411f, 0.1662f, -0.0276f}, {-0.0414f, 0.1031f, -0.0157f}, -0.0002f},
+        {-0.63f, {-0.0067f, 0.1551f, -0.0242f}, {-0.0134f, 0.0428f, 0.0293f}, -0.0001f},
+        {-0.49f, {0.0147f, 0.1552f, -0.0239f}, {-0.0618f, 0.1683f, -0.0381f}, 0.0000f},
+        {-0.34f, {0.0543f, 0.1443f, -0.0235f}, {-0.0479f, 0.1393f, -0.0059f}, -0.0002f},
+        {-0.18f, {0.1105f, 0.1130f, -0.0156f}, {-0.0371f, 0.1753f, -0.0309f}, -0.0001f},
+        {-0.03f, {0.1543f, 0.0947f, -0.0126f}, {-0.0291f, 0.1949f, -0.0356f}, 0.0000f},
+        {0.27f, {0.2214f, 0.0724f, -0.0106f}, {-0.0133f, 0.2319f, -0.0508f}, 0.0003f},
+        {0.53f, {0.2179f, 0.0770f, -0.0106f}, {-0.1478f, 0.4447f, -0.1287f}, 0.0009f},
+        {0.87f, {0.2597f, 0.0658f, -0.0101f}, {-0.1124f, 0.4330f, -0.1230f}, 0.0012f},
+        {1.31f, {0.3120f, 0.0494f, -0.0083f}, {0.0299f, 0.2875f, -0.0723f}, 0.0015f},
+        {1.95f, {0.3346f, 0.0432f, -0.0079f}, {0.0668f, 0.2666f, -0.0665f}, 0.0020f},
+        {3.01f, {0.3382f, 0.0428f, -0.0082f}, {0.0537f, 0.3014f, -0.0781f}, 0.0025f},
+        {4.49f, {0.3484f, 0.0393f, -0.0082f}, {0.0893f, 0.2722f, -0.0688f}, 0.0028f},
+        {5.79f, {0.3338f, 0.0427f, -0.0089f}, {0.0630f, 0.3101f, -0.0808f}, 0.0028f},
+        {6.89f, {0.3240f, 0.0427f, -0.0091f}, {0.0751f, 0.3018f, -0.0798f}, 0.0026f},
+        {7.89f, {0.3043f, 0.0469f, -0.0099f}, {0.0952f, 0.2861f, -0.0771f}, 0.0024f},
+        {8.85f, {0.2889f, 0.0487f, -0.0105f}, {0.1202f, 0.2597f, -0.0706f}, 0.0022f},
+        {9.81f, {0.2590f, 0.0568f, -0.0121f}, {0.1268f, 0.2507f, -0.0695f}, 0.0019f},
+        {10.81f, {0.2216f, 0.0706f, -0.0150f}, {0.1060f, 0.2765f, -0.0811f}, 0.0016f},
+        {11.87f, {0.1831f, 0.0862f, -0.0184f}, {0.0951f, 0.2755f, -0.0802f}, 0.0012f},
+        {12.99f, {0.1308f, 0.1131f, -0.0245f}, {0.0802f, 0.3040f, -0.0956f}, 0.0008f},
+        {14.15f, {0.1105f, 0.1165f, -0.0257f}, {0.0536f, 0.3308f, -0.1070f}, 0.0002f},
+        {15.35f, {0.0611f, 0.1468f, -0.0340f}, {0.0890f, 0.2873f, -0.0961f}, -0.0006f},
+        {16.51f, {0.0241f, 0.1659f, -0.0403f}, {0.0181f, 0.3819f, -0.1354f}, -0.0011f},
+        {17.61f, {-0.0067f, 0.1837f, -0.0472f}, {0.0338f, 0.3593f, -0.1313f}, -0.0015f},
+        {18.63f, {-0.0455f, 0.2197f, -0.0625f}, {0.0838f, 0.2831f, -0.1030f}, -0.0019f},
+        {19.59f, {-0.0881f, 0.2531f, -0.0777f}, {0.0977f, 0.2419f, -0.0775f}, -0.0026f},
+        {20.47f, {-0.0624f, 0.2132f, -0.0695f}, {0.1270f, 0.2275f, -0.0854f}, -0.0030f},
+        {21.31f, {-0.0895f, 0.2345f, -0.0857f}, {0.1350f, 0.2204f, -0.0895f}, -0.0034f},
+        {22.09f, {-0.1973f, 0.3515f, -0.1393f}, {-0.0279f, 0.4466f, -0.1846f}, -0.0038f},
+        {22.83f, {-0.0452f, 0.1506f, -0.0744f}, {0.2419f, 0.1016f, -0.0525f}, -0.0042f},
+        {23.55f, {-0.2166f, 0.3502f, -0.1538f}, {0.0846f, 0.3065f, -0.1373f}, -0.0044f},
+        {24.23f, {-0.2567f, 0.3989f, -0.1828f}, {0.1161f, 0.1875f, -0.0636f}, -0.0048f},
+        {24.89f, {-0.2690f, 0.3997f, -0.1880f}, {0.1606f, 0.1036f, -0.0206f}, -0.0051f},
+        {25.53f, {-0.2441f, 0.3358f, -0.1543f}, {0.1901f, 0.0604f, 0.0000f}, -0.0055f},
+        {26.15f, {-0.2546f, 0.3194f, -0.1442f}, {0.2006f, 0.0465f, 0.0082f}, -0.0058f},
+        {26.77f, {-0.2747f, 0.3322f, -0.1561f}, {0.1936f, 0.0643f, -0.0068f}, -0.0061f},
+        {27.37f, {-0.2111f, 0.1250f, -0.0085f}, {0.1547f, 0.1930f, -0.1091f}, -0.0064f},
+        {27.95f, {-0.2669f, 0.2786f, -0.1471f}, {0.2376f, -0.0048f, 0.0213f}, -0.0066f},
+        {28.52f, {-0.2986f, 0.3236f, -0.1847f}, {0.2280f, 0.0185f, 0.0173f}, -0.0066f},
+        {29.07f, {-0.3187f, 0.3350f, -0.1949f}, {0.2265f, 0.0308f, 0.0131f}, -0.0066f},
+        {29.63f, {-0.2611f, 0.0877f, -0.0048f}, {0.1697f, 0.2888f, -0.2574f}, -0.0066f},
+        {30.17f, {-0.2723f, 0.0937f, -0.0054f}, {0.1803f, 0.2843f, -0.2662f}, -0.0065f},
+        {30.71f, {-0.3530f, 0.3593f, -0.2544f}, {0.2621f, 0.0142f, 0.0180f}, -0.0065f},
+        {31.23f, {-0.2916f, 0.0764f, -0.0037f}, {0.2060f, 0.3159f, -0.3269f}, -0.0064f},
+        {31.75f, {-0.3742f, 0.3623f, -0.2666f}, {0.2986f, -0.0212f, 0.0241f}, -0.0063f},
+        {32.27f, {-0.3061f, 0.0161f, 0.0024f}, {0.2321f, 0.3464f, -0.4278f}, -0.0066f},
+        {32.77f, {-0.4207f, 0.4833f, -0.5260f}, {0.3255f, -0.0271f, 0.0251f}, -0.0076f},
+        {33.27f, {-0.3534f, 0.0402f, 0.0000f}, {0.2480f, 0.4938f, -0.6920f}, -0.0078f},
+        {33.77f, {-0.3897f, 0.0939f, -0.0054f}, {0.2767f, 0.4139f, -0.4951f}, -0.0081f},
+        {34.27f, {-0.5010f, 0.6286f, -0.6816f}, {0.3971f, -0.0528f, 0.0296f}, -0.0089f},
+        {34.76f, {-0.5303f, 0.7306f, -0.9514f}, {0.4224f, -0.0650f, 0.0317f}, -0.0095f},
+        {35.25f, {-0.5465f, 0.5703f, -0.5762f}, {0.4392f, -0.0162f, 0.0233f}, -0.0099f},
+        {35.73f, {-0.4894f, 0.0682f, -0.0028f}, {0.3753f, 0.4516f, -0.3847f}, -0.0107f},
+        {36.21f, {-0.6344f, 0.7677f, -0.6278f}, {0.5169f, -0.1261f, 0.0422f}, -0.0108f},
+        {36.69f, {-0.6530f, 0.7181f, -0.7643f}, {0.5532f, -0.1595f, 0.0480f}, -0.0101f},
+        {37.17f, {-0.5666f, -0.0327f, -0.3571f}, {0.4877f, 0.3688f, -0.0431f}, -0.0100f},
+        {37.65f, {-0.7344f, 0.7751f, -0.1321f}, {0.6259f, -0.2065f, 0.0561f}, -0.0093f},
+        {38.11f, {-0.6284f, -0.1534f, -0.0218f}, {0.5352f, 0.4942f, -0.0669f}, -0.0103f},
+        {38.57f, {-0.6868f, -0.0911f, 0.0131f}, {0.5695f, 0.4542f, -0.0590f}, -0.0096f},
+        {39.05f, {-0.6750f, -0.4363f, 0.0476f}, {0.6377f, 0.1799f, -0.0106f}, -0.0077f},
+        {39.50f, {-0.7468f, -0.3474f, 0.0387f}, {0.7045f, -0.1158f, 0.0404f}, -0.0057f},
+        {40.40f, {-0.8439f, 0.9292f, -0.1726f}, {0.8821f, -1.4473f, 0.2700f}, -0.0076f},
+        {42.00f, {-0.8448f, 1.3376f, -0.2980f}, {0.9760f, -2.1373f, 0.3890f}, -0.0129f},
     }};
 
     // Which knot a reduction stands above: the last one at or below each step of a tenth of a dB, closer than any two knots.
@@ -185,20 +159,39 @@ private:
         return kKnots.size() < 256;
     }());
 
-    static constexpr float kLeast = 0.4f;         // of a sample is always left (a signal on its own keeps far more)
-    static constexpr float kNoTopBelow = 0.5f;    // at any gain, whatever the knobs ask
-
-    // Between two knots, for one side of the signal at the excess set: the values at the first, and their rise per dB.
-    enum : std::size_t { kSlope, kSquare, kUnit, kStart };
+    // Between two knots, for one side of the signal: 1, `first`, `second` and `third` over 1 + `level`, as they would be
+    // at 0 dB, and their rise per dB.
     using Values = std::array<float, 4>;
     struct Stretch { Values at, perDb; };
-    std::array<std::array<Stretch, 2>, kKnots.size() - 1> stretches{};
+    static constexpr auto kStretches = [] {
+        std::array<std::array<Stretch, 2>, kKnots.size() - 1> all{};
+        for (std::size_t k = 0; k < all.size(); ++k)
+            for (std::size_t side = 0; side < 2; ++side)
+            {
+                const auto at = [side](const Knot& knot) {
+                    const Knot::Side& s = side == 0 ? knot.positive : knot.negative;
+                    const double unit = 1.0 / (1.0 + static_cast<double>(knot.level));
+                    return std::array<double, 4>{unit, unit * static_cast<double>(s.first), unit * static_cast<double>(s.second),
+                                                 unit * static_cast<double>(s.third)};
+                };
+                const auto from = at(kKnots[k]), to = at(kKnots[k + 1]);
+                const double start = static_cast<double>(kKnots[k].reductionDb),
+                             end = static_cast<double>(kKnots[k + 1].reductionDb);
+                for (std::size_t v = 0; v < 4; ++v)
+                {
+                    const double perDb = (to[v] - from[v]) / (end - start);
+                    all[k][side].perDb[v] = static_cast<float>(perDb);
+                    all[k][side].at[v] = static_cast<float>(from[v] - start * perDb);
+                }
+            }
+        return all;
+    }();
 
-    const Stretch& under(float x, float reductionDb) const noexcept
+    static const Stretch& under(float x, float reductionDb) noexcept
     {
         std::size_t k = kBelow[std::min(static_cast<std::size_t>((reductionDb - kFirst) * kStepsPerDb), kSteps - 1)];
-        k += k + 1 < stretches.size() && reductionDb >= kKnots[k + 1].reductionDb ? 1 : 0;
-        return stretches[k][x < 0.0f ? 1 : 0];
+        k += k + 1 < kStretches.size() && reductionDb >= kKnots[k + 1].reductionDb ? 1 : 0;
+        return kStretches[k][x < 0.0f ? 1 : 0];
     }
 };
 }
