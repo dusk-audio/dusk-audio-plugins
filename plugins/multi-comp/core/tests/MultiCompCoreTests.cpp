@@ -5863,10 +5863,14 @@ void testGoldenVectors(int selectedMode = -1)
     // independent onset peak was 0.401740, previously 0.553540 in the core.
     // The 4:1 attack and early gain curve moved this step/burst RMS
     // toward the independent 0.039997 render. Keep the first crest guard.
-    constexpr float expectedRms[] = {0.041610885f, 0.021684144f,
-                                     0.057527512f, 0.161433503f, 0.172472671f, 0.213454589f};
-    constexpr float expectedPeak[] = {0.366986364f, 0.349883616f,
-                                      0.508806050f, 0.349220395f, 0.349556237f, 0.820877731f};
+    // Both FET modes run the measured detector circuit (MultiCompFetCircuit.hpp; 2026-12-23): mode-1 RMS .041610885 ->
+    // .039807227, peak .366986364 -> .385402024, both nearer the reference's .039997 and .401740; mode-4 RMS .057527512
+    // -> .052062348, peak .508806050 -> .460520834, where the reference's peak is .433: 0.5 dB over, after 1.4.
+    // Siblings unchanged, bound unchanged.
+    constexpr float expectedRms[] = {0.039807227f, 0.021684144f,
+                                     0.052062348f, 0.161433503f, 0.172472671f, 0.213454589f};
+    constexpr float expectedPeak[] = {0.385402024f, 0.349883616f,
+                                      0.460520834f, 0.349220395f, 0.349556237f, 0.820877731f};
     std::puts("golden vectors: six JUCE-oracle modes, deterministic step/sine-burst RMS peak");
     for (size_t vectorIndex = 0; vectorIndex < std::size(modes); ++vectorIndex)
     {
