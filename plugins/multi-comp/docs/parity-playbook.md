@@ -260,11 +260,57 @@ Keep the historical readings below separate from current release measurements.
 | OPTO | UADx LA-2A | installed | Campaign closed 2026-10-15, reopened by the owner 2026-11-03. Baseline 2026-11-03 (main, fixed tools): 103 readings over 1.00 dB, counted per table. Screen cells 89 of 6,800 (phase 25 and family 63, all at Limit, MC-2 reducing more on linked offset-phase drives; settled edge cell 1.0066); fixture gate 14 of 8,628 rows (short-event charge 3 and release 4, harmonics 4, crest 2, pedestal 1). The short-event rows grew from 1 to 7 with the 2026-10-15 emission shape (a 1 ms burst now charges 0.55 dB less), and the pedestal row crossed with the 2026-10-18 linked-drive change; the gate had not been re-read after either. Two-tone IMD 423 of 1,205 and slow sweep 302 of 2,391 cells over the 2 dB report bar. See `opto-known-deltas-2026-10-15.md`. The short-event charge rows were parked 2026-11-04 after three kill tests. Fresh reference data (49 short events, not fixture rows) shows MC-2 too shallow on short events in general (144 of 616 readings over 1 dB), and the deficit grows with carrier frequency. A charge burst at each polarity reversal cut the error 25% but cancelled the 2f ripple (H3 down 1-2 dB). The same charge timed by the emission spared the harmonics, but cannot reach sub-half-cycle events or the crest rows. Both point back to the cell's light-dependent time step. A term that is zero on steady tones would be tone-gated and is not allowed. Report: tools `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md` | Re-read the fixture gate after every OPTO landing. Short-event charge: a time-step law on the fresh data (owner decision); otherwise the stereo link |
 | FET | UADx 1176 | installed | Baseline 2026-11-03: 14 readings over 1.00 dB, counted per table. Probe-group cells 2 of 4,346 (set-4 onsets at +0.25 ms, read by the phase-free onset reader; one firm at -1.14 dB, one at +1.008 that depends on the estimator); music 0 of 1,320 and 0 of 600 on the AU; harmonic rows 7 of 156 (five stimuli, worst +3.15 dB, H5 of 100 Hz at the knee bottom); programme recovery 5 row-times: rows 28-31 are All buttons, where the reference recovers within about 20 ms (+5 ms 10.7, +10 ms 4.6, +20 ms 0.04 dB) and MC-2 still holds 2.0-2.2 dB at +50 ms, plus row 22 (12:1 train, 1.017 at +200 ms). The core-test fixtures were re-captured at the tests' own Release on 2026-11-03. The All-buttons release was parked on 2026-11-04 after six kill tests: K4, Q4 and K5-K8, with evidence in the local `audit-20261103/phase3/<test>`. The reference releases through one pot-law element, but every detector tried in MC-2's separate All arm either droops with the carrier or overshoots at level edges. Routing All through the C6 feedback loop gets the ripple right, but puts the burst on the static law, 2.5-4.3 dB deeper than the reference | Harmonic rows; for All buttons, a long-tone reference capture to tell a slow build-up from a static-law offset |
 | VCA | UADx dbx 160 | installed | `vca/` (18 scripts: tilt, onset, fits); VCA faceplate UI on branch `mc2/dbx160-vca-ui`. Baseline 2026-11-03: 0 of 13,192 cells over 1.00 dB in 44 tables at 44.1-192 kHz, read against the stored 2026-10-12 reference readings (the reference stems were deleted 2026-10-12); music on the AU 0 of 270 (worst 0.073 dB) | Tiered ABX |
-| BUS | UADx SSL G | licensed again 2026-10-25 (`bus/oct/licence_check.py`) | `bus/` (137 scripts), accepted at the internal bar 2026-09-21; `bus/oct/` October method. Baseline 2026-11-03: music 0 of 1,020 cells over 1.00 dB (worst 0.431); the first probe tables (`bus/oct/probes/`, nine tables, both channels) 2 of 6,036 over: one moment, the first millisecond of an onset from rest at 10:1, attack 0.1 ms, 1 kHz, where MC-2 reduces 1.41 dB less (read on L and R). 2026-12-22: the side chain became the circuit the reference's own recordings describe (`core/MultiCompBusLaw.hpp`): a drive that is a straight line in amplitude, a resistor and a diode per channel into one timing capacitor, and releases that are ordinary resistor values. On 39 settings of the full stimulus, 1,170 music cells: level error median 0.056 -> 0.005 dB, worst 0.38 -> 0.11; cells with a third-octave band over 1 dB off 39 -> 0 (worst 5.33 -> 0.97); harmonics of a 100 Hz tone 7.7 -> 0.3 dB rms; 10 to 25 % less CPU. Known remainder: a 1 kHz tone's harmonics are 0.27 dB rms off, 0.16 with one more sample of latency (not taken) | That onset cell on the circuit model, then tiered ABX (kit ready, not yet run) |
+| BUS | UADx SSL G | licensed again 2026-10-25 (`bus/oct/licence_check.py`) | `bus/` (137 scripts), accepted at the internal bar 2026-09-21; `bus/oct/` October method. Baseline 2026-11-03: music 0 of 1,020 cells over 1.00 dB (worst 0.431); the first probe tables (`bus/oct/probes/`, nine tables, both channels) 2 of 6,036 over: one moment, the first millisecond of an onset from rest at 10:1, attack 0.1 ms, 1 kHz, where MC-2 reduces 1.41 dB less (read on L and R) | That onset cell, then tiered ABX (kit ready, not yet run) |
 | FET BLUE | second measured FET reference | installed | `fet_ae/` in the tools repo; fixtures `MultiCompFetBlueFixtures.hpp`. Baseline 2026-11-03: 13 readings over 1.00 dB, counted per table, all the Release-1 short-event release: FIT probes 6 of 65 (worst 1.70 dB), Release-1 event table 6 of 64 (worst 2.45 dB, 50 ms after a 20 ms hit at 20:1), music 1 of 1,800 (held out, 1.149 dB by the per-channel gate); `--fet-blue` gate rows 0 of 16 (worst 0.72) and SC screen within its bound. Parked 2026-10-30, reopened by the owner 2026-11-03 | Kill test of a hold-length memory on the release time (2026-11-03) |
 | Studio VCA | Focusrite Red 3 Compressor | installed | Historical 2026-11-03 readings (verify the AU identity before reusing): music 0 of 540 cells over 1.00 dB (worst 0.254); 67 probe traces with no 5 ms frame over 1 dB (worst 0.938, onset samples) | Tiered ABX |
 | Digital | Original design | Native target and fixed Digital baseline | CPU gate above | Check mono and stereo reduction separately. |
 | Multiband | Original design | System four-band AU | CPU gate above | Check each band contributes to compression. |
+
+### December 2026: circuits instead of corrections
+
+Every analogue mode was solved again from the references' audio as a small circuit; the fitted correction tables went
+with it. This table replaces the baselines above for the modes it names. A cell is one of the survey's 30 clips at one
+setting (about a third of the settings were drawn at random and never used in a fit), its reading the rms level error of
+the critical band that differs most, over the frames in which that band is audible. "Was" is release 1.0.0.
+
+| Mode | Settings | Cells | Median, dB (was) | 95 % | 99 % | Worst | Over 1 dB (was) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| OPTO | 57 | 1,710 | 0.091 (0.363) | 0.49 | 1.31 | 3.38 (6.39) | 24, 1.4 % (250) |
+| FET BLACK | 110 | 3,300 | 0.021 (0.821) | 0.23 | 0.75 | 4.15 (18.7) | 21, 0.6 % (1,536) |
+| FET BLUE | 220 | 6,600 | 0.044 (1.507) | 0.35 | 1.03 | 7.85 (16.0) | 69, 1.0 % (3,873) |
+| VCA | 37 | 1,110 | 0.012 (0.034) | 0.22 | 0.51 | 1.34 (3.52) | 2, 0.2 % (17) |
+| BUS | 63 | 1,890 | 0.018 (0.078) | 0.17 | 0.34 | 1.21 (5.33) | 1, 0.1 % (51) |
+
+No cell under 1 dB went over it but one (VCA at Threshold 0: 0.79 to 1.09 dB). By more than 0.02 dB, 109 of the 14,610
+got worse: 6, 1, 12, 85 and 5 in the order of the table. The largest are FET BLUE at 5.48 to 7.85 and FET BLACK at 2.08
+to 2.39 dB; the rest stay under 0.7 dB or move by at most 0.3. FET BLUE's worst cells are two RATIO buttons with Attack at
+its slow stop, FET BLACK's are All with Attack near its slow end: bass and kick clips, in treble near the audibility limit.
+
+What each mode runs now:
+
+- **OPTO** (`core/MultiCompOptoLoop.hpp`, constants `MultiCompOptoLoopLaw.hpp`): one closed loop at 88.2 kHz or above.
+  Key, sub-audio high-pass, the knob's drive on the gain of the step before, input element, two sections, dead zone, a
+  section, hard symmetrical clip, two sections, light as the square of that up to a knee and in proportion above it, a
+  cell with three traps.
+- **FET BLACK / FET BLUE** (`MultiCompFetCircuit.hpp`, `MultiCompFetStage.hpp`): one feedback loop at the host rate, the
+  amplifiers' curves oversampled. FET BLACK's All on the Measured curve keeps a class of its own.
+- **BUS** (`MultiCompBusLaw.hpp`): a drive that is a straight line in amplitude, a resistor and a diode per channel into
+  one timing capacitor, releases that are ordinary resistor values.
+- **VCA** (`MultiCompVcaLaw.hpp`): one step of the mean square's logarithm per host sample; only DRIVE is oversampled.
+
+What read the circuits, worth using first next time (programs in the tools repo, `tests/programme_parity/knob_probe`):
+
+- **A constant-envelope pilot in the linked channel** (fs / 4, -60 dBFS): every sample's magnitude is the reference's
+  gain, so attack, release and the detector's waveform are read directly instead of through the audio. A level test that
+  reads a 1 ms window behind a cut-off tone reads the output filter's ringing instead: on 0.35 ms events it was off by
+  more than 1 dB where the gains agree within 0.3 dB.
+- **Solve what enters linearly.** An output curve or an averaged light law is a least-squares problem on music, not a fit.
+- **Tails outweigh onsets** in any fit on whole captures. Weighting the driven samples instead made music worse.
+
+Open on OPTO, after the hypotheses listed in the tools repo's `NOTES-LIGHT` were rejected one by one: at Peak Reduction
+75 to 100 the reference's detector crosses zero one or two samples earlier after a loud low half wave than the loop's.
+That leaves the loop 0.2 to 0.45 dB too deep 30 to 100 ms into loud 50 Hz bursts, 0.5 to 0.8 dB too deep behind a single
+loud 1 kHz cycle, and holds 16 of the readings over 1 dB (two kick clips, treble near -88 dBFS).
 
 How a cell is counted (owner rulings 2026-11-03): a music cell fails when its L+R, L or R rms error is over
 1.00 dB (1.00 passes); the worst 50 ms window is reported, not gated; harmonic rows count at 1.00 dB in every mode;
