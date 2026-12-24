@@ -1219,6 +1219,10 @@ private:
                           -busCeilingClip, busCeilingClip);
     }
 
+    // A control in dB of reduction as a gain. Not std::pow: the detector feeds back on this gain, and the last digit
+    // that math libraries round differently reaches the output.
+    static float busGain(float reductionDb) noexcept { return fastmath::exp2(reductionDb * -kLog2Of10Over20); }
+
     // The detector's gain cell attenuates by this multiple of the control the audio's does.
     static constexpr float busDetectorExponent = 1.0216f;
 
@@ -1228,7 +1232,7 @@ private:
             * (static_cast<float>(d.capacitors.control) - d.smoothControlDb);
         d.smoothControlDb2 += busAudioControlSmoothingStep
             * (d.smoothControlDb - d.smoothControlDb2);
-        d.envelope = decibelsToGain(-d.smoothControlDb2);
+        d.envelope = busGain(d.smoothControlDb2);
     }
 
     // True on the one phase of a host sample the detector runs on; call it once per sample. Native reference
@@ -1259,7 +1263,7 @@ private:
         busSideChain.step(d.capacitors, driveDb,
                           std::clamp(p.busAttack.load(std::memory_order_relaxed), 0, 5),
                           std::clamp(p.busRelease.load(std::memory_order_relaxed), 0, busLaw::kAutoRelease));
-        d.detectorEnvelope = decibelsToGain(-busDetectorExponent * static_cast<float>(d.capacitors.control));
+        d.detectorEnvelope = busGain(busDetectorExponent * static_cast<float>(d.capacitors.control));
         smoothBusAudioGain(d);
     }
 
