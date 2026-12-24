@@ -17546,6 +17546,74 @@ void testFetBlackColourHoldsAsTheReferenceDoes()
             "FET BLACK's colour never falls back further than the reference's");
 }
 
+// What a charging sample loses at All gives the ripple of the reduction under low notes its shape. Two pairs of tones
+// rise from -48 to 0 dBFS in 10 s each, 61 + 97 Hz and 43 + 71 Hz, at the slow Attack stop, Input .6: what the second pair
+// leaves between 1.5 and 6 kHz, dB in 200 ms from 17 s on, every 0.4 s, on the reference (2026-12-24). Without the loss it
+// comes out up to 1.3 dB short.
+void testFetBlackAllLosesChargeAsTheReferenceDoes()
+{
+    constexpr std::array<float, 14> reference{{-99.86f, -99.16f, -97.40f, -96.53f, -95.90f, -95.94f, -95.54f,
+                                               -95.49f, -94.67f, -95.37f, -95.99f, -95.65f, -94.69f, -95.64f}};
+    constexpr double rate = 48000.0, pi = 3.14159265358979323846;
+    constexpr int block = 256, rise = 480000, read = 9600, firstBin = 300, lastBin = 1200;   // 5 Hz a bin
+    constexpr std::array<int, 2> starts{{72000, 600000}};
+    constexpr std::array<std::array<double, 2>, 2> pairs{{{{61.0, 97.0}}, {{43.0, 71.0}}}};
+    std::vector<float> input(static_cast<size_t>(starts[1] + rise), 0.0f);
+    for (size_t pair = 0; pair < pairs.size(); ++pair)
+        for (int i = 0; i < rise; ++i)
+        {
+            const double t = i / rate;
+            const double level = std::pow(10.0, 0.05 * (-48.0 + 4.8 * t)) * std::min(1.0, (rise - i) / 480.0) / 1.8;
+            input[static_cast<size_t>(starts[pair] + i)] = static_cast<float>(
+                level * (std::sin(2.0 * pi * pairs[pair][0] * t) + 0.8 * std::sin(2.0 * pi * pairs[pair][1] * t)));
+        }
+
+    MultiCompDSP dsp;
+    prepareReferenceFet(dsp, rate, block, 0.6f, 0.625915527f, 4);
+    dsp.setParameter(MultiCompDSP::Parameter::FetAttack, fetAttackPlain(0.0f));
+    dsp.setParameter(MultiCompDSP::Parameter::FetRelease, fetReleasePlain(0.665954590f));
+    dsp.prepare(rate, block);
+    std::vector<float> output(input.size() + block);
+    std::array<float, block> quiet{};
+    for (size_t at = 0; at + block <= input.size(); at += block)
+    {
+        const float* inputs[] = {input.data() + at, quiet.data()};
+        std::array<float, block> other{};
+        float* outputs[] = {output.data() + at, other.data()};
+        dsp.processBlock(inputs, outputs, 2, block);
+    }
+
+    const int latency = dsp.getLatencySamples();
+    double sum = 0.0, worst = 0.0;
+    std::printf("FET BLACK All, 1.5 to 6 kHz under two rising low tones:");
+    for (size_t k = 0; k < reference.size(); ++k)
+    {
+        const float* from = output.data() + 816000 + 19200 * static_cast<int>(k) + latency;
+        double power = 0.0, window = 0.0;
+        std::vector<double> held(read);
+        for (int i = 0; i < read; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * pi * i / read);
+            held[static_cast<size_t>(i)] = w * from[i];
+            window += w * w;
+        }
+        for (int bin = firstBin; bin < lastBin; ++bin)
+        {
+            const double turn = 2.0 * std::cos(2.0 * pi * bin / read);
+            double one = 0.0, two = 0.0;
+            for (const double x : held) { const double now = x + turn * one - two; two = one; one = now; }
+            power += one * one + two * two - turn * one * two;
+        }
+        const double db = 10.0 * std::log10(2.0 * power / (read * window)), off = db - reference[k];
+        std::printf(" %+.2f", off);
+        sum += off * off;
+        worst = std::isfinite(off) ? std::max(worst, std::abs(off)) : std::numeric_limits<double>::infinity();
+    }
+    const double rms = std::sqrt(sum / static_cast<double>(reference.size()));
+    std::printf(" dB off, rms %.2f, worst %.2f\n", rms, worst);
+    require(worst <= 0.2 && rms <= 0.1, "FET BLACK's All leaves the reference's ripple on low notes");
+}
+
 // Past its fitted table the amplifier holds its end values, so driving it harder never takes level away or turns
 // a crest over. Extended along its end pieces' tangents, the positive side turned down past the table and crossed
 // zero. Ratio None (the gain element out), Input fully clockwise, Output 0 dB, Headroom 28 dB (its maximum, the
@@ -17834,6 +17902,7 @@ int main(int argc, char** argv)
         testFetBlueElementKeepsLargeCrests();
         testFetBlueElementNeverFoldsBack();
         testFetBlackColourHoldsAsTheReferenceDoes();
+        testFetBlackAllLosesChargeAsTheReferenceDoes();
         testFetOnsetMatchesReference();
         testFetBlueAmplifierHoldsPastItsTable();
         testFetBlueScFilterTiltsTheDetector();
@@ -17849,6 +17918,8 @@ int main(int argc, char** argv)
     { testFetBlueAmplifierHoldsPastItsTable(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-black-held") == 0)
     { testFetBlackColourHoldsAsTheReferenceDoes(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "--fet-black-loss") == 0)
+    { testFetBlackAllLosesChargeAsTheReferenceDoes(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--rate-refresh") == 0)
     { testHardwareRateRefreshAfterOversamplingChange(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "--fet-blue-no-ratio") == 0)
@@ -18454,6 +18525,7 @@ static void runSwitchAndVoiceGates()
     testFetBlueElementKeepsLargeCrests();
     testFetBlueElementNeverFoldsBack();
     testFetBlackColourHoldsAsTheReferenceDoes();
+    testFetBlackAllLosesChargeAsTheReferenceDoes();
     testFetOnsetMatchesReference();
     testFetBlueAmplifierHoldsPastItsTable();
     testFetBlueScFilterTiltsTheDetector();

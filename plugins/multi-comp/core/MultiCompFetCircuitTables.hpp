@@ -21,6 +21,21 @@ inline constexpr std::array<double, 12> kReleaseNodes{{0.0, 0.0625, 0.125, 0.25,
 using ChargeLoss = std::array<float, 3200>;
 struct LossPoint { int step; float microvolts; };
 
+// Straight between the points of the run at `place`: each run ends in the last step.
+constexpr ChargeLoss chargeLossOf(const LossPoint* below, int place)
+{
+    ChargeLoss loss{};
+    const int last = static_cast<int>(loss.size()) - 1;
+    for (int passed = 0; passed < place; ++below) passed += below->step == last;
+    for (int i = 0; i <= last; ++i)
+    {
+        while (i > below[1].step) ++below;
+        loss[static_cast<std::size_t>(i)] = below[0].microvolts + static_cast<float>(i - below[0].step)
+            / static_cast<float>(below[1].step - below[0].step) * (below[1].microvolts - below[0].microvolts);
+    }
+    return loss;
+}
+
 struct Ratio
 {
     double toMemory, fromMemory;   // 1/s: how fast the node shares its charge with the memory, and the memory with it
@@ -38,6 +53,34 @@ struct Ratio
     std::array<std::array<float, 4>, 6> corner;
     const ChargeLoss* chargeLoss;   // or none
 };
+
+// What All loses, read off as FET BLUE's further down, at the slow Attack stop and four Releases (1.7 million charging
+// samples, 2026-12-24), and the same at every Release and Input: next to nothing up to 13 dB of reduction but for a small
+// tooth at 11, then two teeth together every 3.6 dB, at 14.2, 17.8, 21.4 dB and on to 39.4. The first climbs over 1.5 dB,
+// from the second pair on to 13 or 14 uV, and drops to 2 or less within two steps; the other stands up right behind it, at
+// 11 or 12 uV, and dies away over 1 dB. Past 39.8 dB nothing was read. All this gives the ripple of the reduction under low
+// notes its shape: without it what two rising tones of 43 and 71 Hz leave between 1.5 and 6 kHz comes out up to 1.3 dB
+// short, with it within 0.15. It is lost by the sample here too: under a slow ramp at a 96 kHz host the reduction is 0.024 dB
+// (rms) off the reference's there with the loss as it is, 0.053 without.
+inline constexpr LossPoint kBlackAllLossPoints[]{
+    {0, 0.0f}, {841, 0.0f}, {862, 1.0f}, {870, 0.0f}, {875, 1.6f}, {878, 1.8f}, {913, 0.0f}, {1056, 0.0f},
+    {1103, 1.3f}, {1132, 3.6f}, {1134, 2.8f}, {1136, 0.2f}, {1140, 2.5f}, {1142, 4.5f}, {1146, 10.3f}, {1148, 11.6f},
+    {1163, 8.2f}, {1165, 8.3f}, {1174, 4.6f}, {1201, 1.4f}, {1233, 0.0f}, {1333, 0.0f}, {1365, 1.7f}, {1380, 3.5f},
+    {1404, 8.0f}, {1420, 12.8f}, {1422, 11.2f}, {1423, 1.6f}, {1424, 0.5f}, {1427, 1.8f}, {1430, 4.8f}, {1433, 9.3f},
+    {1435, 11.3f}, {1436, 11.4f}, {1445, 8.4f}, {1461, 4.6f}, {1490, 1.3f}, {1515, 0.0f}, {1617, 0.0f}, {1642, 0.9f},
+    {1664, 2.9f}, {1691, 7.8f}, {1708, 12.8f}, {1710, 12.4f}, {1711, 1.6f}, {1712, 0.4f}, {1715, 1.8f}, {1717, 3.6f},
+    {1723, 11.5f}, {1724, 11.7f}, {1739, 7.0f}, {1752, 4.4f}, {1785, 0.9f}, {1804, 0.0f}, {1895, 0.0f}, {1929, 1.0f},
+    {1956, 3.6f}, {1975, 7.0f}, {1996, 13.1f}, {1998, 12.5f}, {1999, 0.9f}, {2000, 0.4f}, {2004, 2.8f}, {2010, 10.6f},
+    {2011, 11.6f}, {2012, 11.7f}, {2034, 5.3f}, {2050, 2.6f}, {2067, 1.1f}, {2084, 0.0f}, {2190, 0.0f}, {2218, 1.1f},
+    {2243, 3.4f}, {2264, 7.3f}, {2284, 13.4f}, {2286, 13.4f}, {2287, 1.0f}, {2288, 0.4f}, {2292, 2.6f}, {2295, 6.0f},
+    {2299, 12.1f}, {2314, 7.3f}, {2328, 4.4f}, {2344, 2.2f}, {2359, 1.3f}, {2360, 0.5f}, {2479, 0.0f}, {2507, 1.0f},
+    {2535, 4.0f}, {2554, 7.9f}, {2573, 13.6f}, {2574, 13.0f}, {2575, 0.5f}, {2576, 0.3f}, {2578, 1.0f}, {2581, 3.5f},
+    {2587, 12.2f}, {2603, 7.0f}, {2621, 3.6f}, {2639, 1.6f}, {2640, 0.4f}, {2780, 0.0f}, {2806, 1.6f}, {2827, 4.3f},
+    {2847, 8.9f}, {2862, 13.9f}, {2863, 0.0f}, {2866, 0.5f}, {2869, 3.3f}, {2872, 7.3f}, {2875, 12.4f}, {2883, 9.3f},
+    {2898, 5.3f}, {2919, 1.8f}, {2935, 0.5f}, {3075, 0.0f}, {3096, 1.5f}, {3116, 4.3f}, {3135, 8.6f}, {3150, 13.5f},
+    {3151, 0.0f}, {3154, 0.4f}, {3156, 2.0f}, {3159, 5.6f}, {3162, 10.8f}, {3163, 11.9f}, {3171, 8.8f}, {3173, 8.7f},
+    {3176, 6.4f}, {3185, 4.0f}, {3186, 0.0f}, {3199, 0.0f}};
+inline constexpr ChargeLoss kBlackAllChargeLoss = chargeLossOf(kBlackAllLossPoints, 0);
 
 // FET BLACK: 4:1, 8:1, 12:1, 20:1, All.
 inline constexpr std::array<Ratio, 5> kBlackRatios{{
@@ -105,7 +148,7 @@ inline constexpr std::array<Ratio, 5> kBlackRatios{{
         {{{{0.9902f, 0.9870f, 1.0190f, 1.0442f}}, {{0.9717f, 0.9716f, 1.0371f, 1.0814f}},
           {{0.9822f, 0.9800f, 1.0231f, 1.0519f}}, {{0.9909f, 1.0029f, 0.9789f, 0.9456f}},
           {{0.9688f, 0.9912f, 0.9740f, 0.9237f}}, {{0.9891f, 1.0075f, 0.9594f, 0.8978f}}}},
-        nullptr}}};
+        &kBlackAllChargeLoss}}};
 
 // FET BLUE's charge loss: straight between these points, a run from 0 to 40 dB for every ratio.
 //
@@ -414,19 +457,7 @@ inline constexpr LossPoint kBlueLossPoints[]{
 // The run of the ratio at `Place` in kBlueRatios. (A constant of its own for each keeps every one well inside what a
 // compiler evaluates before it gives up.)
 template <int Place>
-inline constexpr ChargeLoss kBlueChargeLoss = [] {
-    ChargeLoss loss{};
-    const int last = static_cast<int>(loss.size()) - 1;
-    const LossPoint* below = kBlueLossPoints;
-    for (int passed = 0; passed < Place; ++below) passed += below->step == last;
-    for (int i = 0; i <= last; ++i)
-    {
-        while (i > below[1].step) ++below;
-        loss[static_cast<std::size_t>(i)] = below[0].microvolts + static_cast<float>(i - below[0].step)
-            / static_cast<float>(below[1].step - below[0].step) * (below[1].microvolts - below[0].microvolts);
-    }
-    return loss;
-}();
+inline constexpr ChargeLoss kBlueChargeLoss = chargeLossOf(kBlueLossPoints, Place);
 
 // FET BLUE: 2:1, 4:1, 8:1, 20:1 and the two-button pairs (None has no loop).
 inline constexpr std::array<Ratio, 10> kBlueRatios{{

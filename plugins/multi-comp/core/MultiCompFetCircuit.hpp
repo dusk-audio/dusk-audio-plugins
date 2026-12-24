@@ -17,7 +17,8 @@
 // above it: through the whole of a sample, with the audio held and the gain falling as it charges. The node discharges
 // through the Release resistor and shares its charge with a slower memory capacitor. The law turns half of each, over the
 // ratio's bias, into decibels: a parabola across the knee and a line above it.
-// On FET BLUE every charging sample loses a bit of its charge, by the reduction it lands on (`lostAt`).
+// On FET BLUE and on FET BLACK's All every charging sample loses a bit of its charge, by the reduction it lands on
+// (`lostAt`).
 // Charging stops dead at a ratio's `maximumDb` of reduction; only what the node still passes to the memory goes past that.
 //
 // Fitted on 2026-12-22 to recordings of the references alone: 1 kHz ladders, bursts and releases at 43 Attack and
@@ -217,8 +218,11 @@ struct Loop
             if (chargeLoss != nullptr)
             {
                 const D lost = L::sel(charging, L::map([this](double at) noexcept { return lostAt(at); }, after), K(0.0));
-                node = node - lost;
-                after = nepers<L>(landed - K(0.5) * lost / volts) - K(restNepers);
+                if (L::any(lost > K(0.0)))   // (Where nothing is lost the next sample need not wait for the table.)
+                {
+                    node = node - lost;
+                    after = nepers<L>(landed - K(0.5) * lost / volts) - K(restNepers);
+                }
             }
             reduction = L::sel(charging, after, reduction);
             gain = L::sel(charging, lanes::lanemath::exp(-after), gain);
