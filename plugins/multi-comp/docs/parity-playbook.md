@@ -133,9 +133,8 @@ python3 abx.py score OUT results.json
 ```
 
 Device specs (AU paths, parameter names, MC-2 mode and control indices, measured latencies) are in
-`references.py`; add a reference there, nowhere else. The exact-core lab used for OPTO (`greybox/gb_r14.py`,
-`gb_common.Cell`) wraps `OptoCell::setParams`; FET, VCA and BUS have no such hook yet, so their candidates
-go through `lab.py` (full DSP from a patched core copy, byte-exact baseline check) until one is added.
+`references.py`; add a reference there, nowhere else. Candidates of every mode go through `lab.py` (full DSP from
+a patched core copy, byte-exact baseline check).
 
 ## CPU gate for the original modes (#519, December 19, 2026)
 

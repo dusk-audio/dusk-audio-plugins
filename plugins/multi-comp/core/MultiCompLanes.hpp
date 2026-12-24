@@ -1,8 +1,8 @@
 // Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
-// Lane policies for per-sample steps written once as a template over a policy (the OPTO cell in
-// MultiCompOptoCell.hpp, the FET modes' stage in MultiCompFetStage.hpp): a step runs either on one channel (Lane1: plain
-// double / float / int / bool) or on two channels at once (Lane2: two-lane NEON registers on arm64; elsewhere the
-// callers step the channels one at a time on Lane1).
+// Lane policies for per-sample steps written once as a template over a policy (the FET modes' stage in
+// MultiCompFetStage.hpp): a step runs either on one channel (Lane1: plain double / float / int / bool) or on two
+// channels at once (Lane2: two-lane NEON registers on arm64; elsewhere the callers step the channels one at a time on
+// Lane1).
 //
 // Every Lane2 operation is the IEEE operation Lane1 performs, lane by lane: separate multiply and add (no
 // fusion; the plugin builds with -ffp-contract=off), float lanes for float arithmetic, and the same library
@@ -35,20 +35,15 @@ struct Lane1
     static M m(bool x) noexcept { return x; }
     static D toD(F x) noexcept { return static_cast<double>(x); }
     static F toF(D x) noexcept { return static_cast<float>(x); }
-    static D fromI(I x) noexcept { return static_cast<double>(x); }
     static D sel(M m, D a, D b) noexcept { return m ? a : b; }
     static F sel(M m, F a, F b) noexcept { return m ? a : b; }
     static I sel(M m, I a, I b) noexcept { return m ? a : b; }
     static M sel(M m, M a, M b) noexcept { return m ? a : b; }
     template <class Fn> static D map(Fn&& fn, D x) noexcept { return fn(x); }
     template <class Fn> static D map(Fn&& fn, D x, D y) noexcept { return fn(x, y); }
-    template <class Fn> static F mapF(Fn&& fn, F x) noexcept { return fn(x); }
-    template <class Fn> static F mapF(Fn&& fn, F x, F y) noexcept { return fn(x, y); }
     static bool any(M m) noexcept { return m; }
-    static bool all(M m) noexcept { return m; }
     static double lane(D x, int) noexcept { return x; }
     static float laneF(F x, int) noexcept { return x; }
-    static bool laneM(M x, int) noexcept { return x; }
 };
 
 // ---------------------------------------------------------------------------------------------- two lanes
@@ -108,7 +103,6 @@ struct Lane2
     static M m(bool a, bool b) noexcept { return {uint32x2_t{a ? 0xffffffffu : 0u, b ? 0xffffffffu : 0u}}; }
     static D toD(F x) noexcept { return {vcvt_f64_f32(x.v)}; }
     static F toF(D x) noexcept { return {vcvt_f32_f64(x.v)}; }
-    static D fromI(I x) noexcept { return {vcvtq_f64_s64(vmovl_s32(x.v))}; }
     static D sel(M m, D a, D b) noexcept { return {vbslq_f64(widen(m), a.v, b.v)}; }
     static F sel(M m, F a, F b) noexcept { return {vbsl_f32(m.v, a.v, b.v)}; }
     static I sel(M m, I a, I b) noexcept { return {vbsl_s32(m.v, a.v, b.v)}; }
@@ -121,22 +115,11 @@ struct Lane2
     {
         return d(fn(vgetq_lane_f64(x.v, 0), vgetq_lane_f64(y.v, 0)), fn(vgetq_lane_f64(x.v, 1), vgetq_lane_f64(y.v, 1)));
     }
-    template <class Fn> static F mapF(Fn&& fn, F x) noexcept
-    {
-        return f(fn(vget_lane_f32(x.v, 0)), fn(vget_lane_f32(x.v, 1)));
-    }
-    template <class Fn> static F mapF(Fn&& fn, F x, F y) noexcept
-    {
-        return f(fn(vget_lane_f32(x.v, 0), vget_lane_f32(y.v, 0)), fn(vget_lane_f32(x.v, 1), vget_lane_f32(y.v, 1)));
-    }
     static D swap(D x) noexcept { return {vextq_f64(x.v, x.v, 1)}; }   // each lane gets the other's value
     static F swap(F x) noexcept { return {vrev64_f32(x.v)}; }
     static bool any(M m) noexcept { return vmaxv_u32(m.v) != 0; }
-    static bool all(M m) noexcept { return vminv_u32(m.v) != 0; }
     static double lane(D x, int k) noexcept { return k == 0 ? vgetq_lane_f64(x.v, 0) : vgetq_lane_f64(x.v, 1); }
     static float laneF(F x, int k) noexcept { return k == 0 ? vget_lane_f32(x.v, 0) : vget_lane_f32(x.v, 1); }
-    static int laneI(I x, int k) noexcept { return k == 0 ? vget_lane_s32(x.v, 0) : vget_lane_s32(x.v, 1); }
-    static bool laneM(M x, int k) noexcept { return (k == 0 ? vget_lane_u32(x.v, 0) : vget_lane_u32(x.v, 1)) != 0; }
 };
 
 // Lane-wise library functions with the scalar ones' results.
