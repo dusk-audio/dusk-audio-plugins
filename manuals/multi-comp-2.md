@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-12-20
+last_updated: 2026-12-24
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
@@ -257,14 +257,14 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 **SIDECHAIN**
 
 - **EXTERNAL KEY:** off by default. The detector listens to the signal your host sends to MC-2's sidechain input instead of the track. Route the key in your host first; while the host provides no sidechain input, MC-2 keeps using the track. A mono key drives both channels. AUTO MAKEUP is set aside while the key is in use.
-- **SC LISTEN:** off by default. Replaces the output with the detector's signal, after its filters, the sidechain EQ and TRUE PEAK, so you hear what drives the compression. The gain reduction meters rest while you listen. Turn it off before you bounce.
+- **SC LISTEN:** off by default. Replaces the output with the detector's signal, after its filters and the sidechain EQ, so you hear what drives the compression. TRUE PEAK is not part of what you hear. The gain reduction meters rest while you listen. Turn it off before you bounce.
 - **LOW FREQ / LOW GAIN:** a low shelf on the detector, 60 to 500 Hz (default 100 Hz), -12 to +12 dB (default 0 dB). **HIGH FREQ / HIGH GAIN:** a high shelf, 2 to 16 kHz (default 8 kHz), -12 to +12 dB (default 0 dB). Both act on the detector only, in every mode. Cut LOW GAIN to stop bass from driving the compressor; boost HIGH GAIN to make it react to sibilance or cymbals.
 
 **Logic Pro on a mono track.** When you select a stereo track directly as the sidechain, Logic can feed only its left channel to a mono insert. A sound panned hard right then won't trigger compression. To key from both sides, make a mono mix of the key first and select that mix as the sidechain. Check each side with SC LISTEN before setting the threshold.
 
 **PROCESSING**
 
-- **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the stages that add distortion at two or four times the host rate to keep it from aliasing; 4X costs the most CPU. In FET BLACK and FET BLUE those are the output amplifier and DRIVE, in VCA DRIVE alone: the gain control of all three runs at the host rate, like their references. OPTO was tuned at 2X, and FET BLUE's amplifier runs at 4X at either setting. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample, and in VCA while DRIVE is OFF.
+- **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the processing at two or four times the host rate to keep distortion from aliasing; 4X costs the most CPU. In DIGITAL that is the whole compressor. In OPTO and BUS it is the audio path, while the detector runs at the same rate at every setting. In FET BLACK and FET BLUE it is the output amplifier and DRIVE, in VCA DRIVE alone: the gain control of all three runs at the host rate, like their references. OPTO was tuned at 2X, and FET BLUE's amplifier runs at 4X at either setting. OPTO, FET BLACK and FET BLUE need less at higher host rates, so there a different setting may change nothing. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample, and in VCA while DRIVE is OFF.
 - **TRUE PEAK:** off by default, with 4X (default) or 8X precision. The detector reads true peaks, including those that fall between samples, instead of the sample values. It changes what triggers the compression, not the audio. FET BLACK, BUS, FET BLUE and STUDIO VCA use it only while EXTERNAL KEY is on, and MULTIBAND never does; it is greyed out where it does nothing.
 - **ANALOG NOISE:** off by default. Adds a faint hiss, about -85 dBFS RMS, in every mode except DIGITAL and MULTIBAND.
 
@@ -294,7 +294,7 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 - **Two more bypass switches.** The FET faces' METER OFF button and the BUS face's IN button are the same BYPASS as the mode row's.
 - **AUTO MAKEUP** dims and locks the manual gain knob on all eight faces. The knob becomes editable again when you turn AUTO MAKEUP off or use an external key. Five factory presets enable AUTO MAKEUP.
 - **Latency is fixed.** MC-2 reports the same latency in every mode and in bypass: 73 samples at 44.1 and 48 kHz (about 1.5 ms), 79 at 88.2 and 96 kHz, 91 at 176.4 and 192 kHz. Switching modes never shifts the track. Only the lookaheads in DIGITAL and MULTIBAND add to it; set them before you record or bounce, because some hosts read a new latency only when playback restarts.
-- **Switches duck.** A mode change, an OVERSAMPLING change and FET BLACK's RATIO moving into or out of ALL dip the output for a few milliseconds, and a newly entered mode (or ALL) starts from rest. Avoid automating them under exposed material.
+- **Switches duck.** These dip the output for a few milliseconds: a mode change, an OVERSAMPLING change, MID-SIDE, DRIVE's curve, MULTIBAND's band buttons, and FET BLACK's RATIO moving into or out of ALL, or its CURVE while on ALL. A newly entered mode (or ALL) also starts from rest. Avoid automating them under exposed material.
 - **Factory presets keep BYPASS and SETTINGS as you left them**, including when you select one from an LV2 host's preset menu. FET BLACK presets return the drawer's FET BLACK group to its defaults. User presets restore everything except BYPASS.
 - **FET automation readouts.** Your host shows FET Attack and FET Release as the face's 1 to 7 dial readings, 7 the fastest, and takes typed dial readings (FET Attack also takes SLO). LV2 hosts cannot show custom text: there they read as plain numbers, Attack 0 to 1 and Release 50 to 1100, rising toward the fast end of the dial. They are not times.
 

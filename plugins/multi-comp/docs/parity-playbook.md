@@ -325,7 +325,7 @@ bounds are unchanged:
 | Check | Bound | Reading |
 | --- | --- | --- |
 | Opto, high-drive attack and recovery | 1 dB | 5.9 dB: the negative onset above. Next worst 1.6 dB |
-| Opto, short-event charge | 0.75 dB | 1.8 dB on 0.35 ms events, where the test reads filter ringing; the gains agree within 0.3 dB |
+| Opto, short-event charge | 0.75 dB | 1.8 dB on 0.35 ms events, where the test reads filter ringing; the gains agree within 0.3 dB. One 1 ms event reads 0.76 dB |
 | Opto, adjacent-lobe polarity | 0.5 dB at the event's end | 0.62 dB |
 | Opto, spread of three knob rows | 0.01 dB | over it, each row within 0.05 dB |
 | Opto, ratio arc at 40 dB overshoot | 0.10 dB | 0.11 dB |
