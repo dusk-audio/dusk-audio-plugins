@@ -3,7 +3,7 @@
 // position of Peak Reduction and both positions of Compress / Limit.
 //
 //   key  -> sub-audio high-pass -> input element (MultiCompOptoElement.hpp, the same strength as on the audio)
-//        -> x K(PR) (a g + b), g the gain of the step before
+//        -> K(PR) (a (its share through the cell: x g, less the cell's bend) + b x), g the gain of the step before
 //        -> three filter sections -> dead zone -> one section -> hard clip -> two sections -> |y|
 //        -> light = L y^2 / (1 + |y| / Y)
 //   cell: free carriers N and three kinds of traps T1..T3
@@ -33,34 +33,6 @@
 
 namespace duskaudio
 {
-// Monotone cubic interpolation (Fritsch-Carlson slopes, one-sided three-point ends), the form the laws were fitted in.
-template <size_t N>
-inline double monotoneCubic(const std::array<double, N>& x, const std::array<double, N>& y, double at) noexcept
-{
-    static_assert(N >= 3, "needs three points");
-    if (at <= x.front()) return y.front();
-    if (at >= x.back()) return y.back();
-    size_t k = 0;
-    while (k + 2 < N && at >= x[k + 1]) ++k;
-    const auto h = [&x](size_t i) noexcept { return x[i + 1] - x[i]; };
-    const auto d = [&](size_t i) noexcept { return (y[i + 1] - y[i]) / h(i); };
-    const auto end = [](double h0, double h1, double d0, double d1) noexcept {
-        const double m = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
-        if (m * d0 <= 0.0) return 0.0;
-        return d0 * d1 <= 0.0 && std::abs(m) > 3.0 * std::abs(d0) ? 3.0 * d0 : m;
-    };
-    const auto slope = [&](size_t i) noexcept {
-        if (i == 0) return end(h(0), h(1), d(0), d(1));
-        if (i == N - 1) return end(h(N - 2), h(N - 3), d(N - 2), d(N - 3));
-        if (d(i - 1) * d(i) <= 0.0) return 0.0;
-        const double w1 = 2.0 * h(i) + h(i - 1), w2 = h(i) + 2.0 * h(i - 1);
-        return (w1 + w2) / (w1 / d(i - 1) + w2 / d(i));
-    };
-    const double t = (at - x[k]) / h(k), u = 1.0 - t;
-    return y[k] * (1.0 + 2.0 * t) * u * u + slope(k) * h(k) * t * u * u
-         + y[k + 1] * t * t * (3.0 - 2.0 * t) - slope(k + 1) * h(k) * t * t * u;
-}
-
 // A digital filter section for an analogue one: the analogue poles mapped exactly, the numerator fitted to the analogue
 // response from 0 to 22 kHz (relative error, unity held at DC), so that nothing bends towards the top at any rate.
 template <int Taps, int Poles>
@@ -288,12 +260,13 @@ private:
         const double g = c.gain;
         // The input element takes z / (1 + z) of what is over its kink, z its strength times the gain.
         const double z = element * g, over = std::max(coupled - OptoInputElement::kThreshold, 0.0);
-        const double taken = coupled - over * z / (1.0 + z);
-        const double v = treble.run(rise.run(low.run(drive * (limit ? kLimitOutput * g + kLimitInput : g) * taken, c.low), c.rise), c.treble);
-        // Nothing below 1 - w, a straight line of slope 1 through 1 above 1 + w, a parabola between them.
-        const double size = std::abs(v), into = std::clamp(size - (1.0 - kDeadCorner), 0.0, 2.0 * kDeadCorner);
-        const double let = into * into * (0.25 / kDeadCorner) + std::max(size - (1.0 + kDeadCorner), 0.0);
-        const double clipped = std::clamp(between.run(std::copysign(let, v), c.between), -kClip, kClip);
+        const double let = coupled - over * z / (1.0 + z);
+        const double output = g * (let - OptoInputElement::bend(bendDepth, coupled, c.gain));
+        const double v = treble.run(rise.run(low.run(drive * (limit ? kLimitOutput * output + kLimitInput * let : output), c.low), c.rise), c.treble);
+        // Nothing below the foot; from kCornerWidth above it the straight line of slope 1 through 1; a cubic between them.
+        const double size = std::abs(v) - kDeadFoot, into = std::clamp(size, 0.0, kCornerWidth);
+        const double through = into * into * (kCornerSquare + kCornerCube * into) + std::max(size - kCornerWidth, 0.0);
+        const double clipped = std::clamp(between.run(std::copysign(through, v), c.between), -kClip, kClip);
         const double y = std::abs(slow.run(fast.run(clipped, c.fast), c.slow));
         return kLight * y * y / (1.0 + y * kLightBend);
     }
@@ -310,12 +283,22 @@ private:
         c.carriers = n + (lightStep * light - recombine * n - moved);
         c.gain = static_cast<float>(1.0 / (1.0 + c.carriers));
     }
+    // The side chain's gain at a position of the knob, 0 to 100.
+    static double driveAt(double peakReduction) noexcept
+    {
+        using namespace optoLoopLaw;
+        const double position = (peakReduction - kKnobFirst) / kKnobStep;
+        if (position <= 0.0) return 0.0;
+        const auto node = std::min(static_cast<size_t>(position), kKnobDb.size() - 2);
+        const double share = std::min(position - static_cast<double>(node), 1.0);
+        return kFullDrive * std::pow(10.0, (kKnobDb[node] + share * (kKnobDb[node + 1] - kKnobDb[node])) * 0.05);
+    }
     void turn(float peakReduction) noexcept
     {
         cachedPr = peakReduction;
-        const double pr = std::clamp(static_cast<double>(peakReduction), 0.0, 100.0);
-        drive = monotoneCubic(optoLoopLaw::kKnob, optoLoopLaw::kDrive, pr);
+        drive = driveAt(std::clamp(static_cast<double>(peakReduction), 0.0, 100.0));
         element = OptoInputElement::strengthAt(peakReduction);
+        bendDepth = OptoInputElement::bendDepthAt(peakReduction);
     }
     void design(double rate) noexcept
     {
@@ -355,7 +338,7 @@ private:
     double lightStep = 0.0, recombine = 0.0;
     std::array<double, kTraps> capture{}, emit{};
     float cachedPr = -1.0f;
-    double drive = 0.0, element = 0.0;
+    double drive = 0.0, element = 0.0, bendDepth = 0.0;
 };
 
 // What turning Peak Reduction does to the audio with no compression at all: the knob loads the audio's own path, which

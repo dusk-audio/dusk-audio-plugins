@@ -59,6 +59,24 @@ public:
         const double pr = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
         return pr <= kInertPr ? 0.0f : kScale * optoElementStrength(static_cast<float>(pr));
     }
+    // How far a lit cell bends at a position of the knob: it fades out from Peak Reduction 60 to 80, where the settled
+    // reduction leaves it below the gain ripple's own harmonics.
+    static double bendDepthAt(float peakReduction) noexcept
+    {
+        const double pr = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
+        return pr <= kInertPr ? 0.0 : kBendDepth * std::clamp((0.80 - pr) * 5.0, 0.0, 1.0);
+    }
+    // What the bend takes off `input`: b y^2 of it, y the sample behind the gain, bounded by 1 / kBendFold. Its strength
+    // b depends on the cell's gain alone. The side chain reads the cell's output, so it loses this as well.
+    OPTO_FORCE_INLINE static double bend(double depth, double input, float gain) noexcept
+    {
+        if (depth == 0.0) return 0.0;
+        const double g = gain, y = input * g;
+        const double lit = std::max(1.0 - (1.0 + kBendDark) * g, 0.0);
+        const double b = depth * g * (1.0 - kBendTaper * g) * lit * y * y;
+        const double left = (g + kBendKnee) * (1.0 - (1.0 + kBendDark - kBendLight) * g);
+        return input * b / (left + kBendFold * b);
+    }
     void setRate(double sr) noexcept { meterStep = 1.0 - std::exp(-(1.0 / sr) / 0.05); }
     void reset() noexcept { channels = {}; }
 
@@ -71,7 +89,7 @@ public:
         auto& c = channels[static_cast<size_t>(ch)];
         const double x = input, last = c.last;
         c.last = x;
-        float taken = bend(x, gain);
+        float taken = static_cast<float>(bend(depth, x, gain));
         if (std::max(x, last) > kThreshold)
         {
             const double over = std::max(x - kThreshold, 0.0), overLast = std::max(last - kThreshold, 0.0);
@@ -96,24 +114,11 @@ public:
     }
 
 private:
-    // b y^2 of the sample, y the sample behind the gain, bounded by 1 / kBendFold of it. Its strength b depends on the
-    // cell's gain alone. It fades out from Peak Reduction 60 to 80: the settled reduction there leaves it below the
-    // gain ripple's own harmonics.
-    OPTO_FORCE_INLINE float bend(double input, float gain) const noexcept
-    {
-        if (depth == 0.0) return 0.0f;
-        const double g = gain, y = input * g;
-        const double lit = std::max(1.0 - (1.0 + kBendDark) * g, 0.0);
-        const double b = depth * g * (1.0 - kBendTaper * g) * lit * y * y;
-        const double left = (g + kBendKnee) * (1.0 - (1.0 + kBendDark - kBendLight) * g);
-        return static_cast<float>(input * b / (left + kBendFold * b));
-    }
     void turn(float peakReduction) noexcept
     {
         cachedPr = peakReduction;
-        const double pr = std::clamp(static_cast<double>(peakReduction) * 0.01, 0.0, 1.0);
         strength = strengthAt(peakReduction);
-        depth = strength == 0.0f ? 0.0 : kBendDepth * std::clamp((0.80 - pr) * 5.0, 0.0, 1.0);
+        depth = bendDepthAt(peakReduction);
     }
 
     static constexpr double kInertPr = static_cast<double>(0.1f);
