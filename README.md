@@ -131,16 +131,6 @@ Feedback eliminator for ringing out stage monitors and PA before soundcheck (DAF
 
 See `plugins/ring-out/README.md` for the engine design and the state model.
 
-### GrooveMind - IN DEVELOPMENT
-> ⚠️ Early development - not functional yet.
-ML-powered intelligent drum pattern generator:
-- Pattern generation from Groove MIDI Dataset
-- Groove humanization with micro-timing
-- Context-aware fills
-- Style classification
-
-Training data: Groove MIDI Dataset (Google Magenta), CC-BY 4.0. See [DATASETS.md](DATASETS.md).
-
 ### DuskAmp - IN DEVELOPMENT
 Guitar amp plugin with WDF-modeled preamps, tone stack, power amp, convolution cab, and post-FX:
 - Three preamp topologies: American Clean, British Crunch, and British Chime (class-A)
@@ -182,7 +172,6 @@ For consistent, distributable binaries:
 ./docker/build_release.sh duskverb     # DuskVerb
 ./docker/build_release.sh convolution  # Convolution Reverb
 ./docker/build_release.sh tapeecho     # Tape Echo
-./docker/build_release.sh groovemind   # GrooveMind
 ./docker/build_release.sh duskamp      # DuskAmp
 
 # Show all available shortcuts
@@ -211,7 +200,6 @@ cmake --build . --target SpectrumAnalyzer_All
 cmake --build . --target DuskVerb_All
 cmake --build . --target ConvolutionReverb_All
 cmake --build . --target TapeEcho_All
-cmake --build . --target GrooveMind_All
 cmake --build . --target DuskAmp_All
 ```
 

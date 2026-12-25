@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-11-06
+last_updated: 2026-12-24
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
@@ -68,7 +68,7 @@ Why this works: an optical cell sets its own attack and release from the program
 - FET BLACK tab, RATIO ALL
 - INPUT around +24 on its readout, until the needle drops past -10 on every hit
 - ATTACK 3, RELEASE 7
-- OUTPUT around -8, then match the crushed level to the dry kit
+- OUTPUT around -2, then match the crushed level to the dry kit
 - MIX 40%, or 100% on an aux that you blend with its fader
 
 Why this works: ALL is the deepest and most aggressive ratio, and RELEASE 7, the fastest position, lets the room swell back up between hits. That swell is what you blend in under the dry drums. On the FET dials 7 is the fastest and 1 the slowest, so lower ATTACK numbers let more of each hit through before the clamp. The Room Nuke (FET All) preset starts here: ALL with ATTACK 6 and RELEASE 7.
@@ -80,7 +80,7 @@ Why this works: ALL is the deepest and most aggressive ratio, and RELEASE 7, the
 **Goal:** 2 to 4 dB of reduction, with kick and snare still punching through.
 
 - BUS tab, RATIO 4
-- THRESHOLD -15 dB, then adjust until the dB COMPRESSION meter swings 2 to 4 dB
+- THRESHOLD -2 dB, then adjust until the dB COMPRESSION meter swings 2 to 4 dB
 - ATTACK 30 ms, RELEASE Auto
 - SC FILTER 90 Hz
 - MAKE-UP 3 dB, with AUTO MAKEUP off
@@ -172,6 +172,7 @@ The OPTO face is shown in the Overview.
 - **METER keys:** INPUT, OUTPUT or GR (default). INPUT and OUTPUT read peak level with 0 on the DECIBELS scale at -12 dBFS. The choice is not saved with the session.
 - **MIX:** set screw, 0 to 100%, default 100%.
 - VCA has no attack or release controls: its timing follows the reference's program-dependent detector.
+- The compressor runs at the host rate, like its reference, so OVERSAMPLING only affects DRIVE here.
 
 ### BUS
 
@@ -180,7 +181,7 @@ The OPTO face is shown in the Overview.
 - **THRESHOLD:** -15 to +15 dB, default 0 dB.
 - **RATIO:** 2, 4 or 10; default 2.
 - **MAKE-UP:** 0 to +15 dB, default 0 dB.
-- **Past the knobs' travel:** host automation reaches THRESHOLD -30 dB and MAKE-UP +20 dB, and the Console-Style Glue preset sets THRESHOLD -20 dB. An amber ring marks the end stop and the amber readout shows the actual value; turning it brings the value back into its travel, and the face cannot set such a value again.
+- **Past the knobs' travel:** host automation reaches THRESHOLD -30 dB and MAKE-UP +20 dB. An amber ring marks the end stop and the amber readout shows the actual value; turning it brings the value back into its travel, and the face cannot set such a value again.
 - **SC FILTER Hz:** OFF to 500 Hz, default OFF. A high-pass on the detector; 60 to 100 Hz keeps the kick from driving the bus.
 - **MIX %:** 0 to 100%, default 100%. BUS's own blend.
 - **ATTACK ms:** 0.1, 0.3, 1, 3, 10 or 30; default 1. 10 and 30 let transients through.
@@ -256,13 +257,13 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 **SIDECHAIN**
 
 - **EXTERNAL KEY:** off by default. The detector listens to the signal your host sends to MC-2's sidechain input instead of the track. Route the key in your host first; while the host provides no sidechain input, MC-2 keeps using the track. A mono key drives both channels. AUTO MAKEUP is set aside while the key is in use.
-- **SC LISTEN:** off by default. Replaces the output with the detector's signal, after its filters, the sidechain EQ and TRUE PEAK, so you hear what drives the compression. The gain reduction meters rest while you listen. Turn it off before you bounce.
+- **SC LISTEN:** off by default. Replaces the output with the detector's signal, after its filters and the sidechain EQ, so you hear what drives the compression. TRUE PEAK is not part of what you hear. The gain reduction meters rest while you listen. Turn it off before you bounce.
 - **LOW FREQ / LOW GAIN:** a low shelf on the detector, 60 to 500 Hz (default 100 Hz), -12 to +12 dB (default 0 dB). **HIGH FREQ / HIGH GAIN:** a high shelf, 2 to 16 kHz (default 8 kHz), -12 to +12 dB (default 0 dB). Both act on the detector only, in every mode. Cut LOW GAIN to stop bass from driving the compressor; boost HIGH GAIN to make it react to sibilance or cymbals.
 
 **PROCESSING**
 
-- **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the compressor and DRIVE at two or four times the host rate to keep their distortion from aliasing; 4X costs the most CPU. OPTO, FET BLACK and FET BLUE were tuned at 2X. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample.
-- **TRUE PEAK:** off by default, with 4X (default) or 8X precision. The detector reads true peaks, including those that fall between samples, instead of the sample values. It changes what triggers the compression, not the audio. In MULTIBAND it applies only while EXTERNAL KEY is in use.
+- **OVERSAMPLING:** OFF, 2X or 4X; default 2X. Runs the processing at two or four times the host rate to keep distortion from aliasing; 4X costs the most CPU. In DIGITAL that is the whole compressor. In OPTO and BUS it is the audio path, while the detector runs at the same rate at every setting. In FET BLACK and FET BLUE it is the output amplifier and DRIVE, in VCA DRIVE alone: the gain control of all three runs at the host rate, like their references. OPTO was tuned at 2X, and FET BLUE's amplifier runs at 4X at either setting. OPTO, FET BLACK and FET BLUE need less at higher host rates, so there a different setting may change nothing. Changing it ducks the output briefly but never changes the latency. Greyed out in STUDIO VCA and MULTIBAND, which do not oversample, and in VCA while DRIVE is OFF.
+- **TRUE PEAK:** off by default, with 4X (default) or 8X precision. The detector reads true peaks, including those that fall between samples, instead of the sample values. It changes what triggers the compression, not the audio. FET BLACK, BUS, FET BLUE and STUDIO VCA use it only while EXTERNAL KEY is on, and MULTIBAND never does; it is greyed out where it does nothing.
 - **ANALOG NOISE:** off by default. Adds a faint hiss, about -85 dBFS RMS, in every mode except DIGITAL and MULTIBAND.
 
 **STEREO**
@@ -291,19 +292,42 @@ SETTINGS in the mode row opens a drawer over the face with every control that no
 - **Two more bypass switches.** The FET faces' METER OFF button and the BUS face's IN button are the same BYPASS as the mode row's.
 - **AUTO MAKEUP** dims and locks the manual gain knob on all eight faces. The knob becomes editable again when you turn AUTO MAKEUP off or use an external key. Five factory presets enable AUTO MAKEUP.
 - **Latency is fixed.** MC-2 reports the same latency in every mode and in bypass: 73 samples at 44.1 and 48 kHz (about 1.5 ms), 79 at 88.2 and 96 kHz, 91 at 176.4 and 192 kHz. Switching modes never shifts the track. Only the lookaheads in DIGITAL and MULTIBAND add to it; set them before you record or bounce, because some hosts read a new latency only when playback restarts.
-- **Switches duck.** A mode change, an OVERSAMPLING change and FET BLACK's RATIO moving into or out of ALL dip the output for a few milliseconds, and a newly entered mode (or ALL) starts from rest. Avoid automating them under exposed material.
-- **Factory presets leave SETTINGS alone,** apart from FET BLACK presets, which return the drawer's FET BLACK group to its defaults. User presets restore everything except BYPASS.
+- **Switches duck.** These dip the output for a few milliseconds: a mode change, an OVERSAMPLING change, MID-SIDE, DRIVE's curve, MULTIBAND's band buttons, and FET BLACK's RATIO moving into or out of ALL, or its CURVE while on ALL. A newly entered mode (or ALL) also starts from rest. Avoid automating them under exposed material.
+- **Factory presets keep BYPASS and SETTINGS as you left them**, including when you select one from an LV2 host's preset menu. FET BLACK presets return the drawer's FET BLACK group to its defaults. User presets restore everything except BYPASS.
 - **FET automation readouts.** Your host shows FET Attack and FET Release as the face's 1 to 7 dial readings, 7 the fastest, and takes typed dial readings (FET Attack also takes SLO). LV2 hosts cannot show custom text: there they read as plain numbers, Attack 0 to 1 and Release 50 to 1100, rising toward the fast end of the dial. They are not times.
 
 ### Known differences from the reference units
 
-These are the measured readings that still differ from the reference by more than 1 dB:
+We compared the plugin with its reference units on 30 music clips, each at 37 to 220 settings per mode, at 48 kHz with
+OVERSAMPLING at 2X. Each reading is one clip at one setting, and gives the level error of the critical band that is
+furthest off. The typical reading is the median.
 
-- **OPTO:** hot bursts about 1 ms long get up to about 1.9 dB less reduction; with LIMIT, deep PEAK REDUCTION and the stereo link on, low tones whose two channels are offset in phase get up to about 1.7 dB more. A few harmonic readings differ by up to about 1.9 dB, and distortion products on two-tone and swept-tone tests often differ by more than 2 dB.
-- **FET BLACK:** at RATIO ALL the reference lets go within about 20 ms after a burst, while MC-2 still holds about 2 dB at 50 ms. A few harmonic readings differ by up to about 3 dB.
-- **FET BLUE:** at RELEASE 7, 50 ms after a 20 ms hit, MC-2 holds up to about 2.5 dB more reduction than the reference.
-- **BUS:** at RATIO 10 with ATTACK 0.1 ms, the first millisecond of a hit from silence gets about 1.4 dB less reduction.
-- **VCA and STUDIO VCA:** no measured reading is more than 1 dB off.
+| Mode | Readings | Typical | Over 1 dB | Worst |
+| --- | --- | --- | --- | --- |
+| OPTO | 1,710 | 0.08 dB | 16 | 3.4 dB |
+| FET BLACK | 3,300 | 0.02 dB | 3 | 1.2 dB |
+| FET BLUE | 6,600 | 0.03 dB | 6 | 1.3 dB |
+| VCA | 1,110 | 0.01 dB | 2 | 1.3 dB |
+| BUS | 1,890 | 0.02 dB | 1 | 1.2 dB |
+| STUDIO VCA | 1,650 | 0.04 dB | 0 | 1.0 dB |
+
+- **OPTO.** The worst is a kick drum clip with GAIN at maximum. The other 15 are in treble 84 to 107 dB below full
+  scale, ten of them on kick drums and five with PEAK REDUCTION at 17.5. A loud 1 kHz tone out of silence is within
+  0.5 dB from its first millisecond. A 5 kHz tone near full scale is reduced up to 1.2 dB too much.
+- **FET BLUE.** All 6 are with two RATIO buttons pressed, five of them with ATTACK at SLO, in quiet treble.
+- **FET BLACK.** All 3 are on one kick drum clip, two at ALL and one at 12:1. The fifth harmonic of a 100 Hz tone is up
+  to 0.46 dB off, 91 dB below the tone.
+
+### Playback and bouncing
+
+- **Rapid playback restarts.** In REAPER 7.61 at 48 kHz with a 512-sample block, Digital
+  started in sync with the dry track on all six starts. On two restarts the VST3 peak
+  was up to 0.012 dB lower than the CLAP peak. All 12 offline bounces matched their
+  respective earlier renders sample for sample.
+- **Bouncing a mono region again after undo.** In Logic Pro 13.0.1 at 48 kHz, the
+  second bounce could lose the first 2,048 samples (about 43 ms), even with the
+  insert bypassed. This also happened with another AU. Reopen the saved project
+  and check the start of the first bounce before using it.
 
 ## Presets Explained
 
@@ -312,33 +336,33 @@ MC-2 ships with 13 factory presets, listed in the header in the order below. A f
 ### Vocals
 
 - **Smooth Opto Vocal.** OPTO: PEAK REDUCTION 50, GAIN 29 (about +5 dB), COMPRESS, SC HP 60 Hz. Steady level on a lead vocal; move PEAK REDUCTION first.
-- **Vocal Presence.** FET BLACK at 4: INPUT +20, OUTPUT -11, ATTACK 3, RELEASE 7. A forward rock or indie vocal: the moderate attack keeps the consonants, the fast release keeps it upfront. Set the depth with INPUT; turn RELEASE down toward 4 for a smoother, slower recovery.
-- **Modern Pop Control.** FET BLUE at 8: INPUT +15, ATTACK 4, RELEASE 5, HR 16 dB, AUTO MAKEUP on (its OUTPUT of +3 is set aside). Tight control of a pop vocal; set INPUT, then decide whether you want AUTO MAKEUP.
+- **Vocal Presence.** FET BLACK at 4: INPUT +20, OUTPUT +2, ATTACK 3, RELEASE 7. A forward rock or indie vocal: the moderate attack keeps the consonants, the fast release keeps it upfront. Set the depth with INPUT; turn RELEASE down toward 4 for a smoother, slower recovery.
+- **Modern Pop Control.** FET BLUE at 8: INPUT +15, ATTACK 4, RELEASE 5, HR 16 dB, AUTO MAKEUP on (its OUTPUT of +9 is set aside). Tight control of a pop vocal; set INPUT, then decide whether you want AUTO MAKEUP.
 
 ### Drums
 
-- **Classic Drum Glue.** BUS: THRESHOLD -15 dB, RATIO 4, ATTACK 30 ms, RELEASE Auto, SC FILTER 90 Hz, AUTO MAKEUP on (its MAKE-UP of 3 dB is set aside). The drum bus; set THRESHOLD for 2 to 4 dB on the meter.
-- **Room Nuke (FET All).** FET BLACK at ALL: INPUT +24, OUTPUT -8, ATTACK 6, RELEASE 7, MIX 100%. Room mics crushed and pumping, for parallel use; pull MIX down or blend on an aux, and lower ATTACK to keep more of each hit's front.
+- **Classic Drum Glue.** BUS: THRESHOLD -2 dB, RATIO 4, ATTACK 30 ms, RELEASE Auto, SC FILTER 90 Hz, AUTO MAKEUP on (its MAKE-UP of 3 dB is set aside). The drum bus; set THRESHOLD for 2 to 4 dB on the meter.
+- **Room Nuke (FET All).** FET BLACK at ALL: INPUT +24, OUTPUT -2, ATTACK 6, RELEASE 7, MIX 100%. Room mics crushed and pumping, for parallel use; pull MIX down or blend on an aux, and lower ATTACK to keep more of each hit's front.
 - **Snare Snap.** VCA: THRESHOLD -18 dB, COMPRESSION 4.0:1, OUTPUT GAIN +4 dB, PULL/SC IN. One snare track; set THRESHOLD so ABOVE lights on every hit.
 
 ### Bass
 
-- **Rock Bass Anchor.** FET BLACK at 4: INPUT +15, OUTPUT -8, ATTACK 3, RELEASE 4. An even DI or amp bass; set INPUT for 4 to 8 dB on the needle.
-- **Vintage Pinned Bass.** OPTO: PEAK REDUCTION 67, GAIN 31 (about +6 dB), COMPRESS, SC HP 30 Hz. Bass held flat under the mix; back PEAK REDUCTION off if the notes lose their front.
+- **Rock Bass Anchor.** FET BLACK at 4: INPUT 0, OUTPUT +6, ATTACK 3, RELEASE 4. An even DI or amp bass; set INPUT for 4 to 8 dB on the needle.
+- **Vintage Pinned Bass.** OPTO: PEAK REDUCTION 67, GAIN 49 (about +14 dB), COMPRESS, SC HP 30 Hz. Bass held flat under the mix; back PEAK REDUCTION off if the notes lose their front.
 
 ### Guitars
 
 - **Acoustic Strum Tamer.** STUDIO VCA: THRESHOLD -22 dB, RATIO 3:1, ATTACK 2 ms, RELEASE 0.1 s with AUTO RELEASE off, AUTO MAKEUP on (its MAKE UP GAIN of 2 dB is set aside). Strumming spikes on an acoustic guitar; set THRESHOLD, then try AUTO RELEASE if the strums flutter.
-- **Funk Rhythm Guitar.** FET BLACK at 4: INPUT +12, OUTPUT +4, ATTACK 4, RELEASE 7. Clean rhythm parts, recovering between strokes; turn ATTACK down to let more of each pick attack through.
+- **Funk Rhythm Guitar.** FET BLACK at 4: INPUT +12, OUTPUT +2, ATTACK 4, RELEASE 7. Clean rhythm parts, recovering between strokes; turn ATTACK down to let more of each pick attack through.
 
 ### Mix Bus
 
-- **Console-Style Glue.** BUS: THRESHOLD -20 dB, past the knob's -15 dB stop (see BUS), RATIO 4, ATTACK 10 ms, RELEASE Auto, SC FILTER 60 Hz, MAKE-UP 0 dB, AUTO MAKEUP on. The mix bus; set THRESHOLD for 1 to 3 dB of reduction and consider RATIO 2.
+- **Console-Style Glue.** BUS: THRESHOLD +5 dB, RATIO 4, ATTACK 10 ms, RELEASE Auto, SC FILTER 60 Hz, MAKE-UP 0 dB, AUTO MAKEUP on. The mix bus; set THRESHOLD for 1 to 3 dB of reduction and consider RATIO 2.
 - **Gentle Master.** STUDIO VCA: THRESHOLD -24 dB, RATIO 1.5:1, ATTACK 30 ms, RELEASE 0.1 s with AUTO RELEASE off, AUTO MAKEUP on. A low-ratio master bus; set THRESHOLD for 1 to 2 dB, and try AUTO RELEASE for a smoother recovery.
 
 ### Creative
 
-- **EDM Pump (115-130 BPM).** FET BLACK at 20: INPUT +10, OUTPUT +6, ATTACK 6, RELEASE 4. Deep pumping on a full loop or a pad; set RELEASE by ear so the level swells back in time with the beat.
+- **EDM Pump (115-130 BPM).** FET BLACK at 20: INPUT +10, OUTPUT +2, ATTACK 6, RELEASE 4. Deep pumping on a full loop or a pad; set RELEASE by ear so the level swells back in time with the beat.
 
 ## Troubleshooting
 

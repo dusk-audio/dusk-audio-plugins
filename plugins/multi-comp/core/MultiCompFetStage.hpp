@@ -1,0 +1,579 @@
+// Copyright (C) 2026 Dusk Audio, GNU GPL v3.0 or later (see repository LICENSE).
+// The two FET modes: the feedback loop of MultiCompFetCircuit.hpp between a voice's pots, colour and output stage.
+//
+//     INPUT --high-pass--> clamp --> gain ==> colour --> clamp --> OUTPUT --> line amplifier --high-pass-->
+//
+// A voice says what its stages are; FetStage runs them on one or two channels, a block at a time: up to the gain at the
+// host rate, where the loop runs (MultiCompFetCircuit.hpp), and from the double arrow on at the oversampled one. On arm64 a stereo pair shares two-lane registers (MultiCompLanes.hpp); elsewhere its channels step in turn. A
+// channel's arithmetic is the same either way.
+#pragma once
+
+#include "MultiCompFetBlackBend.hpp"
+#include "MultiCompFetBlueCellLaw.hpp"
+#include "MultiCompFetCircuit.hpp"
+#include "MultiCompFetSideChainFilter.hpp"
+#include "MultiCompLaneMath.hpp"
+#include "MultiCompLanes.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+
+namespace duskaudio
+{
+// A pot's law: dB at the 17 positions k / 16, linear between them.
+using FetPot = std::array<float, 17>;
+inline float fetPotDb(const FetPot& pot, float position) noexcept
+{
+    const float at = std::clamp(position, 0.0f, 1.0f) * 16.0f;
+    const size_t high = std::max(static_cast<size_t>(std::ceil(at)), size_t{1});
+    return pot[high - 1] + (at - static_cast<float>(high - 1)) * (pot[high] - pot[high - 1]);
+}
+
+// What a FET mode's controls ask of its stage. INPUT and OUTPUT are the parameters' dB (-20..40 and -20..20), which stand
+// for the pots' travel; Attack and Release are pot positions.
+struct FetControls
+{
+    float inputDb = 0.0f;
+    float attack = 0.5f, release = 0.5f;
+    bool atSlo = false;            // Attack is in FET BLUE's detent at the slow stop
+    float thresholdDb = -10.0f;    // FET BLACK's Threshold extension; the reference's threshold is at -10
+    int ratio = 0;
+    int headroomStep = 3;          // FET BLUE's, 4 dB each
+    bool sideChainFilter = false;  // FET BLUE's
+};
+
+// The line amplifier behind OUTPUT: linear, sample for sample, up to nine tenths of its ceiling, then a parabola into it.
+// Read on both references off one tone at two Outputs: the output coupling stands behind it (its flat tops droop at that
+// coupling's rate), and with that undone every harmonic to the 60th agrees within 0.3 dB, up to 24 dB into the ceiling.
+struct FetLineAmplifier
+{
+    double positiveCeiling, negativeCeiling;
+    static constexpr double kKnee = 0.9;
+    double operator()(double x, double scale) const noexcept
+    {
+        const double ceiling = (x < 0.0 ? negativeCeiling : positiveCeiling) * scale;
+        const double over = std::abs(x) - kKnee * ceiling, corner = 2.0 * (1.0 - kKnee) * ceiling;
+        if (!(over > 0.0)) return x;
+        return std::copysign(over < corner ? kKnee * ceiling + over - over * over / (2.0 * corner) : ceiling, x);
+    }
+};
+
+struct FetHighPass { double hz, q; };
+
+// FET BLACK: Ratio 4:1, 8:1, 12:1, 20:1, All. Input / Output: the reference's pots (2026-09-16), read at 17 positions
+// to 0.000 dB and between them to 0.01. Input's slow stop is -41.95 dB, not mute.
+struct FetBlackVoice
+{
+    static constexpr int kRatios = 5, kAllButtons = 4;
+    // (INPUT shows no ceiling of its own up to 6 dB over full scale at its end.)
+    static constexpr bool kSideChainFilter = false, kInputStops = false;
+    static constexpr FetHighPass kAhead{3.0176, 0.6949}, kBehind{7.1905, 0.7186};
+    static constexpr FetLineAmplifier kLine{6.609, 6.609};
+    static constexpr FetPot kInput{{-41.949972f, -40.349972f, -37.919972f, -35.199972f, -27.579973f, -25.519973f,
+        -23.209974f, -17.159975f, -13.389977f, -9.519981f, -8.019983f, -6.429985f, -4.549989f, -0.419998f, -0.090000f,
+        -0.030000f, 0.000000f}};
+    static constexpr FetPot kOutput{{-99.990001f, -91.940000f, -66.070001f, -56.780000f, -47.990000f, -39.920000f,
+        -33.170000f, -27.200001f, -21.810001f, -16.860000f, -12.900000f, -9.240000f, -6.060000f, -3.500000f, -1.529999f,
+        -0.150000f, 0.000000f}};
+    static constexpr float kInputTrimDb = 31.3535f, kOutputTrimDb = 12.8464f;
+
+    // The output stage ahead of OUTPUT is one curve for every Ratio, on the gain's product over the level the loop holds it
+    // to: MultiCompFetBlackBend.hpp.
+    struct Settings
+    {
+        double scale = 1.0, inverse = 1.0, lineScale = 1.0;
+        double rest = 0.0;   // where on the curve the element rests, in its table's steps
+    };
+
+    static const fetCircuit::Ratio& ratio(int position) noexcept { return fetCircuit::kBlackRatios[static_cast<size_t>(position)]; }
+    static bool compresses(int) noexcept { return true; }
+    static constexpr auto kSolver = fetCircuit::Loop::Solver::HalleySteps;
+    static constexpr double kLetGoSeconds = 0.0;
+
+    // All buttons rest further up the element's curve and play louder by it. Returns the settings; inputDb and outputDb may be
+    // moved.
+    static Settings settings(const FetControls& c, double knobGain, float& inputDb, float&) noexcept
+    {
+        const bool all = c.ratio == kAllButtons;
+        if (all) inputDb += static_cast<float>(fetBlackBend::kAllAbove);
+        const double level = knobGain / fetBlackBend::kLevels[static_cast<size_t>(c.ratio)];
+        return {level, 1.0 / level, 1.0, all ? 0.0 : fetBlackBend::kAllAbove * fetBlackBend::kStepsPerDb};
+    }
+
+    // What the colour follows: nepers of reduction.
+    template <class L>
+    static typename L::D followed(typename L::D, typename L::D reduction) noexcept { return reduction; }
+    static constexpr float kFollowedAtRest = 0.0f;
+
+    // One phase behind the gain.
+    template <class L>
+    static typename L::D colour(const Settings& s, typename L::D y, typename L::D reduction) noexcept
+    {
+        using D = typename L::D;
+        namespace bend = fetBlackBend;
+        constexpr double kLast = static_cast<double>(bend::kSteps) - 1.0e-6;
+        const D at = lanes::vmin(L::d(kLast), L::d(s.rest) + L::d(bend::kStepsPerDb * fetCircuit::Loop::kDbPerNeper) * reduction);
+        double held[L::kLanes][bend::kValues];
+        for (int k = 0; k < L::kLanes; ++k)
+        {
+            const auto i = static_cast<size_t>(L::lane(at, k));
+            const double along = L::lane(at, k) - static_cast<double>(i);
+            const bend::Step& step = bend::kGrid[i];
+            for (size_t v = 0; v < bend::kValues; ++v) held[k][v] = step.here[v] + along * step.rise[v];
+        }
+        const auto value = [&held](size_t v) noexcept {
+            if constexpr (L::kLanes == 1) return L::d(held[0][v]); else return L::d(held[0][v], held[1][v]); };
+        const D x = lanes::vmin(lanes::vmax(y * L::d(s.scale), -value(bend::kPowers)), value(bend::kPowers + 1));
+        D sum = value(bend::kPowers - 1);
+        for (size_t v = bend::kPowers - 1; v-- > 0;) sum = sum * x + value(v);
+        return (x + x * x * sum) * L::d(s.inverse);
+    }
+};
+
+// FET BLUE: Ratio None, 2:1, 4:1, 8:1, 20:1 and the two-button pairs 2:1+4:1, 4:1+8:1, 8:1+20:1, 2:1+8:1, 4:1+20:1,
+// 2:1+20:1, in the reference's own order. Input / Output: its pots, linear on the same 17 positions to the 0.01 dB the
+// capture reads.
+struct FetBlueVoice
+{
+    static constexpr int kRatios = 11, kNone = 0;
+    static constexpr bool kSideChainFilter = true, kInputStops = true;
+    static constexpr FetHighPass kAhead{4.19861269, 0.70767647}, kBehind{3.7668848, 1.67501724};
+    // Clips one side 5.7 dB earlier than the other.
+    static constexpr FetLineAmplifier kLine{5.1281, 2.6612};
+    static constexpr FetPot kInput{{-36.30f, -34.50f, -30.50f, -28.80f, -26.10f, -22.10f, -21.30f, -16.70f, -13.50f,
+        -9.20f, -7.70f, -6.20f, -4.10f, -0.50f, -0.30f, -0.10f, 0.0f}};
+    static constexpr FetPot kOutput{{-100.0f, -61.90f, -45.80f, -40.30f, -35.70f, -31.40f, -28.70f, -26.90f, -26.00f,
+        -25.20f, -20.80f, -18.10f, -14.80f, -9.00f, -3.40f, -0.01f, 0.0f}};
+    static constexpr float kInputTrimDb = 37.940697f, kOutputTrimDb = 4.360566f;
+    // The amplifier between the element and the Output pot, in its own unit (the driven level of a 0 dBFS sine at the
+    // reference Input): one polynomial a side. Read off the reference's waveform with the element out (Ratio None):
+    // 100 Hz tones from -48 dBFS to 28 dB into the ceiling, the coupling behind it undone. Rising and falling it is one
+    // curve to 0.0003, and every harmonic above -100 dBc agrees within about 0.1 dB to the 60th.
+    static constexpr float kAmplifierReferenceDb = 16.640697f;
+    static constexpr double kPositiveEnd = 5.0, kNegativeEnd = 2.75;   // the curves are level there
+    static constexpr std::array<double, 7> kPositiveSide{{0.999900895, -0.228754999, -0.00504076561, 0.0118771881,
+        -0.000814471482, -0.00018783501, 1.27441214e-05}};
+    static constexpr std::array<double, 7> kNegativeSide{{0.999900895, 0.0139459106, -0.271412674, 0.139639045,
+        -0.0292747893, 0.00196127423, 0.0}};
+    // Each position's linear gain re the 4:1's: the ratio network loads the circuit, and the gain element stands that
+    // much further up its own curve. None has the element switched out, so its gain is the output's.
+    static constexpr std::array<float, kRatios> kRatioGainsDb{{-0.1006f, -0.1002f, 0.0f, 0.1003f, -0.3004f, -0.0386f,
+        1.2816f, 1.7017f, 1.7516f, 1.7517f, 1.3517f}};
+
+    // The ratio network loads the circuit by what the knobs ask of it: the higher they set the detector's gain, the more the
+    // element bends and the lower the amplifier's ceiling, both by the one factor. That gain is 1 where both are None's, and
+    // this much at the nominal knobs, by Ratio: with Attack anywhere, and in the detent at its slow stop.
+    static constexpr std::array<std::array<double, kRatios>, 2> kKnobGains{{
+        {{1.0000, 0.9945, 1.0227, 1.0225, 1.0499, 1.0030, 1.0661, 1.1888, 1.0219, 1.1860, 1.2327}},
+        {{1.0000, 0.9904, 1.0225, 1.0156, 1.0447, 0.9927, 1.0630, 1.1781, 1.0265, 1.1812, 1.2330}}}};
+    // None's ceilings: the output stops dead there.
+    static constexpr double kNegativeCeiling = 1.2000, kPositiveCeiling = 1.6514;
+    // The input stops dead as well, both sides alike and at one over the same gain. Only Headroom or a signal over full
+    // scale takes it there: 0 dBFS at INPUT's end stays 7 dB below at the reference's own Headroom.
+    static constexpr double kInputCeiling = 192.0;
+
+    struct Settings
+    {
+        bool bends = false;                   // None has the element switched out
+        float drive = 1.0f, restDb = 0.0f;    // `restDb`: the reduction the element rests at
+        double inputCeiling = kInputCeiling;
+        double level = 1.0, lineScale = 1.0;
+    };
+
+    static const fetCircuit::Ratio& ratio(int position) noexcept
+    {
+        return fetCircuit::kBlueRatios[static_cast<size_t>(std::max(position, 1) - 1)];
+    }
+    static bool compresses(int position) noexcept { return position != kNone; }
+    static constexpr auto kSolver = fetCircuit::Loop::Solver::TwoNewtonSteps;
+    // Without a RATIO button the reduction is gone this long after, whatever Release says: so the reference, at every
+    // reduction from 7 to 22 dB (2026-12-24).
+    static constexpr double kLetGoSeconds = 0.05;
+
+    // Headroom: each 4 dB step past 16 dB drives the gain element 4 dB harder and trims the output back, so the gain
+    // below the threshold stays.
+    static Settings settings(const FetControls& c, double knobGain, float& inputDb, float& outputDb) noexcept
+    {
+        const float headroomDb = 4.0f * static_cast<float>(c.headroomStep - 3);
+        const float ratioDb = kRatioGainsDb[static_cast<size_t>(c.ratio)];
+        inputDb += headroomDb;
+        outputDb -= headroomDb;
+        const auto linear = [](float db) noexcept { return std::pow(10.0, static_cast<double>(db) / 20.0); };
+        Settings s;
+        const double reference = linear(kAmplifierReferenceDb);
+        s.level = reference;
+        s.lineScale = linear(-headroomDb);
+        s.bends = compresses(c.ratio);
+        if (s.bends)
+        {
+            const double knobs = kKnobGains[c.atSlo ? 1 : 0][static_cast<size_t>(c.ratio)] * knobGain;
+            s.restDb = -ratioDb;
+            s.drive = static_cast<float>(linear(ratioDb) * knobs);
+            s.level /= knobs;
+            s.inputCeiling = kInputCeiling / knobs;
+        }
+        else
+            outputDb += ratioDb;
+        s.drive = static_cast<float>(s.drive / reference);
+        return s;
+    }
+
+    template <class L>
+    static typename L::D amplifier(typename L::D x) noexcept
+    {
+        const auto negative = x < L::d(0.0);
+        const auto size = L::sel(negative, lanes::vmin(-x, L::d(kNegativeEnd)), lanes::vmin(x, L::d(kPositiveEnd)));
+        auto sum = L::d(0.0);
+        for (size_t i = kPositiveSide.size(); i-- > 0;)
+            sum = sum * size + L::sel(negative, L::d(kNegativeSide[i]), L::d(kPositiveSide[i]));
+        sum = sum * size;
+        return L::sel(negative, -sum, sum);
+    }
+
+    // What the colour follows: nepers of reduction.
+    template <class L>
+    static typename L::D followed(typename L::D, typename L::D reduction) noexcept { return reduction; }
+    static constexpr float kFollowedAtRest = 0.0f;
+    template <class L>
+    static typename L::D colour(const Settings& s, typename L::D y, typename L::D reduction) noexcept
+    {
+        const auto x = L::toF(y) * L::f(s.drive);
+        if (s.bends)
+        {
+            const auto reductionDb = L::f(s.restDb) + L::toF(L::d(fetCircuit::Loop::kDbPerNeper) * reduction);
+            return L::d(s.level) * L::toD(FetBlueCurve::bend<L>(x, reductionDb));
+        }
+        return L::d(s.level) * lanes::vmin(lanes::vmax(amplifier<L>(L::toD(x)), L::d(-kNegativeCeiling)), L::d(kPositiveCeiling));
+    }
+};
+
+template <class Voice>
+class FetStage
+{
+public:
+    // The host's rate and the oversampled one. A change keeps what the capacitors and the filters hold.
+    void setRate(double newHostRate, double newRate) noexcept
+    {
+        hostRate = newHostRate;
+        ahead = highPass(Voice::kAhead, hostRate);
+        behind = highPass(Voice::kBehind, newRate);
+        if constexpr (Voice::kSideChainFilter)
+            sideChainFilter.setRate(hostRate);
+        rateChanged = true;
+    }
+
+    void reset() noexcept { channels = {}; }
+
+    // The gain the audio got last, over the gain at rest.
+    float gain(int channel) const noexcept { return static_cast<float>(channels[static_cast<size_t>(channel)].applied); }
+
+    // The way there at the host rate: `audio` on one or two channels, in place. `key` is another signal for the detectors,
+    // taken as scratch, or null; `link` the share of the other channel's level each detector reads; `easing` null, or what
+    // the reduction the audio gets is divided by. `followed` takes, behind kPast samples of the blocks before, what the
+    // colour follows.
+    static constexpr int kPast = 40;
+    void reduce(int channelCount, const FetControls& wanted, double link, int samples, float* const* audio,
+                float* const* key, const float* const* easing, float* const* followed) noexcept
+    {
+        if (samples <= 0 || channelCount < 1) return;
+        configure(wanted);
+        const Reduction block{link, samples, audio, key != nullptr ? key : audio, easing, followed};
+#if defined(__aarch64__) && !defined(MC2_FET_SINGLE_LANE)   // (verification builds step a pair in turn everywhere)
+        if (channelCount == 2) { runLoop<lanes::Lane2, 1>(block, key != nullptr); return; }
+#endif
+        if (channelCount == 2) runLoop<lanes::Lane1, 2>(block, key != nullptr);
+        else runLoop<lanes::Lane1, 1>(block, key != nullptr);
+    }
+
+    // The rest of it, on that audio oversampled to `factor` phases a host sample. Phase k is what went into the
+    // oversampler `late[k]` samples before its host sample; `outputDb` is OUTPUT per host sample.
+    void finish(int channelCount, int samples, int factor, const float* late, const float* outputDb,
+                const float* const* audio, const float* const* followed, float* const* out) noexcept
+    {
+        if (samples <= 0 || channelCount < 1) return;
+#if defined(__aarch64__) && !defined(MC2_FET_SINGLE_LANE)
+        if (channelCount == 2) { runOutput<lanes::Lane2>(0, samples, factor, late, outputDb, audio, followed, out); return; }
+#endif
+        for (int ch = 0; ch < channelCount; ++ch) runOutput<lanes::Lane1>(ch, samples, factor, late, outputDb, audio, followed, out);
+    }
+
+private:
+    struct Reduction
+    {
+        double link;
+        int samples;
+        float* const* audio;
+        float* const* detector;
+        const float* const* easing;
+        float* const* followed;
+    };
+    struct Section { double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0; };
+    struct Channel
+    {
+        double node = 0.0, memory = 0.0, gain = 1.0, reduction = 0.0;
+        std::array<float, kPast> followed = [] { std::array<float, kPast> rest{}; rest.fill(Voice::kFollowedAtRest); return rest; }();
+        double ahead1 = 0.0, ahead2 = 0.0, key1 = 0.0, key2 = 0.0, behind1 = 0.0, behind2 = 0.0;
+        std::array<double, FetSideChainFilter::kMemory> filter{};
+        double applied = 1.0;
+        double letGo = 0.0, letGoStep = 0.0;   // what the gain still lacks of a reduction it lets go of (kLetGoSeconds)
+    };
+
+    double hostRate = 48000.0;
+    Section ahead, behind;
+    FetSideChainFilter sideChainFilter;
+    std::array<Channel, 2> channels{};
+    fetCircuit::Loop loop;
+    typename Voice::Settings settings;
+    FetControls controls;
+    bool configured = false, rateChanged = false;
+    double inputGain = 1.0;
+    float outputTrimDb = 0.0f;
+    float outputGainAt = std::numeric_limits<float>::quiet_NaN();   // the OUTPUT that outputGain is for
+    double outputGain = 1.0;
+
+    static bool same(const FetControls& a, const FetControls& b) noexcept
+    {
+        return a.inputDb == b.inputDb && a.attack == b.attack && a.release == b.release && a.atSlo == b.atSlo
+            && a.thresholdDb == b.thresholdDb && a.ratio == b.ratio && a.headroomStep == b.headroomStep
+            && a.sideChainFilter == b.sideChainFilter;
+    }
+
+    void configure(const FetControls& c) noexcept
+    {
+        if (configured && !rateChanged && same(c, controls)) return;
+        const bool ratioChanged = configured && c.ratio != controls.ratio;
+        const fetCircuit::Loop before = loop;
+        controls = c;
+        controls.ratio = std::clamp(c.ratio, 0, Voice::kRatios - 1);
+        const double threshold = std::pow(10.0, (-10.0 - static_cast<double>(c.thresholdDb)) / 20.0);
+        loop.set(Voice::ratio(controls.ratio), c.atSlo, c.attack, c.release,
+                 Voice::compresses(controls.ratio) ? threshold : 0.0, hostRate);
+        if (ratioChanged && !Voice::compresses(controls.ratio))
+            for (auto& d : channels)
+            {
+                d.letGo = 1.0 - d.applied;
+                d.letGoStep = d.letGo / (Voice::kLetGoSeconds * hostRate);
+                d.node = d.memory = 0.0;
+            }
+        else if (ratioChanged)
+            for (auto& d : channels)
+            {
+                const double share = loop.takeOver(before, d.node, d.memory);
+                d.node *= share;
+                d.memory *= share;
+            }
+        float inputDb = Voice::kInputTrimDb + fetPotDb(Voice::kInput, (c.inputDb + 20.0f) / 60.0f);
+        outputTrimDb = Voice::kOutputTrimDb;
+        settings = Voice::settings(controls, loop.knobGain, inputDb, outputTrimDb);
+        inputGain = std::pow(10.0, static_cast<double>(inputDb) / 20.0);
+        outputGainAt = std::numeric_limits<float>::quiet_NaN();
+        configured = true;
+        rateChanged = false;
+    }
+
+    double outputGainFor(float outputDb) noexcept
+    {
+        if (outputDb != outputGainAt)
+        {
+            outputGainAt = outputDb;
+            outputGain = std::pow(10.0, static_cast<double>(outputTrimDb + fetPotDb(Voice::kOutput, (outputDb + 20.0f) / 40.0f)) / 20.0);
+        }
+        return outputGain;
+    }
+
+    // Second-order high-pass, bilinear.
+    static Section highPass(const FetHighPass& f, double rate) noexcept
+    {
+        const double w = std::tan(3.14159265358979323846 * f.hz / rate), n = 1.0 / (1.0 + w / f.q + w * w);
+        return {n, -2.0 * n, n, 2.0 * (w * w - 1.0) * n, (1.0 - w / f.q + w * w) * n};
+    }
+
+    template <class L>
+    static typename L::D filtered(const Section& c, typename L::D x, typename L::D& z1, typename L::D& z2) noexcept
+    {
+        const auto y = L::d(c.b0) * x + z1;
+        z1 = L::d(c.b1) * x - L::d(c.a1) * y + z2;
+        z2 = L::d(c.b2) * x - L::d(c.a2) * y;
+        return y;
+    }
+
+    // Lane k of group g is channel g + k: a pair is one group of two lanes or two groups of one.
+    template <class L>
+    static typename L::D load(const float* const* from, int group, int k) noexcept
+    {
+        if constexpr (L::kLanes == 1) return L::d(static_cast<double>(from[group][k]));
+        else return L::d(static_cast<double>(from[0][k]), static_cast<double>(from[1][k]));
+    }
+    template <class L>
+    static void store(float* const* to, int group, int k, typename L::D x) noexcept
+    {
+        for (int lane = 0; lane < L::kLanes; ++lane) to[group + lane][k] = static_cast<float>(L::lane(x, lane));
+    }
+    template <class L, size_t N>
+    std::array<typename L::D, N> gatherAll(int group, std::array<double, N> Channel::* m) const noexcept
+    {
+        std::array<typename L::D, N> all;
+        for (size_t i = 0; i < N; ++i)
+            if constexpr (L::kLanes == 1) all[i] = L::d((channels[static_cast<size_t>(group)].*m)[i]);
+            else all[i] = L::d((channels[0].*m)[i], (channels[1].*m)[i]);
+        return all;
+    }
+    template <class L, size_t N>
+    void scatterAll(int group, std::array<double, N> Channel::* m, const std::array<typename L::D, N>& all) noexcept
+    {
+        for (size_t i = 0; i < N; ++i)
+            for (int lane = 0; lane < L::kLanes; ++lane) (channels[static_cast<size_t>(group + lane)].*m)[i] = L::lane(all[i], lane);
+    }
+    template <class L>
+    typename L::D gather(int group, double Channel::* m) const noexcept
+    {
+        if constexpr (L::kLanes == 1) return L::d(channels[static_cast<size_t>(group)].*m);
+        else return L::d(channels[0].*m, channels[1].*m);
+    }
+    template <class L>
+    void scatter(int group, double Channel::* m, typename L::D x) noexcept
+    {
+        for (int lane = 0; lane < L::kLanes; ++lane) channels[static_cast<size_t>(group + lane)].*m = L::lane(x, lane);
+    }
+
+    // The input gain, the high-pass ahead of the loop and the ceiling of a voice whose input has one, in place.
+    template <class L>
+    void drive(float* const* signal, int group, int count, double Channel::* first, double Channel::* second) noexcept
+    {
+        auto z1 = gather<L>(group, first), z2 = gather<L>(group, second);
+        for (int k = 0; k < count; ++k)
+        {
+            auto x = filtered<L>(ahead, load<L>(signal, group, k) * L::d(inputGain), z1, z2);
+            if constexpr (Voice::kInputStops)
+                x = lanes::vmin(lanes::vmax(x, L::d(-settings.inputCeiling)), L::d(settings.inputCeiling));
+            store<L>(signal, group, k, x);
+        }
+        scatter<L>(group, first, z1);
+        scatter<L>(group, second, z2);
+    }
+
+    template <class L, int Groups>
+    void runLoop(const Reduction& b, bool keyed) noexcept
+    {
+        using D = typename L::D;
+        const auto K = [](double x) noexcept { return L::d(x); };
+        const bool linked = b.link > 0.0 && Groups * L::kLanes == 2;
+        struct Lanes
+        {
+            fetCircuit::Loop::State<L> loop;
+            D applied;
+            D letGo, letGoStep;
+            std::array<D, FetSideChainFilter::kMemory> filter;
+        };
+        std::array<Lanes, Groups> s;
+        const bool lettingGo = channels[0].letGo > 0.0 || channels[1].letGo > 0.0;
+        for (int g = 0; g < Groups; ++g)
+        {
+            drive<L>(b.audio, g, b.samples, &Channel::ahead1, &Channel::ahead2);
+            if (keyed) drive<L>(b.detector, g, b.samples, &Channel::key1, &Channel::key2);
+            else   // a key that comes in later goes on from the audio's own history
+            {
+                scatter<L>(g, &Channel::key1, gather<L>(g, &Channel::ahead1));
+                scatter<L>(g, &Channel::key2, gather<L>(g, &Channel::ahead2));
+            }
+            for (int lane = 0; lane < L::kLanes; ++lane)
+                std::copy_n(channels[static_cast<size_t>(g + lane)].followed.begin(), kPast, b.followed[g + lane]);
+            Lanes& d = s[static_cast<size_t>(g)];
+            d.loop = {gather<L>(g, &Channel::node), gather<L>(g, &Channel::memory),
+                      gather<L>(g, &Channel::gain), gather<L>(g, &Channel::reduction)};
+            d.applied = gather<L>(g, &Channel::applied);
+            d.letGo = gather<L>(g, &Channel::letGo);
+            d.letGoStep = gather<L>(g, &Channel::letGoStep);
+            d.filter = gatherAll<L>(g, &Channel::filter);
+        }
+
+        for (int i = 0; i < b.samples; ++i)
+        {
+            std::array<D, Groups> read;
+            for (int g = 0; g < Groups; ++g)
+            {
+                Lanes& d = s[static_cast<size_t>(g)];
+                D x = load<L>(b.detector, g, i);
+                if constexpr (Voice::kSideChainFilter)
+                {
+                    // It sits ahead of the gain, not behind it: what it makes of a hit does not see the gain fall. It runs
+                    // whether or not its switch is in, so that the switch takes effect without a transient.
+                    const D tilted = sideChainFilter.process<L>(d.filter, x);
+                    if (controls.sideChainFilter) x = tilted;
+                }
+                read[static_cast<size_t>(g)] = x;
+            }
+            for (int g = 0; g < Groups; ++g)
+            {
+                Lanes& d = s[static_cast<size_t>(g)];
+                const D own = read[static_cast<size_t>(g)];
+                if (linked)
+                {
+                    D partner = own;
+                    if constexpr (Groups == 2) partner = K(b.link) * read[static_cast<size_t>(1 - g)];
+                    else if constexpr (L::kLanes == 2) partner = K(b.link) * L::swap(own);
+                    loop.template advance<L, Voice::kSolver>(d.loop, own, &partner);
+                }
+                else loop.template advance<L, Voice::kSolver>(d.loop, own, nullptr);
+                D gain = d.loop.gain, reduction = d.loop.reduction;
+                if (b.easing != nullptr)
+                {
+                    reduction = reduction / load<L>(b.easing, g, i);
+                    gain = lanes::lanemath::exp(-reduction);
+                }
+                if (lettingGo)
+                {
+                    d.letGo = lanes::vmax(d.letGo - d.letGoStep, K(0.0));
+                    gain = gain * (K(1.0) - d.letGo);
+                }
+                d.applied = gain;
+                store<L>(b.audio, g, i, load<L>(b.audio, g, i) * gain);
+                store<L>(b.followed, g, kPast + i, Voice::template followed<L>(gain, reduction));
+            }
+        }
+
+        for (int g = 0; g < Groups; ++g)
+        {
+            const Lanes& d = s[static_cast<size_t>(g)];
+            scatter<L>(g, &Channel::node, d.loop.node);
+            scatter<L>(g, &Channel::memory, d.loop.memory);
+            scatter<L>(g, &Channel::gain, d.loop.gain);
+            scatter<L>(g, &Channel::reduction, d.loop.reduction);
+            scatter<L>(g, &Channel::applied, d.applied);
+            scatter<L>(g, &Channel::letGo, d.letGo);
+            scatterAll<L>(g, &Channel::filter, d.filter);
+            for (int lane = 0; lane < L::kLanes; ++lane)
+                std::copy_n(b.followed[g + lane] + b.samples, kPast, channels[static_cast<size_t>(g + lane)].followed.begin());
+        }
+    }
+
+    template <class L>
+    void runOutput(int group, int samples, int factor, const float* late, const float* outputDb,
+                   const float* const* audio, const float* const* followed, float* const* out) noexcept
+    {
+        using D = typename L::D;
+        const auto K = [](double x) noexcept { return L::d(x); };
+        const auto& line = Voice::kLine;
+        const D lowestKnee = K(line.kKnee * std::min(line.positiveCeiling, line.negativeCeiling) * settings.lineScale);
+        D z1 = gather<L>(group, &Channel::behind1), z2 = gather<L>(group, &Channel::behind2);
+        for (int i = 0; i < samples; ++i)
+        {
+            const D level = K(outputGainFor(outputDb[i]));
+            for (int phase = 0; phase < factor; ++phase)
+            {
+                const int whole = static_cast<int>(late[phase]), newest = kPast + i - whole, k = i * factor + phase;
+                const D before = load<L>(followed, group, newest - 1), after = load<L>(followed, group, newest);
+                const D at = after + K(static_cast<double>(late[phase]) - whole) * (before - after);
+                D y = Voice::template colour<L>(settings, load<L>(audio, group, k), at) * level;
+                if (L::any(lanes::vabs(y) > lowestKnee))
+                    y = L::map([&](double v) noexcept { return line(v, settings.lineScale); }, y);
+                store<L>(out, group, k, filtered<L>(behind, y, z1, z2));
+            }
+        }
+        scatter<L>(group, &Channel::behind1, z1);
+        scatter<L>(group, &Channel::behind2, z2);
+    }
+};
+}

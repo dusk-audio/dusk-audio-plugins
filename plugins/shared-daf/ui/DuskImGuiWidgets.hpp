@@ -655,8 +655,10 @@ public:
                 host->setParam(param, value); host->endEdit(param); changed = true;
             }
             // Right-click context menu: discoverable Reset / Type-value fallback. Keyed
-            // to the knob's InvisibleButton (still the last-submitted item here).
-            if (contextMenu)
+            // to the knob's InvisibleButton (still the last-submitted item here). Not
+            // during a drag: a popup takes the held item's active state without its
+            // release, so the gesture the press began would never end.
+            if (contextMenu && !active)
             {
                 char pid[48]; std::snprintf(pid, sizeof(pid), "##ctx_%s", id);
                 if (ImGui::BeginPopupContextItem(pid))

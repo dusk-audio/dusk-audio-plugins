@@ -1,13 +1,138 @@
 # Multi-Comp 2 1.0.0: release notes (draft)
 
-Draft of 2026-11-06 for the owner to review, then paste into the GitHub release and the Patreon post. Everything
-below the line is written to be pasted as it stands; a line marked [check] needs a fact confirmed at release time.
+**Candidate review, December 24, 2026.** The build tagged on December 20 (`78826fcf`) stays private. The candidate that
+replaces it rebuilds Opto, FET Black, FET Blue, VCA and Bus and carries the fixes listed below the divider. Every
+reading in the checklist that is dated before December 24 was taken on an older build, so repeat each check on the
+tag-built archives. Release approval is pending.
 
-Sources: the branch `mc2/release-1.0.0` (`git log origin/main..HEAD`), DAF main through #109 (c74776b4), and for the
-measured differences the 2026-11-03 baseline (tools repo, `handoff/reports/mc2-instrument-audit-phase3-2026-11-03.md`;
-`parity-playbook.md`). The DSP changes since that baseline (bypass at activation, the switch duck, Digital's lookahead
-rounding, the sidechain low shelf in double) leave every default render unchanged and the parity report at its 37, so
-its counts stand for 1.0.0.
+Before tagging, confirm the framework revision again, stage the rebuilt manual PDF
+on the website branch used for packaging (#517) and clear the CPU gate for all eight
+modes (#519). During early access, complete #520 on the tag-built archives. Record
+the resolved framework revision, verify all four checksums and bundled manuals,
+and test session restore and editor reopen on each platform. Publish only the text
+below the divider after sign-off.
+
+### Publication approval
+
+Keep `MC2_SIGNOFF` unset until the owner has verified the tag-built downloads,
+staged site and host checks below. The first stable release stays a draft even
+if early access is misconfigured. Confirm its notes have the public date and
+the website has a matching `early-access/YYYY-MM-DD` branch before approval.
+
+After all checks pass, set the plugins repository variable `MC2_SIGNOFF` to
+`multi-comp-2-v1.0.0:<tag-object-sha>:<YYYY-MM-DD>:<site-commit-sha>:<manifest-sha256>`.
+Use the full object ID of the verified tag (`git rev-parse refs/tags/multi-comp-2-v1.0.0`),
+the public date, the full commit ID of the tested website branch and the first
+field of `shasum -a 256 "$DOWNLOADS/SHA256SUMS"`. Approval covers only these inputs.
+Clear the variable if a check fails.
+
+Only the owner publishes this draft. The release API cannot condition that
+operation on the verified asset hashes. On the public date, secure exclusive
+write access to the release and tag, including stopping any build reruns.
+If other writers cannot be excluded, leave the draft private. While holding
+exclusive access, download the draft again into an empty directory, repeat
+the archive check below and match all five approval fields before publishing.
+
+Keep exclusive access through the website update. Run the publisher with
+`multi-comp-2-v1.0.0` or wait for the scheduled run. It rechecks the public
+archives against the staged PDF and fast-forwards the site to the approved
+commit. If website main has diverged, incorporate its changes on the staging
+branch, rebuild and verify the preview, then renew approval before retrying.
+If another draft shares the date, the manual retry holds the whole site
+branch. Wait for the scheduled run to publish the other due drafts first.
+Clear the variable after confirming both public surfaces. Once the live
+catalog lists MC-2 as released, later work on that date follows the normal
+website publication process.
+
+### Verification checklist
+
+- Keep the live page hidden through early access. Website PR #52 merged as `3499987` (#473).
+  The merged site passed both visibility checks and the four-platform download check in a release preview.
+  Leave `published: false` in `_plugins/multi-comp-2.md`. The website enables the page when the catalog
+  marks the plugin released. Set the page and catalog versions, mark the entry released and featured,
+  add the dated changelog and build the manual PDF. Check both Multi-Comp pages
+  in the generated site, including `_site/plugins/multi-comp-2/index.html`, its screenshot, manual, install
+  paths and four download links. After a clean Jekyll build, run
+  `sh plugins/multi-comp/tests/check_release_site.sh "$DUSK_WEBSITE_REPO/_site"` from the plugins repo.
+  Download all four tag-built ZIPs and `SHA256SUMS` into an empty directory.
+  Run `python3 plugins/multi-comp/tests/check_release_archives.py "$DOWNLOADS" "$DUSK_WEBSITE_REPO/assets/manuals/multi-comp-2-manual.pdf"`
+  against the staged PDF. Verify signatures and host behavior separately.
+  Rehearsals with PR packages cannot clear #520.
+- For each extracted package, run `MultiCompSessionRestoreTest --vst3 "$VST3_BINARY"`
+  and `MultiCompSessionRestoreTest --clap "$CLAP_BINARY"` from the test build.
+  Pass the executable inside each bundle, or the single CLAP file where applicable.
+  On macOS also run `MultiCompAUTest "$AU_BINARY"` and
+  `MultiCompSessionRestoreTest --au "$AU_BINARY"`. Check the printed AU path.
+  Omitting the argument to `MultiCompAUTest` tests the local build.
+  Repeat the session checks with `arch -x86_64` and run
+  `bash plugins/multi-comp/tests/check_macos_classes.sh "$AU_BINARY" "$CLAP_BINARY" "$VST3_BINARY" "$LV2_BINARY"`
+  from the repository. Open each format in a host, save a project and reopen its editor.
+- In REAPER, compare the first and repeated active CLAP and VST3 bounces against the expected render,
+  including startup timing and audio with both Digital lookaheads at 10 ms. Resolve the startup differences
+  in #492 or record an explicit waiver before publication. Bring source media online before each bounce
+  and check for nonzero audio. On #497 with DAF #150, REAPER 7.61 on macOS arm64 at 48 kHz and
+  a 256-frame device block reported 1,033 samples for Digital and 553 for Multiband before and
+  after all 24 renders. Previously VST3 showed 73 before the first Digital bounce. Three active
+  Digital bounces per format matched the reference sample for sample. All six active Multiband
+  bounces matched each other, with the first sample above 0.00001 at index 1. All twelve
+  host-bypassed bounces matched the input within 0.00000006 peak. Recheck live playback on the
+  release candidate. At 512 frames both formats aligned with dry on first and repeated Digital starts.
+  Verify the loaded binaries against the build before accepting the results. A custom search
+  path can still select an older installed CLAP with the same ID.
+  On December 18, the #516 packages aligned at sample 2 on six live starts with
+  a 20 ms control at sample 962.
+  The six active and six bypassed offline bounces matched their respective earlier renders
+  sample for sample. All 24 latency readings were 1,033 samples.
+- Run `MultiCompMacClassNames` on the release binaries and reopen a project with both CLAP and VST3
+  editors (#495). With DAF 6eb119dd, AU, CLAP, VST3 and LV2 had no shared Objective-C class names
+  on either arm64 or x86_64. In REAPER 7.61 on arm64, the seven duplicate class warnings disappeared
+  in both load orders. Each editor stayed open when the other closed, including after project reload.
+- Recheck the mono AU sidechain in Logic (#487). In Logic Pro 13.0.1 at 48 kHz, MC-2 and Apple's
+  Platinum Digital both responded to the left side alone when keyed directly from a stereo track.
+  On a prepared mono mix of that key, the left-only and right-only sections matched within 0.001 dB
+  in SC Listen and under Digital compression. Save with SC Listen on, reopen with a silent
+  key and verify silence from the first sample. Repeat with Listen off and check the program.
+  In the 48 kHz mono project, undoing a region bounce and bouncing again could drop the
+  opening 2,048 samples even with the insert bypassed. Another external AU also lost the
+  start on rebounce. Reopen the saved project for an independent first-bounce comparison.
+- Recheck VST3 teardown on the release build (#490). With DAF d39dd775, REAPER 7.61 on macOS arm64
+  completed 256 insertions and removals with another instance open, including 32 editor cycles, with
+  zero reference count warnings. A separate instrumented run recorded 16 timer registrations, 309
+  callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
+  DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
+- Recheck all four `MultiCompParity` groups on the release binaries (#474, #502).
+  The December 19 build failed none of their assertions. The December 24 candidate fails 3, one on Opto and two on
+  FET Black, while its error on music is several times smaller. The bounds stay as they were. The playbook lists the
+  three with their size; a fourth, or a larger one, needs a look before the release.
+  Keep timing and phase errors separate from the 1 dB level target.
+  Keep historical audit counts separate from candidate results. The in-tree tests
+  cover a different set of signals and settings.
+- Require CPU parity with the corresponding reference at every supported rate and setting
+  for the six modeled modes and Multiband. For Digital (#519) require at most 0.09%
+  of one core at 48 kHz stereo with 256 frames and 1× on the benchmark machine.
+  Elsewhere require at most 1.05× the fixed December 19 Digital build in paired
+  trials. Use the system single-band AU only for context. Follow the playbook for
+  the baseline hash, 51-pair retests and confidence intervals.
+  Compare paired trials after warmup, including mono and stereo, 16-frame and larger blocks,
+  and 1×, 2× and 4× at each rate. Check missed deadlines as well as median CPU.
+  For Studio VCA, match Auto Release and use the attack value the reference reads back.
+  Check burst levels and latency before accepting a comparison. See the playbook for the
+  original modes. The December 18 sweep covered six modeled modes only. On December 19
+  Digital and Multiband exceeded the ceiling in all 144 comparisons on the #516 AU.
+  At 4× and 16 frames, 51 paired stereo trials per mode also left Bus at 192 kHz
+  and Opto and FET Black at 48 kHz unresolved. Each 95% interval included 1.00×.
+  On the local follow-up build, the same 51-pair checks gave Bus 0.9823×,
+  Opto 0.9827× and FET Black 0.9848×, with all three upper bounds below 1.00×.
+  On the clean December 19 rebuild, Digital and Multiband each passed 72/72 settings.
+  Digital used 0.0803% of one core at the native setting. Its largest upper bound
+  elsewhere was 1.0465× against the fixed baseline. Multiband's worst median was
+  0.907×. At 16 frames, the retained runs included 5 wall-clock deadline misses
+  for Digital against 4 for the baseline, and 2 for Multiband against 21 for
+  the reference. In the three modeled 51-pair retests the upper bounds were
+  0.9872× for Bus, 0.9986× for Opto and 0.9886× for FET Black. Bus recorded
+  22 missed deadlines against 62 for the reference. Repeat on the release AU,
+  especially these narrow margins. Retain per-trial costs, absolute readings
+  for both original modes, missed deadlines and confidence intervals.
 
 ---
 
@@ -18,6 +143,46 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 ### What's new since alpha 3
 
+- **OPTO, FET BLACK, FET BLUE, BUS and VCA follow their reference units more closely.** Each now models its
+  reference's circuit from measurements, where the alphas corrected an approximation with tables.
+  - OPTO is one feedback loop: the detector reads the audio behind the gain it sets. Low PEAK REDUCTION settings start
+    to work where the reference does, and the tone of heavy settings, the recovery after loud passages and low notes
+    with treble on top follow it more closely.
+  - FET BLACK and FET BLUE share one circuit. ALL, and two RATIO buttons pressed together, have timing of their own:
+    the reduction goes on growing behind a hit at slow releases and lets go at an almost constant rate. The distortion
+    of both amplifiers was measured again. FET BLUE is back at full level 50 ms after its last RATIO button is
+    released.
+  - BUS runs its reference's side chain. Loud kicks at the fast settings no longer come out too bright between 1 and
+    3 kHz.
+  - VCA averages in the log domain at the host rate, as its reference does. OVERSAMPLING only affects DRIVE there, and
+    is greyed out while DRIVE is off.
+- **Factory presets load at the level of the track.** Vocal Presence, Modern Pop Control, Room Nuke, Rock Bass Anchor,
+  Vintage Pinned Bass, Funk Rhythm Guitar, EDM Pump, Classic Drum Glue and Console-Style Glue also load at the depth the
+  manual describes. Several came out 20 to 40 dB too quiet, or held 11 to 23 dB of reduction where 1 to 4 was meant.
+- **Mode switches** start the entered mode at its own Mix, without the old mode's Auto Makeup and without audio left
+  from its last use. Auto Makeup no longer stays low for several seconds after playback starts.
+- **Fewer clicks.** MID-SIDE, MULTIBAND's band buttons and DRIVE's curve fade when they change. Output, input and
+  make-up gains and DRIVE's AMOUNT ramp over 20 ms, so typed values and automation do not click.
+- **TRUE PEAK** reads tones at their real peak (it read 2.1 to 2.3 dB high), and is greyed out where a mode does not
+  use it. An external key no longer opens the wrong MULTIBAND bands with it on.
+- **Sidechain.** The sidechain EQ's shelves act in FET BLACK, FET BLUE and STUDIO VCA on the track's own signal too. An
+  external key reaches OPTO and both FETs together with the audio; at 2X and 4X it acted up to 33 samples early.
+- **FET BLACK's TRANSIENT** eases the reduction only. It no longer deepens it after a hit or ripples on low notes.
+- **DIGITAL and MULTIBAND** no longer clip above full scale, and DIGITAL reads its key alike in every channel layout at
+  2X and 4X. DRIVE HARD no longer gets quieter past full scale.
+- **Typing and right-clicking.** Knobs take text such as "-18 dB", "8:1" or a decimal comma, and a right click during a
+  drag no longer leaves automation recording open. The preset list refreshes when it opens.
+- **LV2 hosts with small event buffers** no longer print a line every block.
+- **CLAP and AU reset.** A host reset clears the compressor and delay lines in place. CLAP no longer
+  asks the host to restart the plug-in at the beginning of a bounce.
+- **SC Listen on session recall.** When the host restores the switch before the first audio block,
+  monitoring starts on the selected signal. Switching during playback still crossfades.
+- **Mono AU tracks with a stereo key.** Invalid samples on one side of the key no longer produce a loud
+  spike in SC Listen or silence the other side.
+- **LV2 factory presets** now leave Bypass and unrelated settings alone when selected in the host.
+- **Reset and automation.** Preparing the compressor again at the same rate clears old audio. A reset
+  after selecting a new mode starts the gain reduction needles at rest. Mix and Auto Makeup now reach
+  their final values even when the last few steps used to round away.
 - **Settings drawer.** SETTINGS, at the right end of the new mode row, opens a drawer with the 18 settings that
   were only reachable from your host's automation list: External Key, SC Listen and the sidechain EQ; Oversampling,
   True Peak and its quality, and Analog Noise; Stereo Link and Link Mode; Drive and its amount; the Lookahead for
@@ -65,12 +230,11 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 - **FET Attack and Release read as their dials in your host.** Hosts showed them in milliseconds that were not
   times (Release "50 ms" was the slowest setting, about a second); AU, VST3 and CLAP hosts now show the same 1 to 7
   readings as the face, 7 the fastest, and take typed dial readings. LV2 hosts still show plain numbers.
-- **The FET factory presets do what their names say.** Vocal Presence, Modern Pop Control, Room Nuke, Rock Bass
-  Anchor, Funk Rhythm Guitar and EDM Pump all loaded with slow attack and release dials (about Attack 2, Release 1
-  to 2), so Room Nuke and EDM Pump did not pump. They now set the dials they were meant to: Room Nuke at Attack 6,
-  Release 7, for example.
-- **Closing a plugin window no longer risks a crash in AU hosts.** A host that removed the plugin while keeping its
-  window could crash or misbehave a moment later. [check: the DAF fix is merged and in the release build]
+- **The FET factory presets do what their names say.** They loaded with slow attack and release dials (about Attack 2,
+  Release 1 to 2), so Room Nuke and EDM Pump did not pump. They now set the dials they were meant to: Room Nuke at
+  Attack 6, Release 7, for example.
+- **AU window handling.** Removing the plug-in while its window was still open could leave the window's
+  timer reading a deleted instance. The window now detaches when the host removes the plug-in.
 - **Digital's lookahead lines up exactly** with the latency the host is told, at 2x and 4x oversampling as well;
   before, the processed signal could sit a fraction of a sample off.
 - **The sidechain EQ's low shelf keeps its shape at very high rates** (192 kHz with oversampling, or hosts running
@@ -78,7 +242,9 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 ### Sessions
 
-- Sessions saved with any alpha open in 1.0.0.
+- Sessions saved with any alpha open in 1.0.0 with their settings. OPTO, FET BLACK, FET BLUE, VCA and BUS can reduce by
+  a different amount than before, most of all FET BLACK at ALL, FET BLUE with two buttons, and OPTO below PEAK
+  REDUCTION 30. Check the meter and trim the first knob if it matters.
 - Sessions saved in Studio FET with alpha 1 or 2 reopen in FET Black with their FET settings in AU, VST3 and CLAP
   hosts. In LV2 hosts they reopen in FET Blue.
 - Studio VCA sessions from alpha 1 and 2 load with Auto Release off, so their Release knob still sets the release.
@@ -87,39 +253,25 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 
 #### How close the measured modes are
 
-Each measured mode is checked against its reference unit on the same audio at the same settings: test signals that
-bring out one behaviour at a time (steady tones, bursts from silence, releases, trains of hits, linked stereo,
-distortion) and 30 music clips at many settings. A reading compares the gain reduction Multi-Comp 2 applies with
-the reference's or, on the distortion tests, the level of a harmonic, and it counts as a difference when the two are
-more than 1 dB apart.
+We compared the plugin with its reference units on 30 music clips, each at 37 to 220 settings per mode, at 48 kHz with
+OVERSAMPLING at 2X. Each reading is one clip at one setting, and gives the level error of the critical band that is
+furthest off. The typical reading is the median.
 
-On the music clips, every measured mode stays within 1 dB of its reference in every reading but one (FET Blue,
-1.15 dB, one reading of 1,800). The differences below show up on the test signals. Readings more than 1 dB apart,
-measured on November 3, 2026:
+| Mode | Readings | Typical | Over 1 dB | Worst |
+| --- | --- | --- | --- | --- |
+| OPTO | 1,710 | 0.08 dB | 16 | 3.4 dB |
+| FET BLACK | 3,300 | 0.02 dB | 3 | 1.2 dB |
+| FET BLUE | 6,600 | 0.03 dB | 6 | 1.3 dB |
+| VCA | 1,110 | 0.01 dB | 2 | 1.3 dB |
+| BUS | 1,890 | 0.02 dB | 1 | 1.2 dB |
+| STUDIO VCA | 1,650 | 0.04 dB | 0 | 1.0 dB |
 
-- **VCA:** none (0 of 13,192 test readings at five sample rates, 0 of 270 music readings).
-- **Studio VCA:** none (0 of 540 music readings, and no test trace over).
-- **Bus:** 2, one moment read on both channels. In the first millisecond of an attack from silence, at 10:1 with
-  the 0.1 ms attack, Multi-Comp 2 reduces about 1.4 dB less than its reference. Music: 0 of 1,020.
-- **FET Black:** 14. Music: 0 of 1,320.
-  - With the All button in, the reference recovers from a heavy hit within about 20 ms, while Multi-Comp 2 still
-    holds about 2 dB of gain reduction 50 ms after it (4 readings). After a train of bursts at 12:1 it is 1.02 dB
-    off 200 ms after the last one (1 reading).
-  - On some test tones, the level of a distortion harmonic differs by more than 1 dB (7 of 156 readings; the worst,
-    the fifth harmonic of 100 Hz near the knee, by 3.2 dB).
-  - In the first quarter of a millisecond of an attack, two readings are 1.14 and 1.01 dB off.
-- **FET Blue:** 13, all one behaviour. Right after a very short hit at the fastest Release settings it holds more
-  gain reduction than its reference for a moment: about 1 to 2.5 dB, some 50 ms after a 20 ms hit. Music: 1 of 1,800
-  (1.15 dB).
-- **Opto:** 103. Music: none of 210.
-  - 88 readings on low tones at the Limit setting, almost all with the channels linked and their zero crossings
-    apart (the same low tone on both channels with one of them shifted in phase, or a low tone with a mid tone
-    above it). Multi-Comp 2 mostly reduces more, by up to 1.7 dB: each of its linked channels lights the opto cell
-    at its own zero crossings, and the reference does not double up like that.
-  - 7 readings after very short bursts of about 1 ms: Multi-Comp 2 reduces up to 1.9 dB less.
-  - 2 readings on the peakiest test signals: up to 1.4 dB less reduction.
-  - 4 distortion readings: a harmonic's level differs by up to 1.85 dB.
-  - 2 readings just over the line (1.007 and 1.0002 dB).
+- **OPTO.** The worst is a kick drum clip with GAIN at maximum. The other 15 are in treble 84 to 107 dB below full
+  scale, ten of them on kick drums and five with PEAK REDUCTION at 17.5. A loud 1 kHz tone out of silence is within
+  0.5 dB from its first millisecond. A 5 kHz tone near full scale is reduced up to 1.2 dB too much.
+- **FET BLUE.** All 6 are with two RATIO buttons pressed, five of them with ATTACK at SLO, in quiet treble.
+- **FET BLACK.** All 3 are on one kick drum clip, two at ALL and one at 12:1. The fifth harmonic of a 100 Hz tone is up
+  to 0.46 dB off, 91 dB below the tone.
 
 #### Other known issues
 

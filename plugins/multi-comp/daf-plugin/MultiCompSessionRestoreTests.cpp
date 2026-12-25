@@ -1420,10 +1420,14 @@ int main(int argc, char** argv)
 {
     if (argc != 3)
     {
-        std::fprintf(stderr, "usage: %s --vst3|--clap|--au <plugin binary>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s --vst3|--clap|--au|--vst3-quit|--clap-quit <plugin binary>\n", argv[0]);
         return 2;
     }
     const std::string flag = argv[1];
+    // A scanner, or a host that quits in a hurry, reads the factory and ends without the format's shutdown call: the
+    // process must still end cleanly, so the format is left alive.
+    if (flag == "--vst3-quit") return (new Vst3Format(argv[2]))->ok() ? 0 : 1;
+    if (flag == "--clap-quit") return (new ClapFormat(argv[2]))->ok() ? 0 : 1;
     if (flag == "--vst3")
     {
         Vst3Format format(argv[2]);
