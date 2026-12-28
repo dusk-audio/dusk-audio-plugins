@@ -1,5 +1,5 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see repository LICENSE).
-// Exercise the built successors' complete saved-input boundary through CLAP.
+// Exercise both desktop plugins' parameter metadata and saved inputs through CLAP.
 #include <clap/entry.h>
 #include <clap/plugin.h>
 #include <clap/factory/plugin-factory.h>
@@ -100,7 +100,7 @@ int main(int argc, char** argv)
     auto* entry = module ? static_cast<const clap_plugin_entry_t*>(dlsym(module, "clap_entry")) : nullptr;
 #endif
     const bool initialized = entry && entry->init(argv[1]);
-    check(initialized, "actual successor CLAP library initializes");
+    check(initialized, "CLAP library initializes");
     if (!initialized) return 1;
     auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
     if (!factory) return 1;
@@ -111,7 +111,27 @@ int main(int argc, char** argv)
     auto* params = static_cast<const clap_plugin_params_t*>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
     auto* state = static_cast<const clap_plugin_state_t*>(plugin->get_extension(plugin, CLAP_EXT_STATE));
     check(params && state && params->count(plugin) == PARAM_COUNT, "actual parameter and state interfaces retain the complete ABI");
-    if (!params || !state) return 1;
+    if (!params || !state || params->count(plugin) != PARAM_COUNT) return 1;
+    for (unsigned i = 0; i < PARAM_COUNT; ++i)
+    {
+        clap_param_info_t info{};
+        const auto expected = i < inputParameterCount ? CLAP_PARAM_IS_AUTOMATABLE : CLAP_PARAM_IS_READONLY;
+        check(params->get_info(plugin, i, &info) && info.id == i && !std::strcmp(info.name, parameterSpecs[i].name)
+              && info.min_value == 0 && info.max_value == parameterSpecs[i].maximum
+              && info.default_value == parameterSpecs[i].initial
+              && (info.flags & (CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_READONLY)) == expected,
+              "CLAP exposes five automatable inputs and five read-only detection outputs in order");
+    }
+    // Probe every output through the host API, including the spelled C4 code.
+    constexpr double probes[] = {1, 1, 1, 2, 121};
+    constexpr const char* labels[] = {"C", "maj", "C", "1st", "C4"};
+    static_assert(std::size(probes) == PARAM_COUNT - inputParameterCount && std::size(labels) == std::size(probes));
+    for (unsigned i = 0; i < std::size(probes); ++i)
+    {
+        char text[256]{};
+        check(params->value_to_text(plugin, inputParameterCount + i, probes[i], text, sizeof(text))
+              && !std::strcmp(text, labels[i]), "CLAP formats the detection outputs as named choices and chord labels");
+    }
     auto values = [&] {
         InputValues result{};
         for (unsigned i=0; i<inputParameterCount; ++i) {
@@ -175,6 +195,6 @@ int main(int argc, char** argv)
 #else
     dlclose(module);
 #endif
-    std::printf("Successor CLAP state: %d checks, %d failures\n",checks,failures);
+    std::printf("Chord Analyzer CLAP state: %d checks, %d failures\n",checks,failures);
     return failures?1:0;
 }
