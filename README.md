@@ -71,15 +71,22 @@ Universal EQ with multiple modes:
 - Interactive graphic display with draggable points
 - HQ mode with 2x oversampling
 
-### Chord Analyzer - RELEASED
+### Chord Analyzer 1.x - RELEASED
 Real-time MIDI chord detection and music theory analysis:
 - 45 chord patterns (triads, 7ths, extended, altered, sus, add)
 - Roman numeral analysis in any key (major and minor)
 - Harmonic function labels (Tonic, Subdominant, Dominant)
 - Inversion detection with slash notation
 - 3-tier chord suggestions (Basic, Intermediate, Advanced)
-- Session recording with JSON export
-- Two versions: instrument (FL Studio, Ableton) and FX (Reaper, Bitwig, Logic, Cubase, LV2)
+- Session recording and MIDI export
+- [Chord Analyzer and Chord Analyzer MIDI](manuals/chord-analyzer.md) for instrument and MIDI effect slots
+
+### Chord Analyzer 2 - IN DEVELOPMENT
+
+[Chord Analyzer 2 and Chord Analyzer MIDI 2](manuals/chord-analyzer-2.md) use
+DAF and have their own plugin IDs. Both generations can be installed side by
+side. Keep the 1.x plugins installed to reopen projects that use them.
+Both builds share the [headless LV2](plugins/chord-analyzer/lv2/README.md).
 
 ### Convolution Reverb - IN DEVELOPMENT
 Zero-latency IR-based reverb:
@@ -193,7 +200,7 @@ cmake --build . --target FourKEQ_All
 cmake --build . --target MultiComp_All
 cmake --build . --target TapeMachine_All
 cmake --build . --target MultiQ_All
-cmake --build . --target ChordAnalyzer_All
+cmake --build . --target ChordAnalyzer_All ChordAnalyzerMIDI_All
 cmake --build . --target SpectrumAnalyzer_All
 
 # Pre-release / in development
@@ -203,9 +210,14 @@ cmake --build . --target TapeEcho_All
 cmake --build . --target DuskAmp_All
 ```
 
-The DAF-based plugins use standalone builds rather than the top-level JUCE build:
+Configure DAF plugins separately from the repository root.
 
 ```bash
+# Chord Analyzer 2 and Chord Analyzer MIDI 2
+cmake -S plugins/chord-analyzer/daf-plugin -B build-chord-analyzer-daf \
+  -DCMAKE_BUILD_TYPE=Release -DDUSK_DAF_INSTALL_LOCAL=OFF
+cmake --build build-chord-analyzer-daf --config Release -j8
+
 # TapeMachine 2
 cmake -S plugins/TapeMachine/daf-plugin -B plugins/TapeMachine/daf-plugin/build -G Ninja
 cmake --build plugins/TapeMachine/daf-plugin/build

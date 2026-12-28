@@ -179,6 +179,7 @@ jobs:
           # name  : human display name
           # tag   : release tag PREFIX (version is the suffix)
           # asset : release/website asset base (asset zip = <asset>-<os>.zip)
+          # manual: optional website slug for products sharing a manual
           cat > registry.json <<'JSON'
           [
             {"key":"tapemachine-2","dir":"plugins/TapeMachine/daf-plugin","base":"tapemachine-2","project":"TapeMachine2DAF","au":"DsTM","uri":"https://dusk-audio.github.io/plugins/tapemachine-2","name":"TapeMachine 2","tag":"tapemachine-2-v","asset":"tapemachine-2"},
@@ -189,7 +190,7 @@ jobs:
             ,{"key":"duskverb-2","dir":"plugins/DuskVerb/daf-plugin","base":"duskverb-2","project":"DuskVerb2DAF","au":"DsDv","uri":"https://dusk-audio.github.io/plugins/duskverb-2","name":"DuskVerb 2","tag":"duskverb-2-v","asset":"duskverb-2"}
             ,{"key":"ring-out","dir":"plugins/ring-out/daf-plugin","base":"ring-out","project":"RingOutDAF","au":"DsRO","uri":"https://dusk-audio.github.io/plugins/ring-out","name":"Ring Out","tag":"ring-out-v","asset":"ring-out"}
             ,{"key":"chord-analyzer-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-2","project":"ChordAnalyzerDAF","au":"DsCA","au_type":"aumu","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-2","name":"Chord Analyzer 2","tag":"chord-analyzer-2-v","asset":"chord-analyzer-2"}
-            ,{"key":"chord-analyzer-midi-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-midi-2","project":"ChordAnalyzerDAF","au":"DsCM","au_type":"aumi","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-midi-2","name":"Chord Analyzer MIDI 2","tag":"chord-analyzer-midi-2-v","asset":"chord-analyzer-midi-2"}
+            ,{"key":"chord-analyzer-midi-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-midi-2","project":"ChordAnalyzerDAF","au":"DsCM","au_type":"aumi","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-midi-2","name":"Chord Analyzer MIDI 2","tag":"chord-analyzer-midi-2-v","asset":"chord-analyzer-midi-2","manual":"chord-analyzer-2"}
           ]
           JSON
 
@@ -325,6 +326,7 @@ jobs:
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       PLUGIN_URI: ${{ matrix.plugin.uri }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
@@ -608,12 +610,11 @@ jobs:
           # the website repo's main branch; /release-plugin regenerates it on every
           # tag so it tracks the released version. Missing PDF is non-fatal (a brand-
           # new plugin without a published manual yet must not block the release).
-          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$MANUAL_SLUG" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2
           zip -r "${STAGE}.zip" "${STAGE}"
 
-      # The retained native headless product has its own download, as in the
-      # legacy release pipeline. Only the instrument job owns these two assets.
+      # Only the instrument job packages the separate headless download.
       - name: Package and verify retained headless LV2 (linux)
         if: matrix.plugin.key == 'chord-analyzer-2'
         working-directory: ${{ env.PLUGIN_DIR }}
@@ -666,6 +667,7 @@ jobs:
       PLUGIN_DIR: ${{ matrix.plugin.dir }}
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
@@ -831,7 +833,7 @@ jobs:
           # the website repo's main branch; /release-plugin regenerates it on every
           # tag so it tracks the released version. Missing PDF is non-fatal (a brand-
           # new plugin without a published manual yet must not block the release).
-          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$MANUAL_SLUG" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2
           zip -r "${STAGE}.zip" "${STAGE}"
 
@@ -850,8 +852,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # The retained native headless product has its own download, as in the
-      # legacy release pipeline. Only the instrument job owns these two assets.
+      # Only the instrument job packages the separate headless download.
       - name: Package and verify retained headless LV2 (linux-arm64)
         if: matrix.plugin.key == 'chord-analyzer-2'
         working-directory: ${{ env.PLUGIN_DIR }}
@@ -893,6 +894,7 @@ jobs:
       PLUGIN_DIR: ${{ matrix.plugin.dir }}
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
       AU_SUBTYPE: ${{ matrix.plugin.au }}
       AU_TYPE: ${{ matrix.plugin.au_type || 'aufx' }}
@@ -1126,7 +1128,7 @@ jobs:
           # the website repo's main branch; /release-plugin regenerates it on every
           # tag so it tracks the released version. Missing PDF is non-fatal (a brand-
           # new plugin without a published manual yet must not block the release).
-          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$MANUAL_SLUG" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2 -type d
           # ditto preserves macOS bundle metadata better than zip
           ditto -c -k --keepParent "${STAGE}" "${STAGE}.zip"
@@ -1162,6 +1164,7 @@ jobs:
       PLUGIN_DIR: ${{ matrix.plugin.dir }}
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
     steps:
       - name: Checkout plugins repo
@@ -1304,7 +1307,7 @@ jobs:
           $refs = @($env:MANUAL_REF, 'main') | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._/-]*$' } | Select-Object -Unique
           $bundled = $false
           foreach ($ref in $refs) {
-            $manualUrl = "https://raw.githubusercontent.com/dusk-audio/dusk-audio.github.io/$ref/assets/manuals/$env:ASSET-manual.pdf"
+            $manualUrl = "https://raw.githubusercontent.com/dusk-audio/dusk-audio.github.io/$ref/assets/manuals/$env:MANUAL_SLUG-manual.pdf"
             try {
               Invoke-WebRequest -Uri $manualUrl -OutFile "$stage/$env:ASSET-manual.pdf" -ErrorAction Stop
               Write-Host "bundled $env:ASSET-manual.pdf from website $ref"

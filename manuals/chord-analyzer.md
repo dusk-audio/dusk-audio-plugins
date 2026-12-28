@@ -1,13 +1,15 @@
 ---
 slug: chord-analyzer
 version: 1.3.0
-last_updated: 2026-09-21
+last_updated: 2026-12-28
 tagline: Real-time MIDI chord detection with theory and inversion display
 ---
 
 # Chord Analyzer
 
 ## Overview
+
+This chapter covers Chord Analyzer 1.x and Chord Analyzer MIDI 1.x. Keep these plugins installed to reopen projects that use them.
 
 ![Chord Analyzer main UI showing a detected chord](screenshots/chord-analyzer/01-main-ui.png)
 
