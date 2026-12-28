@@ -49,9 +49,11 @@ The build installs into the user plugin folders only when configured with
 | BYPASS (`bypass`) | off / on | off | host bypass |
 
 Read-only outputs for host meters: `in_level` and `out_level` (peak, -120 ..
-+6 dBFS), `ess_reduction` and `hi_reduction` (0 .. 12 dB). Parameter indices
-are append-only. Host values are in dB, Hz and ms over linear ranges; the
-editor's knobs taper the frequencies and ATTACK logarithmically.
++6 dBFS), `ess_reduction` (the cut in the middle of the sibilance band, 0 when
+ESS FREQ is at or above HI FREQ) and `hi_reduction` (the cut above HI FREQ),
+both 0 .. 12 dB. Parameter indices are append-only. Host values are in dB, Hz
+and ms over linear ranges; the editor's knobs taper the frequencies and ATTACK
+logarithmically.
 
 In the editor, the band edges drag on the graph by their pills or lines (Shift
 for fine, double-click restores the default), and the THRESHOLD marker drags
@@ -69,8 +71,12 @@ DETECT lights while the gate is open.
 2. Detector, per channel: body is a 4th-order Butterworth low-pass at 1.2 kHz;
    the sibilance band a 4th-order high-pass at ESS FREQ then a 4th-order
    low-pass at HI FREQ; the HI band a 4th-order high-pass at HI FREQ. Peak
-   followers rise at once and fall with a 2 ms time constant. A stereo
-   instance takes the louder channel of each follower.
+   followers rise at once and fall with a time constant of 10 ms on the body
+   and 2 ms on the sibilance band. The body's is the longer one so that its
+   level holds between the cycles of a low voice: at 2 ms the gate opened and
+   shut at the pitch under a louder body. A longer one hides the start of an S
+   behind the vowel before it. A stereo instance takes the louder channel of
+   each follower.
 3. Gate: opens when the band is above the body and above THRESHOLD; closes
    when the band falls 3 dB under the body, or when band and body are both
    under THRESHOLD; holds otherwise. A one-pole with time constant ATTACK
@@ -97,8 +103,9 @@ DETECT lights while the gate is open.
    `prepare()` does. Without it DAF answers a CLAP reset with a restart
    request. REAPER resets at the start of every render and serviced that
    request seconds into it: a 6 to 30 ms glitch in every bounce.
-7. Guards: non-finite input reads as silence; an output beyond 1e6 or NaN is
-   muted and the filter state cleared.
+7. Guards: an input sample that is non-finite or at or above +60 dBFS reads as
+   silence, bypassed or not (`DuskInputGuard.hpp`); an output beyond 1e6 or NaN
+   is muted and the filter state cleared.
 
 ## State
 
@@ -117,12 +124,14 @@ values out of range are clamped.
 ## Tests
 
 - `core/tests/DeEsserDSPTest.cpp`: silence, pass band at 44.1/48/96 kHz,
-  sibilance cut against the designed curve, threshold, body masking, HI band,
+  sibilance cut against the designed curve, threshold, body masking from 60 Hz
+  up, an S right after a vowel, HI band,
   crossed edges, listen, bypass (bit-exact, latency late, latency constant),
   history independence (settled glides, a LISTEN toggle and a reset each leave
   the output bit-identical to a freshly prepared engine), oversampler latency,
   stereo link, mono against stereo left (bit-exact), block-size invariance
-  (bit-exact), non-finite input, attack time constant, per-rate timing.
+  (bit-exact), non-finite and oversized input, attack time constant, per-rate
+  timing.
 - `daf-plugin/tests/DeEsserPresetTest.cpp`: parameter table invariants and the
   preset reader (CRLF, missing, duplicate, junk, NaN, clamping).
 - Shared fleet tests: VST3 and CLAP output parameters, editor drag, resize.

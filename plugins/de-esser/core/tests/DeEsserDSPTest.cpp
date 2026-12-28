@@ -235,6 +235,49 @@ void testBodyMasks()
     const std::vector<float> body = tone(48000.0, 300.0, -3.0, (int)(1.5 * 48000.0), 0.3);
     checkNear(toneGainDb(s, 48000.0, 6000.0, -12.0, &body), 0.0, 0.05,
               "sibilance under a louder body band is left alone");
+
+    // At any pitch: the body level must hold from one cycle to the next, or the
+    // gate opens between them.
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+        for (double pitch : { 60.0, 80.0, 100.0, 150.0, 250.0 })
+        {
+            const std::vector<float> low = tone(fs, pitch, -6.0, (int)(1.5 * fs), 0.3);
+            char what[128];
+            std::snprintf(what, sizeof(what), "%.0f Hz: sibilance 6 dB under a %.0f Hz body is left alone", fs, pitch);
+            checkNear(toneGainDb(s, fs, 6000.0, -12.0, &low), 0.0, 0.05, what);
+        }
+}
+
+// The other side of that: the body of a vowel must let go in time for the S that
+// follows it. A 150 Hz body at -6 dBFS turns into a 6 kHz tone 6 dB quieter.
+void testSibilantAfterBody()
+{
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+    {
+        DeEsserDSP dsp;
+        dsp.prepare(fs);
+        const int n = (int)fs, change = n / 2;
+        const std::vector<float> body = tone(fs, 150.0, -6.0, n), ess = tone(fs, 6000.0, -12.0, n);
+        int opened = -1;
+        bool shutBefore = true;
+        for (int i = 0; i < n && opened < 0; ++i)
+        {
+            const float x = i < change ? body[(size_t)i] : ess[(size_t)i];
+            const float* in[1] = { &x };
+            float y = 0.0f;
+            float* out[1] = { &y };
+            dsp.processBlock(in, out, 1, 1);
+            if (i < change) shutBefore = shutBefore && dsp.gateAmount() == 0.0f;
+            else if (dsp.gateAmount() >= 0.5f) opened = i;
+        }
+        char what[128];
+        std::snprintf(what, sizeof(what), "%.0f Hz: the gate stays shut on the body alone", fs);
+        check(shutBefore, what);
+        const double ms = opened < 0 ? 1.0e3 : (opened - change) * 1000.0 / fs;
+        std::snprintf(what, sizeof(what), "%.0f Hz: an S 6 dB under the vowel before it is caught within 10 ms (%.2f ms)", fs, ms);
+        check(ms < 10.0, what);
+        std::printf("  %6.0f Hz: S after a vowel caught in %.2f ms\n", fs, ms);
+    }
 }
 
 void testHiBand()
@@ -266,14 +309,42 @@ void testCrossedFrequencies()
               "HI FREQ below ESS FREQ: the HI cut starts at ESS FREQ");
 }
 
+// What the reduction meters read, against the response of the main path.
 void testBandReduction()
 {
+    const auto reduction = [](float essFreq, float hiFreq, float gate, float& ess, float& hi) {
+        de::MainPathSettings m;
+        m.essFreqHz = essFreq;
+        m.hiFreqHz = hiFreq;
+        m.essDepthDb = 10.0f;
+        m.hiCutDb = 3.0f;
+        duskaudio::BiquadCoeffsDouble c[de::kMainSections];
+        DeEsserDSP::designMainPath(m, 96000.0, c);
+        ess = DeEsserDSP::essReductionDb(c, m, 96000.0, gate);
+        hi = DeEsserDSP::hiReductionDb(m, gate);
+    };
     float ess = 0.0f, hi = 0.0f;
-    DeEsserDSP::bandReductionDb(1.0f, 10.0f, 3.0f, ess, hi);
-    checkNear(ess, 10.0, 1.0e-4, "band reduction at full gate: ESS");
+    reduction(4000.0f, 9000.0f, 1.0f, ess, hi);
+    checkNear(ess, 10.0, 0.05, "band reduction at full gate: ESS");
     checkNear(hi, 3.0, 1.0e-4, "band reduction at full gate: HI");
-    DeEsserDSP::bandReductionDb(0.0f, 10.0f, 3.0f, ess, hi);
+    reduction(4000.0f, 9000.0f, 0.0f, ess, hi);
     check(ess == 0.0f && hi == 0.0f, "band reduction at a shut gate is zero");
+
+    // The shelves cannot reach ESS DEPTH in a narrow band, and cut nothing in
+    // a closed one: the meter must not claim the full depth there.
+    Settings narrow;
+    narrow.essFreq = 8000.0f;
+    narrow.hiFreq = 8500.0f;
+    reduction(narrow.essFreq, narrow.hiFreq, 1.0f, ess, hi);
+    checkNear(ess, -designResponseDb(narrow, 48000.0, std::sqrt(8000.0 * 8500.0), 1.0), 1.0e-4,
+              "a narrow ESS band reads the cut it gets");
+    check(ess < 6.0f, "and that is well short of ESS DEPTH");
+    for (float hiFreq : { 12000.0f, 5000.0f })
+    {
+        reduction(12000.0f, hiFreq, 1.0f, ess, hi);
+        check(ess == 0.0f, "a closed ESS band reads no ESS reduction");
+        checkNear(hi, 3.0, 1.0e-4, "and the HI reduction is unchanged");
+    }
 }
 
 void testListen()
@@ -514,6 +585,26 @@ void testNonFiniteInput()
     check(rmsDb(outL, 24000, 48000) > -40.0, "and the engine keeps working afterwards");
 }
 
+// A finite sample at or above +60 dBFS is not audio either. Let through, one
+// sample at 1e12 came out of the oversampler as a burst of 1e6.
+void testOversizedInput()
+{
+    for (bool bypassed : { false, true })
+        for (float spike : { 1024.0f, 1.0e6f, 1.0e12f, 3.0e38f })
+        {
+            DeEsserDSP dsp;
+            dsp.setBypass(bypassed);
+            dsp.prepare(48000.0);
+            std::vector<float> x = tone(48000.0, 1000.0, -12.0, 48000), outL, outR;
+            x[1000] = spike;
+            run(dsp, x, x, outL, outR);
+            float peak = 0.0f;
+            for (float v : outL) peak = std::max(peak, std::isfinite(v) ? std::fabs(v) : 1.0e9f);
+            check(peak < 0.5f, "an oversized input sample is silence, bypassed or not");
+            check(rmsDb(outL, 24000, 48000) > -20.0, "and the engine keeps working afterwards");
+        }
+}
+
 void testAttackTime()
 {
     // ATTACK is the time constant of the gate: from a shut gate to 63 % of the
@@ -658,6 +749,7 @@ int main()
     testSibilantCut();
     testThreshold();
     testBodyMasks();
+    testSibilantAfterBody();
     testHiBand();
     testCrossedFrequencies();
     testBandReduction();
@@ -671,6 +763,7 @@ int main()
     testMonoMatchesStereo();
     testBlockSizeInvariance();
     testNonFiniteInput();
+    testOversizedInput();
     testAttackTime();
     testRates();
 

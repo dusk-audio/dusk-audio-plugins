@@ -176,8 +176,17 @@ public:
     //--- duskdaf::ParamHost --------------------------------------------------------
     // DuskPanel::knob reports knob travel (0..1). Every other write in this
     // editor goes through sendParam() in host units.
-    void beginEdit(uint32_t idx) override { editParameter(idx, true); }
-    void endEdit(uint32_t idx) override   { editParameter(idx, false); }
+    void beginEdit(uint32_t idx) override
+    {
+        openKnobEdit = (int)idx;
+        editParameter(idx, true);
+    }
+    void endEdit(uint32_t idx) override
+    {
+        if (openKnobEdit == (int)idx)
+            openKnobEdit = -1;
+        editParameter(idx, false);
+    }
     void setParam(uint32_t idx, float travel) override
     {
         if (idx >= kParamCount || !std::isfinite(travel))
@@ -229,13 +238,15 @@ public:
         scanUserPresets();
     }
 
-    // An editor closed while a handle or the THRESHOLD marker is held never
-    // sees the button come up: close the host gesture here, or the host leaves
-    // the parameter in touch / write.
+    // An editor closed while a knob, a handle or the THRESHOLD marker is held
+    // never sees the button come up: close the host gesture here, or the host
+    // leaves the parameter in touch / write.
     ~DeEsserUI() override
     {
         if (openGesture >= 0)
             editParameter((uint32_t)openGesture, false);
+        if (openKnobEdit >= 0)
+            editParameter((uint32_t)openKnobEdit, false);
     }
 
 protected:
@@ -1176,10 +1187,10 @@ private:
         drawMeter(dl, "##outmeter", outMeter, 990, kBarY0, 1006, kBarY1, "OUT");
 
         // Gain reduction, ESS and HI bands, from 0 at the top down to DEPTH's range.
-        float essDb = 0.0f, hiDb = 0.0f;
+        // The graph card, drawn first, has the sections of the current settings.
         const float g = values[kParamBypass] >= 0.5f ? 0.0f : gateShown;
-        DeEsserDSP::bandReductionDb(g, values[kParamEssDepth], hiCutDb(), essDb, hiDb);
-        const float red[2] = { std::max(0.0f, essDb), std::max(0.0f, hiDb) };
+        const float red[2] = { DeEsserDSP::essReductionDb(curveSections, curveSettings, curveRate, g),
+                               std::max(0.0f, DeEsserDSP::hiReductionDb(curveSettings, g)) };
         constexpr float kGrX0 = 933.0f, kGrX1 = 965.0f, kGrMid = 0.5f * (kGrX0 + kGrX1);
         ImGui::SetCursorScreenPos(P(kGrX0, kBarY0));
         ImGui::InvisibleButton("##grbars", ImVec2((kGrX1 - kGrX0) * s, (kBarY1 - kBarY0) * s));
@@ -1445,6 +1456,7 @@ private:
 
     // Direct editing.
     int openGesture = -1;      // parameter whose host gesture a drag holds open
+    int openKnobEdit = -1;     // the same, for a knob drawn by DuskPanel
     int dragHandle = -1;       // band edge being dragged
     int lastHandle = 0;        // the edge dragged last (wins a tie)
     int hoverHandle = -1;

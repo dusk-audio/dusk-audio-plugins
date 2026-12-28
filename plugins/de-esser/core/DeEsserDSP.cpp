@@ -7,6 +7,7 @@
 #include "DeEsserDSP.hpp"
 
 #include "DuskDenormals.hpp"
+#include "DuskInputGuard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -148,14 +149,24 @@ double DeEsserDSP::mainPathResponseDb(const BiquadCoeffsDouble sections[kMainSec
     return 20.0 * std::log10(std::max(std::abs(total), 1.0e-12));
 }
 
-void DeEsserDSP::bandReductionDb(float gate, float essDepth, float hiCut,
-                                 float& essDb, float& hiDb) noexcept
+float DeEsserDSP::essReductionDb(const BiquadCoeffsDouble sections[kMainSections],
+                                 const MainPathSettings& s, double fs, float gate) noexcept
+{
+    const double essHz = designHz(fs, (double)s.essFreqHz);
+    const double hiHz  = designHz(fs, (double)s.hiFreqHz);
+    if (gate <= 0.0f || hiHz <= essHz)
+        return 0.0f;
+    const double g = std::min((double)gate, 1.0);
+    return (float)std::max(0.0, -mainPathResponseDb(sections, fs, std::sqrt(essHz * hiHz), g));
+}
+
+float DeEsserDSP::hiReductionDb(const MainPathSettings& s, float gate) noexcept
 {
     const double g = std::clamp((double)gate, 0.0, 1.0);
-    const double perEss = 1.0 + g * (std::pow(10.0, -(double)essDepth / (20.0 * kShelfSections)) - 1.0);
-    const double perHi  = 1.0 + g * (std::pow(10.0, ((double)essDepth - (double)hiCut) / (20.0 * kShelfSections)) - 1.0);
-    essDb = (float)(-20.0 * kShelfSections * std::log10(perEss));
-    hiDb  = (float)(-20.0 * kShelfSections * std::log10(perEss * perHi));
+    const double essDepth = (double)s.essDepthDb, hiCut = (double)s.hiCutDb;
+    const double perEss = 1.0 + g * (std::pow(10.0, -essDepth / (20.0 * kShelfSections)) - 1.0);
+    const double perHi  = 1.0 + g * (std::pow(10.0, (essDepth - hiCut) / (20.0 * kShelfSections)) - 1.0);
+    return (float)(-20.0 * kShelfSections * std::log10(perEss * perHi));
 }
 
 float DeEsserDSP::toDb(float lin) noexcept
@@ -174,7 +185,8 @@ void DeEsserDSP::prepare(double newSampleRate) noexcept
         c.os.setFactor(factor);
     latencySamples.store((int)chans[0].os.latency(), kRelaxed);
 
-    followerDecay = (float)std::exp(-1.0 / (kFollowerReleaseMs * 1.0e-3 * processRate));
+    bodyDecay = (float)std::exp(-1.0 / (kBodyReleaseMs * 1.0e-3 * processRate));
+    essDecay  = (float)std::exp(-1.0 / (kEssReleaseMs * 1.0e-3 * processRate));
     attackForCoeff = -1.0f;   // recomputed for the new rate on the next block
 
     const double controlRate = sampleRate / kControlInterval;
@@ -346,8 +358,10 @@ void DeEsserDSP::processBlock(const float* const* inputs, float* const* outputs,
         float phases[kMaxChannels][4];
         for (int c = 0; c < nCh; ++c)
         {
-            const float x = inputs[c][n];
-            dry[c] = std::isfinite(x) ? x : 0.0f;
+            // Not audio (non-finite, or at or above +60 dBFS) is silence, on
+            // the bypass path too. Such a sample can stay finite and still
+            // come out of the oversampler near the 1e6 limit below.
+            dry[c] = audioOrSilence(inputs[c][n]);
             inPk[c] = std::max(inPk[c], std::fabs(dry[c]));
             chans[c].os.upsampleSample(dry[c], phases[c]);
         }
@@ -366,8 +380,8 @@ void DeEsserDSP::processBlock(const float* const* inputs, float* const* outputs,
                                     st.essHp[1].process(st.essHp[0].process(x))));
                 hiBand[c] = st.hiHp[1].process(st.hiHp[0].process(x));
                 essBand[c] = e;
-                st.envBody = std::max(std::fabs(b), st.envBody * followerDecay);
-                st.envEss  = std::max(std::fabs(e), st.envEss * followerDecay);
+                st.envBody = std::max(std::fabs(b), st.envBody * bodyDecay);
+                st.envEss  = std::max(std::fabs(e), st.envEss * essDecay);
                 envBody = std::max(envBody, st.envBody);
                 envEss  = std::max(envEss, st.envEss);
             }

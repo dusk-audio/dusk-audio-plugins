@@ -24,12 +24,13 @@
 // is x + g * (H(x) - x), so the gate g moves the whole shape from transparent
 // (g = 0) to the full cut (g = 1).
 //
-// Detector: a 2 ms peak follower on each band, linked across channels (the
-// louder channel decides). The gate's target switches on when the sibilance
-// band is louder than the body band AND above THRESHOLD, and off when it falls
-// more than 3 dB below the body band or both bands fall below THRESHOLD; in
-// between it holds. g follows its target with a one-pole of time constant
-// ATTACK, which also sets how fast it lets go.
+// Detector: a peak follower on each band (release 10 ms on the body, 2 ms on
+// the sibilance band), linked across channels (the louder channel decides).
+// The gate's target switches on when the sibilance band is louder than the body
+// band AND above THRESHOLD, and off when it falls more than 3 dB below the body
+// band or both bands fall below THRESHOLD; in between it holds. g follows its
+// target with a one-pole of time constant ATTACK, which also sets how fast it
+// lets go.
 //
 // Threading: setters are atomic stores (any thread); processBlock() runs on the
 // audio thread and never allocates, locks or does I/O; meters and the input
@@ -69,7 +70,12 @@ namespace deesser
     constexpr int   kShelfSections   = 6;                    // per shelf
     constexpr int   kMainSections    = 2 * kShelfSections;   // ESS shelf, then HI shelf
     constexpr float kBodyCrossoverHz = 1200.0f;
-    constexpr float kFollowerReleaseMs = 2.0f;
+    // The body follower has to carry the level of a low voice from one cycle to
+    // the next: at 2 ms it fell between the cycles, and the gate opened and shut
+    // at the pitch under a body that was louder all along. Much longer than this
+    // and the body of a vowel hides the start of the S behind it.
+    constexpr float kBodyReleaseMs = 10.0f;
+    constexpr float kEssReleaseMs  = 2.0f;
     // The sibilance band must stay within 3 dB of the body band to hold the gate.
     constexpr float kHoldRatio = 0.70710678f;
 
@@ -150,10 +156,14 @@ public:
     static double mainPathResponseDb(const BiquadCoeffsDouble sections[deesser::kMainSections],
                                      double fs, double freqHz, double gate) noexcept;
 
-    // Steady cut, as a positive dB amount, well inside the ESS band and well
-    // above HI FREQ at a given gate.
-    static void bandReductionDb(float gate, float essDepthDb, float hiCutDb,
-                                float& essDb, float& hiDb) noexcept;
+    // Meter readings: the cut at a given gate, as a positive dB amount.
+    // ESS: the response of designMainPath()'s sections for s in the middle of
+    // the band (the geometric mean of its edges), so a band too narrow for the
+    // shelves to reach ESS DEPTH reads the cut it gets, and a closed one (HI
+    // FREQ at or below ESS FREQ) reads 0. HI: well above HI FREQ.
+    static float essReductionDb(const BiquadCoeffsDouble sections[deesser::kMainSections],
+                                const deesser::MainPathSettings& s, double fs, float gate) noexcept;
+    static float hiReductionDb(const deesser::MainPathSettings& s, float gate) noexcept;
 
 private:
     static constexpr std::memory_order kRelaxed = std::memory_order_relaxed;
@@ -191,7 +201,7 @@ private:
     // Per-sample (processing rate) state.
     SmoothedValue listenMain, listenEss, listenHi;   // listen mix weights
     SmoothedValue bypassFade;                        // host rate, 1 = processing
-    float followerDecay = 0.0f;
+    float bodyDecay = 0.0f, essDecay = 0.0f;   // follower release, per sample
     float gateCoeff = 0.0f;
     float attackForCoeff = -1.0f;
     float gate = 0.0f;

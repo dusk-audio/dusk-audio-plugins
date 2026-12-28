@@ -98,15 +98,26 @@ protected:
         case kParamEssReduction:
         case kParamHiReduction:
         {
-            if (values[kParamBypass].load(std::memory_order_relaxed) >= 0.5f)
+            using duskaudio::DeEsserDSP;
+            const float gate = dsp.gateAmount();
+            if (gate <= 0.0f || values[kParamBypass].load(std::memory_order_relaxed) >= 0.5f)
                 return 0.0f;
-            const float hiCut = values[kParamHiEnabled].load(std::memory_order_relaxed) >= 0.5f
-                                    ? values[kParamHiDepth].load(std::memory_order_relaxed) : 0.0f;
-            float essDb = 0.0f, hiDb = 0.0f;
-            duskaudio::DeEsserDSP::bandReductionDb(dsp.gateAmount(),
-                                                   values[kParamEssDepth].load(std::memory_order_relaxed),
-                                                   hiCut, essDb, hiDb);
-            const float db = index == kParamEssReduction ? essDb : hiDb;
+            duskaudio::deesser::MainPathSettings m;
+            m.essFreqHz  = values[kParamEssFreq].load(std::memory_order_relaxed);
+            m.hiFreqHz   = values[kParamHiFreq].load(std::memory_order_relaxed);
+            m.essDepthDb = values[kParamEssDepth].load(std::memory_order_relaxed);
+            m.hiCutDb    = values[kParamHiEnabled].load(std::memory_order_relaxed) >= 0.5f
+                               ? values[kParamHiDepth].load(std::memory_order_relaxed) : 0.0f;
+            float db = 0.0f;
+            if (index == kParamHiReduction)
+                db = DeEsserDSP::hiReductionDb(m, gate);
+            else
+            {
+                const double rate = getSampleRate() * DeEsserDSP::processingFactorFor(getSampleRate());
+                duskaudio::BiquadCoeffsDouble sections[duskaudio::deesser::kMainSections];
+                DeEsserDSP::designMainPath(m, rate, sections);
+                db = DeEsserDSP::essReductionDb(sections, m, rate, gate);
+            }
             return std::clamp(db, kDeParams[index].min, kDeParams[index].max);
         }
         default:
