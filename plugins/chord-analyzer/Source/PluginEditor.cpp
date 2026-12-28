@@ -610,7 +610,7 @@ void ChordAnalyzerEditor::startDragForChord(const ChordInfo& chord)
 {
     if (! chord.isValid || chord.midiNotes.empty())
     {
-        showTooltip("No chord to drag — play some notes first.");
+        showTooltip(L"No chord to drag \u2014 play some notes first.");
         return;
     }
 
@@ -630,7 +630,7 @@ void ChordAnalyzerEditor::startDragForSession()
     auto session = audioProcessor.getRecordingSession();
     if (session.events.empty())
     {
-        showTooltip("No chords recorded — start recording and play a progression first.");
+        showTooltip(L"No chords recorded \u2014 start recording and play a progression first.");
         return;
     }
 
