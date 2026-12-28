@@ -69,6 +69,7 @@ CHAPTER_ORDER = [
     "tapemachine",
     "duskverb",
     "spectrum-analyzer",
+    "chord-analyzer-2",
     "chord-analyzer",
 ]
 
