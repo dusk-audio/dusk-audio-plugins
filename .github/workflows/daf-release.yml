@@ -151,7 +151,9 @@ jobs:
       contents: read
     timeout-minutes: 40
     container:
-      image: ubuntu:20.04  # glibc 2.31, matching the JUCE fleet (build.yml)
+      # glibc 2.31, matching the JUCE fleet (build.yml). A re-run takes the image from
+      # the other registry: see build-linux in daf-build.yml.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:20.04
     env:
       PLUGIN_VERSION_OVERRIDE: ${{ needs.setup.outputs.version }}
     steps:
@@ -292,7 +294,9 @@ jobs:
       contents: read
     timeout-minutes: 40
     container:
-      image: ubuntu:22.04  # glibc 2.35, matching build.yml's arm job
+      # glibc 2.35, matching build.yml's arm job. A re-run takes the image from the
+      # other registry: see build-linux in daf-build.yml.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:22.04
     env:
       PLUGIN_VERSION_OVERRIDE: ${{ needs.setup.outputs.version }}
     steps:
