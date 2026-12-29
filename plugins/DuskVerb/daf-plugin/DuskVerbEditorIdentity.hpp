@@ -10,6 +10,7 @@
 #include "DuskVerbParams.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <utility>
 
@@ -20,7 +21,7 @@ struct EditorIdentity
 {
     int         factory = -1;    // factory preset index, -1 for none
     std::string userName;        // user preset name, empty for none
-    std::string userPath;        // the library file the preset list highlights
+    std::filesystem::path userPath; // the library file the preset list highlights
     std::string userPathName;    // the name userPath was loaded or saved under
     std::string presetName;      // the factory identity the sound carries (a user preset keeps
                                  // the one it was made from); the DSP's engine config follows it
@@ -72,7 +73,7 @@ struct EditorIdentity
     // A library file was loaded or saved. The identity it carries has just been
     // adopted, and the file becomes the highlighted one. The highlight follows
     // the name, so a file that loaded without one is not highlighted.
-    void userFileOpened(std::string path)
+    void userFileOpened(std::filesystem::path path)
     {
         if (userName.empty())
         {

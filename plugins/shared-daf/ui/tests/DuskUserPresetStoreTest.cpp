@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -56,7 +57,7 @@ struct CommaDecimal : std::numpunct<char>
 struct Preset
 {
     std::string name;
-    std::string path;
+    std::filesystem::path path;
     std::string value;
 };
 
@@ -132,13 +133,13 @@ static int runContract(Publication publication)
             const auto writer = [](std::ostream& output) { output << "value=other\n"; };
             duskdaf::writeUserPreset(path.parent_path(), ".preset", "Alpha Beta", writer);
             const auto other = duskdaf::writeUserPreset(path.parent_path(), ".preset", "Alpha-Beta", writer);
-            if (!other || other.path != path.string()) throw std::runtime_error("suffix reuse failed");
+            if (!other || other.path != path) throw std::runtime_error("suffix reuse failed");
         }
     };
     const auto replacement = duskdaf::writeUserPreset(reuse, ".preset", "Alpha/Beta",
         [](std::ostream& output) { output << "value=replaced\n"; }, true);
     duskdaf::detail::testBeforeReplace = nullptr;
-    check(attempted && !deleted && replacement && replacement.path == target.string()
+    check(attempted && !deleted && replacement && replacement.path == target
               && fileContents(target) == "name=Alpha/Beta\nvalue=replaced\n",
           "a matching suffix cannot be deleted and reused during replacement");
     check(!duskdaf::deleteUserPreset(target, "Alpha-Beta") && std::filesystem::exists(target),
@@ -162,11 +163,11 @@ static int runContract(Publication publication)
               && fileContents(survivor) == "name=Alpha/Beta\nvalue=old\n",
           "a gap cannot bypass same-name overwrite protection");
     const auto resaved = saveIntoGap("Alpha/Beta", true);
-    check(resaved && resaved.path == survivor.string()
+    check(resaved && resaved.path == survivor
               && fileContents(survivor) == "name=Alpha/Beta\nvalue=new\n",
           "an authorized save updates a matching preset beyond a gap");
     const auto distinct = saveIntoGap("Alpha-Beta", false);
-    check(distinct && distinct.path == (gap / "Alpha_Beta.preset").string()
+    check(distinct && distinct.path == gap / "Alpha_Beta.preset"
               && fileContents(survivor) == "name=Alpha/Beta\nvalue=new\n",
           "a different display name can still claim the gap");
 #if defined(_WIN32)
@@ -191,7 +192,7 @@ static int runContract(Publication publication)
     ::CloseHandle(pending);
     check(!unknown && !std::filesystem::exists(occupied / "Same_Name_2.preset"),
           "replacement permission cannot create a duplicate behind an unreadable winner");
-    check(updated && updated.path == suffix.string()
+    check(updated && updated.path == suffix
               && fileContents(suffix) == "name=Same/Name\nvalue=updated\n",
           "an authorized save can update a readable matching suffix past an unreadable collision");
     check(!competing && !std::filesystem::exists(occupied / "Same_Name_2.preset")
@@ -215,7 +216,7 @@ static int runContract(Publication publication)
     check(!retry && gapStayedFree && !std::filesystem::exists(occupied / "Same_Name_2.preset")
               && fileContents(suffix) == "name=Same/Name\nvalue=updated\n",
           "an unreadable suffix also prevents a duplicate in an earlier gap");
-    check(different && different.path == path.string()
+    check(different && different.path == path
               && fileContents(path) == "name=Same-Name\nvalue=different\n",
           "a transient read conflict still lets a distinct name claim the gap");
 #endif
@@ -400,10 +401,10 @@ static int runContract(Publication publication)
 
     std::ostringstream actual;
     actual << "first=" << static_cast<bool>(first) << ','
-           << std::filesystem::path(first.path).filename().string() << ','
+           << first.path.filename().string() << ','
            << first.name << '\n';
     actual << "collision=" << static_cast<bool>(collision) << ','
-           << std::filesystem::path(collision.path).filename().string() << '\n';
+           << collision.path.filename().string() << '\n';
     actual << "overwrite=" << (overwritten.path == first.path) << ','
            << fileContents(first.path);
     actual << "stored=" << duskdaf::storedUserPresetName(first.path) << '\n';
@@ -511,7 +512,7 @@ static int sidecarsAreNotListed()
         });
     std::string listed;
     for (const auto& preset : presets)
-        listed += preset.name + " <- " + std::filesystem::path(preset.path).filename().string() + "\n";
+        listed += preset.name + " <- " + preset.path.filename().string() + "\n";
     const std::string expected = ".hidden <- _hidden.preset\nPlain <- Plain.preset\n";
     if (!dotted || !plain || listed != expected)
     {
@@ -572,7 +573,7 @@ int namesOutsideAsciiAreSaved()
             const auto saved = duskdaf::writeUserPreset(temporary.path / "presets", ".preset", name.c_str(),
                 [](std::ostream& output) { output << "value=1\n"; });
             // the file's own name: the temporary directory above it is the user's, and may be called anything
-            const std::string file = saved.path.substr(saved.path.find_last_of("/\\") + 1);
+            const std::string file = duskdaf::pathText(saved.path.filename());
             const bool ascii = !file.empty() && std::all_of(file.begin(), file.end(),
                 [](char c) { return static_cast<unsigned char>(c) < 0x80; });
             if (saved && saved.name == name && ascii) continue;
@@ -583,6 +584,98 @@ int namesOutsideAsciiAreSaved()
     std::setlocale(LC_CTYPE, restore.c_str());
     if (failures == 0) std::cout << "PASS: names outside ASCII save under every character locale\n";
     return failures != 0;
+}
+
+// The folder the platform keeps the user's settings in, moved for the length of one test.
+struct UserFolder
+{
+   #if defined(_WIN32)
+    using Text = std::wstring;
+    static constexpr const wchar_t* variable = L"APPDATA";
+    static const wchar_t* get() { return _wgetenv(variable); }
+    static void set(const Text& value) { _wputenv_s(variable, value.c_str()); } // empty: unset
+   #else
+    using Text = std::string;
+   #if defined(__APPLE__)
+    static constexpr const char* variable = "HOME";
+   #else
+    static constexpr const char* variable = "XDG_CONFIG_HOME";
+   #endif
+    static const char* get() { return std::getenv(variable); }
+    static void set(const Text& value)
+    {
+        if (value.empty()) unsetenv(variable);
+        else setenv(variable, value.c_str(), 1);
+    }
+   #endif
+    Text before;
+
+    explicit UserFolder(const std::filesystem::path& folder)
+    {
+        if (const auto* const value = get()) before = value;
+        set(folder.native());
+    }
+    ~UserFolder() { set(before); }
+};
+
+// Neither the user's folder nor a file copied into the library has to fit the Windows system code page. A file without
+// a name line is listed, and deleted, under its file name.
+int pathsOutsideTheCodePageWork()
+{
+    const std::string japanese = "\xE6\x97\xA5\xE6\x9C\xAC", polish = "Wa\xC5\x82";
+    const TempDirectory temporary;
+    const auto home = temporary.path / std::filesystem::u8path(japanese + " " + polish);
+    std::filesystem::create_directory(home);
+    const UserFolder moved(home);
+
+    std::string expected = "saved=1,1\n", listed;
+    try
+    {
+        const auto library = duskdaf::userPresetDirectory("Store Test");
+        const auto saved = duskdaf::writeUserPreset(
+            library, ".preset", "Warm", [](std::ostream& output) { output << "value=1\n"; });
+        const auto relative = saved.path.lexically_relative(home);
+        listed = "saved=" + std::to_string(bool(saved)) + ","
+               + std::to_string(!relative.empty() && *relative.begin() != "..") + "\n";
+
+        std::filesystem::create_directories(library);
+        std::vector<std::pair<std::filesystem::path, std::string>> copied{
+            {library / std::filesystem::u8path(japanese + ".preset"), japanese},
+            {library / std::filesystem::u8path(polish + ".preset"), polish}};
+       #if defined(_WIN32)
+        copied.emplace_back(library / L"\xD800.preset", "\xEF\xBF\xBD"); // half of a surrogate pair
+       #endif
+        for (const auto& [path, name] : copied) std::ofstream(path) << "value=2\n";
+
+        std::vector<Preset> presets;
+        duskdaf::scanUserPresets(library, ".preset", presets,
+            [](const std::filesystem::path& path, Preset& preset)
+            {
+                const auto stored = duskdaf::storedUserPresetName(path);
+                if (!stored.empty()) preset.name = stored;
+                return std::filesystem::exists(preset.path);
+            });
+        for (const auto& preset : presets) listed += preset.name + '\n';
+        std::vector<std::string> names{"Warm"};
+        for (const auto& entry : copied) names.push_back(entry.second);
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) expected += name + '\n';
+
+        for (const auto& [path, name] : copied)
+        {
+            listed += "deleted=" + std::to_string(duskdaf::deleteUserPreset(path, name)) + '\n';
+            expected += "deleted=1\n";
+        }
+    }
+    catch (const std::exception& error) { listed += std::string("exception: ") + error.what() + '\n'; }
+    if (listed != expected)
+    {
+        std::cerr << "FAIL: folders and files outside the system code page\nexpected:\n" << expected
+                  << "actual:\n" << listed;
+        return 1;
+    }
+    std::cout << "PASS: folders and files outside the system code page\n" << listed;
+    return 0;
 }
 
 int main()
@@ -597,5 +690,6 @@ int main()
     status |= sidecarsAreNotListed();
     status |= windowsLineEndsAreRead();
     status |= namesOutsideAsciiAreSaved();
+    status |= pathsOutsideTheCodePageWork();
     return status;
 }

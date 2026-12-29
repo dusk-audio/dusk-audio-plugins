@@ -1232,8 +1232,8 @@ private:
     void uiFileBrowserSelected(const char* filename) override
     {
         if (filename == nullptr) return;
-        const std::filesystem::path path(filename);
-        loadUserPreset({path.stem().string(), path.string()});
+        const std::filesystem::path path = std::filesystem::u8path(filename); // the dialog answers in UTF-8
+        loadUserPreset({duskdaf::pathText(path.stem()), path});
         // Import recalls the sound. Save creates a DuskVerb 2 library copy;
         // the original file remains owned by the original plugin/library.
         if (presetError_.empty()) identity_.forgetUserFile();
@@ -1351,7 +1351,7 @@ private:
     }
 
     //--- user preset library --------------------------------------------------
-    struct UserPreset { std::string name, path; };
+    struct UserPreset { std::string name; std::filesystem::path path; };
 
     static std::filesystem::path configDir()
     {
@@ -1398,7 +1398,7 @@ private:
         if (!input) { presetError_ = "Could not open this preset."; return; }
         const std::string text((std::istreambuf_iterator<char>(input)), {});
         duskverb::StateValues state;
-        const bool imported = std::filesystem::path(preset.path).extension() == ".xml";
+        const bool imported = preset.path.extension() == ".xml";
         if (!(imported ? duskverb::decodeJucePreset(text, state)
                        : duskverb::decodeUserPreset(text, state)))
         {
@@ -2030,7 +2030,8 @@ private:
     bool overwriteAccepted_ = false;
     bool deleteFailed_ = false;
     char        previewBuf_[96] = {};
-    std::string deleteName_, deletePath_;
+    std::string deleteName_;
+    std::filesystem::path deletePath_;
 
     // A/B
     duskverb::EditorState fallbackEditorState_;

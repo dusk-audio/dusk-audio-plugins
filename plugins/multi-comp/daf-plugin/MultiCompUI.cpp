@@ -1084,11 +1084,11 @@ private:
     int currentPreset = -1;
     bool defaultsActive = true;
     std::string currentUserName;
-    std::string currentUserPath;
+    std::filesystem::path currentUserPath;
     struct UserPreset
     {
         std::string name;
-        std::string path;
+        std::filesystem::path path;
         multicompp::StateValues values{};
     };
     std::vector<UserPreset> userPresets;
@@ -1585,7 +1585,7 @@ private:
         if (preset.name.empty() || encoded.empty()
             || !multicompp::decodeState(encoded, preset.values))
             return false;
-        preset.path = path.string();
+        preset.path = path;
         return true;
     }
 

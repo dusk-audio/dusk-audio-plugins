@@ -292,7 +292,7 @@ private:
         return true;
     }
 
-    void loadUserPreset(const std::string& path, const std::string& name)
+    void loadUserPreset(const std::filesystem::path& path, const std::string& name)
     {
         std::ifstream f(path);
         if (!f) return;
@@ -1201,7 +1201,7 @@ private:
     // A user preset caches its saved parameter values (indexed by param id, meters
     // excluded) so the active selection can be re-derived from the current values after a
     // project reload — see syncPresetSelection().
-    struct UserPreset { std::string name, path; float vals[kParamCount]; };
+    struct UserPreset { std::string name; std::filesystem::path path; float vals[kParamCount]; };
     std::vector<UserPreset> userPresets;
     char    saveBuf[64] = {};
     bool    saveFailed = false;   // last SAVE wrote nothing; dialog stays open

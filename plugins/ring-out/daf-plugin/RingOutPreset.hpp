@@ -15,7 +15,8 @@
 
 struct RoUserPreset
 {
-    std::string name, path;
+    std::string name;
+    std::filesystem::path path;
     float vals[kParamCount] = {};
     duskaudio::ringout::FilterTable filters;
 };
