@@ -655,7 +655,7 @@ private:
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, kChipStripScrollbar * scale);
         ImGui::BeginChild("history", {kChipStripW * scale, kChipStripH * scale}, false, ImGuiWindowFlags_HorizontalScrollbar);
-        if (view.history.empty()) ImGui::TextDisabled("Play some chords \xe2\x80\x94 recent history will appear here.");
+        if (view.history.empty()) ImGui::TextDisabled("Distinct chords appear here as you play.");
         for (std::size_t i = 0; i < view.history.size(); ++i)
         {
             if (i != 0) ImGui::SameLine();

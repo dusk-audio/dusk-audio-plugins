@@ -46,7 +46,7 @@ public:
         {
             g.setColour (ChordAnalyzerLookAndFeel::Colors::textMuted);
             g.setFont (juce::Font (juce::FontOptions (12.0f)).italicised());
-            g.drawText (L"Play some chords \u2014 recent history will appear here.",
+            g.drawText ("Play some chords. Recent history will appear here.",
                         bounds, juce::Justification::centred);
             return;
         }

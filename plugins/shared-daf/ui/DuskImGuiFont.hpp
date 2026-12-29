@@ -50,8 +50,8 @@ inline const char* findCrispFontPath()
 // box or '?'. Plugin labels use U+2033 DOUBLE PRIME for inches — a label ENDING in a
 // literal '"' emits invalid Turtle in the generated LV2 TTL (see the note on
 // tmparams::kHeadWidth), so the typographic mark is not cosmetic, it is the only
-// spelling that survives both the TTL generator and the UI. Add only the
-// punctuation the editors use to keep the atlas small. This
+// spelling that survives both the TTL generator and the UI. Listed as two extra
+// codepoints rather than all of General Punctuation to keep the atlas small: this
 // set is rasterized once per font size, and the sets run up to CrispFontSet::kMax.
 // U+2192 RIGHTWARDS ARROW is the routing arrow in labels such as "OSC1→OSC2"
 // (Sunset Circuits); outside this table it drew as '?'. The system bold faces
@@ -62,7 +62,6 @@ inline const ImWchar* crispGlyphRanges()
 {
     static const ImWchar ranges[] = {
         0x0020, 0x00FF,   // Basic Latin + Latin-1 Supplement (the ImGui default)
-        0x2014, 0x2014,   // EM DASH (Chord Analyzer's empty history)
         0x2032, 0x2033,   // PRIME, DOUBLE PRIME (feet / inches)
         0x2192, 0x2192,   // RIGHTWARDS ARROW (routing labels)
         0,

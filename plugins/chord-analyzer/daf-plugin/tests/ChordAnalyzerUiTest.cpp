@@ -16,7 +16,6 @@
 #include <X11/XKBlib.h>
 #include <X11/extensions/XTest.h>
 #include <dlfcn.h>
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -215,25 +214,6 @@ struct Fixture
             hash = (hash ^ XGetPixel(image, static_cast<int>(col), static_cast<int>(row))) * 1099511628211ULL;
         XDestroyImage(image); return hash;
     }
-    bool historyHasEmDash()
-    {
-        // At 960x720 the embedded 18 px Barlow face puts the separator just
-        // after "Play some chords". An em dash is one long, thin stroke.
-        // The missing-glyph '?' and misdecoded UTF-8 both have taller ink.
-        XImage* image = XGetImage(display, parent, 124, 454, 10, 14, AllPlanes, ZPixmap);
-        if (!image) return false;
-        int rows = 0, widest = 0;
-        for (int y = 0; y < image->height; ++y)
-        {
-            int ink = 0;
-            for (int x = 0; x < image->width; ++x)
-                if ((XGetPixel(image, x, y) & 0xff) > 60) ++ink;
-            if (ink != 0) ++rows;
-            widest = std::max(widest, ink);
-        }
-        XDestroyImage(image);
-        return rows <= 3 && widest >= 8;
-    }
     void capture(const char* name)
     {
         moveAway();
@@ -360,7 +340,6 @@ int main(int argc, char** argv)
     f.pump(20);
     f.focus();
     f.capture("empty.ppm");
-    check(f.historyHasEmDash(), "empty Recent history renders one em dash");
     const auto emptyKeys = f.pixels(20, 248, 506, 156), emptyStaff = f.pixels(538, 248, 402, 156);
     const auto emptyHistory = f.pixels(20, 415, 920, 82), emptyRecording = f.pixels(20, 644, 920, 55);
     f.play({52, 55, 60}); f.capture("inversion.ppm");
