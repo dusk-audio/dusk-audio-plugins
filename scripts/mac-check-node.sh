@@ -4,9 +4,9 @@
 # The part of scripts/mac-check.sh that runs on the Mac, from the checkout that script
 # made there. Do not start it by hand.
 #
-#   mac-check-node.sh 'KEY|PLUGIN_DIR|AU_SUBTYPE|AU_TYPE'...
+#   mac-check-node.sh COMMIT 'KEY|PLUGIN_DIR|AU_SUBTYPE|AU_TYPE'...
 #
-# Without a plugin it only puts back the AUs that a killed run left out of their place.
+# Without arguments it only puts back the AUs that a killed run left out of their place.
 #
 # Runs every step of each plugin and goes on after a failure. Writes logs/<key>.log and
 # logs/results.tsv (key, "ok" or the step that failed, seconds, what was not run).
@@ -36,7 +36,7 @@ swap_au_in() {
         echo "error: /Library/Audio/Plug-Ins/Components/$name would be tested instead of the build"
         return 1
     fi
-    if [ -d "$COMPONENTS/$name" ]; then
+    if [ -e "$COMPONENTS/$name" ] || [ -L "$COMPONENTS/$name" ]; then
         mv "$COMPONENTS/$name" "$BACKUP/$name" || return 1
     else
         touch "$BACKUP/$name.none" || return 1
@@ -49,7 +49,7 @@ swap_au_in() {
 restore_aus() {
     local kept name restored=0
     for kept in "$BACKUP"/*; do
-        [ -e "$kept" ] || continue
+        [ -e "$kept" ] || [ -L "$kept" ] || continue   # a relative link leads nowhere from here
         name="$(basename "$kept")"
         name="${name%.none}"
         rm -rf "${COMPONENTS:?}/$name"
@@ -94,11 +94,14 @@ RUNNER
 }
 
 stop_auval() {
-    local pid
-    for pid in "$RUN"/auval/*/pid; do
-        [ -f "$pid" ] && [ ! -f "$(dirname "$pid")/rc" ] || continue
-        pkill -P "$(cat "$pid")" 2>/dev/null
-        kill "$(cat "$pid")" 2>/dev/null
+    local record pid
+    for record in "$RUN"/auval/*/pid; do
+        [ -f "$record" ] && [ ! -f "$(dirname "$record")/rc" ] || continue
+        pid="$(cat "$record")"
+        # The record can outlive its process, and the number then goes to another one.
+        case "$(ps -o command= -p "$pid" 2>/dev/null)" in *auval-run*) ;; *) continue ;; esac
+        pkill -P "$pid" 2>/dev/null
+        kill "$pid" 2>/dev/null
     done
 }
 
@@ -158,6 +161,17 @@ trap 'exit 143' HUP INT TERM
 restore_aus || exit 1
 [ $# -gt 0 ] || exit 0
 
+# scripts/mac-check.sh locks out other runs from its own machine only. One from another
+# machine could change this checkout, and the result would be that of another commit.
+COMMIT="$1"
+shift
+right_commit() {
+    [ "$(git rev-parse HEAD)" = "$COMMIT" ] && return
+    echo "error: another run changed the checkout on the Mac; this result does not count" >&2
+    return 1
+}
+right_commit || exit 1
+
 rm -rf "$RUN"
 mkdir -p "$RUN/logs"
 launchctl print "gui/$(id -u)" >/dev/null 2>&1 || {
@@ -204,4 +218,4 @@ for plugin in "$@"; do
     fi
     [ -z "$not_run" ] || printf '      not run: %s\n' "$not_run"
 done
-[ "$failures" = 0 ]
+right_commit && [ "$failures" = 0 ]

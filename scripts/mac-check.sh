@@ -96,12 +96,15 @@ fi
 case "${PLUGINS[*]:-}" in
 "")
     git fetch -q origin main
-    rows="$(python3 .github/scripts/select_daf_plugins.py --changed "$(git merge-base origin/main HEAD)" HEAD 2>/dev/null)"
+    rows="$(python3 .github/scripts/select_daf_plugins.py --changed "$(git merge-base origin/main "$SHA")" "$SHA" 2>/dev/null)"
     ;;
 all) rows="$(python3 .github/scripts/select_daf_plugins.py --all)" ;;
 *) rows="$(python3 .github/scripts/select_daf_plugins.py --key "${PLUGINS[@]}")" ;;
 esac
 mapfile -t specs < <(jq -r '.[] | [.base, .dir, .au, .au_type // "aufx"] | join("|")' <<<"$rows")
+DAF_SHA="$(.github/scripts/resolve_daf_ref.sh)"
+# The registry and the DAF revision above came from the files here, not from the commit.
+[[ "$(git rev-parse HEAD)" == "$SHA" ]] || die "this checkout moved away from ${SHA:0:9} meanwhile; start again"
 
 REPORTED=1   # 0 while GitHub shows this check as going on
 report() {
@@ -112,8 +115,8 @@ report() {
 }
 
 if ((${#specs[@]} == 0)); then
-    echo "No DAF plugin changed since main. Name some, or say all."
-    report success "No DAF plugin changed"
+    echo "No plugin in .github/daf-plugins.json changed since main. Name some, or say all."
+    report success "Nothing to check: no plugin in .github/daf-plugins.json changed"
     exit
 fi
 
@@ -150,7 +153,6 @@ trap finish EXIT
 trap 'exit 130' HUP INT TERM
 
 echo "Checking ${SHA:0:9} on $HOST: $(jq -r 'map(.base) | join(", ")' <<<"$rows")"
-DAF_SHA="$(.github/scripts/resolve_daf_ref.sh)"
 node "mkdir -p $NODE_ROOT && cd $NODE_ROOT || exit 1
     $node_idle
     [ -d repo/.git ] || git init -q repo
@@ -169,7 +171,7 @@ node "cd $NODE_ROOT &&
 mkfifo "$WORK/leash"
 exec 8<>"$WORK/leash"
 started=$SECONDS
-"${SSH[@]}" "$HOST" "cd $NODE_ROOT/repo && exec bash scripts/mac-check-node.sh $(printf "'%s' " "${specs[@]}")" <&8 &
+"${SSH[@]}" "$HOST" "cd $NODE_ROOT/repo && exec bash scripts/mac-check-node.sh $SHA $(printf "'%s' " "${specs[@]}")" <&8 &
 CONNECTION=$!
 rc=0
 wait "$CONNECTION" || rc=$?

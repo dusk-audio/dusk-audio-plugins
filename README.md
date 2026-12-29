@@ -257,9 +257,10 @@ serial execution of those checks.
 
 ### macOS check of a pull request (maintainers)
 
-Pull requests get no macOS job for the DAF plugins. GitHub often has no Mac
-free, and it cancels a job that has waited some 20 minutes for one. A
-maintainer runs the check on their own Mac after each push instead:
+Pull requests get no macOS job for the DAF plugins listed in
+`.github/daf-plugins.json`. GitHub often has no Mac free, and it cancels a job
+that has waited some 20 minutes for one. A maintainer runs the check on their
+own Mac after each push instead:
 
 ```sh
 scripts/mac-check.sh --report    # the plugins this branch changed; tells GitHub
@@ -283,7 +284,10 @@ push starts without one, so look for it before a merge.
 - Release tags and manual dispatches still build on GitHub's Macs. If such a
   job is cancelled while it waits, re-run it.
 - New DAF plugins go into `.github/daf-plugins.json`, which the workflow and
-  this check both read.
+  this check both read. Sunset Circuits is not in it: `daf-release.yml` runs its
+  Linux tests on a pull request and builds it on a Mac for releases and manual
+  dispatches. For a change to that plugin alone, the status here says that there
+  was nothing to check.
 
 ### Installation Paths
 - **macOS AU**: `~/Library/Audio/Plug-Ins/Components/`
