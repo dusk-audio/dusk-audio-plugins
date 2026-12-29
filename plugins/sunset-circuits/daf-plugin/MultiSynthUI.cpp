@@ -984,20 +984,6 @@ private:
         std::snprintf(buf, n, "%s%s", num, suffix ? suffix : "");
     }
 
-    // Reset modifier for the LOCAL knobs below. Must stay identical to the block
-    // in DuskPanel::knob (DuskImGuiWidgets.hpp) or one panel would answer to two
-    // conventions: Option/Alt everywhere, plus Cmd on macOS or Ctrl elsewhere.
-    // macOS deliberately excludes Ctrl -- the OS routes Ctrl+left-click as a
-    // right-click, so it must reach the context menu rather than reset.
-    static bool resetModKey() noexcept
-    {
-       #if defined(__APPLE__)
-        return ImGui::GetIO().KeyAlt || ImGui::GetIO().KeySuper;
-       #else
-        return ImGui::GetIO().KeyAlt || ImGui::GetIO().KeyCtrl;
-       #endif
-    }
-
     // Local log-taper knob (spec feel-fix): maps the vertical drag and pointer
     // position through log space for LOG-skew params (freq/time), so the low end
     // of the range gets proportional resolution. Reuses the shared panel's value
@@ -1030,7 +1016,7 @@ private:
                 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
                 ImGui::SetTooltip("%s", tips[p]);
         }
-        const bool modKey  = resetModKey();
+        const bool modKey  = duskdaf::resetModifierHeld();   // as DuskPanel::knob, on the same panel
         bool changed = false;
 
         if (!editing)
@@ -1150,7 +1136,7 @@ private:
                 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
                 ImGui::SetTooltip("%s", tips[p]);
         }
-        const bool modKey  = resetModKey();
+        const bool modKey  = duskdaf::resetModifierHeld();   // as DuskPanel::knob, on the same panel
         bool changed = false;
         if (!editing)
         {

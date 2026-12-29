@@ -215,6 +215,7 @@ if(NOT CMAKE_CROSSCOMPILING)
       "${DAFWIDGETS_PATH}/imgui/DearImGui/imgui_widgets.cpp")
     target_include_directories(MultiComp${editor}Test PRIVATE "${MULTICOMP_GENERATED_DIR}" ${DUSK_DAF_INCLUDE_DIRS})
     target_compile_features(MultiComp${editor}Test PRIVATE cxx_std_17)
+    target_compile_definitions(MultiComp${editor}Test PRIVATE IMGUI_ENABLE_TEST_ENGINE)   # the items a frame lays out
     add_test(NAME MultiComp${editor} COMMAND MultiComp${editor}Test)
   endforeach()
   target_compile_definitions(MultiCompEmbeddedUiTest PRIVATE MULTICOMP2_EMBEDDED_UI=1)

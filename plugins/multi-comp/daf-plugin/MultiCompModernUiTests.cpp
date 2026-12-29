@@ -2,6 +2,7 @@
 // A window-free DAF host adapter runs the production editor and Dear ImGui's
 // real pointer interaction. No widget drawing or gesture code is copied here.
 #include "DearImGui/imgui.h"
+#include "DearImGui/imgui_internal.h"   // the item hook (IMGUI_ENABLE_TEST_ENGINE)
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -99,6 +100,17 @@ float multiCompGetExternalSidechainActive(void* p) noexcept
 }
 uint32_t multiCompGetHostFaces(void* p) noexcept { return static_cast<DAF::TestInstance*>(p)->faces; }
 
+// Dear ImGui reports every item it lays out to test code that asks for them (IMGUI_ENABLE_TEST_ENGINE, which only
+// this test sets, and TestEngineHookItems): the middle of each, while itemMiddles points somewhere.
+static std::vector<ImVec2>* itemMiddles = nullptr;
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID id, const ImRect& box, const ImGuiLastItemData*)
+{
+    if (itemMiddles != nullptr && id != 0) itemMiddles->push_back(box.GetCenter());
+}
+void ImGuiTestEngineHook_ItemInfo(ImGuiContext*, ImGuiID, const char*, ImGuiItemStatusFlags) {}
+void ImGuiTestEngineHook_Log(ImGuiContext*, const char*, ...) {}
+const char* ImGuiTestEngine_FindItemDebugLabel(ImGuiContext*, ImGuiID) { return nullptr; }
+
 namespace
 {
 using multicompp::ParamId;
@@ -152,9 +164,13 @@ struct Host
         ImGui::SetCurrentContext(context.context);
         auto& io = ImGui::GetIO();
         io.AddMousePosEvent(x, y - multicompp::ui_detail::kCanvasTop); io.AddMouseButtonEvent(0, down);
-        io.AddMouseButtonEvent(1, right);
+        // Only its changes: with Ctrl held on macOS, ImGui makes the left press a right one, and "right button up" in
+        // the same frame would end it.
+        if (right != rightHeld) io.AddMouseButtonEvent(1, right);
+        rightHeld = right;
         ImGui::NewFrame(); ui.draw(); ImGui::Render();
     }
+    bool rightHeld = false;
     void rightClick(float x, float y) { frame(x, y); frame(x, y, false, true); frame(x, y); frame(x, y); }
     void doubleClick(float x, float y) { click(x, y); frame(x, y, true); frame(x, y); frame(x, y); }
     void wheel(float x, float y, float notches)
@@ -833,6 +849,179 @@ void headroomWheel()
     }
 }
 
+// The keys belong to the host, whose transport runs on them. After a click on any control, an arrow key and then Space
+// or Enter pressed that control again, and a knob jumped to the end of its range (#540). Nothing in the editor may act
+// on them, and ImGui may not claim them, for the framework then keeps the character from the host. After a click on
+// every item of every face and of the settings drawer, and with nothing clicked yet.
+void keysAreTheHosts()
+{
+    constexpr ImGuiKey keys[] = {ImGuiKey_DownArrow, ImGuiKey_Space,   ImGuiKey_LeftArrow, ImGuiKey_Enter,
+                                 ImGuiKey_RightArrow, ImGuiKey_KeypadEnter, ImGuiKey_UpArrow, ImGuiKey_Space,
+                                 ImGuiKey_Tab, ImGuiKey_Enter, ImGuiKey_Home, ImGuiKey_Space, ImGuiKey_End, ImGuiKey_Enter};
+    for (int face = 0; face <= duskaudio::kMultiCompModes; ++face)
+    {
+        const bool drawer = face == duskaudio::kMultiCompModes;       // the last round: the drawer, the same in every mode
+        if (drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+        const int mode = face % duskaudio::kMultiCompModes;
+        std::vector<ImVec2> items;
+        {
+            Host h(mode);
+            if (drawer) h.canvasClick(At::settingsX, At::rowY);
+            ImGui::GetCurrentContext()->TestEngineHookItems = true;
+            itemMiddles = &items;
+            h.canvas();
+            itemMiddles = nullptr;
+        }
+        int edited = 0, opened = 0, claimed = 0, stuck = 0;
+        items.push_back(ImVec2(-100, -100));                          // nothing clicked
+        for (const ImVec2& at : items)
+        {
+            Host h(mode);
+            if (drawer) h.canvasClick(At::settingsX, At::rowY);
+            h.canvasClick(at.x, at.y + multicompp::ui_detail::kCanvasTop);
+            h.canvas();
+            if (h.popupOpen()) h.key(ImGuiKey_Escape, -100, -100);    // the preset list
+            if (h.popupOpen())                                        // the save dialog
+            {
+                const auto runs = h.texts();
+                const auto* const cancel = Host::find(runs, "Cancel");
+                if (cancel != nullptr) h.canvasClick(cancel->x + 8.0f, cancel->y + 6.0f);
+                h.canvas();
+            }
+            stuck += h.popupOpen();
+            claimed += ImGui::GetIO().WantCaptureKeyboard;
+            const size_t writes = h.ui.writes.size(), gestures = h.ui.gestures.size();
+            bool popup = false;
+            for (const ImGuiKey key : keys)
+            {
+                h.key(key, -100, -100);
+                popup = popup || h.popupOpen();
+            }
+            edited += h.ui.writes.size() != writes || h.ui.gestures.size() != gestures;
+            opened += popup;
+        }
+        std::printf("keys after a click, %s %d: %zu items, %d edited, %d opened a popup, %d claim the keys, %d popups "
+                    "left open\n", drawer ? "drawer in mode" : "mode", mode, items.size(), edited, opened, claimed, stuck);
+        check(items.size() > 15, "the editor reports its controls");
+        check(edited == 0 && opened == 0, "no navigation key, Space or Enter acts on the control clicked last");
+        check(claimed == 0 && stuck == 0, "the editor leaves the keys to the host once the click is over");
+    }
+}
+
+// The lists, menus and dialogs the editor opens are windows of their own, and the keys work in them.
+void keysInPopups()
+{
+    const auto shown = [](Host& h) { return static_cast<int>(h.popupOpen()); };
+    using Opto = multicompp::ui_detail::OptoFaceplateLayout;
+    const uint32_t gain = pid(ParamId::OptoGain);
+    {
+        // A knob's menu opens on its first entry, "Reset to default"; the second opens the entry field. Escape closes
+        // it and edits nothing.
+        Host h(0);
+        const float fallback = h.ui.state.parameters[gain];
+        h.ui.parameter(gain, fallback + 12.0f);
+        h.rightClick(Opto::gainX, Opto::dialY);
+        const int opened = shown(h);
+        h.key(ImGuiKey_Escape, -100, -100);
+        const int escaped = shown(h), untouched = h.writes(gain);
+        h.rightClick(Opto::gainX, Opto::dialY);
+        for (const ImGuiKey key : {ImGuiKey_DownArrow, ImGuiKey_UpArrow, ImGuiKey_Enter}) h.key(key, -100, -100);
+        const bool reset = shown(h) == 0 && h.writes(gain) == 1 && h.balanced(gain)
+            && h.ui.state.parameters[gain] == fallback;
+        h.rightClick(Opto::gainX, Opto::dialY);
+        for (const ImGuiKey key : {ImGuiKey_DownArrow, ImGuiKey_Enter}) h.key(key, -100, -100);
+        h.type("50", -100, -100); h.key(ImGuiKey_Enter, -100, -100);
+        std::printf("keys in a knob's menu: open %d, after Escape %d (%d writes), first entry resets %d, second takes a "
+                    "value (%d writes)\n", opened, escaped, untouched, reset, h.writes(gain));
+        check(opened == 1 && escaped == 0 && untouched == 0, "Escape closes a knob's menu");
+        check(reset && h.writes(gain) == 2, "arrow keys and Enter choose from a knob's menu");
+    }
+    if (multicompp::ui_detail::kEmbeddedUi) return;
+    {
+        // The preset list: two entries down, Enter.
+        Host h(0);
+        h.canvasClick(560, 24);
+        const int opened = shown(h);
+        h.key(ImGuiKey_DownArrow, -100, -100); h.key(ImGuiKey_DownArrow, -100, -100);
+        h.key(ImGuiKey_Enter, -100, -100);
+        int named = -1;
+        for (size_t i = 0; i < multicompp::kFactoryPresets.size(); ++i)
+            if (h.shows(multicompp::kFactoryPresets[i].name)) named = static_cast<int>(i);
+        std::printf("keys in the preset list: open %d, after two Downs and Enter %d, preset %d, %zu writes\n", opened,
+                    shown(h), named, h.ui.writes.size());
+        check(opened == 1 && shown(h) == 0 && named >= 0 && !h.ui.writes.empty(),
+              "arrow keys and Enter load a preset from the list");
+    }
+    {
+        // The save dialog: the name typed, Enter.
+        Host h(0);
+        h.canvasClick(860, 22);
+        const int opened = shown(h);
+        h.type("Keys", -100, -100);
+        h.key(ImGuiKey_Enter, -100, -100);
+        const auto file = duskdaf::userPresetDirectory("MultiComp2") / "Keys.mcpreset";
+        const bool saved = std::filesystem::exists(file);
+        std::printf("keys in the save dialog: open %d, after a name and Enter %d, saved %d\n", opened, shown(h), saved);
+        check(opened == 1 && shown(h) == 0 && saved, "a name and Enter save a preset");
+        std::error_code error;
+        std::filesystem::remove(file, error);
+    }
+}
+
+// A click with the reset modifier returns a control to its default and drags nothing: Alt on every platform, with Cmd
+// on macOS and Ctrl elsewhere. Ctrl on macOS is the right click, which opens the menu. On a knob, a stepped knob, a
+// drawer knob, the SC HP slider and the crossover handles.
+void resetClick()
+{
+    struct Modifier { const char* name; ImGuiKey key; bool mac, resets; };
+    constexpr Modifier modifiers[] = {{"Alt", ImGuiMod_Alt, false, true},           {"Ctrl", ImGuiMod_Ctrl, false, true},
+                                      {"Option on macOS", ImGuiMod_Alt, true, true}, {"Cmd on macOS", ImGuiMod_Super, true, true},
+                                      {"Ctrl on macOS", ImGuiMod_Ctrl, true, false}};
+    struct Target { Control control; bool drawer, menu; };
+    std::vector<Target> targets;
+    for (const Control& c : controls) targets.push_back({c, false, false});
+    for (const Control& c : hardwareControls) targets.push_back({c, false, true});
+    targets.push_back({{0, pid(ParamId::ScLowFreq), At::lowFreqX, At::lowFreqY}, true, false});
+    for (const Modifier& modifier : modifiers)
+        for (const Target& target : targets)
+        {
+            const Control& c = target.control;
+            if (target.drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+            Host h(c.mode);
+            ImGui::GetIO().ConfigMacOSXBehaviors = modifier.mac;
+            const float standard = h.ui.state.parameters[c.p];
+            const float lowest = multicompp::resolveParameter(static_cast<int>(c.p),
+                [](const multicompp::Param& d) { return multicompp::hostMin(d); },
+                [](const multicompp::BandParam& d, int) { return multicompp::hostMin(d); });
+            const float highest = multicompp::resolveParameter(static_cast<int>(c.p),
+                [](const multicompp::Param& d) { return multicompp::hostMax(d); },
+                [](const multicompp::BandParam& d, int) { return multicompp::hostMax(d); });
+            const float away = standard != lowest ? lowest : highest;
+            h.ui.parameter(c.p, away);
+            if (target.drawer) h.canvasClick(At::settingsX, At::rowY);
+            h.frame(c.x, c.y);
+            ImGui::GetIO().AddKeyEvent(modifier.key, true); h.frame(c.x, c.y);
+            h.frame(c.x, c.y, true);
+            const float pressed = h.ui.state.parameters[c.p];
+            const float moved = modifier.resets ? 30.0f : 0.0f;       // the menu opens on a release over the control
+            for (float part : {0.3f, 0.7f, 1.0f}) h.frame(c.x, c.y - part * moved, true);
+            h.frame(c.x, c.y - moved); h.frame(c.x, c.y - moved);
+            const bool menu = h.popupOpen();
+            ImGui::GetIO().AddKeyEvent(modifier.key, false); h.frame();
+            const bool ok = modifier.resets
+                ? pressed == standard && h.ui.state.parameters[c.p] == standard && h.writes(c.p) == 1 && h.balanced(c.p)
+                : h.writes(c.p) == 0 && h.ui.gestures.empty() && menu == target.menu;
+            if (!ok)
+                std::printf("%s-click mode=%d p=%u: from %g to %g at the press, %g after moving; default %g, writes=%d, "
+                            "begins=%d ends=%d, menu %d\n", modifier.name, c.mode, c.p, static_cast<double>(away),
+                            static_cast<double>(pressed), static_cast<double>(h.ui.state.parameters[c.p]),
+                            static_cast<double>(standard), h.writes(c.p), h.count(h.ui.gestures, c.p, 1),
+                            h.count(h.ui.gestures, c.p, 0), menu);
+            check(ok, modifier.resets ? "a click with the reset modifier returns the control to its default"
+                                      : "Ctrl-click on macOS opens the menu and edits nothing");
+        }
+}
+
 // Typed entry reads what the control prints, its unit included, and a decimal comma; the drawer's and the Digital and
 // Multiband faces' fields open with the printed value.
 void typedText()
@@ -1197,6 +1386,9 @@ int main(int argc, char** argv)
     if (run("numeric")) numericOwnership();
     if (run("right-click")) rightClickDuringDrag();
     if (run("headroom-wheel")) headroomWheel();
+    if (run("keys")) keysAreTheHosts();
+    if (run("popup-keys")) keysInPopups();
+    if (run("reset-click")) resetClick();
     if (run("typed-text")) typedText();
     if (run("vca-readout")) vcaCompressionReadout();
     if (run("typed-host-change")) hostChangeDropsTypedText();

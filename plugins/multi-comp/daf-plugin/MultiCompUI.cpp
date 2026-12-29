@@ -953,11 +953,14 @@ protected:
         ImGui::SetNextWindowSize(ImVec2(winW, winH));
         // NoBringToFrontOnFocus: a click on the header or the mode row must not raise the face above the settings
         // drawer's window (it would hide the drawer and take its pointer).
+        // NoNav, here and on the drawer: the keys belong to the host. The framework turns ImGui's keyboard navigation
+        // on, and an arrow key and then Space pressed the control clicked last (#540). The preset list, the knobs'
+        // menus and the save dialog are windows of their own and keep the keys.
         ImGui::Begin("##MultiComp2", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ImVec2(winW, winH), IM_COL32(21, 22, 25, 255));
@@ -1008,7 +1011,7 @@ protected:
                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
-                         ImGuiWindowFlags_NoSavedSettings);
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
             grip = drawSettingsDrawer(ImGui::GetWindowDrawList(), winW, winH);
             ImGui::End();
         }
@@ -1037,6 +1040,7 @@ private:
     std::array<ImGuiID, multicompp::kTotalParamCount> trackedEditOwners{};
     bool drawingTrackedControl = false;
     ImGuiID drawingTrackedId = 0;
+    bool trackedPressReset = false;   // the press on the slider or crossover handle was a reset (pressTrackedControl)
     duskdaf::DuskPanel panel;
     ImDrawListSplitter optoKnobSplitter;
     ImDrawListSplitter fetKnobSplitter;
@@ -1075,7 +1079,6 @@ private:
     std::array<float, 128> grHistory{};
     int grHistoryWrite = 0;
     float grHistoryClock = 0.0f;
-    bool sidechainHpReset = false;
     int selectedBand = 0;
     std::array<multicompp::ui_detail::BandGrMeter, 4> bandGrMeters{};
     int currentPreset = -1;
@@ -1118,8 +1121,31 @@ private:
                 editParameter(static_cast<uint32_t>(p), false);
                 trackedEditsOpen[p] = false;
                 if (p == draggedCrossover) draggedCrossover = kNoCrossover;
-                if (p == P_SC_HP) sidechainHpReset = false;
             }
+    }
+
+    // The slider and the crossover handles are not knobs, and take a press the way a knob does: it opens the gesture,
+    // and a double-click, or a click with the reset modifier, returns the control to its default and drags nothing.
+    // Everything after the press asks trackedEditsOpen, so an activation that was no press does nothing.
+    void pressTrackedControl(uint32_t p, ImGuiID widget)
+    {
+        trackedEditsOpen[p] = true;
+        trackedEditOwners[p] = widget;
+        trackedEditsDrawn[p] = true;
+        editParameter(p, true);
+        trackedPressReset = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) || duskdaf::resetModifierHeld();
+        if (trackedPressReset) setParam(p, hostDefaultValue(p));
+    }
+    bool draggingTrackedControl(uint32_t p) const
+    {
+        return ImGui::IsItemActive() && trackedEditsOpen[p] && !trackedPressReset;
+    }
+    void releaseTrackedControl(uint32_t p)
+    {
+        if (!trackedEditsOpen[p]) return;
+        trackedEditsOpen[p] = false;
+        editParameter(p, false);
+        renamePresetAfterEdit();
     }
 
     // The external key the detector actually uses: requested, and connected. The split/out-of-process fallback has
@@ -4897,7 +4923,7 @@ private:
     }
 
     // The sidechain high-pass as the original's vertical slider beside the VU (a LookAndFeel_V4 linear slider):
-    // click or drag along the track; a double-click returns the default.
+    // click or drag along the track; a double-click or the reset modifier returns the default.
     void sidechainHpSlider(ImDrawList* dl, float x, float trackTop, float trackBottom)
     {
         const float s = panel.scale();
@@ -4907,28 +4933,15 @@ private:
         const float lo = hostMinimum(p), hi = hostMaximum(p);
         ImGui::SetCursorScreenPos(panel.P(x - 14.0f, trackTop - 8.0f));
         ImGui::InvisibleButton("##dig_sc_hp", ImVec2(28.0f * s, (trackBottom - trackTop + 16.0f) * s));
-        if (ImGui::IsItemActivated())
-        {
-            trackedEditsOpen[p] = true;
-            trackedEditOwners[p] = widget;
-            trackedEditsDrawn[p] = true;
-            editParameter(p, true);
-            sidechainHpReset = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-            if (sidechainHpReset) setParam(p, hostDefaultValue(p));
-        }
-        if (ImGui::IsItemActive() && !sidechainHpReset && hi > lo)
+        if (duskdaf::itemPressed()) pressTrackedControl(p, widget);
+        if (draggingTrackedControl(p) && hi > lo)
         {
             const float mouseY = (ImGui::GetIO().MousePos.y - panel.P(0, 0).y) / s;
             const float position = std::clamp((trackBottom - mouseY) / (trackBottom - trackTop), 0.0f, 1.0f);
             const float host = lo + position * (hi - lo);
             if (host != values[p]) setParam(p, host);
         }
-        if (ImGui::IsItemDeactivated())
-        {
-            if (trackedEditsOpen[p]) editParameter(p, false);
-            trackedEditsOpen[p] = false;
-            sidechainHpReset = false;
-        }
+        if (ImGui::IsItemDeactivated()) releaseTrackedControl(p);
         const float position = hi > lo ? std::clamp((values[p] - lo) / (hi - lo), 0.0f, 1.0f) : 0.0f;
         const float thumbY = trackBottom - position * (trackBottom - trackTop);
         dl->AddRectFilled(panel.P(x - 3, trackTop - 3), panel.P(x + 3, trackBottom + 3), ModernTheme::sliderSlot, s);
@@ -5093,7 +5106,7 @@ private:
 
     // A crossover handle between two band meters (CrossoverFader): a track in the two bands' colours and a grip on
     // a logarithmic frequency axis. Drag up to raise the frequency (the whole travel spans the control's range);
-    // a double-click returns the default.
+    // a double-click or the reset modifier returns the default.
     void crossoverFader(ImDrawList* dl, uint32_t p, float centreX, float top, float bottom, ImU32 lowColour,
                         ImU32 highColour)
     {
@@ -5106,19 +5119,15 @@ private:
         ImGui::SetCursorScreenPos(panel.P(centreX - 35.0f, top));
         ImGui::InvisibleButton("##crossover", ImVec2(70.0f * s, (bottom - top) * s));
         ImGui::PopID();
-        if (ImGui::IsItemActivated())
+        if (duskdaf::itemPressed())
         {
-            trackedEditsOpen[p] = true;
-            trackedEditOwners[p] = widget;
-            trackedEditsDrawn[p] = true;
-            editParameter(p, true);
             draggedCrossover = p;
-            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) setParam(p, hostDefaultValue(p));
+            pressTrackedControl(p, widget);
             crossoverDragPosition = multicompp::ui_detail::crossoverFaderPosition(
                 plainValueForHost(p, values[p]), minHz, maxHz);
         }
         const float deltaY = ImGui::GetIO().MouseDelta.y / s;
-        if (ImGui::IsItemActive() && deltaY != 0.0f)
+        if (draggingTrackedControl(p) && deltaY != 0.0f)
         {
             // CrossoverFader::mouseDrag: the travel's height in pixels spans the whole logarithmic range.
             crossoverDragPosition = std::clamp(crossoverDragPosition - deltaY / (trackBottom - (trackTop + 4.0f)),
@@ -5128,8 +5137,7 @@ private:
         }
         if (ImGui::IsItemDeactivated())
         {
-            if (trackedEditsOpen[p]) editParameter(p, false);
-            trackedEditsOpen[p] = false;
+            releaseTrackedControl(p);
             // Released: the pending write has had the gesture to land, and the
             // next refresh adopts whatever ordering the DSP settled on.
             if (draggedCrossover == p) draggedCrossover = kNoCrossover;
