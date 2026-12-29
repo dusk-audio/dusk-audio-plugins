@@ -29,6 +29,17 @@ if(NOT EXISTS "${DAFWIDGETS_PATH}/imgui/DearImGui.cpp")
     message(FATAL_ERROR "DAF widgets not found at ${DAFWIDGETS_PATH} — use a DAF checkout with its in-tree widgets/ directory selected by -DDAF_PATH=...")
 endif()
 
+# The Windows download is the plugin alone, so the C++ runtime goes into the plugin:
+# one that imports MSVCP140.dll or VCRUNTIME140.dll does not load on a computer where
+# no other program has installed them (#539). Set before the framework, whose static
+# libraries have to use the same runtime. A project that adds a plugin to its own
+# build keeps its own choice. .github/scripts/check_windows_runtime.py checks the
+# built files.
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY
+   AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 if(NOT TARGET daf)
     add_subdirectory("${DAF_PATH}" daf EXCLUDE_FROM_ALL)
 endif()

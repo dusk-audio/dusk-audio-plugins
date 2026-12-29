@@ -156,6 +156,10 @@ jobs:
         shell: bash
         run: python3 .github/scripts/test_select_daf_plugins.py
 
+      - name: Test the Windows runtime check
+        shell: bash
+        run: python3 .github/scripts/test_check_windows_runtime.py
+
       - name: Resolve DAF revision
         id: daf
         shell: bash
@@ -1110,40 +1114,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build -C Release --parallel 4 --no-tests=error --output-on-failure
 
-      - name: Verify DuskVerb has no external VC++ runtime dependency
-        if: matrix.plugin.key == 'duskverb-2'
-        working-directory: ${{ env.PLUGIN_DIR }}
-        shell: pwsh
-        run: |
-          # The DLLs of the VC++ redistributable, which the download does not ship. VCOMP
-          # (OpenMP) has no static form, so linking the runtime statically cannot remove it.
-          $runtimeImport = '^\s*(MSVCP|MSVCR|VCRUNTIME|VCOMP|CONCRT)[A-Za-z0-9_]*\.dll\s*$'
-          function Find-RuntimeImports([string[]] $Lines) { @($Lines -match $runtimeImport) }
-          # Negative controls for the check below, in dumpbin's layout: it must reject each
-          # runtime DLL and pass Windows system DLLs.
-          foreach ($dll in 'MSVCP140.dll', 'MSVCR120.dll', 'VCRUNTIME140_1.dll', 'VCOMP140.dll', 'CONCRT140.dll') {
-            $found = Find-RuntimeImports @('  Image has the following dependencies:', '', "    $dll", '    KERNEL32.dll')
-            if ($found.Count -ne 1) { throw "The runtime import check does not reject $dll" }
-          }
-          if ((Find-RuntimeImports @('    KERNEL32.dll', '    USER32.dll', '    OPENGL32.dll')).Count -ne 0) {
-            throw "The runtime import check rejects a Windows system DLL"
-          }
-          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
-          $dumpbin = & $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
-          if (-not $dumpbin) { throw "dumpbin not found" }
-          $binaries = Get-ChildItem build -Recurse -File | Where-Object {
-            $_.Name -eq "$env:PLUGIN_BASE.clap" -or $_.Name -eq "$env:PLUGIN_BASE.vst3"
-          }
-          if ($binaries.Count -ne 2) { throw "Expected the CLAP and VST3 binaries, found $($binaries.Count)" }
-          foreach ($binary in $binaries) {
-            $dependencies = & $dumpbin /DEPENDENTS $binary.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $($binary.FullName)" }
-            $dependencies | Write-Output
-            if ((Find-RuntimeImports $dependencies).Count -ne 0) {
-              throw "$($binary.Name) requires an unbundled VC++ runtime"
-            }
-          }
-
       # A target allowlist missed the editor and preset-store regressions (#499, #501).
       - name: Build and run required Multi-Comp tests (MSVC)
         if: matrix.plugin.key == 'multi-comp-2'
@@ -1194,6 +1164,13 @@ jobs:
           }
           Get-ChildItem -Recurse "$stage" | Select-Object FullName
           Compress-Archive -Path "$stage" -DestinationPath "$stage.zip" -Force
+
+      # On the staged files, which are the ones that ship. The test runner cannot show
+      # this fault: its compiler installs the DLLs the download does not hold (#539).
+      - name: Check that the plugin needs no C++ runtime redistributable
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: python "$env:GITHUB_WORKSPACE/.github/scripts/check_windows_runtime.py" --expect 2 "$env:ASSET-windows"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

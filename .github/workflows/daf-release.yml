@@ -551,6 +551,13 @@ jobs:
           Write-Host "=== contents ==="
           Get-ChildItem -Recurse out | Select-Object FullName
 
+      # The runner cannot show this fault: its compiler installs the DLLs the download
+      # does not hold (#539).
+      - name: Check that the plugin needs no C++ runtime redistributable
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: python "$env:GITHUB_WORKSPACE/.github/scripts/check_windows_runtime.py" out
+
       - name: Install pluginval
         shell: pwsh
         run: |
