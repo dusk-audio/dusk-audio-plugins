@@ -7,14 +7,19 @@ name: DAF Plugins (build + release)
 # plugins/<name>/daf-plugin, with DAF (widgets included) checked out next to the repo.
 # They do not go through the JUCE pipeline in build.yml.
 #
-# A single registry (see the "plan" step) drives a dynamic matrix:
+# A single registry (.github/daf-plugins.json) drives a dynamic matrix:
 #   - PR touching plugin-local source/tests      -> build the touched plugin(s).
-#   - PR touching shared-daf, this workflow, its gate scripts or the DAF revision
-#     (.github/daf-ref) -> build ALL DAF plugins. This is the shared-code safety
-#     net: shared-daf/ and DAF are compiled into every DAF plugin, so a change
-#     there is verified against all of them.
+#   - PR touching shared-daf, this workflow, its gate scripts, the registry or the
+#     DAF revision (.github/daf-ref) -> build ALL DAF plugins. This is the
+#     shared-code safety net: shared-daf/ and DAF are compiled into every DAF
+#     plugin, so a change there is verified against all of them.
 #   - workflow_dispatch                          -> build one (input) or all.
 #   - push tag '<plugin>-v*'                      -> build + release THAT plugin.
+#
+# A PR gets no macOS job here. GitHub often has no Mac free, and a job no Mac picks up
+# is cancelled after some 20 minutes and turns the PR red. scripts/mac-check.sh runs the
+# macOS job's build, tests and auval for the same plugins on the maintainer's Mac and
+# sends the result to the PR as a commit status. Tags and dispatches still use GitHub's.
 #
 # This is the SINGLE pipeline for the DAF effect plugins. It superseded the old
 # per-plugin tapemachine2-release.yml; Sunset Circuits keeps daf-release.yml and
@@ -75,8 +80,9 @@ on:
       # The gate scripts this workflow runs. Without this a PR that only edits
       # daf_clap_validate.py never runs the gate it just changed.
       - '.github/scripts/**'
-      # The DAF revision every plugin is built against.
+      # The DAF revision every plugin is built against, and the plugin registry.
       - '.github/daf-ref'
+      - '.github/daf-plugins.json'
       # Sunset Circuits is built, tested and released by its own workflow
       # (daf-release.yml) and is not in this workflow's registry. Without this, a
       # PR that only touches it matches the two globs above and fails the plan
@@ -146,6 +152,10 @@ jobs:
         shell: bash
         run: python3 .github/scripts/test_daf_release_checksums.py
 
+      - name: Test the plugin selection
+        shell: bash
+        run: python3 .github/scripts/test_select_daf_plugins.py
+
       - name: Resolve DAF revision
         id: daf
         shell: bash
@@ -167,33 +177,8 @@ jobs:
         id: plan
         shell: bash
         run: |
-          # ---- Plugin registry (single source of truth) -------------------
-          # key   : workflow_dispatch value + artifact base
-          # dir   : standalone CMake dir
-          # base  : daf_add_plugin() name -> build/bin/<base>.{vst3,clap,lv2,component}
-          #         ALWAYS equal to key: the naming standard enforced by the step
-          #         above is that the artefact name IS the release slug.
-          # project: project(<name> ...) token, for the tag<->CMake version guard
-          # au    : DISTRHO_PLUGIN_UNIQUE_ID (AU subtype code)
-          # au_type: AU component type; omitted for the default aufx effects
-          # name  : human display name
-          # tag   : release tag PREFIX (version is the suffix)
-          # asset : release/website asset base (asset zip = <asset>-<os>.zip)
-          # manual: optional website slug for products sharing a manual
-          cat > registry.json <<'JSON'
-          [
-            {"key":"tapemachine-2","dir":"plugins/TapeMachine/daf-plugin","base":"tapemachine-2","project":"TapeMachine2DAF","au":"DsTM","uri":"https://dusk-audio.github.io/plugins/tapemachine-2","name":"TapeMachine 2","tag":"tapemachine-2-v","asset":"tapemachine-2"},
-            {"key":"4k-eq-2","dir":"plugins/4k-eq/daf-plugin","base":"4k-eq-2","project":"FourKEQ2DAF","au":"DsFq","uri":"https://dusk-audio.github.io/plugins/4k-eq-2","name":"4K EQ 2","tag":"4k-eq-2-v","asset":"4k-eq-2"},
-            {"key":"tape-echo-2","dir":"plugins/tape-echo/daf-plugin","base":"tape-echo-2","project":"TapeEchoDAF","au":"DsTE","uri":"https://dusk-audio.github.io/plugins/tape-echo","name":"Tape Echo 2","tag":"tape-echo-2-v","asset":"tape-echo-2"},
-            {"key":"multi-q-2","dir":"plugins/multi-q/daf-plugin","base":"multi-q-2","project":"MultiQ2DAF","au":"DsMq","uri":"https://dusk-audio.github.io/plugins/multi-q-2","name":"Multi-Q 2","tag":"multi-q-2-v","asset":"multi-q-2"}
-            ,{"key":"multi-comp-2","dir":"plugins/multi-comp/daf-plugin","base":"multi-comp-2","project":"MultiComp2DAF","au":"DsMc","uri":"https://dusk-audio.github.io/plugins/multi-comp-2","name":"Multi-Comp 2","tag":"multi-comp-2-v","asset":"multi-comp-2"}
-            ,{"key":"duskverb-2","dir":"plugins/DuskVerb/daf-plugin","base":"duskverb-2","project":"DuskVerb2DAF","au":"DsDv","uri":"https://dusk-audio.github.io/plugins/duskverb-2","name":"DuskVerb 2","tag":"duskverb-2-v","asset":"duskverb-2"}
-            ,{"key":"ring-out","dir":"plugins/ring-out/daf-plugin","base":"ring-out","project":"RingOutDAF","au":"DsRO","uri":"https://dusk-audio.github.io/plugins/ring-out","name":"Ring Out","tag":"ring-out-v","asset":"ring-out"}
-            ,{"key":"chord-analyzer-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-2","project":"ChordAnalyzerDAF","au":"DsCA","au_type":"aumu","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-2","name":"Chord Analyzer 2","tag":"chord-analyzer-2-v","asset":"chord-analyzer-2"}
-            ,{"key":"chord-analyzer-midi-2","dir":"plugins/chord-analyzer/daf-plugin","base":"chord-analyzer-midi-2","project":"ChordAnalyzerDAF","au":"DsCM","au_type":"aumi","uri":"https://dusk-audio.github.io/plugins/chord-analyzer-midi-2","name":"Chord Analyzer MIDI 2","tag":"chord-analyzer-midi-2-v","asset":"chord-analyzer-midi-2","manual":"chord-analyzer-2"}
-          ]
-          JSON
-
+          # The registry and its fields: .github/scripts/select_daf_plugins.py
+          SELECT=.github/scripts/select_daf_plugins.py
           IS_RELEASE=false
           VERSION=""
           REL_ASSET=""; REL_DISPLAY=""; REL_BASE=""
@@ -201,7 +186,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             # --- Release tag: build + release exactly the matching plugin ---
             TAG="${GITHUB_REF#refs/tags/}"
-            ENTRY=$(jq -c --arg t "$TAG" 'map(select(.tag as $pfx | $t | startswith($pfx))) | .[0] // empty' registry.json)
+            ENTRY=$(jq -c --arg t "$TAG" 'map(select(.tag as $pfx | $t | startswith($pfx))) | .[0] // empty' .github/daf-plugins.json)
             if [ -z "$ENTRY" ]; then
               echo "::error::Tag '$TAG' matches no DAF plugin in the registry"; exit 1
             fi
@@ -228,55 +213,17 @@ jobs:
             REL_BASE=$(jq -r '.base'    <<<"$ENTRY")
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.plugin }}" != "all" ]; then
             # --- Dispatch, single plugin ---
-            MATRIX=$(jq -c --arg k "${{ github.event.inputs.plugin }}" 'map(select(.key==$k))' registry.json)
-            if [ "$MATRIX" = "[]" ]; then echo "::error::unknown plugin '${{ github.event.inputs.plugin }}'"; exit 1; fi
+            MATRIX=$(python3 "$SELECT" --key "${{ github.event.inputs.plugin }}")
           elif [ "${{ github.event_name }}" = "pull_request" ]; then
             # --- PR: build touched plugins, or all when shared infrastructure changed ---
-            BASE_SHA="${{ github.event.pull_request.base.sha }}"
-            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-            # --no-renames: a moved file is its old path and its new one, so moving a
-            # shared header away still names the shared path it left.
-            CHANGED_PATHS=$(git diff --name-only --no-renames --diff-filter=ACDMRT "$BASE_SHA" "$HEAD_SHA")
-            echo "=== changed paths ==="
-            printf '%s\n' "$CHANGED_PATHS"
-
-            BUILD_ALL=false
-            while IFS= read -r changed_path; do
-              case "$changed_path" in
-                # .github/daf-ref and the scripts that resolve and verify it change
-                # what every plugin is built against, so they build everything, as
-                # shared code does. (daf-provenance.yml tests the guards themselves.)
-                # plugins/shared/AnalogEmulation and CrashLog.h are under no plugin's
-                # root, so the ownership match below cannot place them; they build
-                # everything too.
-                plugins/shared-daf/*|plugins/shared/AnalogEmulation/*|plugins/shared/CrashLog.h|.github/workflows/daf-build.yml|tests/check_daf_parallel.py|tests/run_daf_tests.sh|.github/scripts/*|.github/daf-ref)
-                  BUILD_ALL=true
-                  break
-                  ;;
-              esac
-            done <<< "$CHANGED_PATHS"
-
-            if [ "$BUILD_ALL" = true ]; then
-              MATRIX=$(jq -c '.' registry.json)
-            else
-              CHANGED_JSON=$(printf '%s\n' "$CHANGED_PATHS" \
-                | jq -Rsc 'split("\n") | map(select(length > 0))')
-              # Each registry dir ends in /daf-plugin; its parent is the plugin
-              # root and therefore also owns the sibling core/ directory.
-              MATRIX=$(jq -c --argjson paths "$CHANGED_JSON" '
-                [.[]
-                 | . as $plugin
-                 | ($plugin.dir | sub("/daf-plugin$"; "")) as $root
-                 | select(any($paths[]; startswith($root + "/")))]
-              ' registry.json)
-              if [ "$MATRIX" = "[]" ]; then
-                echo "::error::PR matched the DAF workflow but no registered plugin owns its changed paths"
-                exit 1
-              fi
+            MATRIX=$(python3 "$SELECT" --changed "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")
+            if [ "$MATRIX" = "[]" ]; then
+              echo "::error::PR matched the DAF workflow but no registered plugin owns its changed paths"
+              exit 1
             fi
           else
             # --- Dispatch-all: build every DAF plugin ---
-            MATRIX=$(jq -c '.' registry.json)
+            MATRIX=$(python3 "$SELECT" --all)
           fi
 
           {
@@ -314,7 +261,13 @@ jobs:
       # "version `GLIBC_2.38' not found". The host is pinned to ubuntu-22.04
       # too, but the container is what guarantees the floor.
       # Same approach as build.yml.
-      image: public.ecr.aws/docker/library/ubuntu:22.04
+      #
+      # Google's mirror and Amazon's registry both carry Docker's official image.
+      # Each registry, Docker Hub included, at times refuses GitHub's runners with
+      # "toomanyrequests", because it counts by address and many projects share
+      # theirs. Nothing can run before this download, so a re-run of the failed jobs
+      # takes the other registry. Every Linux container job does the same.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:22.04
     permissions:
       contents: read
     strategy:
@@ -655,8 +608,8 @@ jobs:
     container:
       # glibc 2.35 for loadability on Ubuntu 22.04 / Debian 12 arm64 hosts —
       # the bare 24.04 runner links against glibc 2.38+ symbols. Same as
-      # build.yml's arm64 job.
-      image: public.ecr.aws/docker/library/ubuntu:22.04
+      # build.yml's arm64 job. The registries: see build-linux.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:22.04
     permissions:
       contents: read
     strategy:
@@ -879,9 +832,11 @@ jobs:
 
   # -------------------------------------------------------------------------
   # macOS: AU + VST3 + CLAP + LV2, with `auval` as a hard gate on the AU.
+  # Releases and dispatches only: a PR gets scripts/mac-check.sh (see the top).
   # -------------------------------------------------------------------------
   build-macos:
     needs: plan
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: macos-15  # ARM64 (M1)
     timeout-minutes: 30
     permissions:
@@ -920,108 +875,24 @@ jobs:
       - name: Install Ninja
         run: brew install ninja
 
+      # scripts/mac-check-node.sh runs the same steps for a PR.
       - name: Configure
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          cmake -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DDUSK_DAF_INSTALL_LOCAL=OFF \
-            -DDUSK_DAF_PARALLEL_TESTS=ON \
-            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="10.15" \
-            -DDAF_PATH="${GITHUB_WORKSPACE}/DAF"
+        env:
+          DAF_PATH: ${{ github.workspace }}/DAF
+        run: .github/scripts/daf_macos.sh configure "$PLUGIN_DIR" "$PLUGIN_BASE"
 
       - name: Build (AU + VST3 + CLAP + LV2)
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          cmake --build build --config Release -j"$(sysctl -n hw.ncpu)" \
-            --target "${PLUGIN_BASE}-au" "${PLUGIN_BASE}-vst3" \
-                     "${PLUGIN_BASE}-clap" "${PLUGIN_BASE}-lv2"
+        run: .github/scripts/daf_macos.sh build "$PLUGIN_DIR" "$PLUGIN_BASE"
 
-      - name: Run core and ABI tests (macOS)
-        if: startsWith(matrix.plugin.key, 'chord-analyzer-') || matrix.plugin.key == 'duskverb-2'
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build -C Release --parallel 4 --no-tests=error --output-on-failure
-
-      - name: Run required tests and x86_64 session restore (Multi-Comp 2)
-        if: matrix.plugin.key == 'multi-comp-2'
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          cmake --build build --config Release -j"$(sysctl -n hw.ncpu)"
-          ctest --test-dir build -C Release --parallel 4 -LE report-only --no-tests=error --output-on-failure
-          for format in au clap vst3; do
-            extension="$format"
-            if [[ "$format" == au ]]; then extension=component; fi
-            arch -x86_64 build/MultiCompSessionRestoreTest "--$format" \
-              "$PWD/build/bin/$PLUGIN_BASE.$extension/Contents/MacOS/$PLUGIN_BASE"
-          done
-
-      # The AU half of TapeMachine 2's session recall test (tests/TapeMachineSessionRecallTest.cpp):
-      # the Linux jobs' ctest gate runs its CLAP and VST3 halves, and only macOS builds the AU, so
-      # nothing else would run this one.
-      - name: Session recall through the AU (TapeMachine 2)
-        if: matrix.plugin.key == 'tapemachine-2'
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          cmake --build build --config Release -j"$(sysctl -n hw.ncpu)" --target TapeMachine2SessionRecallTest
-          ctest --test-dir build -C Release -R '^TapeMachine2SessionRecallAu$' --no-tests=error --output-on-failure
-
-      - name: Locate AU component
-        id: findau
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          COMP="build/bin/${PLUGIN_BASE}.component"
-          if [ ! -d "$COMP" ]; then
-            echo "::error::No .component was built"; find build -maxdepth 3 -type d; exit 1
-          fi
-          echo "component=${COMP}" >> "$GITHUB_OUTPUT"
-          echo "Found AU: ${COMP}"
-          plutil -p "${COMP}/Contents/Info.plist" || cat "${COMP}/Contents/Info.plist"
+      - name: Run the macOS tests
+        run: .github/scripts/daf_macos.sh test "$PLUGIN_DIR" "$PLUGIN_BASE"
 
       - name: Verify universal binaries and deployment target
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          binaries=(
-            "build/bin/${PLUGIN_BASE}.component/Contents/MacOS/${PLUGIN_BASE}"
-            "build/bin/${PLUGIN_BASE}.vst3/Contents/MacOS/${PLUGIN_BASE}"
-            "build/bin/${PLUGIN_BASE}.clap/Contents/MacOS/${PLUGIN_BASE}"
-            "build/bin/${PLUGIN_BASE}.lv2/${PLUGIN_BASE}.dylib"
-          )
-          for binary in "${binaries[@]}"; do
-            test -f "$binary"
-            archs=$(lipo -archs "$binary")
-            echo "$binary: $archs"
-            grep -qw arm64 <<<"$archs"
-            grep -qw x86_64 <<<"$archs"
-            vtool -show-build "$binary" | grep -q "minos 10.15"
-          done
+        run: .github/scripts/daf_macos.sh verify "$PLUGIN_DIR" "$PLUGIN_BASE"
 
-      # Without an Apple identity, bundles carry only the linker's ad-hoc
-      # Mach-O signature (no resource seal) and `codesign --verify` fails.
-      # A full ad-hoc bundle signature (identity "-") is free, needs no Apple
-      # account, satisfies Apple Silicon's signature requirement, and lets
-      # auval/hosts load the bundles on end-user machines. Gatekeeper's
-      # download-quarantine prompt still applies; only notarization removes it.
       - name: Ad-hoc sign bundles (no Apple identity)
         if: ${{ needs.plan.outputs.is_release != 'true' || vars.MACOS_SIGNING_ENABLED != 'true' }}
-        working-directory: ${{ env.PLUGIN_DIR }}
-        run: |
-          # The packaged bundles are described as ad-hoc signed, so both signing
-          # and verification gate artifact publication.
-          for bundle in \
-            "build/bin/${PLUGIN_BASE}.component" \
-            "build/bin/${PLUGIN_BASE}.vst3" \
-            "build/bin/${PLUGIN_BASE}.clap"
-          do
-            codesign --force --deep --sign - "$bundle"
-            codesign --verify --deep --strict --verbose=2 "$bundle"
-          done
-          for dylib in build/bin/"${PLUGIN_BASE}".lv2/*.dylib; do
-            codesign --force --sign - "$dylib"
-            codesign --verify --strict --verbose=2 "$dylib"
-          done
+        run: .github/scripts/daf_macos.sh sign "$PLUGIN_DIR" "$PLUGIN_BASE"
 
       # Developer ID signing + notarization are OPTIONAL, matching build.yml (the
       # JUCE pipeline): they run only when MACOS_SIGNING_ENABLED=true and the Apple
@@ -1092,13 +963,13 @@ jobs:
           xcrun stapler staple "build/bin/${PLUGIN_BASE}.clap"
 
       # Validate the finalized bundle: on a release this is the signed + stapled
-      # AU we actually ship; on PR/dispatch it is the ad-hoc-signed build. Reinstall
+      # AU we actually ship; on a dispatch it is the ad-hoc-signed build. Reinstall
       # from build/bin (signed/stapled in place above) so auval gates the shipped
       # artifact, not a stale pre-signing copy.
       - name: Install component for auval
         working-directory: ${{ env.PLUGIN_DIR }}
         env:
-          COMPONENT: ${{ steps.findau.outputs.component }}
+          COMPONENT: build/bin/${{ matrix.plugin.base }}.component
         run: |
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           rm -rf "$HOME/Library/Audio/Plug-Ins/Components/$(basename "$COMPONENT")"
