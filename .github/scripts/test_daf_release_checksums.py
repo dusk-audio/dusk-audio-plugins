@@ -11,8 +11,7 @@ import tempfile
 
 def main():
     root = Path(__file__).resolve().parents[2]
-    workflow = (root / ".github/workflows/daf-build.yml").read_text()
-    registry = json.loads(re.search(r"\n          (\[\n.*?\n          \])\n          JSON", workflow, re.S)[1])
+    registry = json.loads((root / ".github/daf-plugins.json").read_text())
     gate = root / ".github/scripts/daf_release_checksums.sh"
     with tempfile.TemporaryDirectory(prefix="dusk-release-assets-") as temporary:
         directory = Path(temporary)

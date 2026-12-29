@@ -255,6 +255,36 @@ Sunset Circuits' `core/tests/run_all.sh` uses four isolated render processes
 before its CPU benchmark. Set `DUSK_AUDIO_JOBS=1` or `SC_GATE_JOBS=1` for
 serial execution of those checks.
 
+### macOS check of a pull request (maintainers)
+
+Pull requests get no macOS job for the DAF plugins. GitHub often has no Mac
+free, and it cancels a job that has waited some 20 minutes for one. A
+maintainer runs the check on their own Mac after each push instead:
+
+```sh
+scripts/mac-check.sh --report    # the plugins this branch changed; tells GitHub
+scripts/mac-check.sh ring-out    # one plugin, without telling GitHub
+scripts/mac-check.sh --clean     # remove the build trees kept on the Mac
+```
+
+It sends the commit to the Mac over ssh and runs the same steps as the release
+job in `daf-build.yml`: a universal build, the plugin's macOS tests, the checks
+of the binaries, and `auval`. The pull request shows the result as the status
+`macOS (build, tests, auval)`. Nothing on GitHub requires that status and a new
+push starts without one, so look for it before a merge.
+
+- `auval` needs a user logged in at the Mac's desktop. An installed release of
+  the plugin makes room for the build under test and is put back afterwards.
+- The check runs the commit's code on the Mac. Read a pull request from anybody
+  else first. The Mac must not become a self-hosted runner: this repository is
+  public, and any pull request could then run code on it.
+- On a Mac without Rosetta, Multi-Comp 2's Intel session restore is not run and
+  the status says so. GitHub runs it for every release.
+- Release tags and manual dispatches still build on GitHub's Macs. If such a
+  job is cancelled while it waits, re-run it.
+- New DAF plugins go into `.github/daf-plugins.json`, which the workflow and
+  this check both read.
+
 ### Installation Paths
 - **macOS AU**: `~/Library/Audio/Plug-Ins/Components/`
 - **macOS VST3**: `~/Library/Audio/Plug-Ins/VST3/`

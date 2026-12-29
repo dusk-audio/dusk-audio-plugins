@@ -133,6 +133,8 @@ cmake --build build --config Release --target <PluginName>_All -j8
 pluginval --strictness-level 10 --validate <path-to-plugin-binary>
 ```
 
+On a pull request, GitHub builds and tests the DAF plugins on Linux and Windows. A maintainer runs the macOS check and sends its result, so that status can take longer to appear.
+
 For DSP changes, also test in a real DAW (Logic, Reaper, Live, Bitwig, FL Studio) — DAW host quirks catch bugs that pluginval misses.
 
 ### DuskAmp audio regression (Phase 0.1 onward)
