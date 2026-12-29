@@ -414,11 +414,19 @@ public:
         char wid[48]; std::snprintf(wid, sizeof(wid), "##ve_%s", id);
         const bool entered = ImGui::InputText(wid, valueEditBuf_, sizeof(valueEditBuf_),
             ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+        if (ImGui::IsItemEdited()) valueEditInvalid_ = false;   // no longer the text that was refused
         const bool edited = ImGui::IsItemDeactivatedAfterEdit();
         const bool deactivated = ImGui::IsItemDeactivated();
         const bool escaped = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(2);
+        if (valueEditInvalid_)
+        {
+            // The text the field opened with is one the control takes, in its own unit.
+            char refusal[sizeof(valueEditSeed_) + 32];
+            std::snprintf(refusal, sizeof(refusal), "Not understood. Example: %s", valueEditSeed_);
+            valueBubble(cx, cy, 0.5f * w / s, refusal);
+        }
         // Escape wins over deactivation: InputText can report both in the same
         // frame, and committing here would turn a cancel into an edit.
         if (escaped)
@@ -467,8 +475,9 @@ public:
             outValue = parsed;
             return true;
         }
-        // Text that does not parse keeps the field open, marked. A fresh attempt
-        // (Enter, or an edit followed by a click away) also keeps the focus.
+        // Text that does not parse keeps the field open, marked, with a word beside
+        // it (above). A fresh attempt (Enter, or an edit followed by a click away)
+        // also keeps the focus.
         valueEditInvalid_ = true;
         if (entered || edited) ImGui::SetKeyboardFocusHere(-1);
         return false;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <locale>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -101,11 +105,11 @@ float multiCompGetExternalSidechainActive(void* p) noexcept
 uint32_t multiCompGetHostFaces(void* p) noexcept { return static_cast<DAF::TestInstance*>(p)->faces; }
 
 // Dear ImGui reports every item it lays out to test code that asks for them (IMGUI_ENABLE_TEST_ENGINE, which only
-// this test sets, and TestEngineHookItems): the middle of each, while itemMiddles points somewhere.
-static std::vector<ImVec2>* itemMiddles = nullptr;
+// this test sets, and TestEngineHookItems): the box of each, while reportedItems points somewhere.
+static std::vector<ImRect>* reportedItems = nullptr;
 void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID id, const ImRect& box, const ImGuiLastItemData*)
 {
-    if (itemMiddles != nullptr && id != 0) itemMiddles->push_back(box.GetCenter());
+    if (reportedItems != nullptr && id != 0) reportedItems->push_back(box);
 }
 void ImGuiTestEngineHook_ItemInfo(ImGuiContext*, ImGuiID, const char*, ImGuiItemStatusFlags) {}
 void ImGuiTestEngineHook_Log(ImGuiContext*, const char*, ...) {}
@@ -248,6 +252,18 @@ struct Host
         return found;
     }
     bool shows(const char* wanted) const { return find(texts(), wanted) != nullptr; }
+    // Every item the next frame lays out (canvas coordinates).
+    std::vector<ImRect> items()
+    {
+        ImGui::SetCurrentContext(context.context);
+        std::vector<ImRect> boxes;
+        context.context->TestEngineHookItems = true;
+        reportedItems = &boxes;
+        canvas();
+        reportedItems = nullptr;
+        for (ImRect& box : boxes) box.Translate(ImVec2(0.0f, multicompp::ui_detail::kCanvasTop));
+        return boxes;
+    }
     void canvasClick(float x, float y) { canvas(x, y); canvas(x, y, true); canvas(x, y); }
     void canvasDrag(float x, float y)
     {
@@ -863,22 +879,19 @@ void keysAreTheHosts()
         const bool drawer = face == duskaudio::kMultiCompModes;       // the last round: the drawer, the same in every mode
         if (drawer && multicompp::ui_detail::kEmbeddedUi) continue;
         const int mode = face % duskaudio::kMultiCompModes;
-        std::vector<ImVec2> items;
+        std::vector<ImRect> items;
         {
             Host h(mode);
             if (drawer) h.canvasClick(At::settingsX, At::rowY);
-            ImGui::GetCurrentContext()->TestEngineHookItems = true;
-            itemMiddles = &items;
-            h.canvas();
-            itemMiddles = nullptr;
+            items = h.items();
         }
         int edited = 0, opened = 0, claimed = 0, stuck = 0;
-        items.push_back(ImVec2(-100, -100));                          // nothing clicked
-        for (const ImVec2& at : items)
+        items.push_back(ImRect(-100, -100, -100, -100));              // nothing clicked
+        for (const ImRect& item : items)
         {
             Host h(mode);
             if (drawer) h.canvasClick(At::settingsX, At::rowY);
-            h.canvasClick(at.x, at.y + multicompp::ui_detail::kCanvasTop);
+            h.canvasClick(item.GetCenter().x, item.GetCenter().y);
             h.canvas();
             if (h.popupOpen()) h.key(ImGuiKey_Escape, -100, -100);    // the preset list
             if (h.popupOpen())                                        // the save dialog
@@ -1022,6 +1035,257 @@ void resetClick()
         }
 }
 
+// The entry field of the knob at (x, y): a double click opens the Digital, Multiband and drawer knobs', and the menu
+// a hardware knob's, whose double click resets. False when there is none.
+bool openEntry(Host& h, float x, float y, bool byMenu)
+{
+    if (byMenu)
+    {
+        h.rightClick(x, y);
+        const auto menu = h.texts();
+        const auto* const item = h.popupOpen() ? Host::find(menu, "Type value") : nullptr;
+        if (item == nullptr) return false;
+        h.click(item->x + 10.0f, item->y + 6.0f); h.frame(x, y); h.frame(x, y);
+    }
+    else h.doubleClick(x, y);
+    return ImGui::GetIO().WantTextInput;
+}
+
+// Every knob of every face and of the drawer takes a number alone, with the unit the knob prints, and with a decimal
+// comma or point (#543: Opto and FET took a bare number only, and Studio VCA no comma). Other text is refused where
+// the user sees it, and the field takes the next attempt. Run in the C locale and in one with a decimal comma, which
+// a host may set.
+struct Entry { Control control; bool drawer; const char* unit; const char* whole; const char* fraction; };
+
+std::vector<Entry> typedEntries()
+{
+    namespace ui = multicompp::ui_detail;
+    using Opto = ui::OptoFaceplateLayout;
+    using Fet = ui::FetFaceplateLayout;
+    using Vca = ui::VcaFaceplateLayout;
+    using Bus = ui::BusFaceplateLayout;
+    using Studio = ui::StudioVcaFaceplateLayout;
+    using L = Modern::L;
+    using Drawer = ui::SettingsDrawerLayout;
+    using P = ParamId;
+    // {mode, parameter, x, y}, in the drawer, the unit, a whole number and one with a fraction, both within its range
+    std::vector<Entry> entries{
+        {{0, pid(P::OptoGain), Opto::gainX, Opto::dialY}, false, "%", "40", "40.5"},
+        {{0, pid(P::OptoPeakReduction), Opto::peakX, Opto::dialY}, false, "%", "40", "40.5"},
+        {{0, pid(P::SidechainHP), Opto::trimX, Opto::scHpY}, false, " Hz", "80", "80.5"},
+        {{0, pid(P::Mix), Opto::trimX, Opto::mixY}, false, "%", "50", "50.5"},
+        {{2, pid(P::VcaThreshold), Vca::thresholdX, Vca::knobY}, false, " dB", "-12", "-12.5"},
+        {{2, pid(P::VcaRatio), Vca::compressionX, Vca::knobY}, false, ":1", "20", "3.5"},
+        {{2, pid(P::VcaOutput), Vca::outputX, Vca::knobY}, false, " dB", "3", "3.5"},
+        {{2, pid(P::Mix), Vca::mixX, Vca::mixY}, false, "%", "50", "50.5"},
+        {{3, pid(P::BusThreshold), Bus::col0, Bus::row1Y}, false, " dB", "-12", "-12.5"},
+        {{3, pid(P::BusMakeup), Bus::col2, Bus::row1Y}, false, " dB", "3", "3.5"},
+        {{3, pid(P::SidechainHP), Bus::col3, Bus::row1Y}, false, " Hz", "80", "80.5"},
+        {{3, pid(P::BusMix), Bus::col4, Bus::row1Y}, false, "%", "50", "50.5"},
+        {{3, pid(P::BusHeadroom), Bus::col2, Bus::row2Y}, false, " dB", "20", "8.5"},
+        {{3, pid(P::BusFadeRate), Bus::col3, Bus::row2Y}, false, " s", "10", "3.5"},
+        {{5, pid(P::StudioVcaInput), Studio::inputX, Studio::row2Y}, false, " dB", "3", "3.5"},
+        {{5, pid(P::StudioVcaRatio), Studio::ratioX, Studio::row1Y}, false, ":1", "4", "3.5"},
+        {{5, pid(P::StudioVcaAttack), Studio::ratioX, Studio::row2Y}, false, " ms", "3", "3.5"},
+        {{5, pid(P::StudioVcaThreshold), Studio::thresholdX, Studio::row1Y}, false, " dB", "-12", "-12.5"},
+        {{5, pid(P::StudioVcaRelease), Studio::thresholdX, Studio::row2Y}, false, " s", "2", "3.5"},
+        {{5, pid(P::StudioVcaOutput), Studio::makeupX, Studio::row1Y}, false, " dB", "3", "3.5"},
+        {{5, pid(P::Mix), Studio::makeupX, Studio::row2Y}, false, "%", "50", "50.5"},
+        {{6, pid(P::DigitalThreshold), Modern::d(0), Modern::dRow1}, false, " dB", "-12", "-12.5"},
+        {{6, pid(P::DigitalRatio), Modern::d(1), Modern::dRow1}, false, ":1", "8", "3.5"},
+        {{6, pid(P::DigitalKnee), Modern::d(2), Modern::dRow1}, false, " dB", "3", "3.5"},
+        {{6, pid(P::DigitalAttack), Modern::d(3), Modern::dRow1}, false, " ms", "3", "3.5"},
+        {{6, pid(P::DigitalRelease), Modern::d(4), Modern::dRow1}, false, " ms", "250", "80.5"},
+        {{6, pid(P::DigitalLookahead), Modern::d(0), Modern::dRow2}, false, " ms", "3", "3.5"},
+        {{6, pid(P::DigitalMix), Modern::d(1), Modern::dRow2}, false, " %", "50", "50.5"},
+        {{6, pid(P::DigitalOutput), Modern::d(2), Modern::dRow2}, false, " dB", "3", "3.5"},
+        {{7, band(0, 0), Modern::m(-1.5f), Modern::mRow1}, false, " dB", "-12", "-12.5"},
+        {{7, band(0, 1), Modern::m(-0.5f), Modern::mRow1}, false, ":1", "8", "3.5"},
+        {{7, band(0, 2), Modern::m(0.5f), Modern::mRow1}, false, " ms", "3", "3.5"},
+        {{7, band(0, 3), Modern::m(1.5f), Modern::mRow1}, false, " ms", "250", "80.5"},
+        {{7, band(0, 4), Modern::m(-1.0f), Modern::mRow2}, false, " dB", "3", "3.5"},
+        {{7, pid(P::MbOutput), Modern::m(0.0f), Modern::mRow2}, false, " dB", "3", "3.5"},
+        {{7, pid(P::MbMix), Modern::m(1.0f), Modern::mRow2}, false, "%", "50", "50.5"},
+    };
+    for (const bool blue : {false, true})
+    {
+        const int mode = blue ? 4 : 1;
+        entries.push_back({{mode, pid(P::FetInput), blue ? Fet::blueInputX : Fet::blackInputX, Fet::dialY}, false, " dB", "3", "3.5"});
+        entries.push_back({{mode, pid(P::FetOutput), blue ? Fet::blueOutputX : Fet::blackOutputX, Fet::dialY}, false, " dB", "3", "3.5"});
+        // The numbers of the dial, which have no unit (3 is Release's default).
+        entries.push_back({{mode, pid(P::FetAttack), Fet::timingX, Fet::attackY}, false, "", "4", "3.5"});
+        entries.push_back({{mode, pid(P::FetRelease), Fet::timingX, Fet::releaseY}, false, "", "4", "3.5"});
+        entries.push_back({{mode, pid(P::Mix), blue ? Fet::blueTrimX : Fet::blackMixX, blue ? Fet::blueMixY : Fet::blackMixY},
+                           false, "%", "50", "50.5"});
+    }
+    entries.push_back({{4, pid(P::FetBlueHeadroom), Fet::blueTrimX, Fet::blueHeadroomY}, false, " dB", "20", "8.5"});
+    if (ui::kEmbeddedUi) return entries;
+    // The drawer: in FET BLACK, whose two knobs only that mode has, with DRIVE on, and TIME in Digital.
+    constexpr float rowA = Drawer::rowAKnobY, rowB = Drawer::rowBKnobY;
+    entries.push_back({{1, pid(P::ScLowFreq), Drawer::lowFreqX, rowA}, true, " Hz", "120", "80.5"});
+    entries.push_back({{1, pid(P::ScLowGain), Drawer::lowGainX, rowA}, true, " dB", "3", "3.5"});
+    entries.push_back({{1, pid(P::ScHighFreq), Drawer::highFreqX, rowA}, true, " kHz", "10", "3.5"});
+    entries.push_back({{1, pid(P::ScHighGain), Drawer::highGainX, rowA}, true, " dB", "3", "3.5"});
+    entries.push_back({{1, pid(P::StereoLink), Drawer::linkX, rowB}, true, " %", "50", "50.5"});
+    entries.push_back({{1, pid(P::DistortionAmount), Drawer::amountX, rowB}, true, " %", "40", "40.5"});
+    entries.push_back({{1, pid(P::FetThreshold), Drawer::thresholdX, rowB}, true, " dB", "-12", "-12.5"});
+    entries.push_back({{1, pid(P::FetTransient), Drawer::transientX, rowB}, true, " %", "50", "50.5"});
+    entries.push_back({{6, pid(P::GlobalLookahead), Drawer::lookaheadX, rowB}, true, " ms", "3", "3.5"});
+    return entries;
+}
+
+// The host value of a number read on the control's own scale: a kHz knob's is typed here with its unit, or in Hz.
+float hostValueShown(uint32_t p, float shown)
+{
+    if (multicompp::usesOptoReferenceDisplay(p)) return multicompp::optoReferenceHostValue(shown);
+    if (multicompp::fetTimingUsesDialReadout(p)) return multicompp::fetTimingHostValue(shown, p);
+    if (p == pid(ParamId::BusHeadroom) || p == pid(ParamId::FetBlueHeadroom)) return std::round((shown - 4.0f) / 4.0f);
+    if (p == pid(ParamId::VcaRatio)) shown = duskaudio::vcaLaw::compressPosition(shown);
+    if (p == pid(ParamId::StudioVcaRelease)) shown *= 1000.0f;       // printed in seconds
+    return multicompp::resolveParameter(static_cast<int>(p),
+        [shown](const multicompp::Param& d) { return multicompp::plainToHost(d, shown); },
+        [shown](const multicompp::BandParam& d, int) { return multicompp::plainToHost(d, shown); });
+}
+
+// The editor on an entry's face, or with the drawer open over it. DRIVE is on: its AMOUNT answers.
+std::unique_ptr<Host> entryHost(int mode, bool drawer)
+{
+    auto h = std::make_unique<Host>(mode);
+    h->ui.parameter(pid(ParamId::Distortion), 1.0f);
+    if (drawer) h->canvasClick(At::settingsX, At::rowY);
+    return h;
+}
+
+// The table above names every knob that has an entry field: every item of every face, and of the drawer, is tried.
+void typedEntriesComplete()
+{
+    const std::vector<Entry> entries = typedEntries();
+    for (int face = 0; face < duskaudio::kMultiCompModes + 2; ++face)
+    {
+        const bool drawer = face >= duskaudio::kMultiCompModes;        // in FET BLACK, then in Digital
+        const int mode = !drawer ? face : face == duskaudio::kMultiCompModes ? 1 : 6;
+        if (drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+        const bool byMenu = !drawer && mode < 6;
+        auto h = entryHost(mode, drawer);
+        const std::vector<ImRect> items = h->items();
+        int fields = 0, unlisted = 0, listed = 0;
+        for (const ImRect& item : items)
+        {
+            const float x = item.GetCenter().x, y = item.GetCenter().y;
+            // The header and the mode row have no knob, and none is as wide as the drawer's background and its scrim,
+            // whose double click closes the drawer and then lands on the face.
+            if (y < multicompp::ui_detail::kFaceAreaTop || item.GetWidth() > 120.0f) continue;
+            // A menu leaves the face as it was. A double click may not (a switch, the drawer's CLOSE).
+            if (byMenu) { ImGui::GetIO().DeltaTime = 1.0f; h->key(ImGuiKey_Escape, -100, -100); }
+            else h = entryHost(mode, drawer);
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            const bool opened = openEntry(*h, x, y, byMenu);
+            const bool known = std::any_of(entries.begin(), entries.end(), [&](const Entry& entry) {
+                return entry.drawer == drawer && (drawer || entry.control.mode == mode)
+                    && std::abs(entry.control.x - x) < 1.0f && std::abs(entry.control.y - y) < 1.0f;
+            });
+            fields += opened;
+            unlisted += opened && !known;
+            if (opened && !known) std::printf("no entry for the knob at %.0f, %.0f\n", static_cast<double>(x), static_cast<double>(y));
+        }
+        for (const Entry& entry : entries) listed += entry.drawer == drawer && entry.control.mode == mode;
+        std::printf("entry fields, mode %d%s: %d open, %d in the table for it, %d in no table\n", mode,
+                    drawer ? ", drawer" : "", fields, listed, unlisted);
+        check(unlisted == 0 && listed > 0 && fields >= listed, "the table names every knob with an entry field");
+    }
+}
+
+void typedEverywhere()
+{
+    const std::vector<Entry> entries = typedEntries();
+    const auto number = [](const std::string& text) {
+        std::istringstream in(text);
+        in.imbue(std::locale::classic());
+        float value = 0.0f;
+        in >> value;
+        return value;
+    };
+    const std::string standard = std::setlocale(LC_NUMERIC, nullptr);
+    bool commaTried = false;
+    for (const char* locale : {"C", "de_DE.UTF-8", "de_DE", "German_Germany.1252"})   // the comma locale's names
+    {
+        if (commaTried || std::setlocale(LC_NUMERIC, locale) == nullptr) continue;
+        commaTried = *std::localeconv()->decimal_point == ',';
+        int typed = 0, wrong = 0;
+        std::unique_ptr<Host> h;
+        const Entry* shown = nullptr;
+        for (const Entry& entry : entries)
+        {
+            const uint32_t p = entry.control.p;
+            const float x = entry.control.x, y = entry.control.y;
+            const bool byMenu = !entry.drawer && entry.control.mode < 6;
+            if (shown == nullptr || shown->control.mode != entry.control.mode || shown->drawer != entry.drawer)
+                h = entryHost(entry.control.mode, entry.drawer);
+            shown = &entry;
+            const float standing = h->ui.state.parameters[p];
+            // The field open on the value the control had at first, nothing written yet.
+            const auto open = [&] {
+                ImGui::GetIO().DeltaTime = 1.0f; h->frame();           // past the last double click
+                ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+                h->ui.parameter(p, standing);
+                h->ui.writes.clear(); h->ui.gestures.clear();
+                return openEntry(*h, x, y, byMenu);
+            };
+            const auto closeEntry = [&] { if (ImGui::GetIO().WantTextInput) h->key(ImGuiKey_Escape, -100, -100); };
+            const auto took = [&](float wanted) {
+                const float value = h->ui.state.parameters[p];
+                return h->writes(p) == 1 && h->count(h->ui.gestures, p, 1) == h->count(h->ui.gestures, p, 0)
+                    && !ImGui::GetIO().WantTextInput
+                    && std::abs(value - wanted) <= 1.0e-4f * std::max(1.0f, std::abs(wanted));
+            };
+
+            const std::string whole = entry.whole, point = entry.fraction, unit = entry.unit;
+            std::string comma = point;
+            std::replace(comma.begin(), comma.end(), '.', ',');
+            const bool kilo = unit == " kHz";                          // its number alone is in Hz
+            const float thousand = kilo ? 1000.0f : 1.0f;
+            for (const std::string& text : {whole, point, comma})
+                for (const std::string& suffix : {std::string(kilo ? "k" : ""), unit})
+                {
+                    const std::string entered = text + suffix;
+                    const float wanted = hostValueShown(p, number(text == comma ? point : text) * thousand);
+                    const bool opened = open();
+                    h->type(entered.c_str(), x, y); h->key(ImGuiKey_Enter, x, y); h->frame();
+                    const bool ok = opened && took(wanted);
+                    ++typed; wrong += !ok;
+                    if (!ok)
+                        std::printf("typed mode=%d p=%u \"%s\" (%s): opened %d, writes=%d, host value %.5f, wanted %.5f\n",
+                                    entry.control.mode, p, entered.c_str(), locale, opened, h->writes(p),
+                                    static_cast<double>(h->ui.state.parameters[p]), static_cast<double>(wanted));
+                    closeEntry();
+                }
+            // Refused: said beside the field, which stays open for another attempt.
+            for (const char* text : {"abc", "3 volts", "3.5.5"})
+            {
+                open();
+                h->type(text, x, y); h->key(ImGuiKey_Enter, x, y); h->frame(x, y); h->frame(x, y);
+                const bool said = h->shows("Not understood"), stays = ImGui::GetIO().WantTextInput;
+                const int writes = h->writes(p);
+                h->type("x", x, y);
+                const bool cleared = !h->shows("Not understood");      // no longer the text that was refused
+                for (int i = 0; i < 12; ++i) h->key(ImGuiKey_Backspace, x, y);
+                h->type((whole + (kilo ? "k" : "")).c_str(), x, y); h->key(ImGuiKey_Enter, x, y); h->frame();
+                const bool then = took(hostValueShown(p, number(whole) * thousand));
+                const bool ok = said && stays && writes == 0 && cleared && then;
+                ++typed; wrong += !ok;
+                if (!ok)
+                    std::printf("refused mode=%d p=%u \"%s\" (%s): said %d, field open %d, writes=%d, cleared by the next "
+                                "key %d, then \"%s\" taken %d\n", entry.control.mode, p, text, locale, said, stays,
+                                writes, cleared, whole.c_str(), then);
+                closeEntry();
+            }
+        }
+        std::printf("typed text, locale %s: %zu knobs, %d texts, %d wrong\n", locale, entries.size(), typed, wrong);
+        check(wrong == 0, "every knob takes a number, its unit and a decimal comma, and says when it refuses");
+    }
+    std::setlocale(LC_NUMERIC, standard.c_str());
+}
+
 // Typed entry reads what the control prints, its unit included, and a decimal comma; the drawer's and the Digital and
 // Multiband faces' fields open with the printed value.
 void typedText()
@@ -1052,14 +1316,7 @@ void typedText()
         Host h(c.control.mode);
         if (c.drawer) h.canvasClick(At::settingsX, At::rowY);
         const float x = c.control.x, y = c.control.y;
-        if (c.drawer || c.control.mode >= 6) h.doubleClick(x, y);   // a hardware face's double click resets instead
-        else
-        {
-            h.rightClick(x, y);
-            const auto menu = h.texts();
-            const auto* const item = Host::find(menu, "Type value");
-            if (item != nullptr) { h.click(item->x + 10.0f, item->y + 6.0f); h.frame(x, y); h.frame(x, y); }
-        }
+        openEntry(h, x, y, !c.drawer && c.control.mode < 6);
         h.type(c.text, x, y); h.key(ImGuiKey_Enter, x, y); h.frame();
         const float expected = multicompp::resolveParameter(static_cast<int>(c.control.p),
             [&](const multicompp::Param& d) { return multicompp::plainToHost(d, c.plain); },
@@ -1390,6 +1647,8 @@ int main(int argc, char** argv)
     if (run("popup-keys")) keysInPopups();
     if (run("reset-click")) resetClick();
     if (run("typed-text")) typedText();
+    if (run("typed-table")) typedEntriesComplete();
+    if (run("typed-everywhere")) typedEverywhere();
     if (run("vca-readout")) vcaCompressionReadout();
     if (run("typed-host-change")) hostChangeDropsTypedText();
     if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));

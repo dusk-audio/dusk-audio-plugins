@@ -1961,22 +1961,32 @@ private:
         return static_cast<MultiCompUI*>(context)->hostValueForPlain(p, plain);
     }
 
-    // Typed text to a host value for a control that shows its plain value: a number and, if typed, the unit its
-    // read-out prints ("-12 dB", "8:1", "10 kHz"), as the host's text entry reads it (multicompp::parseTaperedText),
-    // with a decimal comma as well as a point.
-    static bool knobTextToHost(const char* text, uint32_t p, void* context, float& host)
+    // Typed text with its decimal comma as a point. The parsers read a point in every locale, and a user may type
+    // either.
+    static std::string withDecimalPoint(const char* text)
     {
         std::string typed(text);
         std::replace(typed.begin(), typed.end(), ',', '.');
-        if (isHeadroom(p))
+        return typed;
+    }
+
+    // Typed text to a host value for a control that shows its plain value: a number and, if typed, the unit its
+    // read-out prints ("-12 dB", "8:1", "10 kHz"), as the host's text entry reads it (multicompp::parseTaperedText).
+    static bool knobTextToHost(const char* text, uint32_t p, void* context, float& host)
+    {
+        const std::string typed = withDecimalPoint(text);
+        // These show something else than the value and unit a host has for them: the Opto dials a reading of 0 to 100,
+        // the headroom trims decibels for a position, and FET's gains decibels where the host's text has no unit.
+        const bool dial = multicompp::usesOptoReferenceDisplay(p);
+        if (dial || isHeadroom(p) || p == P_FET_IN || p == P_FET_OUT)
         {
-            float decibels = 0.0f;
+            float shown = 0.0f;
             const char* end = nullptr;
             namespace entry = duskdaf::value_text;
-            if (!entry::parseDecimal(typed.c_str(), end, decibels)
-                || !(entry::finish(end, "") || entry::suffix(end, "dB", "db")))
+            if (!entry::parseDecimal(typed.c_str(), end, shown)
+                || !(entry::finish(end, "") || (dial ? entry::suffix(end, "%") : entry::suffix(end, "dB", "db"))))
                 return false;
-            host = knobPlainToHost(decibels, p, context);
+            host = knobPlainToHost(shown, p, context);
             return true;
         }
         return multicompp::resolveParameter(static_cast<int>(p),
@@ -1986,10 +1996,8 @@ private:
 
     static bool vcaCompressionTextToHost(const char* text, uint32_t p, void* context, float& host)
     {
-        std::string typed(text);
-        std::replace(typed.begin(), typed.end(), ',', '.');
         float position = 0.0f;
-        if (!multicompp::parseVcaCompressionText(typed.c_str(), position)) return false;
+        if (!multicompp::parseVcaCompressionText(withDecimalPoint(text).c_str(), position)) return false;
         host = static_cast<MultiCompUI*>(context)->hostValueForPlain(p, position);
         return true;
     }
@@ -2016,10 +2024,11 @@ private:
         return multicompp::fetTimingHostValue(dial, p);
     }
 
-    // Typed entry on FET BLUE's Attack: SLO or a dial reading, as a host reads it (multicompp::parseFetTimingText).
-    static bool fetSloAttackParseText(const char* text, uint32_t p, void*, float& host)
+    // Typed entry on a FET timing dial: a dial reading, or SLO on Attack, as a host reads it
+    // (multicompp::parseFetTimingText).
+    static bool fetTimingTextToHost(const char* text, uint32_t p, void*, float& host)
     {
-        return multicompp::parseFetTimingText(p, text, host);
+        return multicompp::parseFetTimingText(p, withDecimalPoint(text).c_str(), host);
     }
 
     // The face of the current mode, laid out on the canvas in the face area under the mode row (each face's layout
@@ -2252,7 +2261,7 @@ private:
                        0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
                        nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
                        &knobHostToPlain, &knobPlainToHost, this,
-                       multicompp::ui_detail::optoKnobUsesPlainDomainDrag(p));
+                       multicompp::ui_detail::optoKnobUsesPlainDomainDrag(p), &knobTextToHost);
             endTrackedControl();
         }
         else
@@ -2725,7 +2734,7 @@ private:
                        false, 0.0f, 0.0f, false, true, 9.5f, true, false,
                        timingDial ? &fetTimingHostToDial : &knobHostToPlain,
                        timingDial ? &fetTimingDialToHost : &knobPlainToHost,
-                       this, true, sloDetent ? &fetSloAttackParseText : nullptr);
+                       this, true, timingDial ? &fetTimingTextToHost : &knobTextToHost);
             endTrackedControl();
         }
         else
@@ -4394,7 +4403,7 @@ private:
     static bool studioVcaParseText(const char* text, uint32_t p, void* context, float& host)
     {
         float plain = 0.0f;
-        if (!multicompp::ui_detail::studioVcaTypedPlain(text, p, plain)) return false;
+        if (!multicompp::ui_detail::studioVcaTypedPlain(withDecimalPoint(text).c_str(), p, plain)) return false;
         host = static_cast<MultiCompUI*>(context)->hostValueForPlain(p, plain);
         return true;
     }
