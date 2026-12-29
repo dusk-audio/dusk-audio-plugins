@@ -24,6 +24,8 @@ Registry fields:
   name     display name
   tag      release tag prefix; the version is the suffix
   asset    release and website asset base (<asset>-<os>.zip)
+  manual   website slug of the manual, when it is another product's; left out when it
+           equals asset
 """
 import argparse
 import json

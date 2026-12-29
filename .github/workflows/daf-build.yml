@@ -279,6 +279,7 @@ jobs:
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       PLUGIN_URI: ${{ matrix.plugin.uri }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
@@ -562,12 +563,11 @@ jobs:
           # the website repo's main branch; /release-plugin regenerates it on every
           # tag so it tracks the released version. Missing PDF is non-fatal (a brand-
           # new plugin without a published manual yet must not block the release).
-          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$MANUAL_SLUG" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2
           zip -r "${STAGE}.zip" "${STAGE}"
 
-      # The retained native headless product has its own download, as in the
-      # legacy release pipeline. Only the instrument job owns these two assets.
+      # Only the instrument job packages the separate headless download.
       - name: Package and verify retained headless LV2 (linux)
         if: matrix.plugin.key == 'chord-analyzer-2'
         working-directory: ${{ env.PLUGIN_DIR }}
@@ -620,6 +620,7 @@ jobs:
       PLUGIN_DIR: ${{ matrix.plugin.dir }}
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
@@ -785,7 +786,7 @@ jobs:
           # the website repo's main branch; /release-plugin regenerates it on every
           # tag so it tracks the released version. Missing PDF is non-fatal (a brand-
           # new plugin without a published manual yet must not block the release).
-          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$MANUAL_SLUG" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2
           zip -r "${STAGE}.zip" "${STAGE}"
 
@@ -804,8 +805,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # The retained native headless product has its own download, as in the
-      # legacy release pipeline. Only the instrument job owns these two assets.
+      # Only the instrument job packages the separate headless download.
       - name: Package and verify retained headless LV2 (linux-arm64)
         if: matrix.plugin.key == 'chord-analyzer-2'
         working-directory: ${{ env.PLUGIN_DIR }}
@@ -849,6 +849,7 @@ jobs:
       PLUGIN_DIR: ${{ matrix.plugin.dir }}
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
       AU_SUBTYPE: ${{ matrix.plugin.au }}
       AU_TYPE: ${{ matrix.plugin.au_type || 'aufx' }}
@@ -998,7 +999,7 @@ jobs:
           # the website repo's main branch; /release-plugin regenerates it on every
           # tag so it tracks the released version. Missing PDF is non-fatal (a brand-
           # new plugin without a published manual yet must not block the release).
-          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$ASSET" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_manual_pdf.sh" "$MANUAL_SLUG" "${STAGE}/${ASSET}-manual.pdf" "${MANUAL_REF:-main}"
           echo "=== staged ==="; find "${STAGE}" -maxdepth 2 -type d
           # ditto preserves macOS bundle metadata better than zip
           ditto -c -k --keepParent "${STAGE}" "${STAGE}.zip"
@@ -1034,6 +1035,7 @@ jobs:
       PLUGIN_DIR: ${{ matrix.plugin.dir }}
       PLUGIN_BASE: ${{ matrix.plugin.base }}
       ASSET: ${{ matrix.plugin.asset }}
+      MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
     steps:
       - name: Checkout plugins repo
@@ -1176,7 +1178,7 @@ jobs:
           $refs = @($env:MANUAL_REF, 'main') | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._/-]*$' } | Select-Object -Unique
           $bundled = $false
           foreach ($ref in $refs) {
-            $manualUrl = "https://raw.githubusercontent.com/dusk-audio/dusk-audio.github.io/$ref/assets/manuals/$env:ASSET-manual.pdf"
+            $manualUrl = "https://raw.githubusercontent.com/dusk-audio/dusk-audio.github.io/$ref/assets/manuals/$env:MANUAL_SLUG-manual.pdf"
             try {
               Invoke-WebRequest -Uri $manualUrl -OutFile "$stage/$env:ASSET-manual.pdf" -ErrorAction Stop
               Write-Host "bundled $env:ASSET-manual.pdf from website $ref"

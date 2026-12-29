@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see repository LICENSE).
 #include "../ChordAnalyzerPlugin.cpp"
+#include "ChordMidiExport.hpp"
 #include "src/DafPluginInternal.hpp"
 #include "../../tests/AllocationProbe.hpp"
 #include <array>
@@ -291,6 +292,11 @@ void recordingAndOverflow(PluginExporter& host, Sink& sink)
     const auto session = rt.session();
     const double duration = 4096.0 / 48000.0;
     check(session.events.size() == 64, "overflow retains final chord with its start time");
+    // Keep the byte-for-byte MIDI export check from the 1.x session test.
+    std::uint64_t hash = UINT64_C(14695981039346656037);
+    for (const auto byte : midi::sessionBytes(session.events, session.tempoBPM))
+        hash = (hash ^ byte) * UINT64_C(1099511628211);
+    check(hash == UINT64_C(0xcec6e9b5286c45ed), "64-chord recording exports the original MIDI bytes");
     check(session.startTime == 123456 && session.tempoBPM == 180.0 && session.keyRoot == 3 && session.isMinor,
           "recording captures timestamp, key and host tempo");
     for (unsigned i = 0; i < session.events.size(); ++i)

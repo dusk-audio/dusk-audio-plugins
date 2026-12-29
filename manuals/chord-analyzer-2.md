@@ -2,7 +2,7 @@
 slug: chord-analyzer-2
 title: Chord Analyzer 2
 version: 0.1.0
-last_updated: 2026-11-16
+last_updated: 2026-12-28
 tagline: MIDI chord detection, harmonic suggestions and chord recording
 ---
 
@@ -25,16 +25,14 @@ The Chord Analyzer 2 release also offers **Chord Analyzer Headless**, a separate
 
 ## Quick Start
 
-1. Download the plugin from its page on the Dusk Audio website. The page lists the formats for each system.
-2. Choose the plugin for your host:
+1. Choose the plugin that fits your MIDI routing. Keep the 1.x desktop plugins installed for older projects.
 
 | Your host | Load | Where |
 |---|---|---|
 | Loads MIDI effects | Chord Analyzer MIDI 2 | A MIDI effect slot in front of your instrument |
 | Loads only instruments and audio effects | Chord Analyzer 2 | An instrument track that receives the same MIDI as your instrument |
 
-Both come as VST3 and CLAP on Linux, macOS and Windows, LV2 on Linux and macOS, and AU on macOS. In AU, Chord Analyzer MIDI 2 is a MIDI processor and Chord Analyzer 2 is an instrument.
-
+2. Install the format your host uses and rescan plugins if necessary. Both plugins come as VST3 and CLAP on Linux, macOS and Windows, LV2 on Linux and macOS, and AU on macOS. In AU, Chord Analyzer MIDI 2 is a MIDI processor and Chord Analyzer 2 is an instrument.
 3. Set **KEY** to the key of your song: the root (default C) and Major or Minor (default Major).
 4. Play three or more notes.
 
@@ -84,7 +82,7 @@ Source: a host that loads only instruments and audio effects, with a synth on an
 
 Target: chord names, with the synth track left as it is.
 
-Settings: load Chord Analyzer 2 on a second instrument track and give it the same MIDI input as the synth track. If your host can layer two instruments on one track, layering works too. Chord Analyzer 2 outputs silence, so it adds nothing to the mix.
+Load Chord Analyzer 2 on a second instrument track and give it the same MIDI input as the synth track. In FL Studio, put both plugins in Patcher. Route MIDI to both plugins in parallel and connect only the synth's audio output to the Patcher output. Chord Analyzer 2 outputs silence.
 
 Why: hosts that cannot put a MIDI effect in front of an instrument can still send one MIDI source to two instruments.
 
@@ -108,15 +106,15 @@ These are host parameters. Your host can automate them, and projects and host pr
 
 **Key Mode** (the second KEY menu): Major or Minor. Default Major.
 
-Together they set the key for the Roman numerals, the harmonic functions and the suggestions. They do not change chord names. C, E and G read C in every key; the numeral is I in C Major, IV in G Major and V in F Major. Chord names spell black keys as sharps in every key, so a B flat major chord reads A#. Basic suggestions spell their roots for the key, so F Major offers Bb. Some other suggestions keep a fixed spelling: in F Major, the minor iv reads A#m. Common mistake: leaving KEY at C Major and reading the numerals of a song in another key.
+Together they set the key for chord and note spellings, Roman numerals, harmonic functions and suggestions. Play C, E and G. The numeral is I in C Major, IV in G Major and V in F Major. In F Major, play D, Bb and F with D lowest. The chord reads Bb/D with Show inversions on. Changing the key also updates the names in RECENT CHORDS and any history preview. The original MIDI notes stay the same.
 
 **Suggestion Level** (SUGGESTIONS): Basic Only, Basic + Intermediate or All (+ Advanced). Default All (+ Advanced).
 
-Basic Only offers the common next chords within the key. Basic + Intermediate adds secondary dominants and chords borrowed from the parallel key, and, on a dominant seventh, its tritone substitute. All (+ Advanced) adds chromatic mediants, the Neapolitan, an augmented sixth approach and a move by a major third. TRY NEXT has six tiles and fills them in that order, so a chord with more than six suggestions shows only the first six. On the tonic of a major key, Basic + Intermediate already fills all six, so the advanced ones never show there. Common mistake: expecting All (+ Advanced) to change TRY NEXT on the tonic.
+Basic Only offers common next chords. Basic + Intermediate adds secondary dominants, borrowed chords and tritone substitutions. All (+ Advanced) adds options such as chromatic mediants and augmented sixth chords. When the suggestions outnumber the six TRY NEXT tiles, each level that has suggestions gets at least one tile. Try playing C major in the key of C Major with All (+ Advanced) selected. The last tile offers Ab (bVI).
 
 **Show Inversions** (Show inversions): Off or On. Default On.
 
-Adds the bass note after a slash when it is not the root: E, G and C read C/E. Off, they read C. It changes the chord display and the Detected Chord output only. The chips in RECENT CHORDS never show the slash, and Detected Inversion reports the inversion either way.
+With E below G and C, the chord reads C/E when Show inversions is on and C when it is off. This applies to the main display, the RECENT CHORDS chips and the Detected Chord output. Detected Inversion reports the inversion either way.
 
 **Respect Sustain** (Respect sustain): Off or On. Default On.
 
@@ -134,7 +132,7 @@ Five read-only host parameters report what the plugin detects. Hosts cannot set 
 | Detected Bass | The same choices as Detected Root |
 | Detected Inversion | -, Root, 1st, 2nd, 3rd, 4th, 5th, 6th, Slash |
 
-All five read a dash (-) when nothing plays. Root, Quality, Bass and Inversion need a chord: a single note, a two-note interval or notes that fit no chord shape leave them at a dash. Detected Chord still names the note or the interval. Detected Inversion counts the chord tone in the bass: 1st for the third, 2nd for the fifth, 3rd for the seventh, and 4th, 5th and 6th for a ninth, eleventh and thirteenth. A bass note the chord does not contain reads Slash. VST3, CLAP and AU hosts show Detected Chord as its name; LV2 hosts show a number from 0 to 295340.
+All five read a dash (-) when nothing plays. Root, Quality, Bass and Inversion need a recognized chord. Detected Chord also names single notes and intervals. Detected Inversion counts the chord tone in the bass, with 1st for the third, 2nd for the fifth, 3rd for the seventh, and 4th, 5th and 6th for a ninth, eleventh and thirteenth. A bass note the chord does not contain reads Slash. VST3, CLAP and AU hosts show Detected Chord as its name. Desktop LV2 hosts show a number from 0 to 1181080.
 
 ### The window
 
@@ -144,9 +142,9 @@ All five read a dash (-) when nothing plays. Root, Quality, Bass and Inversion n
 
 **Chord display.** The chord name is the large text. It reads Play some notes when nothing plays. Below it are the Roman numeral and the harmonic function: Tonic, Subdominant, Dominant, Secondary Dominant, Borrowed or Chromatic. Below those are the notes you hold, with octave numbers (C4 is middle C), or MIDI input / all channels when you hold none. One note or a two-note interval shows its name with a dash for the numeral. Three or more notes that fit no chord shape show a root with a question mark, such as C?, and no function. On the right, LIVE ANALYSIS changes to HISTORY PREVIEW while you look at an earlier chord. Below it are **Save chord MIDI...** and, while you preview, **Return to live**.
 
-**HELD NOTES and STAFF.** The keyboard always shows C3 to B5. It grows by whole octaves to include any note outside that range, and the octave name sits under each C. The staff, headed STAFF / C4 IS MIDDLE C, has a treble staff and a bass staff. Notes from C4 up sit on the treble staff and lower notes on the bass staff, and black keys carry a sharp sign. While you preview, the keyboard heading reads PREVIEW VOICING.
+**HELD NOTES and STAFF.** The keyboard always shows C3 to B5. It grows by whole octaves to include any note outside that range, and the octave name sits under each C. Notes from middle C (C4) up sit on the treble staff and lower notes on the bass staff. The staff follows the note spellings in the chord display, including sharps and flats. While you preview, the keyboard heading reads PREVIEW VOICING.
 
-**RECENT CHORDS.** The strip keeps the last 32 different chords you played, oldest on the left. A scroll bar appears when they no longer fit. A chord joins only when it differs from the last chip, so a repeated chord adds nothing, and neither do single notes, intervals or silence. Chips leave out the slash bass, so C followed by C/E gives two chips that both read C. Click a chip to preview it: the display, keyboard and staff show its original voicing, with its numeral and suggestions in the current key. Drag a chip onto a MIDI track to export its voicing. **Clear history** empties the strip.
+**RECENT CHORDS.** The strip keeps up to 32 chords, oldest on the left. A scroll bar appears when they no longer fit. Repeating the last chord adds nothing. Changing the bass, for example from C to C/E, adds a chip even if you hide inversions. Click a chip to preview the original voicing with its numeral and suggestions in the current key. Drag it onto a MIDI track to export the voicing. **Clear history** ends the preview and empties the strip. Play another chord to start a new history. The recorded progression stays intact.
 
 **TRY NEXT.** Six tiles, each a Roman numeral and a chord name. Hover over a tile for the reason behind it, or click it to show the reason in the status line. Tiles without a suggestion show a dash. Single notes, intervals and unnamed note groups get no suggestions.
 
@@ -196,7 +194,7 @@ It has the five controls, four of the detection outputs (not Detected Chord), an
 
 **All 16 MIDI channels count as one.** Notes from different channels form one chord. The sustain pedal holds only notes on its own channel.
 
-**Function labels follow simple rules.** A major chord or dominant seventh on the second, third or sixth degree reads Secondary Dominant. That includes a minor key, where III and VI belong to the key: in A Minor, a C major chord reads III and Secondary Dominant.
+**Function labels depend on the key.** In A Minor, C major reads III and Tonic. Add Bb to play C7. The function changes to Secondary Dominant and TRY NEXT offers F major, the chord C7 resolves to in this key.
 
 **Record replaces the last recording.** Pressing Record again starts an empty recording, so save or drag a recording you want to keep first. Press Record before you play the first chord. A chord you already hold is not recorded, and the recording's time starts at your first change, even if that change is letting go. A chord shorter than 50 ms is skipped.
 
