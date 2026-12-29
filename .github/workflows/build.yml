@@ -192,7 +192,9 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     container:
-      image: ubuntu:20.04  # Use Ubuntu 20.04 for glibc 2.31 (widest compatibility)
+      # Ubuntu 20.04 for glibc 2.31 (widest compatibility). A re-run takes the image
+      # from the other registry: see build-linux in daf-build.yml.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:20.04
     steps:
       - name: Install git and dependencies
         env:
@@ -442,7 +444,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     container:
-      image: ubuntu:22.04  # glibc 2.35 (Debian bookworm uses 2.36, so this is compatible)
+      # glibc 2.35 (Debian bookworm uses 2.36, so this is compatible). A re-run takes
+      # the image from the other registry: see build-linux in daf-build.yml.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:22.04
     steps:
       - name: Install git and dependencies
         env:

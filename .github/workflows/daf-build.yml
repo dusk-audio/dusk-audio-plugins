@@ -261,7 +261,13 @@ jobs:
       # "version `GLIBC_2.38' not found". The host is pinned to ubuntu-22.04
       # too, but the container is what guarantees the floor.
       # Same approach as build.yml.
-      image: public.ecr.aws/docker/library/ubuntu:22.04
+      #
+      # Google's mirror and Amazon's registry both carry Docker's official image.
+      # Each registry, Docker Hub included, at times refuses GitHub's runners with
+      # "toomanyrequests", because it counts by address and many projects share
+      # theirs. Nothing can run before this download, so a re-run of the failed jobs
+      # takes the other registry. Every Linux container job does the same.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:22.04
     permissions:
       contents: read
     strategy:
@@ -602,8 +608,8 @@ jobs:
     container:
       # glibc 2.35 for loadability on Ubuntu 22.04 / Debian 12 arm64 hosts —
       # the bare 24.04 runner links against glibc 2.38+ symbols. Same as
-      # build.yml's arm64 job.
-      image: public.ecr.aws/docker/library/ubuntu:22.04
+      # build.yml's arm64 job. The registries: see build-linux.
+      image: ${{ github.run_attempt == '1' && 'mirror.gcr.io/library' || 'public.ecr.aws/docker/library' }}/ubuntu:22.04
     permissions:
       contents: read
     strategy:
