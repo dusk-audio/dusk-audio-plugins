@@ -1385,11 +1385,13 @@ void testOptoFaceplateContract()
                != std::string::npos
         && plugin.find("multiCompGetVcaGainReductionNeedle(void* p) noexcept { return p ? asMultiComp(p)->vcaGainReductionNeedle()")
                != std::string::npos;
-    // The VCA face's gain change reads its own needle with the widget's cosmetic pole off.
+    // The VCA face's gain change reads its own needle with the widget's cosmetic pole off. meterShare is 1 while the
+    // host runs the plugin, which passes both readings through unchanged.
     const bool vcaDrawsNeedle = count(": vcaNeedleGainReduction();") == 1
         && count("style.smoothNeedle = vcaMeterSource != 2 || !hasNeedles();") == 1
-        && count("? multiCompGetGainReductionNeedle(instance) : meter(kMeterMaster)") == 1
-        && count("? multiCompGetVcaGainReductionNeedle(instance)\n") == 1
+        && count("? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetGainReductionNeedle(instance))\n"
+                 "            : meter(kMeterMaster);") == 1
+        && count("? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetVcaGainReductionNeedle(instance))\n") == 1
         && count(": static_cast<float>(multicompp::dialReading(multicompp::kVcaNeedle, meter(kMeterMaster)));") == 1;
     reviewCheck(attackDisplay == -20.0f && releaseDisplay == 0.0f
                     && facesDrawNeedle && !keepsDisplayEnvelope
@@ -2025,11 +2027,17 @@ void testModernFaceTiming()
     const bool waitsForUpdate = readout.shownDb == -60.0f;
     ui::advanceLevelReadout(readout, -40.0f, 0.1f);
     const bool showsPeak = readout.shownDb == -6.0f;
+    bool steady = true;   // a level that stays keeps its number
+    for (int i = 0; i < 20; ++i)
+    {
+        ui::advanceLevelReadout(readout, -6.0f, 0.1f);
+        steady = steady && readout.shownDb == -6.0f;
+    }
     run(readout, ui::advanceLevelReadout, -40.0f, 1.0f, 10.0f);
     const bool falls = std::abs(readout.shownDb - (-6.0f - 5.0f * 1.2f)) < 1.0e-4f;
     run(readout, ui::advanceLevelReadout, -100.0f, 30.0f, 10.0f);
     const bool floors = readout.shownDb == -60.0f;
-    require(waitsForUpdate && showsPeak && falls && floors,
+    require(waitsForUpdate && showsPeak && steady && falls && floors,
             "Digital/Multiband readouts jump to the peak each 0.2 s and fall 1.2 dB an update to -60 dB");
 
     // VU needle: rests at 0 dB, moves in the same 60 Hz steps at any frame rate (mid-swing at 144 Hz it sits exactly
@@ -2055,7 +2063,11 @@ void testModernFaceTiming()
     const bool holds = peak.peakDb == -15.0f;
     run(peak, ui::advanceVuNeedle, 0.0f, 1.0f, 60.0f);
     const bool releases = peak.peakDb == 0.0f && std::abs(peak.position - 20.0f / 23.0f) < 0.005f;
-    require(settles && holds && releases,
+    // A reading that outlasts the hold takes its mark along when it leaves.
+    ui::VuNeedle lasting;
+    run(lasting, ui::advanceVuNeedle, -15.0f, 3.0f, 60.0f);
+    run(lasting, ui::advanceVuNeedle, 0.0f, 0.1f, 60.0f);
+    require(settles && holds && releases && lasting.peakDb == 0.0f,
             "Digital VU needle settles at the original's rate at any frame rate and holds its peak mark for 2 s");
 
     // Band meter, per 30 Hz step: half way down to a deeper reading, 15 % back up, a peak held 30 steps then 5 %

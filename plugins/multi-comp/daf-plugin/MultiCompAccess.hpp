@@ -15,6 +15,9 @@ DUSK_WEAK float multiCompGetInputChannelLevel(void* pluginInstancePointer, int c
 DUSK_WEAK float multiCompGetOutputChannelLevel(void* pluginInstancePointer, int channel) noexcept;
 DUSK_ACCESS_DECL(float, multiCompGetBusFadePosition);
 DUSK_ACCESS_DECL(float, multiCompGetBusMeterReading);
+// Seconds of audio run() has processed so far. Every reading above stays at its last block's when the host stops
+// calling run(), which nothing else reports: the editor lets its meters fall once this stands still.
+DUSK_ACCESS_DECL(double, multiCompGetProcessedSeconds);
 
 // For a host that builds the plug-in and its editor into its own binary and holds the instance itself.
 //

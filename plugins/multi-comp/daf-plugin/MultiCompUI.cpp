@@ -509,7 +509,7 @@ inline float studioVcaNeedleDegrees(float db, float minDb, float maxDb) noexcept
 // AnalogLookAndFeel.cpp). Their moving parts keep its timing, transcribed here frame-rate independent.
 
 // The number under an INPUT / OUTPUT ladder (EnhancedCompressorEditor::updateMeters): every 0.2 s it jumps up to the
-// loudest reading since the last update, or else falls 1.2 dB (6 dB/s), never below -60 dB.
+// loudest reading since the last update, or else falls towards it by at most 1.2 dB (6 dB/s), never below -60 dB.
 struct LevelReadout
 {
     float shownDb = -60.0f, peakDb = -60.0f, clock = 0.0f;
@@ -521,7 +521,7 @@ inline void advanceLevelReadout(LevelReadout& readout, float db, float dtSeconds
     readout.clock += std::clamp(dtSeconds, 0.0f, 0.1f);
     if (readout.clock < 0.2f) return;
     readout.clock -= 0.2f;
-    readout.shownDb = std::max(readout.peakDb > readout.shownDb ? readout.peakDb : readout.shownDb - 1.2f, -60.0f);
+    readout.shownDb = std::max({readout.peakDb, readout.shownDb - 1.2f, -60.0f});
     readout.peakDb = -60.0f;
 }
 
@@ -564,11 +564,8 @@ inline void advanceVuNeedle(VuNeedle& needle, float grDb, float dtSeconds) noexc
         needle.position = std::clamp(needle.position, 0.0f, 1.0f);
         if (std::abs(needle.velocity) < 0.0005f && std::abs(displacement) < 0.001f)
             needle.velocity = 0.0f;
-        if (needle.peakHold > 0.0f)
-        {
-            needle.peakHold -= kStep;
-            if (needle.peakHold <= 0.0f) needle.peakDb = target;
-        }
+        if (needle.peakHold > 0.0f) needle.peakHold -= kStep;
+        if (needle.peakHold <= 0.0f) needle.peakDb = target;   // and on with the reading until it dips again
         needle.peakPosition = vuNeedlePositionForDb(needle.peakDb);
     }
 }
@@ -600,6 +597,47 @@ inline void advanceBandGrMeter(BandGrMeter& meter, float grDb, float dtSeconds) 
         else
             meter.peakDb *= 0.95f;
     }
+}
+
+// The share of the plug-in's readings the meters show. A host that stops running the plug-in (its transport stopped,
+// the track silent) says nothing about it, and every reading stays at its last block's. So the editor watches the
+// audio processed: while that moves the share is 1, the readings untouched, and once it has stood still for twice the
+// audio that came last (100 ms at least: large blocks leave gaps as long as themselves) the share falls to 0.
+struct MeterShare
+{
+    double processed = -1.0;   // seconds of audio, as last seen
+    float still = 0.0f, patience = 0.1f;   // seconds since it moved, and how many of them still count as running
+    float share = 1.0f;
+};
+
+inline void advanceMeterShare(MeterShare& meters, double processedSeconds, float dtSeconds) noexcept
+{
+    const float dt = std::clamp(dtSeconds, 0.0f, 0.25f);
+    if (processedSeconds != meters.processed)
+    {
+        const double arrived = meters.processed < 0.0 ? 0.0 : processedSeconds - meters.processed;
+        meters.patience = static_cast<float>(std::clamp(2.0 * arrived, 0.1, 1.0));
+        meters.processed = processedSeconds;
+        meters.still = 0.0f;
+    }
+    else
+        meters.still += dt;
+    // Down in about the time a level meter releases; back up faster than any needle here moves, but not in one jump.
+    const bool running = meters.still <= meters.patience;
+    const float target = running ? 1.0f : 0.0f;
+    meters.share += (target - meters.share) * (1.0f - std::exp(-dt / (running ? 0.03f : 0.12f)));
+    if (std::abs(target - meters.share) < 0.001f) meters.share = target;
+}
+
+// A gain reduction (at rest 0 dB) and a level (at rest silence) at that share.
+inline float sharedReduction(const MeterShare& meters, float db) noexcept
+{
+    return meters.share < 1.0f ? db * meters.share : db;
+}
+inline float sharedLevel(const MeterShare& meters, float db) noexcept
+{
+    if (meters.share >= 1.0f) return db;
+    return meters.share > 0.0f ? db + 20.0f * std::log10(meters.share) : -120.0f;
 }
 
 // A Multiband crossover fader's travel (CrossoverFader): the frequency's place between the control's limits on a
@@ -939,6 +977,10 @@ protected:
     {
         seedParameterMirror();
         trackedEditsDrawn.fill(false);
+        if (void* const instance = getPluginInstancePointer();
+            instance != nullptr && multiCompGetProcessedSeconds != nullptr)
+            multicompp::ui_detail::advanceMeterShare(meterShare, multiCompGetProcessedSeconds(instance),
+                                                     ImGui::GetIO().DeltaTime);
 
         const float winW = static_cast<float>(getWidth());
         const float winH = static_cast<float>(getHeight());
@@ -1048,6 +1090,7 @@ private:
     // Display-only hardware behaviour (the meter keys INPUT / OUTPUT / GR):
     // UI state, deliberately not a host parameter.
     int vcaMeterSource = 2;
+    multicompp::ui_detail::MeterShare meterShare;   // of every reading taken from the plug-in instance
     float vcaVuNeedle = 0.0f;
     // The cutoff PULL/SC restores when it goes in (host value; any 1 Hz or more engages it). Until the switch has
     // been in during this editor's life, 20 Hz: it engages the switch, and as the sidechain high-pass the Opto, Bus
@@ -2471,7 +2514,7 @@ private:
         const bool powered = opto || values[P_BYPASS] < 0.5f;
         void* const instance = getPluginInstancePointer();
         const float output = instance != nullptr && multiCompGetOutputVuLevel != nullptr
-            ? multiCompGetOutputVuLevel(instance) : -120.0f;
+            ? multicompp::ui_detail::sharedLevel(meterShare, multiCompGetOutputVuLevel(instance)) : -120.0f;
         const char* label = !powered ? "OFF" : choice == 0 ? "GAIN REDUCTION"
                           : choice == 2 ? "OUTPUT +4" : opto ? "OUTPUT +10" : "OUTPUT +8";
         multicompp::ui_detail::drawVintageMeter(panel, dl, x, y, w, h,
@@ -3486,9 +3529,9 @@ private:
         if (instance != nullptr)
         {
             if (output && multiCompGetOutputLevel != nullptr)
-                return multiCompGetOutputLevel(instance);
+                return multicompp::ui_detail::sharedLevel(meterShare, multiCompGetOutputLevel(instance));
             if (!output && multiCompGetInputLevel != nullptr)
-                return multiCompGetInputLevel(instance);
+                return multicompp::ui_detail::sharedLevel(meterShare, multiCompGetInputLevel(instance));
         }
         return -60.0f;
     }
@@ -3806,7 +3849,8 @@ private:
         };
         auto* instance = getPluginInstancePointer();
         const float busReading = instance && multiCompGetBusMeterReading != nullptr
-            ? multiCompGetBusMeterReading(instance) : -meter(kMeterMaster);
+            ? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetBusMeterReading(instance))
+            : -meter(kMeterMaster);
         // The scale's numerals at 14, dB at the legend size (16) and COMPRESSION at 13 (the readability floor).
         meterStyle.radiusTopInset = 22; meterStyle.tickLabelRadiusFrac = 0.99f;
         meterStyle.majorTickLength = -17; meterStyle.tickLabelSize = 14;
@@ -3970,7 +4014,8 @@ private:
         void* const instance = getPluginInstancePointer();
         const bool outputMeter = values[P_SVCA_METER] >= 0.5f;
         const auto level = outputMeter ? multiCompGetStudioVcaOutputLevel : multiCompGetStudioVcaInputLevel;
-        const float ioDb = instance != nullptr && level != nullptr ? level(instance) : -120.0f;
+        const float ioDb = instance != nullptr && level != nullptr
+            ? multicompp::ui_detail::sharedLevel(meterShare, level(instance)) : -120.0f;
         const float threshold = plainValueForHost(P_SVCA_THRESHOLD, values[P_SVCA_THRESHOLD]);
         studioVcaMeter(dl, Layout::ioX, Layout::ioY, ioScale, 7, -60.0f, 0.0f, ioDb,
                        outputMeter ? std::numeric_limits<float>::quiet_NaN() : threshold);
@@ -4666,8 +4711,8 @@ private:
         if (instance != nullptr && multiCompGetInputChannelLevel != nullptr && multiCompGetOutputChannelLevel != nullptr)
             for (int ch = 0; ch < 2; ++ch)
             {
-                in[ch] = multiCompGetInputChannelLevel(instance, ch);
-                out[ch] = multiCompGetOutputChannelLevel(instance, ch);
+                in[ch] = multicompp::ui_detail::sharedLevel(meterShare, multiCompGetInputChannelLevel(instance, ch));
+                out[ch] = multicompp::ui_detail::sharedLevel(meterShare, multiCompGetOutputChannelLevel(instance, ch));
             }
         inputLadder.update(in[0], in[1], dt);
         outputLadder.update(out[0], out[1], dt);
@@ -5352,15 +5397,19 @@ private:
         bandGrMeters = {};
     }
 
+    // A gain reduction reading. A UI without the plugin instance (split LV2) takes the host's last value of it.
     float meter(uint32_t p) const
     {
         if (p >= values.size()) return 0.0f;
         void* instance = getPluginInstancePointer();
         if (instance != nullptr)
         {
-            if (p == kMeterMaster && multiCompGetGainReduction != nullptr) return multiCompGetGainReduction(instance);
+            using multicompp::ui_detail::sharedReduction;
+            if (p == kMeterMaster && multiCompGetGainReduction != nullptr)
+                return sharedReduction(meterShare, multiCompGetGainReduction(instance));
             if (p >= kMeterBand0 && p <= kMeterBand0 + 3 && multiCompGetBandGainReduction != nullptr)
-                return multiCompGetBandGainReduction(instance, static_cast<int>(p - kMeterBand0));
+                return sharedReduction(meterShare,
+                                       multiCompGetBandGainReduction(instance, static_cast<int>(p - kMeterBand0)));
         }
         return values[p];
     }
@@ -5371,7 +5420,8 @@ private:
     {
         void* const instance = getPluginInstancePointer();
         return instance != nullptr && multiCompGetGainReductionNeedle != nullptr
-            ? multiCompGetGainReductionNeedle(instance) : meter(kMeterMaster);
+            ? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetGainReductionNeedle(instance))
+            : meter(kMeterMaster);
     }
 
     // The needles live in the plugin; a UI without the instance (split LV2) has none.
@@ -5387,7 +5437,7 @@ private:
     {
         void* const instance = getPluginInstancePointer();
         return instance != nullptr && multiCompGetVcaGainReductionNeedle != nullptr
-            ? multiCompGetVcaGainReductionNeedle(instance)
+            ? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetVcaGainReductionNeedle(instance))
             : static_cast<float>(multicompp::dialReading(multicompp::kVcaNeedle, meter(kMeterMaster)));
     }
 

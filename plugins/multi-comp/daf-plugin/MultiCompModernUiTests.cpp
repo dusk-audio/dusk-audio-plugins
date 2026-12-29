@@ -34,6 +34,9 @@ struct TestInstance
     std::array<float, 256> parameters{};
     bool externalActive = false;
     uint32_t faces = 0xFFu;   // the host's face mask (multiCompGetHostFaces)
+    // What the plug-in publishes: the audio processed, and one gain reduction and one level for every meter.
+    double processed = 0.0;
+    float reduction = 0.0f, level = -60.0f;
 };
 class UI
 {
@@ -79,19 +82,21 @@ protected:
 #endif
 #include MULTICOMP_UI_TEST_SOURCE
 
+static const DAF::TestInstance& published(void* p) noexcept { return *static_cast<const DAF::TestInstance*>(p); }
+double multiCompGetProcessedSeconds(void* p) noexcept { return published(p).processed; }
 float multiCompGetBusFadePosition(void*) noexcept { return 1; }
-float multiCompGetGainReduction(void*) noexcept { return 0; }
-float multiCompGetBandGainReduction(void*, int) noexcept { return 0; }
-float multiCompGetInputLevel(void*) noexcept { return -60; }
-float multiCompGetOutputLevel(void*) noexcept { return -60; }
-float multiCompGetOutputVuLevel(void*) noexcept { return -60; }
-float multiCompGetGainReductionNeedle(void*) noexcept { return 0; }
-float multiCompGetVcaGainReductionNeedle(void*) noexcept { return 0; }
-float multiCompGetStudioVcaInputLevel(void*) noexcept { return -60; }
-float multiCompGetStudioVcaOutputLevel(void*) noexcept { return -60; }
-float multiCompGetInputChannelLevel(void*, int) noexcept { return -60; }
-float multiCompGetOutputChannelLevel(void*, int) noexcept { return -60; }
-float multiCompGetBusMeterReading(void*) noexcept { return 0; }
+float multiCompGetGainReduction(void* p) noexcept { return published(p).reduction; }
+float multiCompGetBandGainReduction(void* p, int) noexcept { return published(p).reduction; }
+float multiCompGetInputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetOutputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetOutputVuLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetGainReductionNeedle(void* p) noexcept { return published(p).reduction; }
+float multiCompGetVcaGainReductionNeedle(void* p) noexcept { return published(p).reduction; }
+float multiCompGetStudioVcaInputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetStudioVcaOutputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetInputChannelLevel(void* p, int) noexcept { return published(p).level; }
+float multiCompGetOutputChannelLevel(void* p, int) noexcept { return published(p).level; }
+float multiCompGetBusMeterReading(void* p) noexcept { return -published(p).reduction; }
 float multiCompGetParameterValue(void* p, uint32_t index) noexcept
 {
     return static_cast<DAF::TestInstance*>(p)->parameters[index];
@@ -1471,6 +1476,99 @@ void bandMeterAtRest()
     check(moved && !h.shows("-0.0 dB"), "a band meter at rest reads 0.0 dB");
 }
 
+// A host that stops running the plug-in leaves every reading at its last block's. The editor must then draw what it
+// drew before the sound, on every face and with every meter choice, and what it drew during the sound once blocks
+// arrive again. Each phase lasts as long as the slowest display on the face: the level readouts (6 dB a second).
+void metersFallWhenStopped()
+{
+    struct Face { const char* name; int mode; uint32_t choice; float value; float x, y; };   // x, y: a key to press
+    using Vca = multicompp::ui_detail::VcaFaceplateLayout;
+    using Modern = multicompp::ui_detail::ModernFaceLayout;
+    constexpr uint32_t none = ~uint32_t(0);
+    constexpr float vcaKeyY = 0.5f * (Vca::keyY0 + Vca::keyY1);
+    const auto vcaKey = [](int i) { return Vca::keysX + (Vca::keyW + Vca::keyGap) * static_cast<float>(i) + 0.5f * Vca::keyW; };
+    const Face faces[] = {
+        {"Opto gain reduction", 0, pid(ParamId::OptoMeter), 0, 0, 0},
+        {"Opto output +10", 0, pid(ParamId::OptoMeter), 1, 0, 0},
+        {"Opto output +4", 0, pid(ParamId::OptoMeter), 2, 0, 0},
+        {"FET gain reduction", 1, pid(ParamId::FetMeter), 0, 0, 0},
+        {"FET output +8", 1, pid(ParamId::FetMeter), 1, 0, 0},
+        {"VCA input", 2, none, 0, vcaKey(0), vcaKeyY},
+        {"VCA output", 2, none, 0, vcaKey(1), vcaKeyY},
+        {"VCA gain reduction", 2, none, 0, vcaKey(2), vcaKeyY},
+        {"Bus", 3, pid(ParamId::BusFade), 1, 0, 0},   // the fade at its end: its lamp does not blink
+        {"FET BLUE gain reduction", 4, pid(ParamId::FetMeter), 0, 0, 0},
+        {"Studio VCA input", 5, pid(ParamId::StudioVcaMeter), 0, 0, 0},
+        {"Studio VCA output", 5, pid(ParamId::StudioVcaMeter), 1, 0, 0},
+        {"Digital VU", 6, none, 0, 0, 0},
+        {"Digital history", 6, none, 0, 0.5f * (Modern::vuX0 + Modern::vuX1), 0.5f * (Modern::vuTop + Modern::vuBottom)},
+        {"Multiband", 7, none, 0, 0, 0},
+    };
+    for (const Face& face : faces)
+    {
+        Host h(face.mode);
+        auto& plugin = h.ui.state;
+        h.ui.instance = &plugin;
+        ImGui::GetIO().DeltaTime = 1.0f / 30.0f;
+        if (face.choice != none) h.ui.parameter(face.choice, face.value);
+        if (face.y > 0.0f) h.click(face.x, face.y);
+        const auto draw = [&](float seconds, bool running, float reduction, float level) {
+            plugin.reduction = reduction;
+            plugin.level = level;
+            for (int i = 0; i < static_cast<int>(seconds * 30.0f); ++i)
+            {
+                if (running) plugin.processed += 1.0 / 30.0;
+                h.frame();
+            }
+            std::vector<ImDrawVert> vertices;
+            const ImDrawData* const drawn = ImGui::GetDrawData();
+            for (int list = 0; list < drawn->CmdListsCount; ++list)
+                for (const ImDrawVert& vertex : drawn->CmdLists[list]->VtxBuffer) vertices.push_back(vertex);
+            return vertices;
+        };
+        const auto same = [](const std::vector<ImDrawVert>& a, const std::vector<ImDrawVert>& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const ImDrawVert& l, const ImDrawVert& r) {
+                return l.col == r.col && std::abs(l.pos.x - r.pos.x) < 0.1f && std::abs(l.pos.y - r.pos.y) < 0.1f;
+            });
+        };
+        const auto rest = draw(1.5f, true, 0.0f, -120.0f);
+        const auto sound = draw(5.0f, true, -12.0f, -6.0f);
+        const auto stopped = draw(11.0f, false, -12.0f, -6.0f);
+        const auto resumed = draw(5.0f, true, -12.0f, -6.0f);
+        std::printf("%s: the sound moves the meters %d, at rest after the last block %d, as before when it resumes %d\n",
+                    face.name, !same(sound, rest), same(stopped, rest), same(resumed, sound));
+        check(!same(sound, rest) && same(stopped, rest), "the meters fall to rest when the host stops running the plug-in");
+        check(same(resumed, sound), "the meters read as before once blocks arrive again");
+    }
+}
+
+// The opposite fault: blocks that arrive late must not make the meters dip. From the second block on, the readings
+// show unchanged for every block length and frame rate a host uses.
+void metersHoldWhileRunning()
+{
+    int dips = 0;
+    for (const double rate : {44100.0, 48000.0, 192000.0})
+        for (const int frames : {16, 512, 2048, 4096, 8192, 16384, 32768})
+            for (const double refresh : {15.0, 30.0, 60.0, 144.0})
+            {
+                multicompp::ui_detail::MeterShare meters;
+                const double block = frames / rate;
+                float least = 1.0f;
+                for (int i = 0; i < static_cast<int>(20.0 * refresh); ++i)
+                {
+                    const double blocks = std::floor(i / refresh / block);
+                    multicompp::ui_detail::advanceMeterShare(meters, blocks * block, static_cast<float>(1.0 / refresh));
+                    // After the first two blocks and the 200 ms in which a share that fell before them is back at 1.
+                    if (i / refresh > 2.0 * block + 0.25) least = std::min(least, meters.share);
+                }
+                if (least == 1.0f) continue;
+                std::printf("%d frames at %.0f Hz, drawn at %.0f Hz: the readings fall to %.3f\n", frames, rate, refresh,
+                            static_cast<double>(least));
+                ++dips;
+            }
+    check(dips == 0, "the meters never dip while blocks arrive");
+}
+
 // The mode row under a host's face mask (multiCompSetHostFaces), by its tabs' presses: the allowed modes' tabs from
 // the left in mode order, none for a single mode, all eight for an empty mask and for an editor without the plugin.
 // A press where no tab is drawn selects nothing, and AUTO MAKEUP stays where it is. The Mode a host sets outside the
@@ -1653,6 +1751,8 @@ int main(int argc, char** argv)
     if (run("typed-host-change")) hostChangeDropsTypedText();
     if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));
     if (run("band-meter")) bandMeterAtRest();
+    if (run("meters-stopped")) metersFallWhenStopped();
+    if (run("meters-running")) metersHoldWhileRunning();
     if (run("host-faces")) hostFaces();
     if (run("restore")) restoredFace();
     if (run("default-font")) defaultFontIsTheValueFace();

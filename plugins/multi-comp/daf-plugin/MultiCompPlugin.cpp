@@ -106,6 +106,7 @@ public:
     float studioVcaOutputLevel() const noexcept { return studioVcaOutputMeter.levelDb(); }
     float busMeterReading() const noexcept { return dsp.getBusMeterReading(); }
     float busFadePosition() const noexcept { return dsp.getBusFadePosition(); }
+    double processedSeconds() const noexcept { return processed.load(std::memory_order_relaxed); }
     // The UI's view of a parameter. Crossovers report the frequency the DSP
     // will use rather than the raw setting, so raising one handle visibly pushes
     // the handles above it. The host-facing getParameterValue() deliberately
@@ -479,6 +480,7 @@ protected:
             studioVcaInputMeter.process(studioVcaInputPeak * studioVcaInputGain(), static_cast<int>(frames));
             studioVcaOutputMeter.process(outputPeak, static_cast<int>(frames));
         }
+        processed.store(processedSeconds() + frames / getSampleRate(), std::memory_order_relaxed);
         // setLatency() is documented as callable from run(). The CLAP wrapper
         // latches a change here and publishes it at the next activate(), which
         // is the only point the CLAP spec allows the latency to move.
@@ -541,6 +543,7 @@ private:
     // UI control availability follows the detector the audio callback actually
     // uses, including a requested external key whose host bus is disconnected.
     std::atomic<bool> externalSidechainInUse{false};
+    std::atomic<double> processed{0.0};   // seconds of audio run() has taken; the editor sees by it when run() stops
     static float peakDb(float peak) noexcept { return peak > 1.0e-5f ? duskaudio::gainToDecibels(peak) : -60.0f; }
     void resetChannelLevels() noexcept
     {
@@ -601,6 +604,7 @@ float multiCompGetOutputChannelLevel(void* p, int channel) noexcept
 }
 float multiCompGetBusMeterReading(void* p) noexcept { return p ? asMultiComp(p)->busMeterReading() : 0.0f; }
 float multiCompGetBusFadePosition(void* p) noexcept { return p ? asMultiComp(p)->busFadePosition() : 0.0f; }
+double multiCompGetProcessedSeconds(void* p) noexcept { return p ? asMultiComp(p)->processedSeconds() : 0.0; }
 float multiCompGetParameterValue(void* p, uint32_t index) noexcept
 { return p ? asMultiComp(p)->parameterValue(index) : 0.0f; }
 void multiCompSetHostFaces(void* p, uint32_t modeMask) noexcept { if (p) asMultiComp(p)->setHostFaces(modeMask); }
