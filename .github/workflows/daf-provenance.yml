@@ -13,6 +13,7 @@ on:
       - '.github/scripts/**'
       - '.gitattributes'
       - 'docker/check_daf_checkout.sh'
+      - 'scripts/mac-check.sh'
       - 'tests/check_provenance_guards.sh'
   workflow_dispatch:
 
