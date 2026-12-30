@@ -57,6 +57,7 @@ if(TARGET multi-comp-2-lv2)
     COMMENT "Writing Multi-Comp 2 LV2 factory preset ports"
     VERBATIM)
 endif()
+dusk_daf_bundle_info(multi-comp-2 IDENTIFIER com.duskaudio.multicomp2 VERSION ${PROJECT_VERSION})
 dusk_daf_install_local(multi-comp-2 LV2_PROGRAMS)
 dusk_daf_add_build_id(multi-comp-2-dsp multi-comp-2-ui)   # the targets of MultiCompPlugin.cpp and MultiCompUI.cpp
 
@@ -242,6 +243,11 @@ if(NOT CMAKE_CROSSCOMPILING)
              COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../tests/check_macos_classes.sh"
                      "$<TARGET_FILE:multi-comp-2-au>" "$<TARGET_FILE:multi-comp-2-clap>"
                      "$<TARGET_FILE:multi-comp-2-vst3>" "$<TARGET_FILE:multi-comp-2-lv2>")
+    add_test(NAME MultiCompBundleInfo
+             COMMAND bash "${DUSK_SHARED_DAF_DIR}/tests/check_bundle_info.sh"
+                     com.duskaudio.multicomp2 "${PROJECT_VERSION}"
+                     "${CMAKE_BINARY_DIR}/bin/multi-comp-2.component"
+                     "${CMAKE_BINARY_DIR}/bin/multi-comp-2.vst3" "${CMAKE_BINARY_DIR}/bin/multi-comp-2.clap")
     add_executable(MultiCompAUTest MultiCompAUTests.cpp)
     target_compile_features(MultiCompAUTest PRIVATE cxx_std_17)
     target_compile_definitions(MultiCompAUTest PRIVATE

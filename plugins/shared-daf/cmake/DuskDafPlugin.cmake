@@ -143,6 +143,37 @@ function(dusk_daf_add_build_id)
     endforeach()
 endfunction()
 
+# Say in the macOS VST3 and CLAP bundles which plugin and which release they are, as DAF does
+# for the AU. DAF writes one file for both formats, with an identifier of its own and version
+# 1.0, and that is what Finder and crash reports show (#550). Call AFTER daf_add_plugin:
+#   dusk_daf_bundle_info(my-plugin IDENTIFIER com.duskaudio.myplugin VERSION ${PROJECT_VERSION})
+# IDENTIFIER is the AU's; the others append their format, so that no two bundles share one.
+function(dusk_daf_bundle_info plugin_name)
+    cmake_parse_arguments(_dusk_info "" "IDENTIFIER;VERSION" "" ${ARGN})
+    if(NOT (APPLE AND CMAKE_HOST_APPLE))
+        return()
+    endif()
+    foreach(_format vst3 clap)
+        if(NOT TARGET ${plugin_name}-${_format})
+            continue()
+        endif()
+        foreach(_entry
+                "CFBundleIdentifier;${_dusk_info_IDENTIFIER}.${_format}"
+                "CFBundleShortVersionString;${_dusk_info_VERSION}"
+                "CFBundleVersion;${_dusk_info_VERSION}")
+            list(GET _entry 0 _key)
+            list(GET _entry 1 _value)
+            execute_process(
+                COMMAND /usr/bin/plutil -replace "${_key}" -string "${_value}"
+                    "${PROJECT_BINARY_DIR}/bin/${plugin_name}.${_format}/Contents/Info.plist"
+                RESULT_VARIABLE _result)
+            if(NOT _result EQUAL 0)
+                message(FATAL_ERROR "${plugin_name}.${_format}: cannot set ${_key} in its Info.plist")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
 # Copy the built CLAP/VST3/LV2 (and AU) artefacts into the user plugin dirs after
 # each build, so hosts load the freshly built binary (DAF's ninja target only
 # writes to <build>/bin). Call AFTER daf_add_plugin with the plugin base name.
