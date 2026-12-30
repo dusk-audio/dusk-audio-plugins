@@ -221,24 +221,27 @@ cmd_mirror() {
 }
 
 # A Windows crash log gives offsets into the plugin, which only the symbol file of the same link turns
-# into functions. Every release's go to one standing release of the private repository, named after tag
-# and build, so a tag that is released again adds its own and the earlier download stays readable.
+# into functions. Every release's go to one standing release of the private repository, named after tag,
+# build and contents: a tag that is released again, or a run that links the same build again, adds its
+# own and the earlier download stays readable. The release job alone run again finds its name in place.
 # Members do not see it: builds-gate lists a release by the first lines cmd_mirror writes, which this
 # one lacks. It is one release for all because the gate reads a limited number of them.
 cmd_symbols() {
-  local tag="$1" build="$2" dir="$3" work
+  local tag="$1" build="$2" dir="$3" work contents archive
   if [ -z "${GH_TOKEN:-}" ]; then
     echo "::warning::EARLY_ACCESS_TOKEN is not set: the Windows symbol files of $tag stay in this run's artifacts, which expire."
     return
   fi
   : "${EARLY_ACCESS_REPO:?EARLY_ACCESS_REPO is not set}"
   work=$(mktemp -d)
-  (cd "$dir" && zip -qr "$work/$tag-$build.zip" .)
+  contents=$(cd "$dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256)
+  archive="$work/$tag-$build-${contents:0:8}.zip"
+  (cd "$dir" && zip -qr "$archive" .)
   if ! gh release view "$SYMBOLS_TAG" -R "$EARLY_ACCESS_REPO" >/dev/null 2>&1; then
     cat > "$work/notes.md" <<'NOTES'
 For maintainers: what a crash log from Windows is read with. Not a download for members.
 
-The log names the plug-in, its version and its build, `1.0.0 (7525a45b.ed518bbd)`, and gives the frames of the plug-in as offsets, `multi-comp-2.vst3+0x1abcd`. Unpack the archive of that version and build, then:
+The log names the plug-in, its version and its build, `1.0.0 (7525a45b.ed518bbd)`, and gives the frames of the plug-in as offsets, `multi-comp-2.vst3+0x1abcd`. Unpack the archive of that version and build (of several, the one whose plug-in file is the member's, byte for byte), then:
 
 ```
 llvm-symbolizer --obj=VST3/multi-comp-2.vst3/Contents/x86_64-win/multi-comp-2.vst3 --relative-address 0x1abcd
@@ -247,7 +250,7 @@ NOTES
     gh release create "$SYMBOLS_TAG" -R "$EARLY_ACCESS_REPO" --latest=false \
       --title "Windows symbol files" --notes-file "$work/notes.md"
   fi
-  gh release upload "$SYMBOLS_TAG" "$work/$tag-$build.zip" -R "$EARLY_ACCESS_REPO" --clobber
+  gh release upload "$SYMBOLS_TAG" "$archive" -R "$EARLY_ACCESS_REPO" --clobber
   rm -rf "$work"
 }
 

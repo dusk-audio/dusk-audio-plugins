@@ -273,11 +273,16 @@ contains "the first symbol files create their release" "gh release create window
 # What the members' page lists a release by (builds-gate/src/index.js).
 lacks "members are shown no symbol files by a date" "Free for everyone on" "$log"
 lacks "members are shown no symbol files by a prerelease" "Members-only prerelease" "$log"
+uploads() { find "$WORK/uploads" -type f | wc -l | tr -d ' '; }
 check "the archive is named after tag and build and holds the files" "VST3/x.pdb" \
-  "$(unzip -Z1 "$WORK/uploads/multi-comp-2-v1.0.0-aaaaaaaa.bbbbbbbb.zip" | grep -v '/$')"
+  "$(unzip -Z1 "$WORK"/uploads/multi-comp-2-v1.0.0-aaaaaaaa.bbbbbbbb-????????.zip | grep -v '/$')"
+symbols yes multi-comp-2-v1.0.0 aaaaaaaa.bbbbbbbb > /dev/null
+check "the release job run again replaces its own" "0 1" "$(grep -c '^gh release create' "$GH_LOG" || true) $(uploads)"
+echo "pdb of another link" > "$WORK/symbols/VST3/x.pdb"
+symbols yes multi-comp-2-v1.0.0 aaaaaaaa.bbbbbbbb > /dev/null
+check "the same build linked again keeps the earlier files" 2 "$(uploads)"
 symbols yes multi-comp-2-v1.0.0 cccccccc.bbbbbbbb > /dev/null
-check "a tag released again adds its own" "0 2" \
-  "$(grep -c '^gh release create' "$GH_LOG" || true) $(find "$WORK/uploads" -type f | wc -l | tr -d ' ')"
+check "a tag released again adds its own" 3 "$(uploads)"
 contains "without the token the run says so" "::warning::EARLY_ACCESS_TOKEN is not set" \
   "$(GH_TOKEN="" symbols yes multi-comp-2-v1.0.0 dddddddd.bbbbbbbb)"
 check "and asks GitHub nothing" "" "$(cat "$GH_LOG")"
