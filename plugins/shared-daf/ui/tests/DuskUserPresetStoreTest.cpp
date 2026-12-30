@@ -643,7 +643,10 @@ int pathsOutsideTheCodePageWork()
             {library / std::filesystem::u8path(japanese + ".preset"), japanese},
             {library / std::filesystem::u8path(polish + ".preset"), polish}};
        #if defined(_WIN32)
-        copied.emplace_back(library / L"\xD800.preset", "\xEF\xBF\xBD"); // half of a surrogate pair
+        // Half of a surrogate pair: Windows' own file systems take any name, one lent by another system may not.
+        if (const auto half = library / L"\xD800.preset"; std::ofstream(half).is_open())
+            copied.emplace_back(half, "\xEF\xBF\xBD");
+        else std::cout << "NOT RUN: a file name that is not valid Unicode, which this file system refuses\n";
        #endif
         for (const auto& [path, name] : copied) std::ofstream(path) << "value=2\n";
 
