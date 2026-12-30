@@ -852,7 +852,7 @@ private:
         return duskdaf::userPresetDirectory("FourKEQ2");
     }
 
-    static bool readUserPresetFile(const std::string& path, std::string& name,
+    static bool readUserPresetFile(const std::filesystem::path& path, std::string& name,
                                    float (&out)[kParamCount])
     {
         std::ifstream f(path);
@@ -886,7 +886,7 @@ private:
         return true;
     }
 
-    void loadUserPreset(const std::string& path, const std::string& name)
+    void loadUserPreset(const std::filesystem::path& path, const std::string& name)
     {
         float loaded[kParamCount];
         std::string storedName = name;
@@ -1861,9 +1861,10 @@ private:
     bool showSupporters = false; // Patreon supporters overlay (title click)
     // User preset library (see scanUserPresets): vals[] caches each file's
     // normalised values for identity matching against values[].
-    struct UserPreset { std::string name, path; float vals[kParamCount]; };
+    struct UserPreset { std::string name; std::filesystem::path path; float vals[kParamCount]; };
     std::vector<UserPreset> userPresets;
-    std::string currentUserName, currentUserPath; // active user preset ("" = none)
+    std::string currentUserName;           // active user preset ("" = none)
+    std::filesystem::path currentUserPath;
     char saveBuf[64] = {};       // SAVE modal name entry
     bool saveFailed = false;     // SAVE modal: last write failed, keep it open
     bool showFft = true;         // spectrum analyzer overlay on the graph

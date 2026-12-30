@@ -248,9 +248,12 @@ values are intentional parts of each fitted preset.
 - Windows (x86_64): VST3, CLAP
 - A Standalone build is not currently shipped
 
-macOS builds are not code-signed or notarized. On first launch Gatekeeper will
-warn; either right-click the plugin and choose Open, or clear the quarantine flag
-with `xattr -dr com.apple.quarantine <bundle>`.
+macOS builds have no Developer ID signature and are not notarized, so macOS
+blocks a copy that was downloaded with a browser when a host first loads it.
+Clear the download mark before you start the host, with
+`xattr -dr com.apple.quarantine <bundle>` in Terminal, or let the host try once
+and then click "Open Anyway" under System Settings > Privacy & Security. Restart
+the host afterwards.
 
 Each release archive contains the plugin bundles, the GPL LICENSE, third-party
 license notices, and the User Manual PDF. Every release also publishes a

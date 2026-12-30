@@ -585,15 +585,12 @@ inline bool parseTaperedText(const Descriptor& d, const char* text, float& hostV
         hostValue = plainToHost(d, d.min);
         return true;
     }
-    std::istringstream in(input);
-    in.imbue(std::locale::classic());
+    // Not a stream: one library's takes the d of "3dB" for part of the number, and then refuses it.
     float plain = 0.0f;
-    in >> plain;
-    if (in.fail() || !std::isfinite(plain)) return false;
-    std::string suffix;
-    std::getline(in, suffix);
+    const char* end = nullptr;
+    if (!duskdaf::value_text::parseDecimal(lower.c_str(), end, plain)) return false;
+    std::string suffix(end);
     suffix.erase(suffix.begin(), std::find_if(suffix.begin(), suffix.end(), notSpace));
-    for (char& c : suffix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::string unitLower(unit);
     for (char& c : unitLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (unit == "Hz" && (suffix == "k" || suffix == "khz")) plain *= 1000.0f;

@@ -57,7 +57,9 @@ if(TARGET multi-comp-2-lv2)
     COMMENT "Writing Multi-Comp 2 LV2 factory preset ports"
     VERBATIM)
 endif()
+dusk_daf_bundle_info(multi-comp-2 IDENTIFIER com.duskaudio.multicomp2 VERSION ${PROJECT_VERSION})
 dusk_daf_install_local(multi-comp-2 LV2_PROGRAMS)
+dusk_daf_add_build_id(multi-comp-2-dsp multi-comp-2-ui)   # the targets of MultiCompPlugin.cpp and MultiCompUI.cpp
 
 if(NOT CMAKE_CROSSCOMPILING)
   enable_testing()
@@ -215,9 +217,11 @@ if(NOT CMAKE_CROSSCOMPILING)
       "${DAFWIDGETS_PATH}/imgui/DearImGui/imgui_widgets.cpp")
     target_include_directories(MultiComp${editor}Test PRIVATE "${MULTICOMP_GENERATED_DIR}" ${DUSK_DAF_INCLUDE_DIRS})
     target_compile_features(MultiComp${editor}Test PRIVATE cxx_std_17)
+    target_compile_definitions(MultiComp${editor}Test PRIVATE IMGUI_ENABLE_TEST_ENGINE)   # the items a frame lays out
     add_test(NAME MultiComp${editor} COMMAND MultiComp${editor}Test)
   endforeach()
   target_compile_definitions(MultiCompEmbeddedUiTest PRIVATE MULTICOMP2_EMBEDDED_UI=1)
+  target_compile_definitions(MultiCompModernUiTest PRIVATE "DUSK_BUILD_SUFFIX=\" (0123abcd.4567cdef)\"")
 
   # The plug-in as a host builds it into its own binary: DAF's static target and the embedded-editor macro on every
   # source, the instance driven through MultiCompAccess.hpp (the editor's face mask, the host's channel layout).
@@ -239,6 +243,11 @@ if(NOT CMAKE_CROSSCOMPILING)
              COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../tests/check_macos_classes.sh"
                      "$<TARGET_FILE:multi-comp-2-au>" "$<TARGET_FILE:multi-comp-2-clap>"
                      "$<TARGET_FILE:multi-comp-2-vst3>" "$<TARGET_FILE:multi-comp-2-lv2>")
+    add_test(NAME MultiCompBundleInfo
+             COMMAND bash "${DUSK_SHARED_DAF_DIR}/tests/check_bundle_info.sh"
+                     com.duskaudio.multicomp2 "${PROJECT_VERSION}"
+                     "${CMAKE_BINARY_DIR}/bin/multi-comp-2.component"
+                     "${CMAKE_BINARY_DIR}/bin/multi-comp-2.vst3" "${CMAKE_BINARY_DIR}/bin/multi-comp-2.clap")
     add_executable(MultiCompAUTest MultiCompAUTests.cpp)
     target_compile_features(MultiCompAUTest PRIVATE cxx_std_17)
     target_compile_definitions(MultiCompAUTest PRIVATE
@@ -286,6 +295,23 @@ if(NOT CMAKE_CROSSCOMPILING)
     "${CMAKE_CURRENT_SOURCE_DIR}/../../shared-daf/ui")
   target_compile_features(DuskUserPresetStoreTest PRIVATE cxx_std_17)
   add_test(NAME DuskUserPresetStore COMMAND DuskUserPresetStoreTest)
+
+  add_executable(DuskCrashLogReportTest
+    ../../shared-daf/util/tests/CrashLogReportTest.cpp)
+  target_compile_features(DuskCrashLogReportTest PRIVATE cxx_std_17)
+  target_link_libraries(DuskCrashLogReportTest PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME DuskCrashLogReport COMMAND DuskCrashLogReportTest)
+
+  # Which build a report is about: how the ID is made, and that the built plugins carry it.
+  if(NOT WIN32)
+    add_test(NAME DuskBuildId
+             COMMAND bash "${DUSK_SHARED_DAF_DIR}/tests/check_build_id.sh" "${CMAKE_COMMAND}")
+  endif()
+  add_test(NAME MultiCompBuildId
+           COMMAND "${CMAKE_COMMAND}" "-DHEADER=${CMAKE_CURRENT_BINARY_DIR}/build-id/DuskBuildId.h"
+                   "-DVERSION=${PROJECT_VERSION}"
+                   "-DBINARIES=$<TARGET_FILE:multi-comp-2-vst3>;$<TARGET_FILE:multi-comp-2-clap>"
+                   -P "${DUSK_SHARED_DAF_DIR}/tests/check_build_id.cmake")
 endif()
 
 # Fleet gates. Multi-Comp 2 had none of these: nothing opened its editor. The

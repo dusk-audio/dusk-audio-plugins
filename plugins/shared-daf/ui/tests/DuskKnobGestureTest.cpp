@@ -309,5 +309,81 @@ int main()
               "Escape cancels the field without a host edit");
         ImGui::DestroyContext();
     }
+
+    // With keyboard navigation on, as the framework runs ImGui, an arrow key and then Space activate the knob clicked
+    // last. That is no press: there is no pointer to drag it, and it used to jump to the end of its range. The knob
+    // still takes a press after it.
+    //
+    // A press with the reset modifier returns the knob to its default and drags nothing: Alt everywhere, with Cmd on
+    // macOS and Ctrl elsewhere. ImGui swaps Cmd and Ctrl on macOS, and makes a left click with Ctrl a right one there.
+    struct Modifier { const char* name; ImGuiKey key; bool mac, resets; };
+    for (const Modifier& modifier : {Modifier{"no modifier", ImGuiKey_None, false, false},
+                                     Modifier{"Alt", ImGuiMod_Alt, false, true}, Modifier{"Ctrl", ImGuiMod_Ctrl, false, true},
+                                     Modifier{"Option on macOS", ImGuiMod_Alt, true, true},
+                                     Modifier{"Cmd on macOS", ImGuiMod_Super, true, true},
+                                     Modifier{"Ctrl on macOS", ImGuiMod_Ctrl, true, false}})
+    {
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(400, 300);
+        io.DeltaTime = 1.0f / 60.0f;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.ConfigMacOSXBehaviors = modifier.mac;
+        unsigned char* pixels; int width, height;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        Host host;
+        duskdaf::DuskPanel panel;
+        float value = 0.3f;
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(ImVec2(400, 300));
+            ImGui::Begin("keys", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+                | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            panel.begin(1.0f, ImVec2(0, 0), ImGui::GetFont(), &host);
+            panel.knob("knob", 0, 0, 1, 100, 100, 30, value, 0.5f);
+            ImGui::End();
+            ImGui::Render();
+        };
+        io.AddMousePosEvent(100, 100); frame(); frame();
+        if (modifier.key != ImGuiKey_None) io.AddKeyEvent(modifier.key, true);
+        frame();
+        io.AddMouseButtonEvent(0, true); frame();
+        const float pressed = value;
+        io.AddMousePosEvent(100, 80); frame(); frame();
+        io.AddMouseButtonEvent(0, false); frame(); frame();
+        if (modifier.key != ImGuiKey_None) io.AddKeyEvent(modifier.key, false);
+        frame();
+        std::printf("press with %s: 0.30 to %.2f, %.2f after moving, begins=%d ends=%d edits=%d\n", modifier.name,
+                    static_cast<double>(pressed), static_cast<double>(value), host.begins, host.ends, host.edits);
+        if (modifier.resets)
+            check(pressed == 0.5f && value == 0.5f && host.begins == 1 && host.ends == 1 && host.edits == 1,
+                  "a press with the reset modifier returns the knob to its default and drags nothing");
+        else if (modifier.key != ImGuiKey_None)
+            check(value == 0.3f && host.begins == 0 && host.ends == 0 && host.edits == 0,
+                  "a click with Ctrl on macOS edits nothing");
+        else
+        {
+            check(std::abs(value - 0.4f) < 1.0e-6f && host.begins == 1 && host.ends == 1,
+                  "a press without a modifier drags");
+            const int edits = host.edits;
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); frame();
+            for (const ImGuiKey key : {ImGuiKey_DownArrow, ImGuiKey_Space, ImGuiKey_LeftArrow, ImGuiKey_Enter})
+            {
+                io.AddKeyEvent(key, true); frame(); frame(); frame();
+                io.AddKeyEvent(key, false); frame();
+            }
+            check(std::abs(value - 0.4f) < 1.0e-6f && host.edits == edits && host.begins == 1 && host.ends == 1,
+                  "an arrow key and then Space or Enter leave the knob alone");
+            io.AddMousePosEvent(100, 100); frame(); frame();
+            io.AddMouseButtonEvent(0, true); frame();
+            io.AddMousePosEvent(100, 80); frame();
+            io.AddMouseButtonEvent(0, false); frame();
+            check(std::abs(value - 0.5f) < 1.0e-6f && host.begins == 2 && host.ends == 2,
+                  "the knob takes a press after the keys");
+        }
+        ImGui::DestroyContext();
+    }
     return failures ? 1 : 0;
 }

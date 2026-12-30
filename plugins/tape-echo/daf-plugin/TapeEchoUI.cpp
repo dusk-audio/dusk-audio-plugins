@@ -963,7 +963,7 @@ private:
         return true;
     }
 
-    struct UserPreset { std::string name, path; float vals[kParamCount]; };
+    struct UserPreset { std::string name; std::filesystem::path path; float vals[kParamCount]; };
 
     static bool readUserPresetFile(const std::filesystem::path& path, UserPreset& up)
     {
@@ -1041,7 +1041,7 @@ private:
         return true;
     }
 
-    void loadUserPreset(const std::string& path, const std::string& name)
+    void loadUserPreset(const std::filesystem::path& path, const std::string& name)
     {
         std::ifstream f(path);
         if (!f)
@@ -1718,7 +1718,7 @@ private:
     float  peakLevel = 0.0f;
     int    currentPreset = -1;
     std::string currentUserName;   // display name of the active user preset
-    std::string currentUserPath;   // stable identity of the active user preset
+    std::filesystem::path currentUserPath; // stable identity of the active user preset
 
     // Cached user preset library (file name + display name + every preset param).
     std::vector<UserPreset> userPresets;

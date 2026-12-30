@@ -87,6 +87,23 @@ inline ImU32 scaleAlpha(ImU32 c, float amount) noexcept
     return (c & 0x00ffffffu) | ((ImU32)((float)a * amount + 0.5f) << 24);
 }
 
+// Held while a control is clicked, it returns the control to its default instead of starting a drag: Alt on every
+// platform, and Cmd on macOS or Ctrl elsewhere. The second is KeyCtrl on all of them, because ImGui swaps Cmd and Ctrl
+// on macOS (io.ConfigMacOSXBehaviors). KeySuper is the physical Ctrl there, and ImGui turns that key's left click into
+// the right click that opens a control's menu.
+inline bool resetModifierHeld() noexcept
+{
+    return ImGui::GetIO().KeyAlt || ImGui::GetIO().KeyCtrl;
+}
+
+// The left button went down on the item just submitted. ImGui::IsItemActivated() is also true when keyboard navigation
+// activates the item (an arrow key and then Space act on the control clicked last). A drag has no pointer then: the
+// knob took the distance from the last click for one and jumped to the end of its range (#540).
+inline bool itemPressed() noexcept
+{
+    return ImGui::IsItemActivated() && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+}
+
 struct Palette
 {
     ImU32 white    = IM_COL32(238, 236, 228, 255);
@@ -397,11 +414,19 @@ public:
         char wid[48]; std::snprintf(wid, sizeof(wid), "##ve_%s", id);
         const bool entered = ImGui::InputText(wid, valueEditBuf_, sizeof(valueEditBuf_),
             ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+        if (ImGui::IsItemEdited()) valueEditInvalid_ = false;   // no longer the text that was refused
         const bool edited = ImGui::IsItemDeactivatedAfterEdit();
         const bool deactivated = ImGui::IsItemDeactivated();
         const bool escaped = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(2);
+        if (valueEditInvalid_)
+        {
+            // The text the field opened with is one the control takes, in its own unit.
+            char refusal[sizeof(valueEditSeed_) + 32];
+            std::snprintf(refusal, sizeof(refusal), "Not understood. Example: %s", valueEditSeed_);
+            valueBubble(cx, cy, 0.5f * w / s, refusal);
+        }
         // Escape wins over deactivation: InputText can report both in the same
         // frame, and committing here would turn a cancel into an edit.
         if (escaped)
@@ -450,8 +475,9 @@ public:
             outValue = parsed;
             return true;
         }
-        // Text that does not parse keeps the field open, marked. A fresh attempt
-        // (Enter, or an edit followed by a click away) also keeps the focus.
+        // Text that does not parse keeps the field open, marked, with a word beside
+        // it (above). A fresh attempt (Enter, or an edit followed by a click away)
+        // also keeps the focus.
         valueEditInvalid_ = true;
         if (entered || edited) ImGui::SetKeyboardFocusHere(-1);
         return false;
@@ -537,32 +563,28 @@ public:
         // opened. A disabled button is no help, because ImGui still lets it claim
         // the hover. Every gesture below is skipped while editing anyway.
         const bool editing = (valueEditId_ == id);
-        bool hovered = false, active = false;
+        bool hovered = false, pressed = false, active = false;
+        ImGuiID item = 0;
         if (!editing)
         {
             ImGui::SetCursorScreenPos(ImVec2(c.x - R, c.y - R));
             ImGui::InvisibleButton(id, ImVec2(2.0f * R, 2.0f * R));
+            item    = ImGui::GetItemID();
             hovered = ImGui::IsItemHovered();
-            active  = ImGui::IsItemActive();
+            pressed = itemPressed();
+            if (ImGui::IsItemActivated()) pressedItem_ = pressed ? item : 0;
+            active  = ImGui::IsItemActive() && pressedItem_ == item;
             if (tooltip != nullptr && !active
                 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
                 ImGui::SetTooltip("%s", tooltip);
         }
 
-        // Reset modifier: Option/Alt on every platform, plus Cmd (Super) on macOS or
-        // Ctrl on Windows/Linux. macOS deliberately EXCLUDES Ctrl here: the OS routes a
-        // Ctrl+left-click as a right-click, so it must fall through to the context menu,
-        // never reset. io.KeyCtrl/KeySuper map to the platform's real modifiers in DAF.
-       #if defined(__APPLE__)
-        const bool modKey = ImGui::GetIO().KeyAlt || ImGui::GetIO().KeySuper;
-       #else
-        const bool modKey = ImGui::GetIO().KeyAlt || ImGui::GetIO().KeyCtrl;
-       #endif
+        const bool modKey = resetModifierHeld();
         if (!editing)
         {
-            if (ImGui::IsItemActivated())
+            if (pressed)
             {
-                if (modKey) // Alt+click (or Cmd on macOS / Ctrl elsewhere): reset, no drag
+                if (modKey) // reset, no drag
                 {
                     host->beginEdit(param); value = defaultVal; beginDragValue();
                     host->setParam(param, value); host->endEdit(param); changed = true;
@@ -574,7 +596,7 @@ public:
             {
                 const auto& io = ImGui::GetIO();
                 // Activation can share a frame with pointer movement before the press.
-                const float deltaY = ImGui::IsItemActivated()
+                const float deltaY = pressed
                     ? io.MousePos.y - io.MouseClickedPos[0].y : io.MouseDelta.y;
                 // Only movement edits. A press alone would write the value back through the drag domain: a value
                 // beyond a display domain narrower than the host range (a dial's travel) would jump to its end,
@@ -597,7 +619,8 @@ public:
                     if (nv != value) { value = nv; host->setParam(param, nv); changed = true; }
                 }
             }
-            if (ImGui::IsItemDeactivated()) { if (!modResetActive_) host->endEdit(param); modResetActive_ = false; }
+            if (ImGui::IsItemDeactivated() && pressedItem_ == item)
+            { if (!modResetActive_) host->endEdit(param); modResetActive_ = false; }
 
             if (!modKey && (hovered || active) && ImGui::IsMouseDoubleClicked(0))
             {
@@ -1021,7 +1044,8 @@ private:
             startValueEdit(std::move(next), valueEditPendingSeed_);
         }
     }
-    bool        modResetActive_ = false; // Ctrl/Cmd+click reset in progress (suppress drag)
+    ImGuiID     pressedItem_ = 0;        // the knob the button went down on, while ImGui keeps it active
+    bool        modResetActive_ = false; // that press reset the knob, so it drags nothing
 };
 
 //==============================================================================

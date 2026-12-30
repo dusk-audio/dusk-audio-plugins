@@ -128,6 +128,7 @@ jobs:
       rel_base: ${{ steps.plan.outputs.rel_base }}
       daf_sha: ${{ steps.daf.outputs.sha }}
       manual_ref: ${{ steps.manual.outputs.ref }}
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -156,10 +157,27 @@ jobs:
         shell: bash
         run: python3 .github/scripts/test_select_daf_plugins.py
 
+      - name: Test the checks of the Windows packages
+        shell: bash
+        run: |
+          python3 .github/scripts/test_check_windows_runtime.py
+          python3 .github/scripts/test_collect_windows_symbols.py
+
       - name: Resolve DAF revision
         id: daf
         shell: bash
         run: ./.github/scripts/resolve_daf_ref.sh --github-output
+
+      # With the DAF revision this names a build: every job puts both into what it builds
+      # (DUSK_BUILD_ID, plugins/shared-daf/cmake/DuskBuildId.cmake) and the release text
+      # repeats them. For a pull request its own last commit: the merge GitHub builds is
+      # in no history.
+      - name: Resolve source revision
+        id: source
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: echo "sha=${PR_HEAD:-$(git rev-parse HEAD)}" | tee -a "$GITHUB_OUTPUT"
 
       # Release archives bundle the plugin's manual PDF from the website. An early-access
       # release's regenerated PDF waits on early-access/<public date> until that date, while
@@ -281,6 +299,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
       # submodule checkouts work inside the bare container.
@@ -622,6 +641,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
       # submodule checkouts work inside the bare container.
@@ -851,6 +871,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
       AU_SUBTYPE: ${{ matrix.plugin.au }}
       AU_TYPE: ${{ matrix.plugin.au_type || 'aufx' }}
     steps:
@@ -1037,6 +1058,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
     steps:
       - name: Checkout plugins repo
         uses: actions/checkout@v4
@@ -1110,40 +1132,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build -C Release --parallel 4 --no-tests=error --output-on-failure
 
-      - name: Verify DuskVerb has no external VC++ runtime dependency
-        if: matrix.plugin.key == 'duskverb-2'
-        working-directory: ${{ env.PLUGIN_DIR }}
-        shell: pwsh
-        run: |
-          # The DLLs of the VC++ redistributable, which the download does not ship. VCOMP
-          # (OpenMP) has no static form, so linking the runtime statically cannot remove it.
-          $runtimeImport = '^\s*(MSVCP|MSVCR|VCRUNTIME|VCOMP|CONCRT)[A-Za-z0-9_]*\.dll\s*$'
-          function Find-RuntimeImports([string[]] $Lines) { @($Lines -match $runtimeImport) }
-          # Negative controls for the check below, in dumpbin's layout: it must reject each
-          # runtime DLL and pass Windows system DLLs.
-          foreach ($dll in 'MSVCP140.dll', 'MSVCR120.dll', 'VCRUNTIME140_1.dll', 'VCOMP140.dll', 'CONCRT140.dll') {
-            $found = Find-RuntimeImports @('  Image has the following dependencies:', '', "    $dll", '    KERNEL32.dll')
-            if ($found.Count -ne 1) { throw "The runtime import check does not reject $dll" }
-          }
-          if ((Find-RuntimeImports @('    KERNEL32.dll', '    USER32.dll', '    OPENGL32.dll')).Count -ne 0) {
-            throw "The runtime import check rejects a Windows system DLL"
-          }
-          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
-          $dumpbin = & $vswhere -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
-          if (-not $dumpbin) { throw "dumpbin not found" }
-          $binaries = Get-ChildItem build -Recurse -File | Where-Object {
-            $_.Name -eq "$env:PLUGIN_BASE.clap" -or $_.Name -eq "$env:PLUGIN_BASE.vst3"
-          }
-          if ($binaries.Count -ne 2) { throw "Expected the CLAP and VST3 binaries, found $($binaries.Count)" }
-          foreach ($binary in $binaries) {
-            $dependencies = & $dumpbin /DEPENDENTS $binary.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $($binary.FullName)" }
-            $dependencies | Write-Output
-            if ((Find-RuntimeImports $dependencies).Count -ne 0) {
-              throw "$($binary.Name) requires an unbundled VC++ runtime"
-            }
-          }
-
       # A target allowlist missed the editor and preset-store regressions (#499, #501).
       - name: Build and run required Multi-Comp tests (MSVC)
         if: matrix.plugin.key == 'multi-comp-2'
@@ -1195,11 +1183,33 @@ jobs:
           Get-ChildItem -Recurse "$stage" | Select-Object FullName
           Compress-Archive -Path "$stage" -DestinationPath "$stage.zip" -Force
 
+      # On the staged files, which are the ones that ship. The test runner cannot show
+      # this fault: its compiler installs the DLLs the download does not hold (#539).
+      - name: Check that the plugin needs no C++ runtime redistributable
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: python "$env:GITHUB_WORKSPACE/.github/scripts/check_windows_runtime.py" --expect 2 "$env:ASSET-windows"
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.plugin.asset }}-windows
           path: ${{ env.PLUGIN_DIR }}/${{ matrix.plugin.asset }}-windows.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      # What turns the offsets in a crash log into functions. Its own artifact, because it
+      # is no part of the download; the release job keeps it (early_access.sh symbols).
+      - name: Collect the symbol files
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: python "$env:GITHUB_WORKSPACE/.github/scripts/collect_windows_symbols.py" --expect 2 "$env:ASSET-windows" "$env:ASSET-windows-symbols"
+
+      - name: Upload the symbol files
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.plugin.asset }}-windows-symbols
+          path: ${{ env.PLUGIN_DIR }}/${{ matrix.plugin.asset }}-windows-symbols
           if-no-files-found: error
           retention-days: 30
 
@@ -1219,6 +1229,7 @@ jobs:
       ASSET: ${{ needs.plan.outputs.rel_asset }}
       BASE: ${{ needs.plan.outputs.rel_base }}
       DAF_SHA: ${{ needs.plan.outputs.daf_sha }}
+      SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
       SIGNED: ${{ vars.MACOS_SIGNING_ENABLED == 'true' }}
     steps:
       - name: Checkout repository (for tag message)
@@ -1253,6 +1264,9 @@ jobs:
             MANUAL_NOTE=" Every archive also bundles the User Manual PDF."
           fi
           echo "archives: ${ZIPS}, with the manual: ${WITH_MANUAL}"
+          # As the plugin shows it (DuskBuildId.cmake); the symbol files are kept under it.
+          BUILD_ID="${SOURCE_SHA:0:8}.${DAF_SHA:0:8}"
+          echo "BUILD_ID=${BUILD_ID}" >> "$GITHUB_ENV"
           {
             echo "## ${DISPLAY} v${VERSION}"
             echo ""
@@ -1283,10 +1297,12 @@ jobs:
             if [ "$SIGNED" = "true" ]; then
               echo "> macOS AU, VST3, and CLAP bundles are Developer ID signed and Apple-notarized. The LV2 bundle is Developer ID signed."
             else
-              echo "> macOS AU, VST3, and CLAP bundles are ad-hoc signed, as is the LV2 bundle's dylib. They are **not** Developer ID signed and **not** notarized, so on first launch macOS Gatekeeper will warn; either right-click the plugin and choose **Open**, or clear the quarantine flag: \`xattr -dr com.apple.quarantine <bundle>\`."
+              .github/scripts/unsigned_note.sh macos
             fi
             echo ""
-            echo "<sub>Built with dusk-audio/DAF ${DAF_SHA}.</sub>"
+            .github/scripts/unsigned_note.sh windows
+            echo ""
+            echo "<sub>Build ${BUILD_ID}: ${GITHUB_REPOSITORY} ${SOURCE_SHA} with dusk-audio/DAF ${DAF_SHA}.</sub>"
           } > release_body.md
           echo "=== collected artifacts ==="
           find dist -type f -name '*.zip'
@@ -1338,6 +1354,14 @@ jobs:
         run: |
           shopt -s globstar nullglob
           .github/scripts/early_access.sh mirror "${GITHUB_REF#refs/tags/}" release_body.md dist/**/*.zip dist/SHA256SUMS
+
+      - name: Keep the Windows symbol files
+        # For maintainers, in the private repository: this run's artifacts expire, and
+        # the next step deletes an early release's.
+        env:
+          GH_TOKEN: ${{ secrets.EARLY_ACCESS_TOKEN }}
+          EARLY_ACCESS_REPO: ${{ vars.EARLY_ACCESS_REPO || 'dusk-audio/dusk-plugins-early' }}
+        run: .github/scripts/early_access.sh symbols "${GITHUB_REF#refs/tags/}" "$BUILD_ID" "dist/${ASSET}-windows-symbols"
 
       - name: Delete early build artifacts
         # Anyone signed in to GitHub can download a public run's artifacts, so

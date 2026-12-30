@@ -2,9 +2,11 @@
 // A window-free DAF host adapter runs the production editor and Dear ImGui's
 // real pointer interaction. No widget drawing or gesture code is copied here.
 #include "DearImGui/imgui.h"
+#include "DearImGui/imgui_internal.h"   // the item hook (IMGUI_ENABLE_TEST_ENGINE)
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +14,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <locale>
+#include <memory>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define MULTICOMP_UI_TEST_HOST
@@ -29,6 +35,9 @@ struct TestInstance
     std::array<float, 256> parameters{};
     bool externalActive = false;
     uint32_t faces = 0xFFu;   // the host's face mask (multiCompGetHostFaces)
+    // What the plug-in publishes: the audio processed, and one gain reduction and one level for every meter.
+    double processed = 0.0;
+    float reduction = 0.0f, level = -60.0f;
 };
 class UI
 {
@@ -74,19 +83,21 @@ protected:
 #endif
 #include MULTICOMP_UI_TEST_SOURCE
 
+static const DAF::TestInstance& published(void* p) noexcept { return *static_cast<const DAF::TestInstance*>(p); }
+double multiCompGetProcessedSeconds(void* p) noexcept { return published(p).processed; }
 float multiCompGetBusFadePosition(void*) noexcept { return 1; }
-float multiCompGetGainReduction(void*) noexcept { return 0; }
-float multiCompGetBandGainReduction(void*, int) noexcept { return 0; }
-float multiCompGetInputLevel(void*) noexcept { return -60; }
-float multiCompGetOutputLevel(void*) noexcept { return -60; }
-float multiCompGetOutputVuLevel(void*) noexcept { return -60; }
-float multiCompGetGainReductionNeedle(void*) noexcept { return 0; }
-float multiCompGetVcaGainReductionNeedle(void*) noexcept { return 0; }
-float multiCompGetStudioVcaInputLevel(void*) noexcept { return -60; }
-float multiCompGetStudioVcaOutputLevel(void*) noexcept { return -60; }
-float multiCompGetInputChannelLevel(void*, int) noexcept { return -60; }
-float multiCompGetOutputChannelLevel(void*, int) noexcept { return -60; }
-float multiCompGetBusMeterReading(void*) noexcept { return 0; }
+float multiCompGetGainReduction(void* p) noexcept { return published(p).reduction; }
+float multiCompGetBandGainReduction(void* p, int) noexcept { return published(p).reduction; }
+float multiCompGetInputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetOutputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetOutputVuLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetGainReductionNeedle(void* p) noexcept { return published(p).reduction; }
+float multiCompGetVcaGainReductionNeedle(void* p) noexcept { return published(p).reduction; }
+float multiCompGetStudioVcaInputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetStudioVcaOutputLevel(void* p) noexcept { return published(p).level; }
+float multiCompGetInputChannelLevel(void* p, int) noexcept { return published(p).level; }
+float multiCompGetOutputChannelLevel(void* p, int) noexcept { return published(p).level; }
+float multiCompGetBusMeterReading(void* p) noexcept { return -published(p).reduction; }
 float multiCompGetParameterValue(void* p, uint32_t index) noexcept
 {
     return static_cast<DAF::TestInstance*>(p)->parameters[index];
@@ -98,6 +109,17 @@ float multiCompGetExternalSidechainActive(void* p) noexcept
     return p != nullptr && static_cast<DAF::TestInstance*>(p)->externalActive ? 1.0f : 0.0f;
 }
 uint32_t multiCompGetHostFaces(void* p) noexcept { return static_cast<DAF::TestInstance*>(p)->faces; }
+
+// Dear ImGui reports every item it lays out to test code that asks for them (IMGUI_ENABLE_TEST_ENGINE, which only
+// this test sets, and TestEngineHookItems): the box of each, while reportedItems points somewhere.
+static std::vector<ImRect>* reportedItems = nullptr;
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID id, const ImRect& box, const ImGuiLastItemData*)
+{
+    if (reportedItems != nullptr && id != 0) reportedItems->push_back(box);
+}
+void ImGuiTestEngineHook_ItemInfo(ImGuiContext*, ImGuiID, const char*, ImGuiItemStatusFlags) {}
+void ImGuiTestEngineHook_Log(ImGuiContext*, const char*, ...) {}
+const char* ImGuiTestEngine_FindItemDebugLabel(ImGuiContext*, ImGuiID) { return nullptr; }
 
 namespace
 {
@@ -152,9 +174,13 @@ struct Host
         ImGui::SetCurrentContext(context.context);
         auto& io = ImGui::GetIO();
         io.AddMousePosEvent(x, y - multicompp::ui_detail::kCanvasTop); io.AddMouseButtonEvent(0, down);
-        io.AddMouseButtonEvent(1, right);
+        // Only its changes: with Ctrl held on macOS, ImGui makes the left press a right one, and "right button up" in
+        // the same frame would end it.
+        if (right != rightHeld) io.AddMouseButtonEvent(1, right);
+        rightHeld = right;
         ImGui::NewFrame(); ui.draw(); ImGui::Render();
     }
+    bool rightHeld = false;
     void rightClick(float x, float y) { frame(x, y); frame(x, y, false, true); frame(x, y); frame(x, y); }
     void doubleClick(float x, float y) { click(x, y); frame(x, y, true); frame(x, y); frame(x, y); }
     void wheel(float x, float y, float notches)
@@ -172,9 +198,13 @@ struct Host
     void key(ImGuiKey pressed, float x, float y)
     {
         ImGui::SetCurrentContext(context.context);
-        ImGui::GetIO().AddKeyEvent(pressed, true); frame(x, y);
-        ImGui::GetIO().AddKeyEvent(pressed, false); frame(x, y);
+        ImGui::GetIO().AddKeyEvent(pressed, true); frame(x, y); claimed();
+        ImGui::GetIO().AddKeyEvent(pressed, false); frame(x, y); claimed();
     }
+    // Whether the editor has kept the keys from the host in any frame looked at: each of key()'s, and this one.
+    // ImGui settles it as a frame begins, so what a key starts shows in the frame after.
+    bool claimed() { return keysClaimed = keysClaimed || ImGui::GetIO().WantCaptureKeyboard; }
+    bool keysClaimed = false;
     bool popupOpen()
     {
         ImGui::SetCurrentContext(context.context);
@@ -232,6 +262,18 @@ struct Host
         return found;
     }
     bool shows(const char* wanted) const { return find(texts(), wanted) != nullptr; }
+    // Every item the next frame lays out (canvas coordinates).
+    std::vector<ImRect> items()
+    {
+        ImGui::SetCurrentContext(context.context);
+        std::vector<ImRect> boxes;
+        context.context->TestEngineHookItems = true;
+        reportedItems = &boxes;
+        canvas();
+        reportedItems = nullptr;
+        for (ImRect& box : boxes) box.Translate(ImVec2(0.0f, multicompp::ui_detail::kCanvasTop));
+        return boxes;
+    }
     void canvasClick(float x, float y) { canvas(x, y); canvas(x, y, true); canvas(x, y); }
     void canvasDrag(float x, float y)
     {
@@ -833,6 +875,432 @@ void headroomWheel()
     }
 }
 
+// The keys belong to the host, whose transport runs on them. After a click on any control, an arrow key and then Space
+// or Enter pressed that control again, and a knob jumped to the end of its range (#540). Nothing in the editor may act
+// on them, and ImGui may not claim them, for the framework then keeps the character from the host. After a click on
+// every item of every face and of the settings drawer, and with nothing clicked yet.
+void keysAreTheHosts()
+{
+    constexpr ImGuiKey keys[] = {ImGuiKey_DownArrow, ImGuiKey_Space,   ImGuiKey_LeftArrow, ImGuiKey_Enter,
+                                 ImGuiKey_RightArrow, ImGuiKey_KeypadEnter, ImGuiKey_UpArrow, ImGuiKey_Space,
+                                 ImGuiKey_Tab, ImGuiKey_Enter, ImGuiKey_Home, ImGuiKey_Space, ImGuiKey_End, ImGuiKey_Enter};
+    for (int face = 0; face <= duskaudio::kMultiCompModes; ++face)
+    {
+        const bool drawer = face == duskaudio::kMultiCompModes;       // the last round: the drawer, the same in every mode
+        if (drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+        const int mode = face % duskaudio::kMultiCompModes;
+        std::vector<ImRect> items;
+        {
+            Host h(mode);
+            if (drawer) h.canvasClick(At::settingsX, At::rowY);
+            items = h.items();
+        }
+        int edited = 0, opened = 0, claimed = 0, stuck = 0;
+        items.push_back(ImRect(-100, -100, -100, -100));              // nothing clicked
+        for (const ImRect& item : items)
+        {
+            Host h(mode);
+            if (drawer) h.canvasClick(At::settingsX, At::rowY);
+            h.canvasClick(item.GetCenter().x, item.GetCenter().y);
+            h.canvas();
+            if (h.popupOpen()) h.key(ImGuiKey_Escape, -100, -100);    // the preset list
+            if (h.popupOpen())                                        // the save dialog
+            {
+                const auto runs = h.texts();
+                const auto* const cancel = Host::find(runs, "Cancel");
+                if (cancel != nullptr) h.canvasClick(cancel->x + 8.0f, cancel->y + 6.0f);
+                h.canvas();
+            }
+            stuck += h.popupOpen();
+            h.keysClaimed = false;                                    // the click and its popup had them
+            h.claimed();
+            const size_t writes = h.ui.writes.size(), gestures = h.ui.gestures.size();
+            bool popup = false;
+            for (const ImGuiKey key : keys)
+            {
+                h.key(key, -100, -100);
+                popup = popup || h.popupOpen();
+            }
+            h.canvas();
+            claimed += h.claimed();
+            edited += h.ui.writes.size() != writes || h.ui.gestures.size() != gestures;
+            opened += popup;
+        }
+        std::printf("keys after a click, %s %d: %zu items, %d edited, %d opened a popup, %d claim the keys, %d popups "
+                    "left open\n", drawer ? "drawer in mode" : "mode", mode, items.size(), edited, opened, claimed, stuck);
+        check(items.size() > 15, "the editor reports its controls");
+        check(edited == 0 && opened == 0, "no navigation key, Space or Enter acts on the control clicked last");
+        check(claimed == 0 && stuck == 0, "the editor leaves the keys to the host once the click is over");
+    }
+}
+
+// The lists, menus and dialogs the editor opens are windows of their own, and the keys work in them.
+void keysInPopups()
+{
+    const auto shown = [](Host& h) { return static_cast<int>(h.popupOpen()); };
+    using Opto = multicompp::ui_detail::OptoFaceplateLayout;
+    const uint32_t gain = pid(ParamId::OptoGain);
+    {
+        // A knob's menu opens on its first entry, "Reset to default"; the second opens the entry field. Escape closes
+        // it and edits nothing.
+        Host h(0);
+        const float fallback = h.ui.state.parameters[gain];
+        h.ui.parameter(gain, fallback + 12.0f);
+        h.rightClick(Opto::gainX, Opto::dialY);
+        const int opened = shown(h);
+        h.key(ImGuiKey_Escape, -100, -100);
+        const int escaped = shown(h), untouched = h.writes(gain);
+        h.rightClick(Opto::gainX, Opto::dialY);
+        for (const ImGuiKey key : {ImGuiKey_DownArrow, ImGuiKey_UpArrow, ImGuiKey_Enter}) h.key(key, -100, -100);
+        const bool reset = shown(h) == 0 && h.writes(gain) == 1 && h.balanced(gain)
+            && h.ui.state.parameters[gain] == fallback;
+        h.rightClick(Opto::gainX, Opto::dialY);
+        for (const ImGuiKey key : {ImGuiKey_DownArrow, ImGuiKey_Enter}) h.key(key, -100, -100);
+        h.type("50", -100, -100); h.key(ImGuiKey_Enter, -100, -100);
+        std::printf("keys in a knob's menu: open %d, after Escape %d (%d writes), first entry resets %d, second takes a "
+                    "value (%d writes)\n", opened, escaped, untouched, reset, h.writes(gain));
+        check(opened == 1 && escaped == 0 && untouched == 0, "Escape closes a knob's menu");
+        check(reset && h.writes(gain) == 2, "arrow keys and Enter choose from a knob's menu");
+    }
+    if (multicompp::ui_detail::kEmbeddedUi) return;
+    {
+        // The preset list: two entries down, Enter.
+        Host h(0);
+        h.canvasClick(560, 24);
+        const int opened = shown(h);
+        h.key(ImGuiKey_DownArrow, -100, -100); h.key(ImGuiKey_DownArrow, -100, -100);
+        h.key(ImGuiKey_Enter, -100, -100);
+        int named = -1;
+        for (size_t i = 0; i < multicompp::kFactoryPresets.size(); ++i)
+            if (h.shows(multicompp::kFactoryPresets[i].name)) named = static_cast<int>(i);
+        std::printf("keys in the preset list: open %d, after two Downs and Enter %d, preset %d, %zu writes\n", opened,
+                    shown(h), named, h.ui.writes.size());
+        check(opened == 1 && shown(h) == 0 && named >= 0 && !h.ui.writes.empty(),
+              "arrow keys and Enter load a preset from the list");
+    }
+    {
+        // The save dialog: the name typed, Enter.
+        Host h(0);
+        h.canvasClick(860, 22);
+        const int opened = shown(h);
+        h.type("Keys", -100, -100);
+        h.key(ImGuiKey_Enter, -100, -100);
+        const auto file = duskdaf::userPresetDirectory("MultiComp2") / "Keys.mcpreset";
+        const bool saved = std::filesystem::exists(file);
+        std::printf("keys in the save dialog: open %d, after a name and Enter %d, saved %d\n", opened, shown(h), saved);
+        check(opened == 1 && shown(h) == 0 && saved, "a name and Enter save a preset");
+        std::error_code error;
+        std::filesystem::remove(file, error);
+    }
+}
+
+// A click with the reset modifier returns a control to its default and drags nothing: Alt on every platform, with Cmd
+// on macOS and Ctrl elsewhere. Ctrl on macOS is the right click, which opens the menu. On a knob, a stepped knob, a
+// drawer knob, the SC HP slider and the crossover handles.
+void resetClick()
+{
+    struct Modifier { const char* name; ImGuiKey key; bool mac, resets; };
+    constexpr Modifier modifiers[] = {{"Alt", ImGuiMod_Alt, false, true},           {"Ctrl", ImGuiMod_Ctrl, false, true},
+                                      {"Option on macOS", ImGuiMod_Alt, true, true}, {"Cmd on macOS", ImGuiMod_Super, true, true},
+                                      {"Ctrl on macOS", ImGuiMod_Ctrl, true, false}};
+    struct Target { Control control; bool drawer, menu; };
+    std::vector<Target> targets;
+    for (const Control& c : controls) targets.push_back({c, false, false});
+    for (const Control& c : hardwareControls) targets.push_back({c, false, true});
+    targets.push_back({{0, pid(ParamId::ScLowFreq), At::lowFreqX, At::lowFreqY}, true, false});
+    for (const Modifier& modifier : modifiers)
+        for (const Target& target : targets)
+        {
+            const Control& c = target.control;
+            if (target.drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+            Host h(c.mode);
+            ImGui::GetIO().ConfigMacOSXBehaviors = modifier.mac;
+            const float standard = h.ui.state.parameters[c.p];
+            const float lowest = multicompp::resolveParameter(static_cast<int>(c.p),
+                [](const multicompp::Param& d) { return multicompp::hostMin(d); },
+                [](const multicompp::BandParam& d, int) { return multicompp::hostMin(d); });
+            const float highest = multicompp::resolveParameter(static_cast<int>(c.p),
+                [](const multicompp::Param& d) { return multicompp::hostMax(d); },
+                [](const multicompp::BandParam& d, int) { return multicompp::hostMax(d); });
+            const float away = standard != lowest ? lowest : highest;
+            h.ui.parameter(c.p, away);
+            if (target.drawer) h.canvasClick(At::settingsX, At::rowY);
+            h.frame(c.x, c.y);
+            ImGui::GetIO().AddKeyEvent(modifier.key, true); h.frame(c.x, c.y);
+            h.frame(c.x, c.y, true);
+            const float pressed = h.ui.state.parameters[c.p];
+            const float moved = modifier.resets ? 30.0f : 0.0f;       // the menu opens on a release over the control
+            for (float part : {0.3f, 0.7f, 1.0f}) h.frame(c.x, c.y - part * moved, true);
+            h.frame(c.x, c.y - moved); h.frame(c.x, c.y - moved);
+            const bool menu = h.popupOpen();
+            ImGui::GetIO().AddKeyEvent(modifier.key, false); h.frame();
+            const bool ok = modifier.resets
+                ? pressed == standard && h.ui.state.parameters[c.p] == standard && h.writes(c.p) == 1 && h.balanced(c.p)
+                : h.writes(c.p) == 0 && h.ui.gestures.empty() && menu == target.menu;
+            if (!ok)
+                std::printf("%s-click mode=%d p=%u: from %g to %g at the press, %g after moving; default %g, writes=%d, "
+                            "begins=%d ends=%d, menu %d\n", modifier.name, c.mode, c.p, static_cast<double>(away),
+                            static_cast<double>(pressed), static_cast<double>(h.ui.state.parameters[c.p]),
+                            static_cast<double>(standard), h.writes(c.p), h.count(h.ui.gestures, c.p, 1),
+                            h.count(h.ui.gestures, c.p, 0), menu);
+            check(ok, modifier.resets ? "a click with the reset modifier returns the control to its default"
+                                      : "Ctrl-click on macOS opens the menu and edits nothing");
+        }
+}
+
+// The entry field of the knob at (x, y): a double click opens the Digital, Multiband and drawer knobs', and the menu
+// a hardware knob's, whose double click resets. False when there is none.
+bool openEntry(Host& h, float x, float y, bool byMenu)
+{
+    if (byMenu)
+    {
+        h.rightClick(x, y);
+        const auto menu = h.texts();
+        const auto* const item = h.popupOpen() ? Host::find(menu, "Type value") : nullptr;
+        if (item == nullptr) return false;
+        h.click(item->x + 10.0f, item->y + 6.0f); h.frame(x, y); h.frame(x, y);
+    }
+    else h.doubleClick(x, y);
+    return ImGui::GetIO().WantTextInput;
+}
+
+// Every knob of every face and of the drawer takes a number alone, with the unit the knob prints, and with a decimal
+// comma or point (#543: Opto and FET took a bare number only, and Studio VCA no comma). Other text is refused where
+// the user sees it, and the field takes the next attempt. Run in the C locale and in one with a decimal comma, which
+// a host may set.
+struct Entry { Control control; bool drawer; const char* unit; const char* whole; const char* fraction; };
+
+std::vector<Entry> typedEntries()
+{
+    namespace ui = multicompp::ui_detail;
+    using Opto = ui::OptoFaceplateLayout;
+    using Fet = ui::FetFaceplateLayout;
+    using Vca = ui::VcaFaceplateLayout;
+    using Bus = ui::BusFaceplateLayout;
+    using Studio = ui::StudioVcaFaceplateLayout;
+    using L = Modern::L;
+    using Drawer = ui::SettingsDrawerLayout;
+    using P = ParamId;
+    // {mode, parameter, x, y}, in the drawer, the unit, a whole number and one with a fraction, both within its range
+    std::vector<Entry> entries{
+        {{0, pid(P::OptoGain), Opto::gainX, Opto::dialY}, false, "%", "40", "40.5"},
+        {{0, pid(P::OptoPeakReduction), Opto::peakX, Opto::dialY}, false, "%", "40", "40.5"},
+        {{0, pid(P::SidechainHP), Opto::trimX, Opto::scHpY}, false, " Hz", "80", "80.5"},
+        {{0, pid(P::Mix), Opto::trimX, Opto::mixY}, false, "%", "50", "50.5"},
+        {{2, pid(P::VcaThreshold), Vca::thresholdX, Vca::knobY}, false, " dB", "-12", "-12.5"},
+        {{2, pid(P::VcaRatio), Vca::compressionX, Vca::knobY}, false, ":1", "20", "3.5"},
+        {{2, pid(P::VcaOutput), Vca::outputX, Vca::knobY}, false, " dB", "3", "3.5"},
+        {{2, pid(P::Mix), Vca::mixX, Vca::mixY}, false, "%", "50", "50.5"},
+        {{3, pid(P::BusThreshold), Bus::col0, Bus::row1Y}, false, " dB", "-12", "-12.5"},
+        {{3, pid(P::BusMakeup), Bus::col2, Bus::row1Y}, false, " dB", "3", "3.5"},
+        {{3, pid(P::SidechainHP), Bus::col3, Bus::row1Y}, false, " Hz", "80", "80.5"},
+        {{3, pid(P::BusMix), Bus::col4, Bus::row1Y}, false, "%", "50", "50.5"},
+        {{3, pid(P::BusHeadroom), Bus::col2, Bus::row2Y}, false, " dB", "20", "8.5"},
+        {{3, pid(P::BusFadeRate), Bus::col3, Bus::row2Y}, false, " s", "10", "3.5"},
+        {{5, pid(P::StudioVcaInput), Studio::inputX, Studio::row2Y}, false, " dB", "3", "3.5"},
+        {{5, pid(P::StudioVcaRatio), Studio::ratioX, Studio::row1Y}, false, ":1", "4", "3.5"},
+        {{5, pid(P::StudioVcaAttack), Studio::ratioX, Studio::row2Y}, false, " ms", "3", "3.5"},
+        {{5, pid(P::StudioVcaThreshold), Studio::thresholdX, Studio::row1Y}, false, " dB", "-12", "-12.5"},
+        {{5, pid(P::StudioVcaRelease), Studio::thresholdX, Studio::row2Y}, false, " s", "2", "3.5"},
+        {{5, pid(P::StudioVcaOutput), Studio::makeupX, Studio::row1Y}, false, " dB", "3", "3.5"},
+        {{5, pid(P::Mix), Studio::makeupX, Studio::row2Y}, false, "%", "50", "50.5"},
+        {{6, pid(P::DigitalThreshold), Modern::d(0), Modern::dRow1}, false, " dB", "-12", "-12.5"},
+        {{6, pid(P::DigitalRatio), Modern::d(1), Modern::dRow1}, false, ":1", "8", "3.5"},
+        {{6, pid(P::DigitalKnee), Modern::d(2), Modern::dRow1}, false, " dB", "3", "3.5"},
+        {{6, pid(P::DigitalAttack), Modern::d(3), Modern::dRow1}, false, " ms", "3", "3.5"},
+        {{6, pid(P::DigitalRelease), Modern::d(4), Modern::dRow1}, false, " ms", "250", "80.5"},
+        {{6, pid(P::DigitalLookahead), Modern::d(0), Modern::dRow2}, false, " ms", "3", "3.5"},
+        {{6, pid(P::DigitalMix), Modern::d(1), Modern::dRow2}, false, " %", "50", "50.5"},
+        {{6, pid(P::DigitalOutput), Modern::d(2), Modern::dRow2}, false, " dB", "3", "3.5"},
+        {{7, band(0, 0), Modern::m(-1.5f), Modern::mRow1}, false, " dB", "-12", "-12.5"},
+        {{7, band(0, 1), Modern::m(-0.5f), Modern::mRow1}, false, ":1", "8", "3.5"},
+        {{7, band(0, 2), Modern::m(0.5f), Modern::mRow1}, false, " ms", "3", "3.5"},
+        {{7, band(0, 3), Modern::m(1.5f), Modern::mRow1}, false, " ms", "250", "80.5"},
+        {{7, band(0, 4), Modern::m(-1.0f), Modern::mRow2}, false, " dB", "3", "3.5"},
+        {{7, pid(P::MbOutput), Modern::m(0.0f), Modern::mRow2}, false, " dB", "3", "3.5"},
+        {{7, pid(P::MbMix), Modern::m(1.0f), Modern::mRow2}, false, "%", "50", "50.5"},
+    };
+    for (const bool blue : {false, true})
+    {
+        const int mode = blue ? 4 : 1;
+        entries.push_back({{mode, pid(P::FetInput), blue ? Fet::blueInputX : Fet::blackInputX, Fet::dialY}, false, " dB", "3", "3.5"});
+        entries.push_back({{mode, pid(P::FetOutput), blue ? Fet::blueOutputX : Fet::blackOutputX, Fet::dialY}, false, " dB", "3", "3.5"});
+        // The numbers of the dial, which have no unit (3 is Release's default).
+        entries.push_back({{mode, pid(P::FetAttack), Fet::timingX, Fet::attackY}, false, "", "4", "3.5"});
+        entries.push_back({{mode, pid(P::FetRelease), Fet::timingX, Fet::releaseY}, false, "", "4", "3.5"});
+        entries.push_back({{mode, pid(P::Mix), blue ? Fet::blueTrimX : Fet::blackMixX, blue ? Fet::blueMixY : Fet::blackMixY},
+                           false, "%", "50", "50.5"});
+    }
+    entries.push_back({{4, pid(P::FetBlueHeadroom), Fet::blueTrimX, Fet::blueHeadroomY}, false, " dB", "20", "8.5"});
+    if (ui::kEmbeddedUi) return entries;
+    // The drawer: in FET BLACK, whose two knobs only that mode has, with DRIVE on, and TIME in Digital.
+    constexpr float rowA = Drawer::rowAKnobY, rowB = Drawer::rowBKnobY;
+    entries.push_back({{1, pid(P::ScLowFreq), Drawer::lowFreqX, rowA}, true, " Hz", "120", "80.5"});
+    entries.push_back({{1, pid(P::ScLowGain), Drawer::lowGainX, rowA}, true, " dB", "3", "3.5"});
+    entries.push_back({{1, pid(P::ScHighFreq), Drawer::highFreqX, rowA}, true, " kHz", "10", "3.5"});
+    entries.push_back({{1, pid(P::ScHighGain), Drawer::highGainX, rowA}, true, " dB", "3", "3.5"});
+    entries.push_back({{1, pid(P::StereoLink), Drawer::linkX, rowB}, true, " %", "50", "50.5"});
+    entries.push_back({{1, pid(P::DistortionAmount), Drawer::amountX, rowB}, true, " %", "40", "40.5"});
+    entries.push_back({{1, pid(P::FetThreshold), Drawer::thresholdX, rowB}, true, " dB", "-12", "-12.5"});
+    entries.push_back({{1, pid(P::FetTransient), Drawer::transientX, rowB}, true, " %", "50", "50.5"});
+    entries.push_back({{6, pid(P::GlobalLookahead), Drawer::lookaheadX, rowB}, true, " ms", "3", "3.5"});
+    return entries;
+}
+
+// The host value of a number read on the control's own scale: a kHz knob's is typed here with its unit, or in Hz.
+float hostValueShown(uint32_t p, float shown)
+{
+    if (multicompp::usesOptoReferenceDisplay(p)) return multicompp::optoReferenceHostValue(shown);
+    if (multicompp::fetTimingUsesDialReadout(p)) return multicompp::fetTimingHostValue(shown, p);
+    if (p == pid(ParamId::BusHeadroom) || p == pid(ParamId::FetBlueHeadroom)) return std::round((shown - 4.0f) / 4.0f);
+    if (p == pid(ParamId::VcaRatio)) shown = duskaudio::vcaLaw::compressPosition(shown);
+    if (p == pid(ParamId::StudioVcaRelease)) shown *= 1000.0f;       // printed in seconds
+    return multicompp::resolveParameter(static_cast<int>(p),
+        [shown](const multicompp::Param& d) { return multicompp::plainToHost(d, shown); },
+        [shown](const multicompp::BandParam& d, int) { return multicompp::plainToHost(d, shown); });
+}
+
+// The editor on an entry's face, or with the drawer open over it. DRIVE is on: its AMOUNT answers.
+std::unique_ptr<Host> entryHost(int mode, bool drawer)
+{
+    auto h = std::make_unique<Host>(mode);
+    h->ui.parameter(pid(ParamId::Distortion), 1.0f);
+    if (drawer) h->canvasClick(At::settingsX, At::rowY);
+    return h;
+}
+
+// The table above names every knob that has an entry field: every item of every face, and of the drawer, is tried.
+void typedEntriesComplete()
+{
+    const std::vector<Entry> entries = typedEntries();
+    for (int face = 0; face < duskaudio::kMultiCompModes + 2; ++face)
+    {
+        const bool drawer = face >= duskaudio::kMultiCompModes;        // in FET BLACK, then in Digital
+        const int mode = !drawer ? face : face == duskaudio::kMultiCompModes ? 1 : 6;
+        if (drawer && multicompp::ui_detail::kEmbeddedUi) continue;
+        const bool byMenu = !drawer && mode < 6;
+        auto h = entryHost(mode, drawer);
+        const std::vector<ImRect> items = h->items();
+        int fields = 0, unlisted = 0, listed = 0;
+        for (const ImRect& item : items)
+        {
+            const float x = item.GetCenter().x, y = item.GetCenter().y;
+            // The header and the mode row have no knob, and none is as wide as the drawer's background and its scrim,
+            // whose double click closes the drawer and then lands on the face.
+            if (y < multicompp::ui_detail::kFaceAreaTop || item.GetWidth() > 120.0f) continue;
+            // A menu leaves the face as it was. A double click may not (a switch, the drawer's CLOSE).
+            if (byMenu) { ImGui::GetIO().DeltaTime = 1.0f; h->key(ImGuiKey_Escape, -100, -100); }
+            else h = entryHost(mode, drawer);
+            ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+            const bool opened = openEntry(*h, x, y, byMenu);
+            const bool known = std::any_of(entries.begin(), entries.end(), [&](const Entry& entry) {
+                return entry.drawer == drawer && (drawer || entry.control.mode == mode)
+                    && std::abs(entry.control.x - x) < 1.0f && std::abs(entry.control.y - y) < 1.0f;
+            });
+            fields += opened;
+            unlisted += opened && !known;
+            if (opened && !known) std::printf("no entry for the knob at %.0f, %.0f\n", static_cast<double>(x), static_cast<double>(y));
+        }
+        for (const Entry& entry : entries) listed += entry.drawer == drawer && entry.control.mode == mode;
+        std::printf("entry fields, mode %d%s: %d open, %d in the table for it, %d in no table\n", mode,
+                    drawer ? ", drawer" : "", fields, listed, unlisted);
+        check(unlisted == 0 && listed > 0 && fields >= listed, "the table names every knob with an entry field");
+    }
+}
+
+void typedEverywhere()
+{
+    const std::vector<Entry> entries = typedEntries();
+    const auto number = [](const std::string& text) {
+        std::istringstream in(text);
+        in.imbue(std::locale::classic());
+        float value = 0.0f;
+        in >> value;
+        return value;
+    };
+    const std::string standard = std::setlocale(LC_NUMERIC, nullptr);
+    bool commaTried = false;
+    for (const char* locale : {"C", "de_DE.UTF-8", "de_DE", "German_Germany.1252"})   // the comma locale's names
+    {
+        if (commaTried || std::setlocale(LC_NUMERIC, locale) == nullptr) continue;
+        commaTried = *std::localeconv()->decimal_point == ',';
+        int typed = 0, wrong = 0;
+        std::unique_ptr<Host> h;
+        const Entry* shown = nullptr;
+        for (const Entry& entry : entries)
+        {
+            const uint32_t p = entry.control.p;
+            const float x = entry.control.x, y = entry.control.y;
+            const bool byMenu = !entry.drawer && entry.control.mode < 6;
+            if (shown == nullptr || shown->control.mode != entry.control.mode || shown->drawer != entry.drawer)
+                h = entryHost(entry.control.mode, entry.drawer);
+            shown = &entry;
+            const float standing = h->ui.state.parameters[p];
+            // The field open on the value the control had at first, nothing written yet.
+            const auto open = [&] {
+                ImGui::GetIO().DeltaTime = 1.0f; h->frame();           // past the last double click
+                ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+                h->ui.parameter(p, standing);
+                h->ui.writes.clear(); h->ui.gestures.clear();
+                return openEntry(*h, x, y, byMenu);
+            };
+            const auto closeEntry = [&] { if (ImGui::GetIO().WantTextInput) h->key(ImGuiKey_Escape, -100, -100); };
+            const auto took = [&](float wanted) {
+                const float value = h->ui.state.parameters[p];
+                return h->writes(p) == 1 && h->count(h->ui.gestures, p, 1) == h->count(h->ui.gestures, p, 0)
+                    && !ImGui::GetIO().WantTextInput
+                    && std::abs(value - wanted) <= 1.0e-4f * std::max(1.0f, std::abs(wanted));
+            };
+
+            const std::string whole = entry.whole, point = entry.fraction, unit = entry.unit;
+            std::string comma = point;
+            std::replace(comma.begin(), comma.end(), '.', ',');
+            const bool kilo = unit == " kHz";                          // its number alone is in Hz
+            const float thousand = kilo ? 1000.0f : 1.0f;
+            const std::string closeUnit = unit.substr(std::min(unit.size(), unit.find_first_not_of(' ')));
+            for (const std::string& text : {whole, point, comma})
+                for (const std::string& suffix : {std::string(kilo ? "k" : ""), unit, closeUnit})
+                {
+                    const std::string entered = text + suffix;
+                    const float wanted = hostValueShown(p, number(text == comma ? point : text) * thousand);
+                    const bool opened = open();
+                    h->type(entered.c_str(), x, y); h->key(ImGuiKey_Enter, x, y); h->frame();
+                    const bool ok = opened && took(wanted);
+                    ++typed; wrong += !ok;
+                    if (!ok)
+                        std::printf("typed mode=%d p=%u \"%s\" (%s): opened %d, writes=%d, host value %.5f, wanted %.5f\n",
+                                    entry.control.mode, p, entered.c_str(), locale, opened, h->writes(p),
+                                    static_cast<double>(h->ui.state.parameters[p]), static_cast<double>(wanted));
+                    closeEntry();
+                }
+            // Refused: said beside the field, which stays open for another attempt.
+            for (const char* text : {"abc", "3 volts", "3.5.5", "1,000"})   // the last is one to some, a thousand to others
+            {
+                open();
+                h->type(text, x, y); h->key(ImGuiKey_Enter, x, y); h->frame(x, y); h->frame(x, y);
+                const bool said = h->shows("Not understood"), stays = ImGui::GetIO().WantTextInput;
+                const int writes = h->writes(p);
+                h->type("x", x, y);
+                const bool cleared = !h->shows("Not understood");      // no longer the text that was refused
+                for (int i = 0; i < 12; ++i) h->key(ImGuiKey_Backspace, x, y);
+                h->type((whole + (kilo ? "k" : "")).c_str(), x, y); h->key(ImGuiKey_Enter, x, y); h->frame();
+                const bool then = took(hostValueShown(p, number(whole) * thousand));
+                const bool ok = said && stays && writes == 0 && cleared && then;
+                ++typed; wrong += !ok;
+                if (!ok)
+                    std::printf("refused mode=%d p=%u \"%s\" (%s): said %d, field open %d, writes=%d, cleared by the next "
+                                "key %d, then \"%s\" taken %d\n", entry.control.mode, p, text, locale, said, stays,
+                                writes, cleared, whole.c_str(), then);
+                closeEntry();
+            }
+        }
+        std::printf("typed text, locale %s: %zu knobs, %d texts, %d wrong\n", locale, entries.size(), typed, wrong);
+        check(wrong == 0, "every knob takes a number, its unit and a decimal comma, and says when it refuses");
+    }
+    if (!commaTried) std::printf("NOT RUN: typed text in a locale with a decimal comma, this system has none\n");
+    std::setlocale(LC_NUMERIC, standard.c_str());
+}
+
 // Typed entry reads what the control prints, its unit included, and a decimal comma; the drawer's and the Digital and
 // Multiband faces' fields open with the printed value.
 void typedText()
@@ -863,14 +1331,7 @@ void typedText()
         Host h(c.control.mode);
         if (c.drawer) h.canvasClick(At::settingsX, At::rowY);
         const float x = c.control.x, y = c.control.y;
-        if (c.drawer || c.control.mode >= 6) h.doubleClick(x, y);   // a hardware face's double click resets instead
-        else
-        {
-            h.rightClick(x, y);
-            const auto menu = h.texts();
-            const auto* const item = Host::find(menu, "Type value");
-            if (item != nullptr) { h.click(item->x + 10.0f, item->y + 6.0f); h.frame(x, y); h.frame(x, y); }
-        }
+        openEntry(h, x, y, !c.drawer && c.control.mode < 6);
         h.type(c.text, x, y); h.key(ImGuiKey_Enter, x, y); h.frame();
         const float expected = multicompp::resolveParameter(static_cast<int>(c.control.p),
             [&](const multicompp::Param& d) { return multicompp::plainToHost(d, c.plain); },
@@ -1012,6 +1473,45 @@ void presetList(const std::filesystem::path& presets)
           "an edit put back shows the preset's name again");
 }
 
+// The panel behind the title names the exact build, for a user to read out, and opens the folder the crash log is in.
+// The system's opener is found by its name on the PATH, so a script of this test's stands in for it. Windows opens a
+// folder without such a program: there the link is looked for, not used.
+void creditsPanel([[maybe_unused]] const std::filesystem::path& home)
+{
+    Host h(0);
+    h.canvasClick(193, 22);                                    // the plate with the plug-in's name
+    for (int i = 0; i < 30; ++i) h.canvas();                   // a press this soon would belong to the opening click
+    const auto runs = h.texts();
+    check(Host::find(runs, "Multi-Comp 2 v" MULTICOMP2_VERSION_STRING " (0123abcd.4567cdef) by Dusk Audio") != nullptr,
+          "the panel behind the title names the version and the build");
+    const Host::Text* const link = Host::find(runs, "Open crash log folder");
+    check(link != nullptr, "the panel behind the title has a link to the crash log");
+   #if !defined(_WIN32)
+    if (link == nullptr) return;
+    const auto tools = home / "tools", opened = home / "opened";
+    std::filesystem::create_directories(tools);
+    for (const char* const name : {"open", "xdg-open"})
+    {
+        std::ofstream(tools / name) << "#!/bin/sh\nprintf %s \"$1\" > \"$HOME/part\" && mv \"$HOME/part\" \"$HOME/opened\"\n";
+        std::filesystem::permissions(tools / name, std::filesystem::perms::owner_all);
+    }
+    const char* const inherited = std::getenv("PATH");
+    const std::string path = inherited != nullptr ? inherited : "/usr/bin:/bin";
+    setenv("PATH", (tools.string() + ":" + path).c_str(), 1);
+    h.canvasClick(link->x + 4.0f, link->y + 4.0f);
+    for (int i = 0; i < 500 && !std::filesystem::exists(opened); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    setenv("PATH", path.c_str(), 1);
+    std::string folder;
+    std::getline(std::ifstream(opened), folder);
+    h.canvas();
+    std::printf("crash log link opened \"%s\"\n", folder.c_str());
+    check(folder == DuskCrashLog::getLogFolder().string() && std::filesystem::is_directory(folder),
+          "the link opens the crash log's folder");
+    check(h.shows("Special Thanks"), "the panel stays open when its link is used");
+   #endif
+}
+
 // A band meter back at rest reads 0.0 dB, not -0.0 dB.
 void bandMeterAtRest()
 {
@@ -1023,6 +1523,127 @@ void bandMeterAtRest()
     for (int i = 0; i < 300; ++i) h.frame();
     std::printf("band meters: -6.0 dB shown %d; at rest -0.0 dB shown %d\n", moved, h.shows("-0.0 dB"));
     check(moved && !h.shows("-0.0 dB"), "a band meter at rest reads 0.0 dB");
+}
+
+// A host that stops running the plug-in leaves every reading at its last block's. The editor must then draw what it
+// drew before the sound, on every face and with every meter choice, and what it drew during the sound once blocks
+// arrive again. Each phase lasts as long as the slowest display on the face: the level readouts (6 dB a second).
+void metersFallWhenStopped()
+{
+    struct Face { const char* name; int mode; uint32_t choice; float value; float x, y; };   // x, y: a key to press
+    using Vca = multicompp::ui_detail::VcaFaceplateLayout;
+    using Modern = multicompp::ui_detail::ModernFaceLayout;
+    constexpr uint32_t none = ~uint32_t(0);
+    constexpr float vcaKeyY = 0.5f * (Vca::keyY0 + Vca::keyY1);
+    const auto vcaKey = [](int i) { return Vca::keysX + (Vca::keyW + Vca::keyGap) * static_cast<float>(i) + 0.5f * Vca::keyW; };
+    const Face faces[] = {
+        {"Opto gain reduction", 0, pid(ParamId::OptoMeter), 0, 0, 0},
+        {"Opto output +10", 0, pid(ParamId::OptoMeter), 1, 0, 0},
+        {"Opto output +4", 0, pid(ParamId::OptoMeter), 2, 0, 0},
+        {"FET gain reduction", 1, pid(ParamId::FetMeter), 0, 0, 0},
+        {"FET output +8", 1, pid(ParamId::FetMeter), 1, 0, 0},
+        {"VCA input", 2, none, 0, vcaKey(0), vcaKeyY},
+        {"VCA output", 2, none, 0, vcaKey(1), vcaKeyY},
+        {"VCA gain reduction", 2, none, 0, vcaKey(2), vcaKeyY},
+        {"Bus", 3, pid(ParamId::BusFade), 1, 0, 0},   // the fade at its end: its lamp does not blink
+        {"FET BLUE gain reduction", 4, pid(ParamId::FetMeter), 0, 0, 0},
+        {"Studio VCA input", 5, pid(ParamId::StudioVcaMeter), 0, 0, 0},
+        {"Studio VCA output", 5, pid(ParamId::StudioVcaMeter), 1, 0, 0},
+        {"Digital VU", 6, none, 0, 0, 0},
+        {"Digital history", 6, none, 0, 0.5f * (Modern::vuX0 + Modern::vuX1), 0.5f * (Modern::vuTop + Modern::vuBottom)},
+        {"Multiband", 7, none, 0, 0, 0},
+    };
+    for (const Face& face : faces)
+    {
+        Host h(face.mode);
+        auto& plugin = h.ui.state;
+        h.ui.instance = &plugin;
+        ImGui::GetIO().DeltaTime = 1.0f / 30.0f;
+        if (face.choice != none) h.ui.parameter(face.choice, face.value);
+        if (face.y > 0.0f) h.click(face.x, face.y);
+        const auto draw = [&](float seconds, bool running, float reduction, float level) {
+            plugin.reduction = reduction;
+            plugin.level = level;
+            for (int i = 0; i < static_cast<int>(seconds * 30.0f); ++i)
+            {
+                if (running) plugin.processed += 1.0 / 30.0;
+                h.frame();
+            }
+            std::vector<ImDrawVert> vertices;
+            const ImDrawData* const drawn = ImGui::GetDrawData();
+            for (int list = 0; list < drawn->CmdListsCount; ++list)
+                for (const ImDrawVert& vertex : drawn->CmdLists[list]->VtxBuffer) vertices.push_back(vertex);
+            return vertices;
+        };
+        const auto same = [](const std::vector<ImDrawVert>& a, const std::vector<ImDrawVert>& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const ImDrawVert& l, const ImDrawVert& r) {
+                return l.col == r.col && std::abs(l.pos.x - r.pos.x) < 0.1f && std::abs(l.pos.y - r.pos.y) < 0.1f;
+            });
+        };
+        const auto rest = draw(1.5f, true, 0.0f, -120.0f);
+        const auto sound = draw(5.0f, true, -12.0f, -6.0f);
+        const auto stopped = draw(11.0f, false, -12.0f, -6.0f);
+        const auto resumed = draw(5.0f, true, -12.0f, -6.0f);
+        std::printf("%s: the sound moves the meters %d, at rest after the last block %d, as before when it resumes %d\n",
+                    face.name, !same(sound, rest), same(stopped, rest), same(resumed, sound));
+        check(!same(sound, rest) && same(stopped, rest), "the meters fall to rest when the host stops running the plug-in");
+        check(same(resumed, sound), "the meters read as before once blocks arrive again");
+    }
+}
+
+// The opposite fault: blocks that arrive late must not make the meters dip. From the second block on, the readings
+// show unchanged for every block length and frame rate a host uses, also when it hands a block over in slices, one
+// after the other while it computes.
+void metersHoldWhileRunning()
+{
+    int dips = 0;
+    for (const double rate : {44100.0, 48000.0, 192000.0})
+        for (const int frames : {16, 512, 2048, 4096, 8192, 16384, 32768})
+            for (const double refresh : {15.0, 30.0, 60.0, 144.0})
+            for (const int slice : {32768, 256})
+            {
+                if (slice != 32768 && slice >= frames) continue;
+                multicompp::ui_detail::MeterShare meters;
+                const double block = frames / rate;
+                const int slices = std::max(1, frames / slice);
+                float least = 1.0f;
+                for (int i = 0; i < static_cast<int>(20.0 * refresh); ++i)
+                {
+                    // The slices of the running block are through after a third of its time.
+                    const double blocks = i / refresh / block, whole = std::floor(blocks);
+                    const double sliced = std::min(1.0, std::ceil(3.0 * (blocks - whole) * slices) / slices);
+                    multicompp::ui_detail::advanceMeterShare(meters, (whole + sliced) * block, static_cast<float>(1.0 / refresh));
+                    // After the first two blocks and the 200 ms in which a share that fell before them is back at 1.
+                    if (i / refresh > 2.0 * block + 0.25) least = std::min(least, meters.share);
+                }
+                if (least == 1.0f) continue;
+                std::printf("%d frames at %.0f Hz in %d slices, drawn at %.0f Hz: the readings fall to %.3f\n", frames, rate,
+                            slices, refresh, static_cast<double>(least));
+                ++dips;
+            }
+    check(dips == 0, "the meters never dip while blocks arrive");
+
+    // Nor may the meters outlast the audio after a long run: an editor that stood still for a while, clocks that differ.
+    struct Run { const char* name; double seconds, clocks, stall; };
+    for (const Run& run : {Run{"a short run", 5.0, 1.0, 0.0}, Run{"an editor that stood still for 2 s", 60.0, 1.0, 2.0},
+                           Run{"two hours, clocks 100 ppm apart", 7200.0, 1.0001, 0.0}})
+    {
+        multicompp::ui_detail::MeterShare meters;
+        double now = 0.0;
+        const auto draw = [&](double dt, double until) {
+            const double block = 512.0 / 48000.0;
+            now += dt;
+            multicompp::ui_detail::advanceMeterShare(meters, std::floor(std::min(now, until) * run.clocks / block) * block,
+                                                     static_cast<float>(dt));
+        };
+        while (now < run.seconds / 3.0) draw(1.0 / 60.0, run.seconds);
+        if (run.stall > 0.0) draw(run.stall, run.seconds);
+        while (now < run.seconds) draw(1.0 / 60.0, run.seconds);
+        const bool shown = meters.share == 1.0f;
+        while (now < run.seconds + 5.0 && meters.share > 0.5f) draw(1.0 / 60.0, run.seconds);
+        std::printf("%s: the readings are down by half %.2f s after the last block\n", run.name, now - run.seconds);
+        check(shown && now - run.seconds < 0.4, "the meters fall soon after the last block");
+    }
 }
 
 // The mode row under a host's face mask (multiCompSetHostFaces), by its tabs' presses: the allowed modes' tabs from
@@ -1197,11 +1818,19 @@ int main(int argc, char** argv)
     if (run("numeric")) numericOwnership();
     if (run("right-click")) rightClickDuringDrag();
     if (run("headroom-wheel")) headroomWheel();
+    if (run("keys")) keysAreTheHosts();
+    if (run("popup-keys")) keysInPopups();
+    if (run("reset-click")) resetClick();
     if (run("typed-text")) typedText();
+    if (run("typed-table")) typedEntriesComplete();
+    if (run("typed-everywhere")) typedEverywhere();
     if (run("vca-readout")) vcaCompressionReadout();
     if (run("typed-host-change")) hostChangeDropsTypedText();
     if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));
+    if (!embedded && run("credits")) creditsPanel(home.path);
     if (run("band-meter")) bandMeterAtRest();
+    if (run("meters-stopped")) metersFallWhenStopped();
+    if (run("meters-running")) metersHoldWhileRunning();
     if (run("host-faces")) hostFaces();
     if (run("restore")) restoredFace();
     if (run("default-font")) defaultFontIsTheValueFace();

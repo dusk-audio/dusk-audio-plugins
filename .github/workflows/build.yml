@@ -1308,7 +1308,9 @@ jobs:
             echo "- AU: Copy the \`.component\` bundle from \`AU/\` to \`/Library/Audio/Plug-Ins/Components/\` or \`~/Library/Audio/Plug-Ins/Components/\`"
             echo "- CLAP: Copy the \`.clap\` bundle from \`CLAP/\` to \`/Library/Audio/Plug-Ins/CLAP/\` or \`~/Library/Audio/Plug-Ins/CLAP/\`"
             echo ""
-            echo "> macOS CLAP bundles are not Apple-notarized. On first load you may need to right-click → Open, or remove the quarantine flag with \`xattr -dr com.apple.quarantine /path/to/Plugin.clap\`."
+            .github/scripts/unsigned_note.sh macos
+            echo ""
+            .github/scripts/unsigned_note.sh windows
 
             # Add plugin list for "all plugins" releases
             if [ "$PLUGIN_NAME" = "All Plugins" ]; then

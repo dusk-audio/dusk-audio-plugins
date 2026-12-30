@@ -16,6 +16,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if defined(_WIN32)
@@ -33,6 +34,41 @@
 namespace duskdaf
 {
 
+#if defined(_WIN32)
+namespace detail
+{
+// A folder the environment names, empty if it names none. std::getenv() returns it in the system code page, which
+// replaces every letter it does not have: the folder of an account named that way would not exist.
+inline std::filesystem::path environmentFolder(const wchar_t* variable)
+{
+    const DWORD size = GetEnvironmentVariableW(variable, nullptr, 0); // with the terminator, 0 if not set
+    if (size == 0) return {};
+    std::wstring value(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(variable, value.data(), size);
+    value.resize(length < size ? length : 0);
+    return value;
+}
+} // namespace detail
+#endif
+
+// A path or a file name as UTF-8, to show it. On Windows, path::string() throws for a letter the system code page does
+// not have, and path::u8string() for half of a surrogate pair, which a file name may hold.
+inline std::string pathText(const std::filesystem::path& path)
+{
+   #if defined(_WIN32)
+    const std::wstring& wide = path.native();
+    const auto convert = [&wide](char* text, int capacity) {
+        return WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), text, capacity,
+                                   nullptr, nullptr);
+    };
+    std::string text(static_cast<std::size_t>(convert(nullptr, 0)), '\0');
+    convert(text.data(), static_cast<int>(text.size()));
+    return text;
+   #else
+    return path.native();
+   #endif
+}
+
 // Keep the path used by the shipped DAF plugins. In particular, macOS stays
 // under ~/.config even when XDG_CONFIG_HOME is present, so an update cannot
 // orphan an existing preset library.
@@ -40,13 +76,8 @@ inline std::filesystem::path userPresetDirectory(std::string_view productDirecto
 {
     std::filesystem::path base;
    #if defined(_WIN32)
-    for (const char* variable : {"APPDATA", "LOCALAPPDATA"})
-        if (const char* value = std::getenv(variable);
-            value != nullptr && value[0] != '\0')
-        {
-            base = value;
-            break;
-        }
+    base = detail::environmentFolder(L"APPDATA");
+    if (base.empty()) base = detail::environmentFolder(L"LOCALAPPDATA");
    #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0')
         base = std::filesystem::path(home) / ".config";
@@ -123,7 +154,7 @@ inline std::string storedUserPresetName(const std::filesystem::path& path)
 struct SavedUserPreset
 {
     std::string name;
-    std::string path;
+    std::filesystem::path path;
 
     explicit operator bool() const noexcept { return !path.empty(); }
 };
@@ -319,7 +350,7 @@ inline bool deleteUserPreset(const std::filesystem::path& path, const std::strin
     if (!input) return false;
     auto name = storedUserPresetName(input);
     if (input.bad()) return false;
-    if (name.empty()) name = path.stem().string(); // Same fallback as scanUserPresets.
+    if (name.empty()) name = pathText(path.stem()); // Same fallback as scanUserPresets.
     if (name != expectedName) return false;
     input.close();
     std::error_code error;
@@ -420,7 +451,7 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
                 }
                 if (!error && !std::filesystem::is_regular_file(status)) continue;
             }
-            SavedUserPreset result{name, candidate.string()};
+            SavedUserPreset result{name, candidate};
 
             // Publication never replaces an existing directory entry, even across
             // processes (see publishWithoutReplacing). The stage is on the same
@@ -490,8 +521,8 @@ SavedUserPreset writeUserPreset(const std::filesystem::path& directory,
         [](const std::filesystem::path& path) { return storedUserPresetName(path); }, allowReplace);
 }
 
-// Preset records intentionally use the common `name` and `path` members. The
-// reader fills or validates the plugin-specific cached parameter payload and
+// Preset records intentionally use the common `name` (UTF-8) and `path` members.
+// The reader fills or validates the plugin-specific cached parameter payload and
 // returns false for a file that must not appear in the browser.
 template <typename Preset, typename Reader>
 void scanUserPresets(const std::filesystem::path& directory,
@@ -499,6 +530,8 @@ void scanUserPresets(const std::filesystem::path& directory,
                      std::vector<Preset>& presets,
                      Reader&& reader)
 {
+    static_assert(std::is_same_v<decltype(Preset::path), std::filesystem::path>,
+                  "a record keeps its path as a path: as text it cannot hold every Windows file name");
     presets.clear();
     std::error_code error;
     for (std::filesystem::directory_iterator it(directory, error), end;
@@ -516,8 +549,8 @@ void scanUserPresets(const std::filesystem::path& directory,
         if (!filename.empty() && filename.native().front() == '.')
             continue;
         Preset preset{};
-        preset.path = it->path().string();
-        preset.name = it->path().stem().string();
+        preset.path = it->path();
+        preset.name = pathText(it->path().stem());
         if (reader(it->path(), preset))
             presets.push_back(std::move(preset));
     }

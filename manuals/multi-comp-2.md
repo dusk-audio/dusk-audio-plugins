@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-12-24
+last_updated: 2026-12-29
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
@@ -29,9 +29,51 @@ Six modes follow a reference unit. Each was measured against its reference contr
 
 MC-2 is a compressor, not a brickwall limiter; put a limiter after it when you need a hard ceiling. It has its own plugin identity, so it installs beside the original Multi-Comp and does not replace it in existing sessions.
 
+## Installation
+
+Download MC-2 from its page on the Dusk Audio website, <https://dusk-audio.github.io/plugins/multi-comp-2/>. Unzip the file, copy the formats you use into these folders, then start your host and let it scan for new plugins.
+
+**macOS** 10.15 or later, Apple silicon or Intel:
+
+```
+AU:   ~/Library/Audio/Plug-Ins/Components/multi-comp-2.component
+VST3: ~/Library/Audio/Plug-Ins/VST3/multi-comp-2.vst3
+CLAP: ~/Library/Audio/Plug-Ins/CLAP/multi-comp-2.clap
+LV2:  ~/Library/Audio/Plug-Ins/LV2/multi-comp-2.lv2
+```
+
+**Windows** 10 or 11, 64-bit Intel or AMD:
+
+```
+VST3: C:\Program Files\Common Files\VST3\multi-comp-2.vst3
+CLAP: C:\Program Files\Common Files\CLAP\multi-comp-2.clap
+```
+
+**Linux** with glibc 2.35 or later (Ubuntu 22.04, Debian 12), in an x64 download for Intel or AMD and an arm64 download for ARM:
+
+```
+VST3: ~/.vst3/multi-comp-2.vst3
+CLAP: ~/.clap/multi-comp-2.clap
+LV2:  ~/.lv2/multi-comp-2.lv2
+```
+
+### When macOS or Windows blocks it
+
+The downloads are not signed, neither with an Apple Developer ID nor with a Windows certificate, so your system may refuse to load them at first.
+
+**macOS** blocks a copy that was downloaded with a browser. Before you start the host, clear the download mark in Terminal, once for each format you copied. For the VST3:
+
+```
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/multi-comp-2.vst3
+```
+
+Or let the host try once, then open System Settings, Privacy & Security, scroll down to Security and click Open Anyway. The button is there for about an hour. Restart the host afterwards and let it scan again.
+
+**Windows 11** may block the files where Smart App Control is on. The host then reports a "Bad Image" error (0xc0e90002) or does not list MC-2. Windows makes no exception for a single file, so on such a PC MC-2 only loads with Smart App Control turned off, in Windows Security under App & browser control. That lowers the protection of the whole PC; an up-to-date Windows 11 lets you turn it on again.
+
 ## Quick Start
 
-1. Download MC-2 from its page on the Dusk Audio website, <https://dusk-audio.github.io/plugins/multi-comp-2/>, which lists the formats for each platform. Insert it on a mono or stereo track or bus.
+1. Insert MC-2 on a mono or stereo track or bus.
 2. Click a mode tab. If you are unsure, start with OPTO on a vocal or bass, FET BLACK or VCA on drums, and BUS on a drum bus or the mix bus.
 3. Turn the face's amount control until the meter shows 3 to 6 dB of gain reduction on the loud parts:
    - OPTO: PEAK REDUCTION. At its default, 0, OPTO does not compress at all.
@@ -124,13 +166,15 @@ Setting a value works like this:
 - Alt-click (Option-click) returns a control to its default, as does Cmd-click on macOS and Ctrl-click on Windows and Linux.
 - On the six hardware faces (OPTO, FET BLACK, VCA, BUS, FET BLUE, STUDIO VCA), double-click also resets, and right-click opens a menu with Reset to default and Type value. On BUS's stepped knobs (RATIO, ATTACK, RELEASE) the right-click menu lists their positions. These faces show a knob's value while you drag it.
 - On DIGITAL, MULTIBAND and in the SETTINGS drawer, double-click a knob to type a value. Each knob's value is printed under it.
+- A typed value may carry the unit its knob shows, and a decimal comma: 80 Hz, 3 dB and 2,5 are all understood. Type a thousand as 1000: 1,000 is refused, because to some it means one. If a text is not, the field stays open and shows one that is.
+- The keyboard belongs to your host. MC-2 uses it only while a text field, the preset list or a knob's menu is open, and for Escape in the SETTINGS drawer; the space bar and the arrow keys never move a control.
 
 ### Header and mode row
 
-- **Preset list:** the 13 factory presets, then your own under User. It reads Default at the INIT state, a preset's name while every control that preset sets still matches it, and Custom otherwise; picking any mode but OPTO from the INIT state already reads Custom. The arrows on either side step through the factory presets and stop at the ends.
+- **Preset list:** the 13 factory presets, then your own under User. It reads Default at the INIT state, a preset's name while every control that preset sets still matches it, and Custom otherwise; picking any mode but OPTO from the INIT state already reads Custom. The arrows on either side step through the factory presets and stop at the ends. A CLAP host does not list the factory presets in its own browser, so pick them here.
 - **INIT:** returns every control to its default, including the mode (OPTO) and everything in SETTINGS. BYPASS is left as it is.
 - **SAVE:** stores every control except BYPASS as a user preset. Saving under an existing name replaces that preset. User presets are files in `DuskAudio/MultiComp2/presets` inside your configuration folder: `~/.config` on macOS, `$XDG_CONFIG_HOME` (or `~/.config` when it is unset) on Linux, and `%APPDATA%` on Windows.
-- **Title plate:** click MULTI-COMP MC-2 to see the project's supporters.
+- **Title plate:** click MULTI-COMP MC-2 to see the project's supporters, the version with its build in brackets, and a link that opens the crash log folder.
 - **Mode tabs:** default OPTO. Each mode keeps its own settings while you visit the others, apart from the shared controls listed under Tips and Traps. A mode change ducks the output for a few milliseconds so it does not click.
 - **AUTO MAKEUP:** off by default. It matches the output's loudness to the input's (RMS over about two seconds, within 12 dB either way) and sets the face's own output or makeup control aside while it runs. It switches itself off while EXTERNAL KEY is in use.
 - **BYPASS:** off by default. A 30 ms crossfade to the input, delayed by MC-2's latency, so bypassing never shifts the track's timing.
@@ -379,3 +423,7 @@ MC-2 ships with 13 factory presets, listed in the header in the order below. A f
 **Bass pumps the whole mix.** Raise SC HP, SC FILTER or PULL/SC on faces that have one. In FET BLACK, FET BLUE and STUDIO VCA, cut LOW GAIN in SETTINGS instead (FET BLUE also has its SC button).
 
 **An older LV2 preset resets my settings.** Presets saved from an alpha build can include every control. Choose the factory preset from the current bundle or from MC-2's list to keep your global settings.
+
+**My host does not list MC-2.** Check that the file is in the folder for its format and read "When macOS or Windows blocks it" under Installation. Then let the host scan again.
+
+**MC-2 crashed.** MC-2 writes a crash log on your own computer and sends nothing. Click MULTI-COMP MC-2, then Open crash log folder, and attach `crash.log` to a report at <https://github.com/dusk-audio/dusk-audio-plugins/issues>. If the editor does not open, the folder is `~/Library/Dusk Audio` on macOS, `%APPDATA%\Dusk Audio` on Windows and `~/.config/Dusk Audio` on Linux. Read the file before you send it: it can contain the names of folders on your computer. Add the version with its build in brackets, which the log and the panel behind the title both show.

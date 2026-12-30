@@ -551,6 +551,13 @@ jobs:
           Write-Host "=== contents ==="
           Get-ChildItem -Recurse out | Select-Object FullName
 
+      # The runner cannot show this fault: its compiler installs the DLLs the download
+      # does not hold (#539).
+      - name: Check that the plugin needs no C++ runtime redistributable
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: python "$env:GITHUB_WORKSPACE/.github/scripts/check_windows_runtime.py" out
+
       - name: Install pluginval
         shell: pwsh
         run: |
@@ -1017,6 +1024,7 @@ jobs:
       - name: Assemble release notes
         env:
           DAF_SHA: ${{ needs.setup.outputs.daf_sha }}
+          SIGNED: ${{ vars.MACOS_SIGNING_ENABLED == 'true' }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           VERSION="${TAG#sunset-circuits-v}"
@@ -1034,6 +1042,9 @@ jobs:
             echo "**Windows:** copy \`.vst3\` to \`C:\\Program Files\\Common Files\\VST3\\\`, \`.clap\` to \`C:\\Program Files\\Common Files\\CLAP\\\`."
             echo ""
             echo "**macOS:** copy \`.vst3\` to \`~/Library/Audio/Plug-Ins/VST3/\`, \`.component\` to \`~/Library/Audio/Plug-Ins/Components/\`, \`.clap\` to \`~/Library/Audio/Plug-Ins/CLAP/\`."
+            echo ""
+            if [ "$SIGNED" != "true" ]; then .github/scripts/unsigned_note.sh macos; echo ""; fi
+            .github/scripts/unsigned_note.sh windows
             echo ""
             echo "<sub>Built with dusk-audio/DAF ${DAF_SHA}.</sub>"
           } > release_body.md

@@ -2092,7 +2092,8 @@ private:
 
     // Presets.
     int currentPreset = 0;
-    std::string currentUserName, currentUserPath;
+    std::string currentUserName;
+    std::filesystem::path currentUserPath;
     std::vector<UserPreset> userPresets;
     char saveBuf[64] = {};
     bool saveFailed = false;

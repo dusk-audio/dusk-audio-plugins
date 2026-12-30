@@ -220,6 +220,30 @@ void testMeterSwitch()
     }
 }
 
+// The editor sees by the audio processed whether the host still runs the plug-in: every block counts by its length, a
+// call without frames not at all, and nothing sets it back.
+void testProcessedSeconds()
+{
+    auto plugin = makePlugin();
+    void* const instance = plugin->getInstancePointer();
+    multiCompSetHostChannels(instance, 2);
+    plugin->activate();
+    const double before = multiCompGetProcessedSeconds(instance);
+    render(*plugin, 0.5f, 100);
+    const double after = multiCompGetProcessedSeconds(instance);
+    float silence[kBlock] = {}, left[kBlock], right[kBlock];
+    const float* inputs[4] = {silence, silence, nullptr, nullptr};
+    float* outputs[2] = {left, right};
+    plugin->run(inputs, outputs, 0);
+    const double empty = multiCompGetProcessedSeconds(instance);
+    multiCompResetHost(instance);
+    const double reset = multiCompGetProcessedSeconds(instance);
+    std::printf("audio processed: %.6f s at first, %.6f s after 100 blocks, %.6f s after an empty one, %.6f s after a reset\n",
+                before, after, empty, reset);
+    check(before == 0.0 && std::fabs(after - 100.0 * kBlock / kSampleRate) < 1.0e-9 && empty == after && reset == after,
+          "the plug-in counts the audio it processed");
+}
+
 float peakOf(const Rendered& r)
 {
     float peak = 0.0f;
@@ -338,6 +362,7 @@ int main()
     faceMask();
     hostChannels();
     testMeterSwitch();
+    testProcessedSeconds();
     hostReset();
     std::printf("host access failures=%d\n", failures);
     return failures == 0 ? 0 : 1;

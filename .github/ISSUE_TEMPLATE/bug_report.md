@@ -7,7 +7,7 @@ labels: bug
 
 ## Plugin and host
 
-- **Plugin:** (e.g. DuskAmp 0.1.0)
+- **Plugin:** (e.g. DuskAmp 0.1.0; with the build in brackets if the panel behind the plugin's title shows one)
 - **Format:** (VST3 / AU / LV2)
 - **Host DAW + version:** (e.g. Logic Pro 11.0.1)
 - **OS + version:** (e.g. macOS 14.4 / Windows 11 / Ubuntu 22.04)

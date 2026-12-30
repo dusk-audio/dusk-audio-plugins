@@ -509,7 +509,7 @@ inline float studioVcaNeedleDegrees(float db, float minDb, float maxDb) noexcept
 // AnalogLookAndFeel.cpp). Their moving parts keep its timing, transcribed here frame-rate independent.
 
 // The number under an INPUT / OUTPUT ladder (EnhancedCompressorEditor::updateMeters): every 0.2 s it jumps up to the
-// loudest reading since the last update, or else falls 1.2 dB (6 dB/s), never below -60 dB.
+// loudest reading since the last update, or else falls towards it by at most 1.2 dB (6 dB/s), never below -60 dB.
 struct LevelReadout
 {
     float shownDb = -60.0f, peakDb = -60.0f, clock = 0.0f;
@@ -521,7 +521,7 @@ inline void advanceLevelReadout(LevelReadout& readout, float db, float dtSeconds
     readout.clock += std::clamp(dtSeconds, 0.0f, 0.1f);
     if (readout.clock < 0.2f) return;
     readout.clock -= 0.2f;
-    readout.shownDb = std::max(readout.peakDb > readout.shownDb ? readout.peakDb : readout.shownDb - 1.2f, -60.0f);
+    readout.shownDb = std::max({readout.peakDb, readout.shownDb - 1.2f, -60.0f});
     readout.peakDb = -60.0f;
 }
 
@@ -564,11 +564,8 @@ inline void advanceVuNeedle(VuNeedle& needle, float grDb, float dtSeconds) noexc
         needle.position = std::clamp(needle.position, 0.0f, 1.0f);
         if (std::abs(needle.velocity) < 0.0005f && std::abs(displacement) < 0.001f)
             needle.velocity = 0.0f;
-        if (needle.peakHold > 0.0f)
-        {
-            needle.peakHold -= kStep;
-            if (needle.peakHold <= 0.0f) needle.peakDb = target;
-        }
+        if (needle.peakHold > 0.0f) needle.peakHold -= kStep;
+        if (needle.peakHold <= 0.0f) needle.peakDb = target;   // and on with the reading until it dips again
         needle.peakPosition = vuNeedlePositionForDb(needle.peakDb);
     }
 }
@@ -600,6 +597,53 @@ inline void advanceBandGrMeter(BandGrMeter& meter, float grDb, float dtSeconds) 
         else
             meter.peakDb *= 0.95f;
     }
+}
+
+// The share of the plug-in's readings the meters show. A host that stops running the plug-in (its transport stopped,
+// the track silent) says nothing about it, and every reading stays at its last block's. So the editor watches the
+// audio processed. A host hands it over in pieces of any length, at once or in slices, and then waits about as long as
+// they last: `ahead` is how much of that is still to come. While there is any the share is 1, the readings untouched.
+// Once it has run out for as long as the last piece again, and at least 100 ms, the share falls to 0.
+struct MeterShare
+{
+    double processed = -1.0;   // seconds of audio, as last seen
+    float ahead = 0.0f;                    // seconds of it that the clock has not caught up with, at most 1
+    float still = 0.0f, patience = 0.1f;   // seconds since it ran out, and how many of them still count as running
+    float share = 1.0f;
+};
+
+inline void advanceMeterShare(MeterShare& meters, double processedSeconds, float dtSeconds) noexcept
+{
+    const float dt = std::clamp(dtSeconds, 0.0f, 0.25f);
+    const bool moved = processedSeconds != meters.processed;
+    if (moved)
+    {
+        const double arrived = meters.processed < 0.0 ? 0.0 : processedSeconds - meters.processed;
+        meters.ahead += static_cast<float>(std::clamp(arrived, 0.0, 1.0));
+        meters.patience = static_cast<float>(std::clamp(arrived, 0.1, 0.5));
+        meters.processed = processedSeconds;
+    }
+    // Real time, which a stalled editor's next frame has a lot of. A tenth of the rest goes each second as well, or
+    // what a stall or two clocks that differ leave over would keep the meters up after the audio.
+    const float left = std::min(meters.ahead, 1.0f) * std::exp(-0.1f * dt) - std::max(dtSeconds, 0.0f);
+    meters.ahead = std::max(left, 0.0f);
+    meters.still = moved || left >= 0.0f ? 0.0f : meters.still - left;
+    // Down in about the time a level meter releases; back up faster than any needle here moves, but not in one jump.
+    const bool running = meters.still <= meters.patience + dt;   // when in a frame the audio came is not known
+    const float target = running ? 1.0f : 0.0f;
+    meters.share += (target - meters.share) * (1.0f - std::exp(-dt / (running ? 0.03f : 0.12f)));
+    if (std::abs(target - meters.share) < 0.001f) meters.share = target;
+}
+
+// A gain reduction (at rest 0 dB) and a level (at rest silence) at that share.
+inline float sharedReduction(const MeterShare& meters, float db) noexcept
+{
+    return meters.share < 1.0f ? db * meters.share : db;
+}
+inline float sharedLevel(const MeterShare& meters, float db) noexcept
+{
+    if (meters.share >= 1.0f) return db;
+    return meters.share > 0.0f ? db + 20.0f * std::log10(meters.share) : -120.0f;
 }
 
 // A Multiband crossover fader's travel (CrossoverFader): the frequency's place between the control's limits on a
@@ -651,6 +695,7 @@ inline unsigned multibandShownBands(const bool enabled[4]) noexcept
 #include "MultiCompVintageMeter.hpp"
 #include "DuskSupportersOverlay.hpp"
 #include "DuskUserPresetStore.hpp"
+#include "util/CrashLog.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -851,6 +896,7 @@ public:
         if (ImFont* const face = fontSets[1].primary())
             ImGui::GetIO().FontDefault = face;
         vcaLastScHp = hostValueForPlain(P_SC_HP, kVcaPullScFirstHz);
+        supporters.setActionLink("Open crash log folder", [] { DuskCrashLog::openLogFolder(); });
         if (!kEmbedded)
             scanUserPresets();
     }
@@ -939,6 +985,10 @@ protected:
     {
         seedParameterMirror();
         trackedEditsDrawn.fill(false);
+        if (void* const instance = getPluginInstancePointer();
+            instance != nullptr && multiCompGetProcessedSeconds != nullptr)
+            multicompp::ui_detail::advanceMeterShare(meterShare, multiCompGetProcessedSeconds(instance),
+                                                     ImGui::GetIO().DeltaTime);
 
         const float winW = static_cast<float>(getWidth());
         const float winH = static_cast<float>(getHeight());
@@ -953,11 +1003,14 @@ protected:
         ImGui::SetNextWindowSize(ImVec2(winW, winH));
         // NoBringToFrontOnFocus: a click on the header or the mode row must not raise the face above the settings
         // drawer's window (it would hide the drawer and take its pointer).
+        // NoNav, here and on the drawer: the keys belong to the host. The framework turns ImGui's keyboard navigation
+        // on, and an arrow key and then Space pressed the control clicked last (#540). The preset list, the knobs'
+        // menus and the save dialog are windows of their own and keep the keys.
         ImGui::Begin("##MultiComp2", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ImVec2(winW, winH), IM_COL32(21, 22, 25, 255));
@@ -989,7 +1042,7 @@ protected:
         // Every frame, open or not: after a click closes it, it still blocks the face for a double-click time.
         if (!kEmbedded)
             duskdaf::drawSupportersOverlay(panel, dl, kDesignW, kDesignH, showSupporters,
-                                           "Multi-Comp 2", MULTICOMP2_VERSION_STRING,
+                                           "Multi-Comp 2", MULTICOMP2_BUILD_STRING,
                                            &supporters);
 
         // The design size is the minimum. With the drawer open the grip is the drawer's (drawSettingsDrawer).
@@ -1008,7 +1061,7 @@ protected:
                          ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground |
-                         ImGuiWindowFlags_NoSavedSettings);
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
             grip = drawSettingsDrawer(ImGui::GetWindowDrawList(), winW, winH);
             ImGui::End();
         }
@@ -1037,6 +1090,7 @@ private:
     std::array<ImGuiID, multicompp::kTotalParamCount> trackedEditOwners{};
     bool drawingTrackedControl = false;
     ImGuiID drawingTrackedId = 0;
+    bool trackedPressReset = false;   // the press on the slider or crossover handle was a reset (pressTrackedControl)
     duskdaf::DuskPanel panel;
     ImDrawListSplitter optoKnobSplitter;
     ImDrawListSplitter fetKnobSplitter;
@@ -1044,6 +1098,7 @@ private:
     // Display-only hardware behaviour (the meter keys INPUT / OUTPUT / GR):
     // UI state, deliberately not a host parameter.
     int vcaMeterSource = 2;
+    multicompp::ui_detail::MeterShare meterShare;   // of every reading taken from the plug-in instance
     float vcaVuNeedle = 0.0f;
     // The cutoff PULL/SC restores when it goes in (host value; any 1 Hz or more engages it). Until the switch has
     // been in during this editor's life, 20 Hz: it engages the switch, and as the sidechain high-pass the Opto, Bus
@@ -1075,17 +1130,16 @@ private:
     std::array<float, 128> grHistory{};
     int grHistoryWrite = 0;
     float grHistoryClock = 0.0f;
-    bool sidechainHpReset = false;
     int selectedBand = 0;
     std::array<multicompp::ui_detail::BandGrMeter, 4> bandGrMeters{};
     int currentPreset = -1;
     bool defaultsActive = true;
     std::string currentUserName;
-    std::string currentUserPath;
+    std::filesystem::path currentUserPath;
     struct UserPreset
     {
         std::string name;
-        std::string path;
+        std::filesystem::path path;
         multicompp::StateValues values{};
     };
     std::vector<UserPreset> userPresets;
@@ -1118,8 +1172,31 @@ private:
                 editParameter(static_cast<uint32_t>(p), false);
                 trackedEditsOpen[p] = false;
                 if (p == draggedCrossover) draggedCrossover = kNoCrossover;
-                if (p == P_SC_HP) sidechainHpReset = false;
             }
+    }
+
+    // The slider and the crossover handles are not knobs, and take a press the way a knob does: it opens the gesture,
+    // and a double-click, or a click with the reset modifier, returns the control to its default and drags nothing.
+    // Everything after the press asks trackedEditsOpen, so an activation that was no press does nothing.
+    void pressTrackedControl(uint32_t p, ImGuiID widget)
+    {
+        trackedEditsOpen[p] = true;
+        trackedEditOwners[p] = widget;
+        trackedEditsDrawn[p] = true;
+        editParameter(p, true);
+        trackedPressReset = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) || duskdaf::resetModifierHeld();
+        if (trackedPressReset) setParam(p, hostDefaultValue(p));
+    }
+    bool draggingTrackedControl(uint32_t p) const
+    {
+        return ImGui::IsItemActive() && trackedEditsOpen[p] && !trackedPressReset;
+    }
+    void releaseTrackedControl(uint32_t p)
+    {
+        if (!trackedEditsOpen[p]) return;
+        trackedEditsOpen[p] = false;
+        editParameter(p, false);
+        renamePresetAfterEdit();
     }
 
     // The external key the detector actually uses: requested, and connected. The split/out-of-process fallback has
@@ -1559,7 +1636,7 @@ private:
         if (preset.name.empty() || encoded.empty()
             || !multicompp::decodeState(encoded, preset.values))
             return false;
-        preset.path = path.string();
+        preset.path = path;
         return true;
     }
 
@@ -1935,22 +2012,39 @@ private:
         return static_cast<MultiCompUI*>(context)->hostValueForPlain(p, plain);
     }
 
-    // Typed text to a host value for a control that shows its plain value: a number and, if typed, the unit its
-    // read-out prints ("-12 dB", "8:1", "10 kHz"), as the host's text entry reads it (multicompp::parseTaperedText),
-    // with a decimal comma as well as a point.
-    static bool knobTextToHost(const char* text, uint32_t p, void* context, float& host)
+    // Typed text with its decimal comma as a point. The parsers read a point in every locale, and a user may type
+    // either. The comma of "1,000" stays, and with it the text is refused: some would mean one, some a thousand.
+    static std::string withDecimalPoint(const char* text)
     {
         std::string typed(text);
-        std::replace(typed.begin(), typed.end(), ',', '.');
-        if (isHeadroom(p))
+        const size_t comma = typed.find(',');
+        if (comma == std::string::npos) return typed;
+        const auto digit = [&](size_t i) { return i < typed.size() && typed[i] >= '0' && typed[i] <= '9'; };
+        size_t first = comma, last = comma + 1;
+        while (first > 0 && digit(first - 1)) --first;
+        while (digit(last)) ++last;
+        const bool thousands = last - comma == 4 && comma > first && comma - first <= 3 && typed[first] != '0';
+        if (!thousands) typed[comma] = '.';
+        return typed;
+    }
+
+    // Typed text to a host value for a control that shows its plain value: a number and, if typed, the unit its
+    // read-out prints ("-12 dB", "8:1", "10 kHz"), as the host's text entry reads it (multicompp::parseTaperedText).
+    static bool knobTextToHost(const char* text, uint32_t p, void* context, float& host)
+    {
+        const std::string typed = withDecimalPoint(text);
+        // These show something else than the value and unit a host has for them: the Opto dials a reading of 0 to 100,
+        // the headroom trims decibels for a position, and FET's gains decibels where the host's text has no unit.
+        const bool dial = multicompp::usesOptoReferenceDisplay(p);
+        if (dial || isHeadroom(p) || p == P_FET_IN || p == P_FET_OUT)
         {
-            float decibels = 0.0f;
+            float shown = 0.0f;
             const char* end = nullptr;
             namespace entry = duskdaf::value_text;
-            if (!entry::parseDecimal(typed.c_str(), end, decibels)
-                || !(entry::finish(end, "") || entry::suffix(end, "dB", "db")))
+            if (!entry::parseDecimal(typed.c_str(), end, shown)
+                || !(entry::finish(end, "") || (dial ? entry::suffix(end, "%") : entry::suffix(end, "dB", "db"))))
                 return false;
-            host = knobPlainToHost(decibels, p, context);
+            host = knobPlainToHost(shown, p, context);
             return true;
         }
         return multicompp::resolveParameter(static_cast<int>(p),
@@ -1960,10 +2054,8 @@ private:
 
     static bool vcaCompressionTextToHost(const char* text, uint32_t p, void* context, float& host)
     {
-        std::string typed(text);
-        std::replace(typed.begin(), typed.end(), ',', '.');
         float position = 0.0f;
-        if (!multicompp::parseVcaCompressionText(typed.c_str(), position)) return false;
+        if (!multicompp::parseVcaCompressionText(withDecimalPoint(text).c_str(), position)) return false;
         host = static_cast<MultiCompUI*>(context)->hostValueForPlain(p, position);
         return true;
     }
@@ -1990,10 +2082,11 @@ private:
         return multicompp::fetTimingHostValue(dial, p);
     }
 
-    // Typed entry on FET BLUE's Attack: SLO or a dial reading, as a host reads it (multicompp::parseFetTimingText).
-    static bool fetSloAttackParseText(const char* text, uint32_t p, void*, float& host)
+    // Typed entry on a FET timing dial: a dial reading, or SLO on Attack, as a host reads it
+    // (multicompp::parseFetTimingText).
+    static bool fetTimingTextToHost(const char* text, uint32_t p, void*, float& host)
     {
-        return multicompp::parseFetTimingText(p, text, host);
+        return multicompp::parseFetTimingText(p, withDecimalPoint(text).c_str(), host);
     }
 
     // The face of the current mode, laid out on the canvas in the face area under the mode row (each face's layout
@@ -2226,7 +2319,7 @@ private:
                        0, true, false, nullptr, false, 1.0f, 0.0f, label, true,
                        nullptr, false, 0.0f, 0.0f, false, true, 9.5f, true, false,
                        &knobHostToPlain, &knobPlainToHost, this,
-                       multicompp::ui_detail::optoKnobUsesPlainDomainDrag(p));
+                       multicompp::ui_detail::optoKnobUsesPlainDomainDrag(p), &knobTextToHost);
             endTrackedControl();
         }
         else
@@ -2436,7 +2529,7 @@ private:
         const bool powered = opto || values[P_BYPASS] < 0.5f;
         void* const instance = getPluginInstancePointer();
         const float output = instance != nullptr && multiCompGetOutputVuLevel != nullptr
-            ? multiCompGetOutputVuLevel(instance) : -120.0f;
+            ? multicompp::ui_detail::sharedLevel(meterShare, multiCompGetOutputVuLevel(instance)) : -120.0f;
         const char* label = !powered ? "OFF" : choice == 0 ? "GAIN REDUCTION"
                           : choice == 2 ? "OUTPUT +4" : opto ? "OUTPUT +10" : "OUTPUT +8";
         multicompp::ui_detail::drawVintageMeter(panel, dl, x, y, w, h,
@@ -2699,7 +2792,7 @@ private:
                        false, 0.0f, 0.0f, false, true, 9.5f, true, false,
                        timingDial ? &fetTimingHostToDial : &knobHostToPlain,
                        timingDial ? &fetTimingDialToHost : &knobPlainToHost,
-                       this, true, sloDetent ? &fetSloAttackParseText : nullptr);
+                       this, true, timingDial ? &fetTimingTextToHost : &knobTextToHost);
             endTrackedControl();
         }
         else
@@ -3451,9 +3544,9 @@ private:
         if (instance != nullptr)
         {
             if (output && multiCompGetOutputLevel != nullptr)
-                return multiCompGetOutputLevel(instance);
+                return multicompp::ui_detail::sharedLevel(meterShare, multiCompGetOutputLevel(instance));
             if (!output && multiCompGetInputLevel != nullptr)
-                return multiCompGetInputLevel(instance);
+                return multicompp::ui_detail::sharedLevel(meterShare, multiCompGetInputLevel(instance));
         }
         return -60.0f;
     }
@@ -3771,7 +3864,8 @@ private:
         };
         auto* instance = getPluginInstancePointer();
         const float busReading = instance && multiCompGetBusMeterReading != nullptr
-            ? multiCompGetBusMeterReading(instance) : -meter(kMeterMaster);
+            ? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetBusMeterReading(instance))
+            : -meter(kMeterMaster);
         // The scale's numerals at 14, dB at the legend size (16) and COMPRESSION at 13 (the readability floor).
         meterStyle.radiusTopInset = 22; meterStyle.tickLabelRadiusFrac = 0.99f;
         meterStyle.majorTickLength = -17; meterStyle.tickLabelSize = 14;
@@ -3935,7 +4029,8 @@ private:
         void* const instance = getPluginInstancePointer();
         const bool outputMeter = values[P_SVCA_METER] >= 0.5f;
         const auto level = outputMeter ? multiCompGetStudioVcaOutputLevel : multiCompGetStudioVcaInputLevel;
-        const float ioDb = instance != nullptr && level != nullptr ? level(instance) : -120.0f;
+        const float ioDb = instance != nullptr && level != nullptr
+            ? multicompp::ui_detail::sharedLevel(meterShare, level(instance)) : -120.0f;
         const float threshold = plainValueForHost(P_SVCA_THRESHOLD, values[P_SVCA_THRESHOLD]);
         studioVcaMeter(dl, Layout::ioX, Layout::ioY, ioScale, 7, -60.0f, 0.0f, ioDb,
                        outputMeter ? std::numeric_limits<float>::quiet_NaN() : threshold);
@@ -4368,7 +4463,7 @@ private:
     static bool studioVcaParseText(const char* text, uint32_t p, void* context, float& host)
     {
         float plain = 0.0f;
-        if (!multicompp::ui_detail::studioVcaTypedPlain(text, p, plain)) return false;
+        if (!multicompp::ui_detail::studioVcaTypedPlain(withDecimalPoint(text).c_str(), p, plain)) return false;
         host = static_cast<MultiCompUI*>(context)->hostValueForPlain(p, plain);
         return true;
     }
@@ -4631,8 +4726,8 @@ private:
         if (instance != nullptr && multiCompGetInputChannelLevel != nullptr && multiCompGetOutputChannelLevel != nullptr)
             for (int ch = 0; ch < 2; ++ch)
             {
-                in[ch] = multiCompGetInputChannelLevel(instance, ch);
-                out[ch] = multiCompGetOutputChannelLevel(instance, ch);
+                in[ch] = multicompp::ui_detail::sharedLevel(meterShare, multiCompGetInputChannelLevel(instance, ch));
+                out[ch] = multicompp::ui_detail::sharedLevel(meterShare, multiCompGetOutputChannelLevel(instance, ch));
             }
         inputLadder.update(in[0], in[1], dt);
         outputLadder.update(out[0], out[1], dt);
@@ -4897,7 +4992,7 @@ private:
     }
 
     // The sidechain high-pass as the original's vertical slider beside the VU (a LookAndFeel_V4 linear slider):
-    // click or drag along the track; a double-click returns the default.
+    // click or drag along the track; a double-click or the reset modifier returns the default.
     void sidechainHpSlider(ImDrawList* dl, float x, float trackTop, float trackBottom)
     {
         const float s = panel.scale();
@@ -4907,28 +5002,15 @@ private:
         const float lo = hostMinimum(p), hi = hostMaximum(p);
         ImGui::SetCursorScreenPos(panel.P(x - 14.0f, trackTop - 8.0f));
         ImGui::InvisibleButton("##dig_sc_hp", ImVec2(28.0f * s, (trackBottom - trackTop + 16.0f) * s));
-        if (ImGui::IsItemActivated())
-        {
-            trackedEditsOpen[p] = true;
-            trackedEditOwners[p] = widget;
-            trackedEditsDrawn[p] = true;
-            editParameter(p, true);
-            sidechainHpReset = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-            if (sidechainHpReset) setParam(p, hostDefaultValue(p));
-        }
-        if (ImGui::IsItemActive() && !sidechainHpReset && hi > lo)
+        if (duskdaf::itemPressed()) pressTrackedControl(p, widget);
+        if (draggingTrackedControl(p) && hi > lo)
         {
             const float mouseY = (ImGui::GetIO().MousePos.y - panel.P(0, 0).y) / s;
             const float position = std::clamp((trackBottom - mouseY) / (trackBottom - trackTop), 0.0f, 1.0f);
             const float host = lo + position * (hi - lo);
             if (host != values[p]) setParam(p, host);
         }
-        if (ImGui::IsItemDeactivated())
-        {
-            if (trackedEditsOpen[p]) editParameter(p, false);
-            trackedEditsOpen[p] = false;
-            sidechainHpReset = false;
-        }
+        if (ImGui::IsItemDeactivated()) releaseTrackedControl(p);
         const float position = hi > lo ? std::clamp((values[p] - lo) / (hi - lo), 0.0f, 1.0f) : 0.0f;
         const float thumbY = trackBottom - position * (trackBottom - trackTop);
         dl->AddRectFilled(panel.P(x - 3, trackTop - 3), panel.P(x + 3, trackBottom + 3), ModernTheme::sliderSlot, s);
@@ -5093,7 +5175,7 @@ private:
 
     // A crossover handle between two band meters (CrossoverFader): a track in the two bands' colours and a grip on
     // a logarithmic frequency axis. Drag up to raise the frequency (the whole travel spans the control's range);
-    // a double-click returns the default.
+    // a double-click or the reset modifier returns the default.
     void crossoverFader(ImDrawList* dl, uint32_t p, float centreX, float top, float bottom, ImU32 lowColour,
                         ImU32 highColour)
     {
@@ -5106,19 +5188,15 @@ private:
         ImGui::SetCursorScreenPos(panel.P(centreX - 35.0f, top));
         ImGui::InvisibleButton("##crossover", ImVec2(70.0f * s, (bottom - top) * s));
         ImGui::PopID();
-        if (ImGui::IsItemActivated())
+        if (duskdaf::itemPressed())
         {
-            trackedEditsOpen[p] = true;
-            trackedEditOwners[p] = widget;
-            trackedEditsDrawn[p] = true;
-            editParameter(p, true);
             draggedCrossover = p;
-            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) setParam(p, hostDefaultValue(p));
+            pressTrackedControl(p, widget);
             crossoverDragPosition = multicompp::ui_detail::crossoverFaderPosition(
                 plainValueForHost(p, values[p]), minHz, maxHz);
         }
         const float deltaY = ImGui::GetIO().MouseDelta.y / s;
-        if (ImGui::IsItemActive() && deltaY != 0.0f)
+        if (draggingTrackedControl(p) && deltaY != 0.0f)
         {
             // CrossoverFader::mouseDrag: the travel's height in pixels spans the whole logarithmic range.
             crossoverDragPosition = std::clamp(crossoverDragPosition - deltaY / (trackBottom - (trackTop + 4.0f)),
@@ -5128,8 +5206,7 @@ private:
         }
         if (ImGui::IsItemDeactivated())
         {
-            if (trackedEditsOpen[p]) editParameter(p, false);
-            trackedEditsOpen[p] = false;
+            releaseTrackedControl(p);
             // Released: the pending write has had the gesture to land, and the
             // next refresh adopts whatever ordering the DSP settled on.
             if (draggedCrossover == p) draggedCrossover = kNoCrossover;
@@ -5335,15 +5412,19 @@ private:
         bandGrMeters = {};
     }
 
+    // A gain reduction reading. A UI without the plugin instance (split LV2) takes the host's last value of it.
     float meter(uint32_t p) const
     {
         if (p >= values.size()) return 0.0f;
         void* instance = getPluginInstancePointer();
         if (instance != nullptr)
         {
-            if (p == kMeterMaster && multiCompGetGainReduction != nullptr) return multiCompGetGainReduction(instance);
+            using multicompp::ui_detail::sharedReduction;
+            if (p == kMeterMaster && multiCompGetGainReduction != nullptr)
+                return sharedReduction(meterShare, multiCompGetGainReduction(instance));
             if (p >= kMeterBand0 && p <= kMeterBand0 + 3 && multiCompGetBandGainReduction != nullptr)
-                return multiCompGetBandGainReduction(instance, static_cast<int>(p - kMeterBand0));
+                return sharedReduction(meterShare,
+                                       multiCompGetBandGainReduction(instance, static_cast<int>(p - kMeterBand0)));
         }
         return values[p];
     }
@@ -5354,7 +5435,8 @@ private:
     {
         void* const instance = getPluginInstancePointer();
         return instance != nullptr && multiCompGetGainReductionNeedle != nullptr
-            ? multiCompGetGainReductionNeedle(instance) : meter(kMeterMaster);
+            ? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetGainReductionNeedle(instance))
+            : meter(kMeterMaster);
     }
 
     // The needles live in the plugin; a UI without the instance (split LV2) has none.
@@ -5370,7 +5452,7 @@ private:
     {
         void* const instance = getPluginInstancePointer();
         return instance != nullptr && multiCompGetVcaGainReductionNeedle != nullptr
-            ? multiCompGetVcaGainReductionNeedle(instance)
+            ? multicompp::ui_detail::sharedReduction(meterShare, multiCompGetVcaGainReductionNeedle(instance))
             : static_cast<float>(multicompp::dialReading(multicompp::kVcaNeedle, meter(kMeterMaster)));
     }
 

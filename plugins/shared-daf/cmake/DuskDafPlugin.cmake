@@ -29,6 +29,27 @@ if(NOT EXISTS "${DAFWIDGETS_PATH}/imgui/DearImGui.cpp")
     message(FATAL_ERROR "DAF widgets not found at ${DAFWIDGETS_PATH} — use a DAF checkout with its in-tree widgets/ directory selected by -DDAF_PATH=...")
 endif()
 
+# The Windows download is the plugin alone, so the C++ runtime goes into the plugin:
+# one that imports MSVCP140.dll or VCRUNTIME140.dll does not load on a computer where
+# no other program has installed them (#539). Set before the framework, whose static
+# libraries have to use the same runtime. A project that adds a plugin to its own
+# build keeps its own choice. .github/scripts/check_windows_runtime.py checks the
+# built files.
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY
+   AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+# A Windows crash log gives offsets into the plugin, which only the symbol file (.pdb) of
+# the same link turns into functions (#547), so a Release build writes one as well:
+# dusk_daf_install_local() says where. /DEBUG makes the linker keep unused and identical
+# functions, so both are asked for again: the plugin's code is the one it had without.
+if(MSVC AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    string(APPEND CMAKE_C_FLAGS_RELEASE " /Z7")
+    string(APPEND CMAKE_CXX_FLAGS_RELEASE " /Z7")
+    string(APPEND CMAKE_MODULE_LINKER_FLAGS_RELEASE " /DEBUG /OPT:REF /OPT:ICF")
+endif()
+
 if(NOT TARGET daf)
     add_subdirectory("${DAF_PATH}" daf EXCLUDE_FROM_ALL)
 endif()
@@ -100,6 +121,59 @@ static const unsigned int ${symbol}_len = ${_dusk_font_size}u;
     file(REMOVE "${out}.tmp")
 endfunction()
 
+# Let the named targets include "DuskBuildId.h", which defines DUSK_BUILD_SUFFIX: the text
+# after the version that says which build this is (DuskBuildId.cmake). Written before they
+# compile, on every build. The plugin's own targets need it and nothing else, so its folder
+# is only on their include path: what compiles the same sources elsewhere, a test or a
+# project of its own, finds no header and has to do without (MultiCompVersion.hpp).
+function(dusk_daf_add_build_id)
+    set(_dusk_id_dir "${CMAKE_CURRENT_BINARY_DIR}/build-id")
+    add_custom_target(dusk-build-id
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOUTPUT=${_dusk_id_dir}/DuskBuildId.h"
+            "-DSOURCE_DIR=${DUSK_SHARED_DAF_DIR}/.."
+            "-DDAF_DIR=${DAF_PATH}"
+            -P "${DUSK_SHARED_DAF_CMAKE_DIR}/DuskBuildId.cmake"
+        BYPRODUCTS "${_dusk_id_dir}/DuskBuildId.h"
+        COMMENT "Naming the build"
+        VERBATIM)
+    foreach(_dusk_id_target ${ARGN})
+        add_dependencies(${_dusk_id_target} dusk-build-id)
+        target_include_directories(${_dusk_id_target} PRIVATE "${_dusk_id_dir}")
+    endforeach()
+endfunction()
+
+# Say in the macOS VST3 and CLAP bundles which plugin and which release they are, as DAF does
+# for the AU. DAF writes one file for both formats, with an identifier of its own and version
+# 1.0, and that is what Finder and crash reports show (#550). Call AFTER daf_add_plugin:
+#   dusk_daf_bundle_info(my-plugin IDENTIFIER com.duskaudio.myplugin VERSION ${PROJECT_VERSION})
+# IDENTIFIER is the AU's; the others append their format, so that no two bundles share one.
+function(dusk_daf_bundle_info plugin_name)
+    cmake_parse_arguments(_dusk_info "" "IDENTIFIER;VERSION" "" ${ARGN})
+    if(NOT (APPLE AND CMAKE_HOST_APPLE))
+        return()
+    endif()
+    foreach(_format vst3 clap)
+        if(NOT TARGET ${plugin_name}-${_format})
+            continue()
+        endif()
+        foreach(_entry
+                "CFBundleIdentifier;${_dusk_info_IDENTIFIER}.${_format}"
+                "CFBundleShortVersionString;${_dusk_info_VERSION}"
+                "CFBundleVersion;${_dusk_info_VERSION}")
+            list(GET _entry 0 _key)
+            list(GET _entry 1 _value)
+            execute_process(
+                COMMAND /usr/bin/plutil -replace "${_key}" -string "${_value}"
+                    "${PROJECT_BINARY_DIR}/bin/${plugin_name}.${_format}/Contents/Info.plist"
+                RESULT_VARIABLE _result)
+            if(NOT _result EQUAL 0)
+                message(FATAL_ERROR "${plugin_name}.${_format}: cannot set ${_key} in its Info.plist")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
 # Copy the built CLAP/VST3/LV2 (and AU) artefacts into the user plugin dirs after
 # each build, so hosts load the freshly built binary (DAF's ninja target only
 # writes to <build>/bin). Call AFTER daf_add_plugin with the plugin base name.
@@ -110,6 +184,19 @@ option(DUSK_DAF_INSTALL_LOCAL "Copy built DAF plugins into the user plugin dirs 
 
 function(dusk_daf_install_local plugin_name)
     cmake_parse_arguments(DUSK_DAF "LV2_PROGRAMS" "" "" ${ARGN})
+
+    # The symbol files beside bin/, not in it: the linker would put the VST3's inside the
+    # bundle that ships. .github/scripts/collect_windows_symbols.py takes them from there.
+    if(MSVC)
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/symbols")
+        foreach(_format vst3 clap lv2)
+            if(TARGET ${plugin_name}-${_format})
+                set_target_properties(${plugin_name}-${_format} PROPERTIES
+                    PDB_NAME "${plugin_name}-${_format}"
+                    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/symbols/$<0:>")
+            endif()
+        endforeach()
+    endif()
 
     # DAF's preset exporter can prematurely close an lv2:port list when an
     # output parameter appears before later input parameters. Repair the
