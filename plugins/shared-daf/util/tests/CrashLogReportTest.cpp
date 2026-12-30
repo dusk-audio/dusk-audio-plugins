@@ -53,7 +53,8 @@ namespace
         std::ofstream (placeFile()) << place;
     }
 
-    DUSK_TEST_NOINLINE void writeTo (int* volatile target)
+    // The int is volatile as well: a compiler may drop a plain store that nothing reads, and then nothing faults.
+    DUSK_TEST_NOINLINE void writeTo (volatile int* volatile target)
     {
     #if defined(_WIN32)
         void* here = nullptr;   // a few instructions before the fault
