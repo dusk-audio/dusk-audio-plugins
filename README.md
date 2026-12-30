@@ -305,6 +305,7 @@ push starts without one, so look for it before a merge.
 - **macOS AU**: `~/Library/Audio/Plug-Ins/Components/`
 - **macOS VST3**: `~/Library/Audio/Plug-Ins/VST3/`
 - **macOS CLAP**: `~/Library/Audio/Plug-Ins/CLAP/`
+- **macOS LV2**: `~/Library/Audio/Plug-Ins/LV2/`
 - **Linux VST3**: `~/.vst3/`
 - **Linux LV2**: `~/.lv2/`
 - **Linux CLAP**: `~/.clap/`
@@ -313,22 +314,22 @@ push starts without one, so look for it before a merge.
 
 ## Installing Unsigned Binaries
 
-Some legacy releases are distributed as unsigned binaries via [GitHub Releases](https://github.com/dusk-audio/dusk-audio-plugins/releases). TapeMachine 2 macOS production releases are Developer ID signed and Apple-notarized; the instructions below apply only to unsigned legacy artifacts.
+The downloads on [GitHub Releases](https://github.com/dusk-audio/dusk-audio-plugins/releases) are not signed: the macOS bundles have no Developer ID signature and are not notarized, and the Windows files have no signature at all. There are no plans to change that, so both systems may block them at first.
 
 ### macOS
 
-After copying the `.component` (AU) or `.vst3` to its install path, the OS may quarantine it. Clear the quarantine attribute:
+A copy that was downloaded with a browser carries a quarantine mark, and macOS blocks it when a host first loads it. After copying the bundles to their install paths, clear the mark before you start the host:
 
 ```bash
-xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/DuskAmp.component
-xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/DuskAmp.vst3
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/tapemachine-2.component
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/tapemachine-2.vst3
 ```
 
-Alternatively, right-click the plugin file in Finder → Open. macOS will prompt once, after which the plugin loads normally in any DAW.
+Or let the host try once, then open **System Settings > Privacy & Security**, scroll down to Security and click **Open Anyway**. The button is there for about an hour after the attempt. Restart the host afterwards and let it scan again.
 
 ### Windows
 
-The first time the plugin loads in a DAW, SmartScreen may pop a "Windows protected your PC" dialog. Click **More info** → **Run anyway**. After this one-time confirmation, the plugin loads silently on subsequent launches.
+Windows 11 may block the files on a PC where Smart App Control is on. The host then reports a "Bad Image" error (`0xc0e90002`) or does not list the plugin, and a plugin that loads today may be blocked tomorrow. Windows makes no exception for a single file: on such a PC the plugin only loads with Smart App Control turned off, under **Windows Security > App & browser control**. That lowers the protection of the whole PC. An up-to-date Windows 11 lets you turn it on again.
 
 ## Pro Tools (AAX) Support
 

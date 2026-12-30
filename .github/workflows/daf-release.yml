@@ -1042,6 +1042,10 @@ jobs:
             echo ""
             echo "**macOS:** copy \`.vst3\` to \`~/Library/Audio/Plug-Ins/VST3/\`, \`.component\` to \`~/Library/Audio/Plug-Ins/Components/\`, \`.clap\` to \`~/Library/Audio/Plug-Ins/CLAP/\`."
             echo ""
+            .github/scripts/unsigned_note.sh macos
+            echo ""
+            .github/scripts/unsigned_note.sh windows
+            echo ""
             echo "<sub>Built with dusk-audio/DAF ${DAF_SHA}.</sub>"
           } > release_body.md
           echo "=== staged zips ==="; find artifacts -name '*.zip'

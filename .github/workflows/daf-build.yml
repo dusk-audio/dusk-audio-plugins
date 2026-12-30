@@ -1297,8 +1297,10 @@ jobs:
             if [ "$SIGNED" = "true" ]; then
               echo "> macOS AU, VST3, and CLAP bundles are Developer ID signed and Apple-notarized. The LV2 bundle is Developer ID signed."
             else
-              echo "> macOS AU, VST3, and CLAP bundles are ad-hoc signed, as is the LV2 bundle's dylib. They are **not** Developer ID signed and **not** notarized, so on first launch macOS Gatekeeper will warn; either right-click the plugin and choose **Open**, or clear the quarantine flag: \`xattr -dr com.apple.quarantine <bundle>\`."
+              .github/scripts/unsigned_note.sh macos
             fi
+            echo ""
+            .github/scripts/unsigned_note.sh windows
             echo ""
             echo "<sub>Build ${BUILD_ID}: ${GITHUB_REPOSITORY} ${SOURCE_SHA} with dusk-audio/DAF ${DAF_SHA}.</sub>"
           } > release_body.md
