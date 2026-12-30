@@ -198,9 +198,13 @@ struct Host
     void key(ImGuiKey pressed, float x, float y)
     {
         ImGui::SetCurrentContext(context.context);
-        ImGui::GetIO().AddKeyEvent(pressed, true); frame(x, y);
-        ImGui::GetIO().AddKeyEvent(pressed, false); frame(x, y);
+        ImGui::GetIO().AddKeyEvent(pressed, true); frame(x, y); claimed();
+        ImGui::GetIO().AddKeyEvent(pressed, false); frame(x, y); claimed();
     }
+    // Whether the editor has kept the keys from the host in any frame looked at: each of key()'s, and this one.
+    // ImGui settles it as a frame begins, so what a key starts shows in the frame after.
+    bool claimed() { return keysClaimed = keysClaimed || ImGui::GetIO().WantCaptureKeyboard; }
+    bool keysClaimed = false;
     bool popupOpen()
     {
         ImGui::SetCurrentContext(context.context);
@@ -908,7 +912,8 @@ void keysAreTheHosts()
                 h.canvas();
             }
             stuck += h.popupOpen();
-            claimed += ImGui::GetIO().WantCaptureKeyboard;
+            h.keysClaimed = false;                                    // the click and its popup had them
+            h.claimed();
             const size_t writes = h.ui.writes.size(), gestures = h.ui.gestures.size();
             bool popup = false;
             for (const ImGuiKey key : keys)
@@ -916,6 +921,8 @@ void keysAreTheHosts()
                 h.key(key, -100, -100);
                 popup = popup || h.popupOpen();
             }
+            h.canvas();
+            claimed += h.claimed();
             edited += h.ui.writes.size() != writes || h.ui.gestures.size() != gestures;
             opened += popup;
         }
