@@ -44,6 +44,12 @@ while (($#)); do
     shift
 done
 
+# resolve_daf_ref.sh takes these over .github/daf-ref on a developer's machine. The status
+# must speak for the DAF revision that a release builds with, as on GitHub.
+if ((REPORT)) && [[ -n "${DAF_REF:-}${DAF_URL:-}" ]]; then
+    die "--report checks the DAF revision in .github/daf-ref; unset DAF_REF and DAF_URL"
+fi
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 for tool in git ssh jq python3 flock; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
@@ -103,6 +109,8 @@ all) rows="$(python3 .github/scripts/select_daf_plugins.py --all)" ;;
 esac
 mapfile -t specs < <(jq -r '.[] | [.base, .dir, .au, .au_type // "aufx"] | join("|")' <<<"$rows")
 DAF_SHA="$(.github/scripts/resolve_daf_ref.sh)"
+[[ -z "${DAF_REF:-}${DAF_URL:-}" ]] ||
+    echo "note: DAF_REF or DAF_URL is set, so this checks with DAF ${DAF_SHA:0:9}, not with the revision in .github/daf-ref"
 # The registry and the DAF revision above came from the files here, not from the commit.
 [[ "$(git rev-parse HEAD)" == "$SHA" ]] || die "this checkout moved away from ${SHA:0:9} meanwhile; start again"
 

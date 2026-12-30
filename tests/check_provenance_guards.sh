@@ -407,6 +407,11 @@ printf '      repository: Dusk-Audio/DAF.git\n      ref: main\n' > "$WORK/fixtur
 check_same 'workflow scanner sees a repository written with .git' "$(literal_refs "$WORK/fixture-dotgit.yml" | wc -l | tr -d ' ')" 1
 check 'resolver refuses DAF_REF in CI' 1 'set only in .github/daf-ref' env GITHUB_ACTIONS=true DAF_REF=main "$RESOLVER"
 check 'resolver refuses DAF_URL in CI' 1 'set only in .github/daf-ref' env GITHUB_ACTIONS=true DAF_URL=file:///x "$RESOLVER"
+# A status sent from a developer's machine follows the same rule. Neither value resolves
+# and the host does not exist, so nothing is sent should the refusal ever be missing.
+mac_report=("$REPO_ROOT/scripts/mac-check.sh" --report --host nobody@invalid.invalid)
+check 'Mac check refuses DAF_REF with --report' 1 'unset DAF_REF' env -u DAF_URL DAF_REF=no-such-branch "${mac_report[@]}"
+check 'Mac check refuses DAF_URL with --report' 1 'unset DAF_REF' env -u DAF_REF DAF_URL=file:///x "${mac_report[@]}"
 
 # Windows runners check out with core.autocrlf=true; the scripts CI runs there
 # only work if .gitattributes keeps them LF.
