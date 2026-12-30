@@ -689,6 +689,7 @@ inline unsigned multibandShownBands(const bool enabled[4]) noexcept
 #include "MultiCompVintageMeter.hpp"
 #include "DuskSupportersOverlay.hpp"
 #include "DuskUserPresetStore.hpp"
+#include "util/CrashLog.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -889,6 +890,7 @@ public:
         if (ImFont* const face = fontSets[1].primary())
             ImGui::GetIO().FontDefault = face;
         vcaLastScHp = hostValueForPlain(P_SC_HP, kVcaPullScFirstHz);
+        supporters.setActionLink("Open crash log folder", [] { DuskCrashLog::openLogFolder(); });
         if (!kEmbedded)
             scanUserPresets();
     }
@@ -1034,7 +1036,7 @@ protected:
         // Every frame, open or not: after a click closes it, it still blocks the face for a double-click time.
         if (!kEmbedded)
             duskdaf::drawSupportersOverlay(panel, dl, kDesignW, kDesignH, showSupporters,
-                                           "Multi-Comp 2", MULTICOMP2_VERSION_STRING,
+                                           "Multi-Comp 2", MULTICOMP2_BUILD_STRING,
                                            &supporters);
 
         // The design size is the minimum. With the drawer open the grip is the drawer's (drawSettingsDrawer).

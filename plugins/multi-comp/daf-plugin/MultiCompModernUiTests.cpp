@@ -18,6 +18,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define MULTICOMP_UI_TEST_HOST
@@ -1463,6 +1464,45 @@ void presetList(const std::filesystem::path& presets)
           "an edit put back shows the preset's name again");
 }
 
+// The panel behind the title names the exact build, for a user to read out, and opens the folder the crash log is in.
+// The system's opener is found by its name on the PATH, so a script of this test's stands in for it. Windows opens a
+// folder without such a program: there the link is looked for, not used.
+void creditsPanel([[maybe_unused]] const std::filesystem::path& home)
+{
+    Host h(0);
+    h.canvasClick(193, 22);                                    // the plate with the plug-in's name
+    for (int i = 0; i < 30; ++i) h.canvas();                   // a press this soon would belong to the opening click
+    const auto runs = h.texts();
+    check(Host::find(runs, "Multi-Comp 2 v" MULTICOMP2_VERSION_STRING " (0123abcd.4567cdef) by Dusk Audio") != nullptr,
+          "the panel behind the title names the version and the build");
+    const Host::Text* const link = Host::find(runs, "Open crash log folder");
+    check(link != nullptr, "the panel behind the title has a link to the crash log");
+   #if !defined(_WIN32)
+    if (link == nullptr) return;
+    const auto tools = home / "tools", opened = home / "opened";
+    std::filesystem::create_directories(tools);
+    for (const char* const name : {"open", "xdg-open"})
+    {
+        std::ofstream(tools / name) << "#!/bin/sh\nprintf %s \"$1\" > \"$HOME/part\" && mv \"$HOME/part\" \"$HOME/opened\"\n";
+        std::filesystem::permissions(tools / name, std::filesystem::perms::owner_all);
+    }
+    const char* const inherited = std::getenv("PATH");
+    const std::string path = inherited != nullptr ? inherited : "/usr/bin:/bin";
+    setenv("PATH", (tools.string() + ":" + path).c_str(), 1);
+    h.canvasClick(link->x + 4.0f, link->y + 4.0f);
+    for (int i = 0; i < 500 && !std::filesystem::exists(opened); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    setenv("PATH", path.c_str(), 1);
+    std::string folder;
+    std::getline(std::ifstream(opened), folder);
+    h.canvas();
+    std::printf("crash log link opened \"%s\"\n", folder.c_str());
+    check(folder == DuskCrashLog::getLogFolder().string() && std::filesystem::is_directory(folder),
+          "the link opens the crash log's folder");
+    check(h.shows("Special Thanks"), "the panel stays open when its link is used");
+   #endif
+}
+
 // A band meter back at rest reads 0.0 dB, not -0.0 dB.
 void bandMeterAtRest()
 {
@@ -1750,6 +1790,7 @@ int main(int argc, char** argv)
     if (run("vca-readout")) vcaCompressionReadout();
     if (run("typed-host-change")) hostChangeDropsTypedText();
     if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));
+    if (!embedded && run("credits")) creditsPanel(home.path);
     if (run("band-meter")) bandMeterAtRest();
     if (run("meters-stopped")) metersFallWhenStopped();
     if (run("meters-running")) metersHoldWhileRunning();

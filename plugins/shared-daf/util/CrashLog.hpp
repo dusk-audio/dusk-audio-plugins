@@ -78,9 +78,10 @@
 //     not async-signal-safe. Convert when reading: `date -d @<value>`.
 //   * At most kMaxRecordsPerProcess records are written per process, so a host
 //     that recovers from faults in a loop cannot fill the disk.
-//   * Windows frames are bare addresses; symbolising needs dbghelp, which
-//     allocates and locks. The current DAF release workflows do not ship PDBs,
-//     so those frames have limited diagnostic value until symbols are retained.
+//   * Windows frames are not symbolised: that needs dbghelp, which allocates and
+//     locks. A frame of this binary also carries its offset from the address the
+//     binary was loaded at, and the .pdb of the same link turns that into a
+//     function. Release builds keep it (.github/scripts/early_access.sh symbols).
 //   * The backtrace step can deadlock against the dynamic loader lock (see
 //     above). Everything except the stack is already on disk when it runs.
 //   * A handler we chain into that recovers by siglongjmp rather than returning
@@ -287,6 +288,49 @@ namespace DuskCrashLog
         {
             static wchar_t storage[kMaxPathLen] {};
             return storage;
+        }
+
+        // This binary as Windows loaded it, resolved once on the message thread.
+        // Every process gets it at another address, so once the process is gone a
+        // frame can only be read by its offset from `begin`. The file name tells the
+        // formats apart: the VST3 and the CLAP are separate links with a .pdb each.
+        struct LoadedModule
+        {
+            std::uintptr_t begin = 0, end = 0;
+            char name[64] = "this binary";
+        };
+
+        inline LoadedModule& loadedModule() noexcept
+        {
+            static LoadedModule instance;
+            return instance;
+        }
+
+        inline void resolveLoadedModule()
+        {
+            LoadedModule& self = loadedModule();
+            HMODULE module = nullptr;
+            if (self.begin != 0
+                || ::GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                                             | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                         reinterpret_cast<LPCWSTR> (&self), &module) == 0)
+                return;
+
+            const auto begin = reinterpret_cast<std::uintptr_t> (module);
+            const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*> (begin);
+            const auto* const nt = reinterpret_cast<const IMAGE_NT_HEADERS*> (
+                begin + (std::uintptr_t) dos->e_lfanew);
+
+            std::wstring path ((std::size_t) 32768, L'\0');   // the longest path Windows has
+            path.resize (::GetModuleFileNameW (module, path.data(), (DWORD) path.size()));
+            const std::wstring file = path.substr (path.find_last_of (L"\\/") + 1);
+            char name[sizeof (self.name)] {};
+            if (::WideCharToMultiByte (CP_UTF8, 0, file.c_str(), -1, name, (int) sizeof (name),
+                                       nullptr, nullptr) > 1)
+                std::memcpy (self.name, name, sizeof (name));
+
+            self.end = begin + nt->OptionalHeader.SizeOfImage;
+            self.begin = begin;
         }
     #endif
 
@@ -497,27 +541,6 @@ namespace DuskCrashLog
                 writeAll (fd, s, std::strlen (s));
         }
 
-    #if DUSK_CRASHLOG_WINDOWS
-        // Hex, for anything matched against a map file or a PDB. Addresses in
-        // decimal are useless for symbolisation. POSIX has no caller: there the
-        // frames come out of backtrace_symbols_fd already formatted.
-        inline void writeHex (LogHandle fd, unsigned long long v) noexcept
-        {
-            static const char digits[] = "0123456789abcdef";
-            char buf[20];
-            int i = (int) sizeof (buf);
-            buf[--i] = '\0';
-            if (v == 0)
-                buf[--i] = '0';
-            while (v > 0 && i > 0)
-            {
-                buf[--i] = digits[(std::size_t) (v & 0xFULL)];
-                v >>= 4;
-            }
-            writeStr (fd, buf + i);
-        }
-    #endif
-
         // Copies at most destSize-1 bytes and always terminates. strncpy does
         // not guarantee the terminator.
         inline void copyBounded (char* dest, size_t destSize, const char* src) noexcept
@@ -649,6 +672,14 @@ namespace DuskCrashLog
                     out.str ("\n");
                 }
             }
+        #if DUSK_CRASHLOG_WINDOWS
+            const LoadedModule& self = loadedModule();
+            out.str ("module: ");
+            out.str (self.name);
+            out.str (" at 0x");
+            out.uns ((unsigned long long) self.begin, true);
+            out.str ("\n");
+        #endif
             out.str ("stack:\n");
             out.flush();
 
@@ -667,15 +698,24 @@ namespace DuskCrashLog
             {
                 void* frames[64];
                 const USHORT n = ::CaptureStackBackTrace (0, 64, frames, nullptr);
-                // Addresses only: symbolising needs dbghelp, which allocates and
-                // takes a lock. The current DAF packages do not retain PDBs,
-                // which limits offline symbolisation of these addresses.
+                // Symbolising needs dbghelp, which allocates and takes a lock. This
+                // binary's own frames get the offset its .pdb is read by; a frame of
+                // the host or of Windows stays an address.
                 for (USHORT i = 0; i < n; ++i)
                 {
-                    writeStr (fd, "  0x");
-                    writeHex (fd, (unsigned long long) (std::uintptr_t) frames[i]);
-                    writeStr (fd, "\n");
+                    const auto address = reinterpret_cast<std::uintptr_t> (frames[i]);
+                    out.str ("  0x");
+                    out.uns ((unsigned long long) address, true);
+                    if (address >= self.begin && address < self.end)
+                    {
+                        out.str ("  ");
+                        out.str (self.name);
+                        out.str ("+0x");
+                        out.uns ((unsigned long long) (address - self.begin), true);
+                    }
+                    out.str ("\n");
                 }
+                out.flush();
             }
         #else
             writeStr (fd, "  <no backtrace facility on this platform>\n");
@@ -993,6 +1033,7 @@ namespace DuskCrashLog
             std::filesystem::create_directories (folder, ec);
             const auto path = getLogFile();
         #if DUSK_CRASHLOG_WINDOWS
+            detail::resolveLoadedModule();
             {
                 const std::wstring& wide = path.native();
                 std::size_t i = 0;

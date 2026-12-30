@@ -128,6 +128,7 @@ jobs:
       rel_base: ${{ steps.plan.outputs.rel_base }}
       daf_sha: ${{ steps.daf.outputs.sha }}
       manual_ref: ${{ steps.manual.outputs.ref }}
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -156,14 +157,27 @@ jobs:
         shell: bash
         run: python3 .github/scripts/test_select_daf_plugins.py
 
-      - name: Test the Windows runtime check
+      - name: Test the checks of the Windows packages
         shell: bash
-        run: python3 .github/scripts/test_check_windows_runtime.py
+        run: |
+          python3 .github/scripts/test_check_windows_runtime.py
+          python3 .github/scripts/test_collect_windows_symbols.py
 
       - name: Resolve DAF revision
         id: daf
         shell: bash
         run: ./.github/scripts/resolve_daf_ref.sh --github-output
+
+      # With the DAF revision this names a build: every job puts both into what it builds
+      # (DUSK_BUILD_ID, plugins/shared-daf/cmake/DuskBuildId.cmake) and the release text
+      # repeats them. For a pull request its own last commit: the merge GitHub builds is
+      # in no history.
+      - name: Resolve source revision
+        id: source
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: echo "sha=${PR_HEAD:-$(git rev-parse HEAD)}" | tee -a "$GITHUB_OUTPUT"
 
       # Release archives bundle the plugin's manual PDF from the website. An early-access
       # release's regenerated PDF waits on early-access/<public date> until that date, while
@@ -285,6 +299,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
       # submodule checkouts work inside the bare container.
@@ -626,6 +641,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
     steps:
       # git + ca-certificates must exist BEFORE actions/checkout so the DAF
       # submodule checkouts work inside the bare container.
@@ -855,6 +871,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
       AU_SUBTYPE: ${{ matrix.plugin.au }}
       AU_TYPE: ${{ matrix.plugin.au_type || 'aufx' }}
     steps:
@@ -1041,6 +1058,7 @@ jobs:
       ASSET: ${{ matrix.plugin.asset }}
       MANUAL_SLUG: ${{ matrix.plugin.manual || matrix.plugin.asset }}
       MANUAL_REF: ${{ needs.plan.outputs.manual_ref }}
+      DUSK_BUILD_ID: ${{ needs.plan.outputs.source_sha }}.${{ needs.plan.outputs.daf_sha }}
     steps:
       - name: Checkout plugins repo
         uses: actions/checkout@v4
@@ -1180,6 +1198,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # What turns the offsets in a crash log into functions. Its own artifact, because it
+      # is no part of the download; the release job keeps it (early_access.sh symbols).
+      - name: Collect the symbol files
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: python "$env:GITHUB_WORKSPACE/.github/scripts/collect_windows_symbols.py" --expect 2 "$env:ASSET-windows" "$env:ASSET-windows-symbols"
+
+      - name: Upload the symbol files
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.plugin.asset }}-windows-symbols
+          path: ${{ env.PLUGIN_DIR }}/${{ matrix.plugin.asset }}-windows-symbols
+          if-no-files-found: error
+          retention-days: 30
+
   # -------------------------------------------------------------------------
   # Release: only on a '<plugin>-v*' tag (single plugin in the matrix).
   # -------------------------------------------------------------------------
@@ -1196,6 +1229,7 @@ jobs:
       ASSET: ${{ needs.plan.outputs.rel_asset }}
       BASE: ${{ needs.plan.outputs.rel_base }}
       DAF_SHA: ${{ needs.plan.outputs.daf_sha }}
+      SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
       SIGNED: ${{ vars.MACOS_SIGNING_ENABLED == 'true' }}
     steps:
       - name: Checkout repository (for tag message)
@@ -1230,6 +1264,9 @@ jobs:
             MANUAL_NOTE=" Every archive also bundles the User Manual PDF."
           fi
           echo "archives: ${ZIPS}, with the manual: ${WITH_MANUAL}"
+          # As the plugin shows it (DuskBuildId.cmake); the symbol files are kept under it.
+          BUILD_ID="${SOURCE_SHA:0:8}.${DAF_SHA:0:8}"
+          echo "BUILD_ID=${BUILD_ID}" >> "$GITHUB_ENV"
           {
             echo "## ${DISPLAY} v${VERSION}"
             echo ""
@@ -1263,7 +1300,7 @@ jobs:
               echo "> macOS AU, VST3, and CLAP bundles are ad-hoc signed, as is the LV2 bundle's dylib. They are **not** Developer ID signed and **not** notarized, so on first launch macOS Gatekeeper will warn; either right-click the plugin and choose **Open**, or clear the quarantine flag: \`xattr -dr com.apple.quarantine <bundle>\`."
             fi
             echo ""
-            echo "<sub>Built with dusk-audio/DAF ${DAF_SHA}.</sub>"
+            echo "<sub>Build ${BUILD_ID}: ${GITHUB_REPOSITORY} ${SOURCE_SHA} with dusk-audio/DAF ${DAF_SHA}.</sub>"
           } > release_body.md
           echo "=== collected artifacts ==="
           find dist -type f -name '*.zip'
@@ -1315,6 +1352,14 @@ jobs:
         run: |
           shopt -s globstar nullglob
           .github/scripts/early_access.sh mirror "${GITHUB_REF#refs/tags/}" release_body.md dist/**/*.zip dist/SHA256SUMS
+
+      - name: Keep the Windows symbol files
+        # For maintainers, in the private repository: this run's artifacts expire, and
+        # the next step deletes an early release's.
+        env:
+          GH_TOKEN: ${{ secrets.EARLY_ACCESS_TOKEN }}
+          EARLY_ACCESS_REPO: ${{ vars.EARLY_ACCESS_REPO || 'dusk-audio/dusk-plugins-early' }}
+        run: .github/scripts/early_access.sh symbols "${GITHUB_REF#refs/tags/}" "$BUILD_ID" "dist/${ASSET}-windows-symbols"
 
       - name: Delete early build artifacts
         # Anyone signed in to GitHub can download a public run's artifacts, so

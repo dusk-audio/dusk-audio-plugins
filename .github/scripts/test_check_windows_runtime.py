@@ -8,6 +8,7 @@ import struct
 import tempfile
 
 import check_windows_runtime as check
+import windows_pe
 
 # The redistributable's DLLs, release and debug, and DLLs that Windows itself has.
 REJECT = ("MSVCP140.dll", "msvcp140_1.dll", "MSVCP140_ATOMIC_WAIT.dll", "MSVCR120.dll", "VCRUNTIME140.dll",
@@ -17,8 +18,9 @@ PASS = ("KERNEL32.dll", "USER32.dll", "OPENGL32.dll", "MSVCRT.dll", "ucrtbase.dl
         "api-ms-win-crt-runtime-l1-1-0.dll")
 
 
-def image(normal=(), delayed=(), plus=True):
-    """A PE file with these import and delay-import tables, in a section whose address is not its file offset."""
+def image(normal=(), delayed=(), plus=True, debug=()):
+    """A PE file with these import and delay-import tables, in a section whose address is not its file offset, and
+    a debug directory of these (type, content) entries."""
     address, raw = 0x3000, 0x400
     names, body = {}, bytearray(b"\0" * 0x20)   # a non-zero start, so a table's address is not the section's
 
@@ -34,13 +36,18 @@ def image(normal=(), delayed=(), plus=True):
     delays = b"".join(struct.pack("<8I", 1, names[name], 0, 0, 0, 0, 0, 0) for name in delayed) + b"\0" * 32
     directories = [(0, 0)] * 16
     if normal:
-        directories[check.IMPORT] = (place(imports), len(imports))
+        directories[windows_pe.IMPORT] = (place(imports), len(imports))
     if delayed:
-        directories[check.DELAY_IMPORT] = (place(delays), len(delays))
+        directories[windows_pe.DELAY_IMPORT] = (place(delays), len(delays))
+    if debug:
+        places = [(kind, len(content), place(content)) for kind, content in debug]
+        entries = b"".join(struct.pack("<IIHHIIII", 0, 0, 0, 0, kind, size, at, at - address + raw)
+                           for kind, size, at in places)
+        directories[windows_pe.DEBUG] = (place(entries), len(entries))
 
     fixed = 112 if plus else 96                 # the optional header up to its data directories
     optional = bytearray(fixed)
-    struct.pack_into("<H", optional, 0, check.PE32_PLUS if plus else check.PE32)
+    struct.pack_into("<H", optional, 0, windows_pe.PE32_PLUS if plus else windows_pe.PE32)
     struct.pack_into("<I", optional, fixed - 4, len(directories))
     optional += b"".join(struct.pack("<II", *entry) for entry in directories)
     coff = struct.pack("<HHIIIHH", 0x8664 if plus else 0x14C, 1, 0, 0, 0, len(optional), 0x2022)
@@ -59,9 +66,10 @@ def run(*arguments):
 
 
 def main():
-    assert check.imports(image()) == []
+    assert check.imports(windows_pe.Image(image())) == []
     for plus in (True, False):
-        assert check.imports(image(("A.dll", "B.dll"), ("C.dll",), plus)) == ["A.dll", "B.dll", "C.dll"]
+        built = windows_pe.Image(image(("A.dll", "B.dll"), ("C.dll",), plus))
+        assert check.imports(built) == ["A.dll", "B.dll", "C.dll"]
 
     with tempfile.TemporaryDirectory(prefix="dusk-windows-runtime-") as temporary:
         package = Path(temporary) / "plugin-windows"

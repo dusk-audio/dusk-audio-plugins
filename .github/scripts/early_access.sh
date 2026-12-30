@@ -22,6 +22,7 @@
 #                                             draft=true|false (whether the release must stay a draft)
 #   early_access.sh notes BODY_FILE        -> append the Patreon section (+ public-on marker if early)
 #   early_access.sh mirror TAG BODY FILES… -> create the release in EARLY_ACCESS_REPO
+#   early_access.sh symbols TAG BUILD DIR  -> keep a release's Windows symbol files in EARLY_ACCESS_REPO
 #   early_access.sh publish-due [TAG]      -> publish due drafts (or TAG now), merge website branches
 #   early_access.sh website-ref [TAG]      -> GITHUB_OUTPUT ref=<website branch holding TAG's site change>
 #
@@ -33,6 +34,7 @@ set -euo pipefail
 MARKER_RE='<!-- early-access public-on=([0-9]{4}-[0-9]{2}-[0-9]{2}) -->'
 MEMBERS_ONLY_MARKER='<!-- early-access members-only -->'
 MC2_TAG=multi-comp-2-v1.0.0
+SYMBOLS_TAG=windows-symbols
 STABLE_TAG_RE='^[a-z0-9-]+-v[0-9]+\.[0-9]+\.[0-9]+$'
 PRERELEASE_TAG_RE='^[a-z0-9-]+-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9]+(\.[A-Za-z0-9]+)*$'
 WEBSITE_REPO="dusk-audio/dusk-audio.github.io"
@@ -216,6 +218,37 @@ cmd_mirror() {
   else
     gh release create "$tag" "$@" -R "$EARLY_ACCESS_REPO" --title "$tag" --notes-file "$notes" "${pre[@]}"
   fi
+}
+
+# A Windows crash log gives offsets into the plugin, which only the symbol file of the same link turns
+# into functions. Every release's go to one standing release of the private repository, named after tag
+# and build, so a tag that is released again adds its own and the earlier download stays readable.
+# Members do not see it: builds-gate lists a release by the first lines cmd_mirror writes, which this
+# one lacks. It is one release for all because the gate reads a limited number of them.
+cmd_symbols() {
+  local tag="$1" build="$2" dir="$3" work
+  if [ -z "${GH_TOKEN:-}" ]; then
+    echo "::warning::EARLY_ACCESS_TOKEN is not set: the Windows symbol files of $tag stay in this run's artifacts, which expire."
+    return
+  fi
+  : "${EARLY_ACCESS_REPO:?EARLY_ACCESS_REPO is not set}"
+  work=$(mktemp -d)
+  (cd "$dir" && zip -qr "$work/$tag-$build.zip" .)
+  if ! gh release view "$SYMBOLS_TAG" -R "$EARLY_ACCESS_REPO" >/dev/null 2>&1; then
+    cat > "$work/notes.md" <<'NOTES'
+For maintainers: what a crash log from Windows is read with. Not a download for members.
+
+The log names the plug-in, its version and its build, `1.0.0 (7525a45b.ed518bbd)`, and gives the frames of the plug-in as offsets, `multi-comp-2.vst3+0x1abcd`. Unpack the archive of that version and build, then:
+
+```
+llvm-symbolizer --obj=VST3/multi-comp-2.vst3/Contents/x86_64-win/multi-comp-2.vst3 --relative-address 0x1abcd
+```
+NOTES
+    gh release create "$SYMBOLS_TAG" -R "$EARLY_ACCESS_REPO" --latest=false \
+      --title "Windows symbol files" --notes-file "$work/notes.md"
+  fi
+  gh release upload "$SYMBOLS_TAG" "$work/$tag-$build.zip" -R "$EARLY_ACCESS_REPO" --clobber
+  rm -rf "$work"
 }
 
 site_head() {
@@ -410,7 +443,8 @@ case "${1:-}" in
   plan) shift; cmd_plan "$@" ;;
   notes) shift; cmd_notes "$@" ;;
   mirror) shift; cmd_mirror "$@" ;;
+  symbols) shift; cmd_symbols "$@" ;;
   publish-due) shift; cmd_publish_due "$@" ;;
   website-ref) shift; cmd_website_ref "$@" ;;
-  *) echo "usage: $0 plan|notes|mirror|publish-due|website-ref ..." >&2; exit 2 ;;
+  *) echo "usage: $0 plan|notes|mirror|symbols|publish-due|website-ref ..." >&2; exit 2 ;;
 esac

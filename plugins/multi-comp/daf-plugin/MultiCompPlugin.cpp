@@ -67,7 +67,7 @@ static_assert(std::atomic<double>::is_always_lock_free, "MC-2 meter publication 
 
 class MultiCompPlugin final : public Plugin
 {
-    DuskCrashLog::ScopedRegistration crashLog_ { "multi-comp-2", MULTICOMP2_VERSION_STRING };
+    DuskCrashLog::ScopedRegistration crashLog_ { "multi-comp-2", MULTICOMP2_BUILD_STRING };
 
 public:
     MultiCompPlugin() : Plugin(multicompp::kTotalParamCount, multicompp::kFactoryPresets.size(), 1)

@@ -9,9 +9,8 @@ installed the redistributable such a plugin does not load, and the host only rep
 it could not. A build machine never shows it: the compiler brings the DLLs along.
 
 Checks every PE file at or below each PATH by its import and delay-import tables, whatever
-its extension (.vst3, .clap and .dll are all DLLs). --expect fails unless exactly N were
-found, so a package that lost a plugin cannot pass. Reads the files directly: no dumpbin,
-and the same check runs on every OS (test_check_windows_runtime.py).
+its extension. --expect fails unless exactly N were found, so a package that lost a plugin
+cannot pass. Tested on files built by test_check_windows_runtime.py.
 
 VCOMP (OpenMP) has no static form, so linking the runtime statically cannot remove it.
 MSVCRT.dll and ucrtbase.dll are part of Windows and pass.
@@ -22,77 +21,28 @@ import re
 import struct
 import sys
 
+import windows_pe
+
 REDISTRIBUTABLE = re.compile(
     r"(?:(?:msvcp|msvcr|vcruntime|vcomp|concrt|vccorlib|vcamp|mfc|mfcm|atl)\d+\w*|ucrtbased)\.dll",
     re.IGNORECASE)
 
-IMPORT, DELAY_IMPORT = 1, 13          # data directory entries
-PE32, PE32_PLUS = 0x10B, 0x20B        # optional header magic
 
-
-class NotPE(Exception):
-    """The file is not a PE image."""
-
-
-def imports(data):
-    """The DLL names in a PE image's import and delay-import tables, in file order."""
-    if data[:2] != b"MZ" or len(data) < 0x40:
-        raise NotPE
-    header, = struct.unpack_from("<I", data, 0x3C)
-    if data[header:header + 4] != b"PE\0\0":
-        raise NotPE
-    sections, = struct.unpack_from("<H", data, header + 6)
-    optional_size, = struct.unpack_from("<H", data, header + 20)
-    optional = header + 24
-    magic, = struct.unpack_from("<H", data, optional)
-    if magic not in (PE32, PE32_PLUS):
-        raise ValueError(f"unknown optional header 0x{magic:X}")
-    count_at = optional + (108 if magic == PE32_PLUS else 92)
-    directories, = struct.unpack_from("<I", data, count_at)
-
-    table = []
-    for index in range(sections):
-        at = optional + optional_size + 40 * index
-        virtual_size, address, raw_size, raw = struct.unpack_from("<IIII", data, at + 8)
-        table.append((address, max(virtual_size, raw_size), raw))
-
-    def offset(address):
-        for start, size, raw in table:
-            if start <= address < start + size:
-                return raw + address - start
-        raise ValueError(f"address 0x{address:X} is in no section")
-
-    def text(address):
-        at = offset(address)
-        return data[at:data.index(b"\0", at)].decode("ascii")
-
+def imports(image):
+    """The DLL names in an image's import and delay-import tables, in file order."""
     names = []
     # Each table is an array of descriptors that ends with an empty one. The DLL's name is
     # the fourth field of an import descriptor and the second of a delay-import one.
-    for directory, size, name_field in ((IMPORT, 20, 12), (DELAY_IMPORT, 32, 4)):
-        if directory >= directories:
-            continue
-        address, = struct.unpack_from("<I", data, count_at + 4 + 8 * directory)
+    for directory, size, name_field in ((windows_pe.IMPORT, 20, 12), (windows_pe.DELAY_IMPORT, 32, 4)):
+        address, _ = image.directory(directory)
         if address == 0:
             continue
-        at = offset(address)
-        while any(descriptor := data[at:at + size]) or len(descriptor) < size:
+        at = image.offset(address)
+        while any(descriptor := image.data[at:at + size]) or len(descriptor) < size:
             name, = struct.unpack_from("<I", descriptor, name_field)   # raises past the end of the file
-            names.append(text(name))
+            names.append(image.text(name))
             at += size
     return names
-
-
-def images(paths):
-    """(path, imported DLL names) of every PE file at or below `paths`."""
-    for path in paths:
-        files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
-        for file in files:
-            try:
-                yield file, imports(file.read_bytes())
-            except NotPE:
-                if not path.is_dir():
-                    raise ValueError(f"{file} is not a Windows program file") from None
 
 
 def main(arguments=None):
@@ -102,8 +52,9 @@ def main(arguments=None):
     options = parser.parse_args(arguments)
 
     checked, failed = 0, 0
-    for file, names in images(options.paths):
+    for file, image in windows_pe.images(options.paths):
         checked += 1
+        names = imports(image)
         needed = [name for name in names if REDISTRIBUTABLE.fullmatch(name)]
         print(f"{file}: {', '.join(names) or 'no imports'}")
         if needed:

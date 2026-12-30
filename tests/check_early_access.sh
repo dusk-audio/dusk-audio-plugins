@@ -41,6 +41,8 @@ case "$1 $2" in
     # FAKE_VIEW_DRAFT stands for what `--json isDraft --jq .isDraft` prints for a release that exists.
     if [ -n "${FAKE_VIEW_DRAFT:-}" ]; then echo "$FAKE_VIEW_DRAFT"; exit 0; fi
     exit "${FAKE_VIEW_EXIT:-1}" ;;
+  "release upload")
+    if [ -n "${FAKE_UPLOADS:-}" ]; then cp "$4" "$FAKE_UPLOADS/"; fi ;;
   "release create"|"release edit")
     while [ $# -gt 0 ]; do
       if [ "$1" = "--notes-file" ]; then { echo "--- notes"; cat "$2"; echo "--- end"; } >> "$GH_LOG"; fi
@@ -256,6 +258,29 @@ log=$(cat "$GH_LOG")
 lacks "early mirror is not a prerelease" "--prerelease" "$(grep '^gh release create' "$GH_LOG")"
 contains "early mirror header names the date" "Free for everyone on 2026-10-31." "$log"
 lacks "early mirror strips the public-on marker" "public-on=" "$log"
+
+# --- symbols ---
+mkdir -p "$WORK/symbols/VST3" "$WORK/uploads"
+echo pdb > "$WORK/symbols/VST3/x.pdb"
+symbols() { # symbols RELEASE_EXISTS TAG BUILD; keeps a copy of what is uploaded, which the script deletes
+  : > "$GH_LOG"
+  FAKE_VIEW_EXIT="$([ "$1" = yes ] && echo 0 || echo 1)" FAKE_UPLOADS="$WORK/uploads" GH_TOKEN="${GH_TOKEN-t}" \
+    EARLY_ACCESS_REPO=o/early bash "$SCRIPT" symbols "$2" "$3" "$WORK/symbols" 2>&1
+}
+symbols no multi-comp-2-v1.0.0 aaaaaaaa.bbbbbbbb > /dev/null
+log=$(cat "$GH_LOG")
+contains "the first symbol files create their release" "gh release create windows-symbols -R o/early" "$log"
+# What the members' page lists a release by (builds-gate/src/index.js).
+lacks "members are shown no symbol files by a date" "Free for everyone on" "$log"
+lacks "members are shown no symbol files by a prerelease" "Members-only prerelease" "$log"
+check "the archive is named after tag and build and holds the files" "VST3/x.pdb" \
+  "$(unzip -Z1 "$WORK/uploads/multi-comp-2-v1.0.0-aaaaaaaa.bbbbbbbb.zip" | grep -v '/$')"
+symbols yes multi-comp-2-v1.0.0 cccccccc.bbbbbbbb > /dev/null
+check "a tag released again adds its own" "0 2" \
+  "$(grep -c '^gh release create' "$GH_LOG" || true) $(find "$WORK/uploads" -type f | wc -l | tr -d ' ')"
+contains "without the token the run says so" "::warning::EARLY_ACCESS_TOKEN is not set" \
+  "$(GH_TOKEN="" symbols yes multi-comp-2-v1.0.0 dddddddd.bbbbbbbb)"
+check "and asks GitHub nothing" "" "$(cat "$GH_LOG")"
 
 # --- publish-due ---
 b64() { printf '%s' "$1" | base64 -w0; }

@@ -40,6 +40,16 @@ if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+# A Windows crash log gives offsets into the plugin, which only the symbol file (.pdb) of
+# the same link turns into functions (#547), so a Release build writes one as well:
+# dusk_daf_install_local() says where. /DEBUG makes the linker keep unused and identical
+# functions, so both are asked for again: the plugin's code is the one it had without.
+if(MSVC AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    string(APPEND CMAKE_C_FLAGS_RELEASE " /Z7")
+    string(APPEND CMAKE_CXX_FLAGS_RELEASE " /Z7")
+    string(APPEND CMAKE_MODULE_LINKER_FLAGS_RELEASE " /DEBUG /OPT:REF /OPT:ICF")
+endif()
+
 if(NOT TARGET daf)
     add_subdirectory("${DAF_PATH}" daf EXCLUDE_FROM_ALL)
 endif()
@@ -111,6 +121,28 @@ static const unsigned int ${symbol}_len = ${_dusk_font_size}u;
     file(REMOVE "${out}.tmp")
 endfunction()
 
+# Let the named targets include "DuskBuildId.h", which defines DUSK_BUILD_SUFFIX: the text
+# after the version that says which build this is (DuskBuildId.cmake). Written before they
+# compile, on every build. The plugin's own targets need it and nothing else, so its folder
+# is only on their include path: what compiles the same sources elsewhere, a test or a
+# project of its own, finds no header and has to do without (MultiCompVersion.hpp).
+function(dusk_daf_add_build_id)
+    set(_dusk_id_dir "${CMAKE_CURRENT_BINARY_DIR}/build-id")
+    add_custom_target(dusk-build-id
+        COMMAND "${CMAKE_COMMAND}"
+            "-DOUTPUT=${_dusk_id_dir}/DuskBuildId.h"
+            "-DSOURCE_DIR=${DUSK_SHARED_DAF_DIR}/.."
+            "-DDAF_DIR=${DAF_PATH}"
+            -P "${DUSK_SHARED_DAF_CMAKE_DIR}/DuskBuildId.cmake"
+        BYPRODUCTS "${_dusk_id_dir}/DuskBuildId.h"
+        COMMENT "Naming the build"
+        VERBATIM)
+    foreach(_dusk_id_target ${ARGN})
+        add_dependencies(${_dusk_id_target} dusk-build-id)
+        target_include_directories(${_dusk_id_target} PRIVATE "${_dusk_id_dir}")
+    endforeach()
+endfunction()
+
 # Copy the built CLAP/VST3/LV2 (and AU) artefacts into the user plugin dirs after
 # each build, so hosts load the freshly built binary (DAF's ninja target only
 # writes to <build>/bin). Call AFTER daf_add_plugin with the plugin base name.
@@ -121,6 +153,19 @@ option(DUSK_DAF_INSTALL_LOCAL "Copy built DAF plugins into the user plugin dirs 
 
 function(dusk_daf_install_local plugin_name)
     cmake_parse_arguments(DUSK_DAF "LV2_PROGRAMS" "" "" ${ARGN})
+
+    # The symbol files beside bin/, not in it: the linker would put the VST3's inside the
+    # bundle that ships. .github/scripts/collect_windows_symbols.py takes them from there.
+    if(MSVC)
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/symbols")
+        foreach(_format vst3 clap lv2)
+            if(TARGET ${plugin_name}-${_format})
+                set_target_properties(${plugin_name}-${_format} PROPERTIES
+                    PDB_NAME "${plugin_name}-${_format}"
+                    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/symbols/$<0:>")
+            endif()
+        endforeach()
+    endif()
 
     # DAF's preset exporter can prematurely close an lv2:port list when an
     # output parameter appears before later input parameters. Repair the

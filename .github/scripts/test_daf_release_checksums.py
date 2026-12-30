@@ -28,6 +28,10 @@ def main():
                 folder = dist / name.removesuffix(".zip")
                 folder.mkdir()
                 (folder / name).write_bytes(name.encode())
+            # Downloaded with the archives, but no part of the release: the run's symbol files.
+            symbols = dist / f"{asset}-windows-symbols" / "VST3"
+            symbols.mkdir(parents=True)
+            (symbols / f"{base}-vst3.pdb").write_bytes(b"symbols")
             command = ["bash", str(gate), asset, base, str(dist)]
             subprocess.run(command, check=True)
             records = [line.split() for line in (dist / "SHA256SUMS").read_text().splitlines()]
