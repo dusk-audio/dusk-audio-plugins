@@ -81,7 +81,7 @@
 //   * Windows frames are not symbolised: that needs dbghelp, which allocates and
 //     locks. A frame of this binary also carries its offset from the address the
 //     binary was loaded at, and the .pdb of the same link turns that into a
-//     function. Release builds keep it (.github/scripts/early_access.sh symbols).
+//     function. The releases of daf-build.yml keep it (early_access.sh symbols).
 //   * The backtrace step can deadlock against the dynamic loader lock (see
 //     above). Everything except the stack is already on disk when it runs.
 //   * A handler we chain into that recovers by siglongjmp rather than returning
@@ -324,10 +324,16 @@ namespace DuskCrashLog
             std::wstring path ((std::size_t) 32768, L'\0');   // the longest path Windows has
             path.resize (::GetModuleFileNameW (module, path.data(), (DWORD) path.size()));
             const std::wstring file = path.substr (path.find_last_of (L"\\/") + 1);
-            char name[sizeof (self.name)] {};
-            if (::WideCharToMultiByte (CP_UTF8, 0, file.c_str(), -1, name, (int) sizeof (name),
-                                       nullptr, nullptr) > 1)
-                std::memcpy (self.name, name, sizeof (name));
+            char name[3 * 255 + 1] {};   // the longest file name Windows has, in UTF-8
+            const int size = ::WideCharToMultiByte (CP_UTF8, 0, file.c_str(), -1, name, (int) sizeof (name),
+                                                    nullptr, nullptr);
+            if (size > 1)
+            {
+                // The end of a name that does not fit, from a whole character on: it has the format.
+                int from = size > (int) sizeof (self.name) ? size - (int) sizeof (self.name) : 0;
+                while ((name[from] & 0xC0) == 0x80) ++from;
+                std::memcpy (self.name, name + from, (std::size_t) (size - from));
+            }
 
             self.end = begin + nt->OptionalHeader.SizeOfImage;
             self.begin = begin;

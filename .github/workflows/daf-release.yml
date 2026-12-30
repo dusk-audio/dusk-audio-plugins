@@ -1024,6 +1024,7 @@ jobs:
       - name: Assemble release notes
         env:
           DAF_SHA: ${{ needs.setup.outputs.daf_sha }}
+          SIGNED: ${{ vars.MACOS_SIGNING_ENABLED == 'true' }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           VERSION="${TAG#sunset-circuits-v}"
@@ -1042,8 +1043,7 @@ jobs:
             echo ""
             echo "**macOS:** copy \`.vst3\` to \`~/Library/Audio/Plug-Ins/VST3/\`, \`.component\` to \`~/Library/Audio/Plug-Ins/Components/\`, \`.clap\` to \`~/Library/Audio/Plug-Ins/CLAP/\`."
             echo ""
-            .github/scripts/unsigned_note.sh macos
-            echo ""
+            if [ "$SIGNED" != "true" ]; then .github/scripts/unsigned_note.sh macos; echo ""; fi
             .github/scripts/unsigned_note.sh windows
             echo ""
             echo "<sub>Built with dusk-audio/DAF ${DAF_SHA}.</sub>"

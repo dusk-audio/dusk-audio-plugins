@@ -1250,8 +1250,9 @@ void typedEverywhere()
             std::replace(comma.begin(), comma.end(), '.', ',');
             const bool kilo = unit == " kHz";                          // its number alone is in Hz
             const float thousand = kilo ? 1000.0f : 1.0f;
+            const std::string closeUnit = unit.substr(std::min(unit.size(), unit.find_first_not_of(' ')));
             for (const std::string& text : {whole, point, comma})
-                for (const std::string& suffix : {std::string(kilo ? "k" : ""), unit})
+                for (const std::string& suffix : {std::string(kilo ? "k" : ""), unit, closeUnit})
                 {
                     const std::string entered = text + suffix;
                     const float wanted = hostValueShown(p, number(text == comma ? point : text) * thousand);
@@ -1266,7 +1267,7 @@ void typedEverywhere()
                     closeEntry();
                 }
             // Refused: said beside the field, which stays open for another attempt.
-            for (const char* text : {"abc", "3 volts", "3.5.5"})
+            for (const char* text : {"abc", "3 volts", "3.5.5", "1,000"})   // the last is one to some, a thousand to others
             {
                 open();
                 h->type(text, x, y); h->key(ImGuiKey_Enter, x, y); h->frame(x, y); h->frame(x, y);
@@ -1289,6 +1290,7 @@ void typedEverywhere()
         std::printf("typed text, locale %s: %zu knobs, %d texts, %d wrong\n", locale, entries.size(), typed, wrong);
         check(wrong == 0, "every knob takes a number, its unit and a decimal comma, and says when it refuses");
     }
+    if (!commaTried) std::printf("NOT RUN: typed text in a locale with a decimal comma, this system has none\n");
     std::setlocale(LC_NUMERIC, standard.c_str());
 }
 
@@ -1583,30 +1585,58 @@ void metersFallWhenStopped()
 }
 
 // The opposite fault: blocks that arrive late must not make the meters dip. From the second block on, the readings
-// show unchanged for every block length and frame rate a host uses.
+// show unchanged for every block length and frame rate a host uses, also when it hands a block over in slices, one
+// after the other while it computes.
 void metersHoldWhileRunning()
 {
     int dips = 0;
     for (const double rate : {44100.0, 48000.0, 192000.0})
         for (const int frames : {16, 512, 2048, 4096, 8192, 16384, 32768})
             for (const double refresh : {15.0, 30.0, 60.0, 144.0})
+            for (const int slice : {32768, 256})
             {
+                if (slice != 32768 && slice >= frames) continue;
                 multicompp::ui_detail::MeterShare meters;
                 const double block = frames / rate;
+                const int slices = std::max(1, frames / slice);
                 float least = 1.0f;
                 for (int i = 0; i < static_cast<int>(20.0 * refresh); ++i)
                 {
-                    const double blocks = std::floor(i / refresh / block);
-                    multicompp::ui_detail::advanceMeterShare(meters, blocks * block, static_cast<float>(1.0 / refresh));
+                    // The slices of the running block are through after a third of its time.
+                    const double blocks = i / refresh / block, whole = std::floor(blocks);
+                    const double sliced = std::min(1.0, std::ceil(3.0 * (blocks - whole) * slices) / slices);
+                    multicompp::ui_detail::advanceMeterShare(meters, (whole + sliced) * block, static_cast<float>(1.0 / refresh));
                     // After the first two blocks and the 200 ms in which a share that fell before them is back at 1.
                     if (i / refresh > 2.0 * block + 0.25) least = std::min(least, meters.share);
                 }
                 if (least == 1.0f) continue;
-                std::printf("%d frames at %.0f Hz, drawn at %.0f Hz: the readings fall to %.3f\n", frames, rate, refresh,
-                            static_cast<double>(least));
+                std::printf("%d frames at %.0f Hz in %d slices, drawn at %.0f Hz: the readings fall to %.3f\n", frames, rate,
+                            slices, refresh, static_cast<double>(least));
                 ++dips;
             }
     check(dips == 0, "the meters never dip while blocks arrive");
+
+    // Nor may the meters outlast the audio after a long run: an editor that stood still for a while, clocks that differ.
+    struct Run { const char* name; double seconds, clocks, stall; };
+    for (const Run& run : {Run{"a short run", 5.0, 1.0, 0.0}, Run{"an editor that stood still for 2 s", 60.0, 1.0, 2.0},
+                           Run{"two hours, clocks 100 ppm apart", 7200.0, 1.0001, 0.0}})
+    {
+        multicompp::ui_detail::MeterShare meters;
+        double now = 0.0;
+        const auto draw = [&](double dt, double until) {
+            const double block = 512.0 / 48000.0;
+            now += dt;
+            multicompp::ui_detail::advanceMeterShare(meters, std::floor(std::min(now, until) * run.clocks / block) * block,
+                                                     static_cast<float>(dt));
+        };
+        while (now < run.seconds / 3.0) draw(1.0 / 60.0, run.seconds);
+        if (run.stall > 0.0) draw(run.stall, run.seconds);
+        while (now < run.seconds) draw(1.0 / 60.0, run.seconds);
+        const bool shown = meters.share == 1.0f;
+        while (now < run.seconds + 5.0 && meters.share > 0.5f) draw(1.0 / 60.0, run.seconds);
+        std::printf("%s: the readings are down by half %.2f s after the last block\n", run.name, now - run.seconds);
+        check(shown && now - run.seconds < 0.4, "the meters fall soon after the last block");
+    }
 }
 
 // The mode row under a host's face mask (multiCompSetHostFaces), by its tabs' presses: the allowed modes' tabs from

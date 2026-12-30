@@ -166,7 +166,7 @@ Setting a value works like this:
 - Alt-click (Option-click) returns a control to its default, as does Cmd-click on macOS and Ctrl-click on Windows and Linux.
 - On the six hardware faces (OPTO, FET BLACK, VCA, BUS, FET BLUE, STUDIO VCA), double-click also resets, and right-click opens a menu with Reset to default and Type value. On BUS's stepped knobs (RATIO, ATTACK, RELEASE) the right-click menu lists their positions. These faces show a knob's value while you drag it.
 - On DIGITAL, MULTIBAND and in the SETTINGS drawer, double-click a knob to type a value. Each knob's value is printed under it.
-- A typed value may carry the unit its knob shows, and a decimal comma: 80 Hz, 3 dB and 2,5 are all understood. If a text is not, the field stays open and shows one that is.
+- A typed value may carry the unit its knob shows, and a decimal comma: 80 Hz, 3 dB and 2,5 are all understood. Type a thousand as 1000: 1,000 is refused, because to some it means one. If a text is not, the field stays open and shows one that is.
 - The keyboard belongs to your host. MC-2 uses it only while a text field, the preset list or a knob's menu is open, and for Escape in the SETTINGS drawer; the space bar and the arrow keys never move a control.
 
 ### Header and mode row

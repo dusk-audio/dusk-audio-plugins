@@ -601,29 +601,35 @@ inline void advanceBandGrMeter(BandGrMeter& meter, float grDb, float dtSeconds) 
 
 // The share of the plug-in's readings the meters show. A host that stops running the plug-in (its transport stopped,
 // the track silent) says nothing about it, and every reading stays at its last block's. So the editor watches the
-// audio processed: while that moves the share is 1, the readings untouched, and once it has stood still for twice the
-// audio that came last (100 ms at least: large blocks leave gaps as long as themselves) the share falls to 0.
+// audio processed. A host hands it over in pieces of any length, at once or in slices, and then waits about as long as
+// they last: `ahead` is how much of that is still to come. While there is any the share is 1, the readings untouched.
+// Once it has run out for as long as the last piece again, and at least 100 ms, the share falls to 0.
 struct MeterShare
 {
     double processed = -1.0;   // seconds of audio, as last seen
-    float still = 0.0f, patience = 0.1f;   // seconds since it moved, and how many of them still count as running
+    float ahead = 0.0f;                    // seconds of it that the clock has not caught up with, at most 1
+    float still = 0.0f, patience = 0.1f;   // seconds since it ran out, and how many of them still count as running
     float share = 1.0f;
 };
 
 inline void advanceMeterShare(MeterShare& meters, double processedSeconds, float dtSeconds) noexcept
 {
     const float dt = std::clamp(dtSeconds, 0.0f, 0.25f);
-    if (processedSeconds != meters.processed)
+    const bool moved = processedSeconds != meters.processed;
+    if (moved)
     {
         const double arrived = meters.processed < 0.0 ? 0.0 : processedSeconds - meters.processed;
-        meters.patience = static_cast<float>(std::clamp(2.0 * arrived, 0.1, 1.0));
+        meters.ahead += static_cast<float>(std::clamp(arrived, 0.0, 1.0));
+        meters.patience = static_cast<float>(std::clamp(arrived, 0.1, 0.5));
         meters.processed = processedSeconds;
-        meters.still = 0.0f;
     }
-    else
-        meters.still += dt;
+    // Real time, which a stalled editor's next frame has a lot of. A tenth of the rest goes each second as well, or
+    // what a stall or two clocks that differ leave over would keep the meters up after the audio.
+    const float left = std::min(meters.ahead, 1.0f) * std::exp(-0.1f * dt) - std::max(dtSeconds, 0.0f);
+    meters.ahead = std::max(left, 0.0f);
+    meters.still = moved || left >= 0.0f ? 0.0f : meters.still - left;
     // Down in about the time a level meter releases; back up faster than any needle here moves, but not in one jump.
-    const bool running = meters.still <= meters.patience;
+    const bool running = meters.still <= meters.patience + dt;   // when in a frame the audio came is not known
     const float target = running ? 1.0f : 0.0f;
     meters.share += (target - meters.share) * (1.0f - std::exp(-dt / (running ? 0.03f : 0.12f)));
     if (std::abs(target - meters.share) < 0.001f) meters.share = target;
@@ -2007,11 +2013,18 @@ private:
     }
 
     // Typed text with its decimal comma as a point. The parsers read a point in every locale, and a user may type
-    // either.
+    // either. The comma of "1,000" stays, and with it the text is refused: some would mean one, some a thousand.
     static std::string withDecimalPoint(const char* text)
     {
         std::string typed(text);
-        std::replace(typed.begin(), typed.end(), ',', '.');
+        const size_t comma = typed.find(',');
+        if (comma == std::string::npos) return typed;
+        const auto digit = [&](size_t i) { return i < typed.size() && typed[i] >= '0' && typed[i] <= '9'; };
+        size_t first = comma, last = comma + 1;
+        while (first > 0 && digit(first - 1)) --first;
+        while (digit(last)) ++last;
+        const bool thousands = last - comma == 4 && comma > first && comma - first <= 3 && typed[first] != '0';
+        if (!thousands) typed[comma] = '.';
         return typed;
     }
 
