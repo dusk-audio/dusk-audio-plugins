@@ -875,6 +875,24 @@ void headroomWheel()
     }
 }
 
+// A touchpad moved slowly sends the wheel in fractions of a step (60 events here for three). A stepped knob goes as far
+// for them as for whole steps, up and down.
+void slowWheel()
+{
+    using Bus = multicompp::ui_detail::BusFaceplateLayout;
+    const uint32_t release = pid(ParamId::BusRelease);
+    Host h(3);
+    h.ui.parameter(release, 0.0f);
+    for (int i = 0; i < 60; ++i) h.wheel(Bus::col1, Bus::row2Y, 0.05f);
+    const float up = h.ui.state.parameters[release];
+    const int writes = h.writes(release);
+    for (int i = 0; i < 60; ++i) h.wheel(Bus::col1, Bus::row2Y, -0.05f);
+    const float down = h.ui.state.parameters[release];
+    std::printf("slow wheel on BUS RELEASE: 60 events of 0.05 up %.0f in %d writes; 60 down %.0f\n", up, writes, down);
+    check(up == 3.0f && writes == 3, "sixty twentieths of a step move a stepped knob three steps");
+    check(down == 0.0f && h.writes(release) == 6, "and as many back");
+}
+
 // The keys belong to the host, whose transport runs on them. After a click on any control, an arrow key and then Space
 // or Enter pressed that control again, and a knob jumped to the end of its range (#540). Nothing in the editor may act
 // on them, and ImGui may not claim them, for the framework then keeps the character from the host. After a click on
@@ -1473,6 +1491,52 @@ void presetList(const std::filesystem::path& presets)
           "an edit put back shows the preset's name again");
 }
 
+// A user preset by its own name, "##" included (ImGui ends a label there), in the list and in the box. The arrows step
+// through the factory presets, which come before it in the list: back loads the last one, forward does nothing.
+void userPresetNamesAndArrows(const std::filesystem::path& presets)
+{
+    const char* const name = "Bus##1";
+    Host h(3);
+    h.ui.parameter(pid(ParamId::BusThreshold), -7.5f);
+    h.canvasClick(860, 22);
+    h.type(name, -100, -100); h.key(ImGuiKey_Enter, -100, -100); h.canvas();
+    const bool boxed = h.shows(name) && !h.popupOpen();
+    h.canvasClick(560, 24); h.canvas(560, 24);
+    const bool listed = Host::find(h.texts(), name, 44.0f) != nullptr;
+    h.key(ImGuiKey_Escape, -100, -100);
+    const size_t writes = h.ui.writes.size();
+    h.canvasClick(737.5f, 22); h.canvas();
+    const bool stayed = h.shows(name) && h.ui.writes.size() == writes;
+    h.canvasClick(390.5f, 22); h.canvas();
+    const char* const last = multicompp::kFactoryPresets.back().name;
+    std::printf("user preset \"%s\": in the box %d, in the list %d; forward leaves it %d; back shows \"%s\" %d\n", name, boxed,
+                listed, stayed, last, h.shows(last));
+    check(boxed && listed, "a user preset's name is shown whole");
+    check(stayed && h.shows(last) && !h.shows(name), "the preset arrows start from a user preset's place in the list");
+    std::error_code error;
+    check(std::filesystem::remove(presets / "Bus__1.mcpreset", error), "the preset's file is where its name puts it");
+}
+
+// Why a preset is not saved: it has no name, or its folder cannot be written to (here a file is in the folder's place).
+void saveProblems(const std::filesystem::path& presets)
+{
+    std::error_code error;
+    std::filesystem::remove_all(presets, error);
+    std::filesystem::create_directories(presets.parent_path());
+    { std::ofstream(presets) << "not a folder"; }
+    const auto answered = [](const char* name, const char* answer) {
+        Host h(0);
+        h.canvasClick(860, 22);
+        h.type(name, -100, -100); h.key(ImGuiKey_Enter, -100, -100);
+        return h.popupOpen() && h.shows(answer);
+    };
+    const bool unnamed = answered("   ", "Enter a name."), unwritable = answered("Named", "folder can be written to");
+    std::printf("save dialog: no name -> asks for one %d; no folder -> names the folder %d\n", unnamed, unwritable);
+    check(unnamed, "saving without a name asks for one");
+    check(unwritable, "saving to a folder that cannot be written to says so");
+    std::filesystem::remove(presets, error);
+}
+
 // The panel behind the title names the exact build, for a user to read out, and opens the folder the crash log is in.
 // The system's opener is found by its name on the PATH, so a script of this test's stands in for it. Windows opens a
 // folder without such a program: there the link is looked for, not used.
@@ -1523,6 +1587,59 @@ void bandMeterAtRest()
     for (int i = 0; i < 300; ++i) h.frame();
     std::printf("band meters: -6.0 dB shown %d; at rest -0.0 dB shown %d\n", moved, h.shows("-0.0 dB"));
     check(moved && !h.shows("-0.0 dB"), "a band meter at rest reads 0.0 dB");
+}
+
+// A value just under zero reads 0.0 dB on every face: under a knob, in the bubble of a drag, at a level meter.
+void noNegativeZero()
+{
+    const auto shown = [](Host& h) { return h.shows("-0.0") || h.shows("-0 "); };
+    using Bus = multicompp::ui_detail::BusFaceplateLayout;
+    Host digital(6);
+    digital.ui.parameter(pid(ParamId::DigitalOutput), -0.004f); digital.frame();
+    Host multiband(7);
+    multiband.ui.parameter(pid(ParamId::MbOutput), -0.004f); multiband.frame();
+    Host bus(3);
+    bus.ui.parameter(pid(ParamId::BusThreshold), -0.0001f);
+    bus.frame(Bus::col0, Bus::row1Y); bus.frame(Bus::col0, Bus::row1Y, true); bus.frame(Bus::col0, Bus::row1Y, true);
+    const bool bubble = bus.shows("0.00dB") || bus.shows("0.0dB"), busShown = shown(bus);
+    bus.frame(Bus::col0, Bus::row1Y);
+    Host meter(6);
+    meter.ui.instance = &meter.ui.state;
+    meter.ui.state.level = -0.02f;
+    for (int i = 0; i < 90; ++i) { meter.ui.state.processed += 1.0 / 60.0; meter.frame(); }
+    const auto runs = meter.texts();
+    const Host::Text* const reading = Host::find(runs, "dB", multicompp::ui_detail::ModernFaceLayout::meterReadoutY);
+    const bool level = reading != nullptr && reading->text == "0.0dB";
+    std::printf("-0.0 shown: DIGITAL %d, MULTIBAND %d, BUS bubble %d (bubble %d), level meter %d (reading %d)\n",
+                shown(digital), shown(multiband), busShown, bubble, shown(meter), level);
+    check(!shown(digital) && !shown(multiband), "a knob's value just under zero reads 0.0 dB");
+    check(bubble && !busShown, "a value just under zero reads 0.0 dB while it is dragged");
+    check(level && !shown(meter), "a level just under full scale reads 0.0 dB");
+}
+
+// FET INPUT's readout is the control's own scale, not a gain in dB; OUTPUT's is.
+void fetInputReadout()
+{
+    using Fet = multicompp::ui_detail::FetFaceplateLayout;
+    for (const int mode : {1, 4})
+    {
+        const auto dragged = [&](float x) {
+            Host h(mode);
+            h.hold(x, Fet::dialY);
+            const auto runs = h.texts();
+            const auto readout = std::find_if(runs.begin(), runs.end(), [](const Host::Text& run) {
+                return !run.text.empty() && std::isdigit(static_cast<unsigned char>(run.text[0])) != 0
+                    && run.text.find('.') != std::string::npos;
+            });
+            h.frame(x, Fet::dialY - 20); h.frame();
+            return readout != runs.end() ? readout->text : std::string();
+        };
+        const std::string input = dragged(mode == 4 ? Fet::blueInputX : Fet::blackInputX),
+                          output = dragged(mode == 4 ? Fet::blueOutputX : Fet::blackOutputX);
+        std::printf("FET readouts while dragged, mode %d: INPUT \"%s\", OUTPUT \"%s\"\n", mode, input.c_str(), output.c_str());
+        check(!input.empty() && input.find("dB") == std::string::npos && output.find("dB") != std::string::npos,
+              "FET INPUT reads without a unit, OUTPUT in dB");
+    }
 }
 
 // A host that stops running the plug-in leaves every reading at its last block's. The editor must then draw what it
@@ -1818,6 +1935,7 @@ int main(int argc, char** argv)
     if (run("numeric")) numericOwnership();
     if (run("right-click")) rightClickDuringDrag();
     if (run("headroom-wheel")) headroomWheel();
+    if (run("slow-wheel")) slowWheel();
     if (run("keys")) keysAreTheHosts();
     if (run("popup-keys")) keysInPopups();
     if (run("reset-click")) resetClick();
@@ -1827,8 +1945,12 @@ int main(int argc, char** argv)
     if (run("vca-readout")) vcaCompressionReadout();
     if (run("typed-host-change")) hostChangeDropsTypedText();
     if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));
+    if (!embedded && run("preset-names")) userPresetNamesAndArrows(duskdaf::userPresetDirectory("MultiComp2"));
+    if (!embedded && run("save-problems")) saveProblems(duskdaf::userPresetDirectory("MultiComp2"));
     if (!embedded && run("credits")) creditsPanel(home.path);
     if (run("band-meter")) bandMeterAtRest();
+    if (run("negative-zero")) noNegativeZero();
+    if (run("fet-input")) fetInputReadout();
     if (run("meters-stopped")) metersFallWhenStopped();
     if (run("meters-running")) metersHoldWhileRunning();
     if (run("host-faces")) hostFaces();

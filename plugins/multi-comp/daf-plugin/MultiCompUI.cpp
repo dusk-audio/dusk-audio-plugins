@@ -1144,7 +1144,7 @@ private:
     };
     std::vector<UserPreset> userPresets;
     char saveBuf[64] = {};
-    bool saveFailed = false;
+    const char* saveProblem = nullptr;   // why the preset just asked for is not saved
 
     float value(uint32_t p) const { return values[p]; }
 
@@ -1494,7 +1494,14 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(40, 58, 27, 255));
         ImGui::PushStyleColor(ImGuiCol_Text, kText);
         ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, FLT_MAX));
-        if (ImGui::BeginCombo("##mc_factory", presetPreview()))
+        // The names are drawn apart from the box and the list's rows: ImGui ends a label at "##", which a preset's name
+        // may hold.
+        const ImVec2 box = ImGui::GetCursorScreenPos(), padding = ImGui::GetStyle().FramePadding;
+        const bool listOpen = ImGui::BeginCombo("##mc_factory", "");
+        const ImVec4 clip(box.x, box.y, box.x + (320.0f - bandH) * panel.scale(), box.y + bandH * panel.scale());
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(box.x + padding.x, box.y + padding.y),
+                    ImGui::GetColorU32(ImGuiCol_Text), presetPreview(), nullptr, 0.0f, &clip);
+        if (listOpen)
         {
             // Another editor may have saved, replaced or removed a preset since this one last looked.
             if (ImGui::IsWindowAppearing()) scanUserPresets();
@@ -1515,14 +1522,15 @@ private:
                 {
                     ImGui::PushID(static_cast<int>(i));
                     const auto& preset = userPresets[i];
-                    if (ImGui::Selectable(preset.name.c_str(),
-                                          currentPreset < 0
-                                              && preset.path == currentUserPath))
+                    const bool chosen = ImGui::Selectable("##name", currentPreset < 0 && preset.path == currentUserPath);
+                    ImGui::SameLine(0.0f, 0.0f);
+                    ImGui::TextUnformatted(preset.name.c_str());
+                    ImGui::PopID();
+                    if (chosen)
                     {
                         loadUserPreset(preset);
                         ImGui::CloseCurrentPopup();
                     }
-                    ImGui::PopID();
                 }
             }
             ImGui::EndCombo();
@@ -1556,7 +1564,7 @@ private:
         {
             const bool appearing = ImGui::IsWindowAppearing();
             if (appearing)
-                saveFailed = false;
+                saveProblem = nullptr;
             ImGui::TextUnformatted("Preset name");
             ImGui::SetNextItemWidth(260.0f * panel.scale());
             if (appearing) ImGui::SetKeyboardFocusHere();
@@ -1566,24 +1574,23 @@ private:
             const bool save = ImGui::Button("Save") || enter;
             ImGui::SameLine();
             const bool cancel = ImGui::Button("Cancel");
-            if (save && saveBuf[0] != '\0')
+            if (save)
             {
-                if (saveUserPreset(saveBuf))
+                if (duskdaf::normaliseUserPresetName(saveBuf).empty())
+                    saveProblem = "Enter a name.";
+                else if (saveUserPreset(saveBuf))
                 {
-                    saveFailed = false;
+                    saveProblem = nullptr;
                     ImGui::CloseCurrentPopup();
                 }
                 else
-                {
-                    saveFailed = true;
-                }
+                    saveProblem = "Could not save. Try a different name, or check\nthat the preset folder can be written to.";
             }
-            if (saveFailed)
-                ImGui::TextColored(ImVec4(0.90f, 0.42f, 0.35f, 1.0f),
-                                   "Could not save. Try a different name.");
+            if (saveProblem != nullptr)
+                ImGui::TextColored(ImVec4(0.90f, 0.42f, 0.35f, 1.0f), "%s", saveProblem);
             if (cancel)
             {
-                saveFailed = false;
+                saveProblem = nullptr;
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();
@@ -1591,13 +1598,15 @@ private:
         ImGui::PopStyleColor(9);
     }
 
+    // The arrows step through the factory presets and stop at the ends. A user preset comes after them, as in the list:
+    // back from it is the last factory preset, and forward leads nowhere.
     void stepPreset(int direction)
     {
-        int index = currentPreset < 0 ? (direction < 0 ? 0 : -1) : currentPreset;
-        index += direction;
-        index = std::clamp(index, 0,
-                           static_cast<int>(multicompp::kFactoryPresets.size()) - 1);
-        applyPreset(index);
+        constexpr int count = static_cast<int>(multicompp::kFactoryPresets.size());
+        const bool userPreset = currentPreset < 0 && !currentUserName.empty();
+        if (userPreset && direction > 0) return;
+        const int from = userPreset ? count : currentPreset >= 0 ? currentPreset : -1;
+        applyPreset(std::clamp(from + direction, 0, count - 1));
     }
 
     void initDefaults()
@@ -2034,7 +2043,8 @@ private:
     {
         const std::string typed = withDecimalPoint(text);
         // These show something else than the value and unit a host has for them: the Opto dials a reading of 0 to 100,
-        // the headroom trims decibels for a position, and FET's gains decibels where the host's text has no unit.
+        // the headroom trims decibels for a position, FET OUTPUT decibels where the host's text has no unit, and FET
+        // INPUT its own scale, where "dB" is still taken from a user who types it.
         const bool dial = multicompp::usesOptoReferenceDisplay(p);
         if (dial || isHeadroom(p) || p == P_FET_IN || p == P_FET_OUT)
         {
@@ -2675,7 +2685,8 @@ private:
         const float inputX = blue ? Layout::blueInputX : Layout::blackInputX;
         const float outputX = blue ? Layout::blueOutputX : Layout::blackOutputX;
         const float timingX = Layout::timingX;
-        fetKnob(dl, "fet_in", P_FET_IN, inputX, Layout::dialY, Layout::dialRadius, "INPUT", true, "%.1f", " dB");
+        // INPUT reads on its own scale, which is not a gain in dB.
+        fetKnob(dl, "fet_in", P_FET_IN, inputX, Layout::dialY, Layout::dialRadius, "INPUT", true, "%.1f", "");
         fetKnob(dl, "fet_out", P_FET_OUT, outputX, Layout::dialY, Layout::dialRadius, "OUTPUT", true, "%.1f", " dB");
         // The timing dials' readouts at one decimal, as hosts print them (multicompp::formatFetTimingText).
         fetKnob(dl, "fet_att", P_FET_ATTACK, timingX, Layout::attackY, Layout::timingRadius, "ATTACK", false, "%.1f",
@@ -4714,6 +4725,7 @@ private:
         }
         char text[24];
         std::snprintf(text, sizeof(text), "%.1f dB", static_cast<double>(readoutDb));
+        duskdaf::dropNegativeZero(text);
         panel.text(dl, 0.5f * (x0 + x1), Layout::meterReadoutY, 17.0f, ModernTheme::meterReadout, text, 0, true);
     }
 
@@ -4785,11 +4797,15 @@ private:
         const float lo = hostMinimum(p), hi = hostMaximum(p);
         const float opacity = applicable ? 1.0f : 0.4f;
         char text[48];   // the value printed under the knob, which the typed-value field opens with
-        if (valueText != nullptr)
-            std::snprintf(text, sizeof(text), "%s", valueText);
-        else
-            std::snprintf(text, sizeof(text), "%.*f%s", decimals,
-                          static_cast<double>(knobHostToPlain(values[p], p, this)), suffix);
+        const auto printValue = [&] {
+            if (valueText != nullptr)
+                std::snprintf(text, sizeof(text), "%s", valueText);
+            else
+                std::snprintf(text, sizeof(text), "%.*f%s", decimals,
+                              static_cast<double>(knobHostToPlain(values[p], p, this)), suffix);
+            duskdaf::dropNegativeZero(text);
+        };
+        printValue();
         // Drawn before the widget, so a typed-value editor it opens lands on top.
         drawMetallicKnob(dl, x, y, r, hi > lo ? (values[p] - lo) / (hi - lo) : 0.0f, opacity);
         ImGui::PushID(static_cast<int>(p));
@@ -4807,9 +4823,7 @@ private:
         textCentred(dl, x, nameCentreY, nameSize, colourWithAlpha(nameColour, opacity * static_cast<float>(
                         (nameColour >> IM_COL32_A_SHIFT) & 0xFFu) / 255.0f), name, true);
         // The value the knob was just left at, not the one `text` was printed from.
-        if (valueText == nullptr)
-            std::snprintf(text, sizeof(text), "%.*f%s", decimals,
-                          static_cast<double>(knobHostToPlain(values[p], p, this)), suffix);
+        printValue();
         textCentred(dl, x, valueCentreY, valueSize, colourWithAlpha(ModernTheme::value, opacity), text, true);
     }
 
@@ -5166,8 +5180,8 @@ private:
                      ModernTheme::pillBottom);
         dl->AddRect(p0, p1, colourWithAlpha(colour, 0.5f), 4.0f * s, 0, 1.0f * s);
         char text[24];
-        // The bar falls back towards 0 from below and never reaches it: no "-0.0".
-        std::snprintf(text, sizeof(text), "%.1f dB", static_cast<double>(m.shownDb > -0.05f ? 0.0f : m.shownDb));
+        std::snprintf(text, sizeof(text), "%.1f dB", static_cast<double>(m.shownDb));
+        duskdaf::dropNegativeZero(text);   // the bar falls back towards 0 from below and never reaches it
         const float cx = 0.5f * (px0 + px1), cy = 0.5f * (py0 + py1);
         textCentred(dl, cx + 1, cy + 1, 17.0f, ModernTheme::valueShadow, text, true);
         textCentred(dl, cx, cy, 17.0f, ModernTheme::value, text, true);
