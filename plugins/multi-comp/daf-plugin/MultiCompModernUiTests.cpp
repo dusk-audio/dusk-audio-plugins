@@ -1517,6 +1517,49 @@ void userPresetNamesAndArrows(const std::filesystem::path& presets)
     check(std::filesystem::remove(presets / "Bus__1.mcpreset", error), "the preset's file is where its name puts it");
 }
 
+// The list without user presets fits under the box, at every scale. With more than fit it stays below the box, scrolls,
+// and opens at the preset in use.
+void presetListRoom(const std::filesystem::path& presets)
+{
+    std::error_code error;
+    std::filesystem::remove_all(presets, error);               // what earlier cases saved
+    bool fits = true;
+    for (const uint32_t percent : {100u, 125u, 133u, 150u, 175u, 200u, 224u})
+    {
+        Host plain(0, DAF_UI_DEFAULT_WIDTH * percent / 100, DAF_UI_DEFAULT_HEIGHT * percent / 100);
+        const float scale = static_cast<float>(percent) / 100.0f, x = 560 * scale, y = 24 * scale;
+        plain.canvasClick(x, y); plain.canvas(x, y); plain.canvas(x, y);
+        const ImGuiWindow* const list = ImGui::FindWindowByName("##Combo_00");
+        const bool open = list != nullptr && plain.popupOpen(), bar = open && list->ScrollbarY;
+        std::printf("preset list at %u %%: open %d, scrollbar %d\n", percent, open, bar);
+        fits = fits && open && !bar;
+    }
+    check(fits, "a preset list that fits has no scrollbar");
+
+    Host h(0);
+    h.canvas();
+    const auto name = [](int i) { return "Own preset " + std::string(1, static_cast<char>('A' + i)); };
+    constexpr int count = 12;
+    for (int i = 0; i < count; ++i)
+    {
+        h.canvasClick(860, 22);
+        h.type(name(i).c_str(), -100, -100); h.key(ImGuiKey_Enter, -100, -100); h.canvas();
+    }
+    const std::string last = name(count - 1);
+    const bool boxed = h.shows(last.c_str());
+    h.canvasClick(560, 24);
+    for (int i = 0; i < 4; ++i) h.canvas(560, 24);
+    const ImGuiWindow* const list = ImGui::FindWindowByName("##Combo_00");
+    const float top = list != nullptr ? list->Pos.y : -1.0f, bottom = list != nullptr ? top + list->Size.y : 0.0f;
+    const bool listed = Host::find(h.texts(), last, 44.0f) != nullptr;
+    std::printf("%d user presets: the list spans y %.1f to %.1f, the box ends at 34.5; it opens at the preset in use %d\n",
+                count, static_cast<double>(top), static_cast<double>(bottom), listed);
+    check(boxed && top >= 34.0f && bottom > top, "a long preset list leaves the preset box uncovered");
+    check(listed, "a long preset list opens at the preset in use");
+    h.key(ImGuiKey_Escape, -100, -100);
+    std::filesystem::remove_all(presets, error);
+}
+
 // Why a preset is not saved: it has no name, or its folder cannot be written to (here a file is in the folder's place).
 void saveProblems(const std::filesystem::path& presets)
 {
@@ -1528,12 +1571,14 @@ void saveProblems(const std::filesystem::path& presets)
         Host h(0);
         h.canvasClick(860, 22);
         h.type(name, -100, -100); h.key(ImGuiKey_Enter, -100, -100);
-        return h.popupOpen() && h.shows(answer);
+        const bool said = h.popupOpen() && h.shows(answer);
+        for (int i = 0; i < 4; ++i) h.canvas();
+        return said && ImGui::GetIO().WantTextInput;           // or the next name typed goes to the host
     };
     const bool unnamed = answered("   ", "Enter a name."), unwritable = answered("Named", "folder can be written to");
-    std::printf("save dialog: no name -> asks for one %d; no folder -> names the folder %d\n", unnamed, unwritable);
-    check(unnamed, "saving without a name asks for one");
-    check(unwritable, "saving to a folder that cannot be written to says so");
+    std::printf("save dialog: no name -> asks for one and waits for it %d; no folder -> names the folder %d\n", unnamed, unwritable);
+    check(unnamed, "saving without a name asks for one and keeps the field ready");
+    check(unwritable, "saving to a folder that cannot be written to says so and keeps the field ready");
     std::filesystem::remove(presets, error);
 }
 
@@ -1946,6 +1991,7 @@ int main(int argc, char** argv)
     if (run("typed-host-change")) hostChangeDropsTypedText();
     if (!embedded && run("presets")) presetList(duskdaf::userPresetDirectory("MultiComp2"));
     if (!embedded && run("preset-names")) userPresetNamesAndArrows(duskdaf::userPresetDirectory("MultiComp2"));
+    if (!embedded && run("preset-list-room")) presetListRoom(duskdaf::userPresetDirectory("MultiComp2"));
     if (!embedded && run("save-problems")) saveProblems(duskdaf::userPresetDirectory("MultiComp2"));
     if (!embedded && run("credits")) creditsPanel(home.path);
     if (run("band-meter")) bandMeterAtRest();
