@@ -172,13 +172,13 @@ struct VcaFaceplateLayout
     static constexpr float keysX = 0.5f * (compressionX + outputX) - 0.5f * (3.0f * keyW + 2.0f * keyGap);
     static constexpr float keyLegendY = 274.0f, keyY0 = 296.0f, keyY1 = 322.0f;
     static constexpr float keyBracketY = 345.0f;                           // the METER bracket's line
-    static constexpr float modelY = 96.0f, seriesY = 118.0f;               // above the meter: VCA 60, REFERENCE SERIES
+    static constexpr float modelY = 96.0f;                                 // above the meter: VCA 60
     static constexpr float badgeY = 296.0f, nameplateY = 320.0f;           // below it: MC-2, COMPRESSOR/LIMITER
     static constexpr float mixX = 1034.0f, mixY = 306.0f, mixRadius = 13.0f;
 };
 
 // The BUS face on the 1120 x 380 canvas at the readability floor (canvas coordinates; text y is its top): a frame
-// round the face whose left column carries the name on its top edge, the meter, the IN switch and the series line on
+// round the face whose left column carries the name on its top edge, the meter, the IN switch and a second line on
 // its bottom edge; two rows of controls to its right. Only THRESHOLD and MAKE-UP can hold a value beyond their
 // travel (older sessions), both in the first row, and the line under its legends is kept for that read-out.
 struct BusFaceplateLayout
@@ -189,7 +189,7 @@ struct BusFaceplateLayout
     static constexpr float meterX0 = 91.0f, meterY0 = 110.0f, meterX1 = 344.0f, meterY1 = 256.0f;
     static constexpr float columnX = 0.5f * (meterX0 + meterX1);         // the left column's centre
     static constexpr float titleY = 81.0f;                                // BUS COMPRESSOR (22), on the frame's top
-    static constexpr float seriesY = frameY1 - 7.0f;                      // STEREO BUS COMPRESSION (13), on its bottom
+    static constexpr float footY = frameY1 - 7.0f;                        // STEREO BUS COMPRESSION (13), on its bottom
     static constexpr float inY = 301.0f;                                  // the IN switch's centre
     // MAKE-UP's last numeral and SC FILTER's first sit at one height: those two columns are further apart.
     static constexpr float col0 = 409.0f, col1 = 536.0f, col2 = 663.0f, col3 = 810.0f, col4 = 949.0f;
@@ -230,7 +230,7 @@ struct ModernFaceLayout
     static constexpr float top = kFaceAreaTop + 1.0f, bottom = kDesignHeight - 2.0f;   // the rack
     static constexpr float ear = 32.0f;                                                   // its ears
     static constexpr float titleY = 81.0f, ruleY = 102.0f;          // the name (16), the rule under the title row
-    static constexpr float printX0 = 111.0f, printX1 = 1009.0f;     // MC-2 and the series line (13), the rule's ends
+    static constexpr float printX0 = 111.0f, printX1 = 1009.0f;     // MC-2 (13) and the ends of the rule
     static constexpr float descriptionY = 358.0f;                   // the foot line (13)
     // INPUT and OUTPUT: the title (16), the LEDs and the readout (17)
     static constexpr float meterTitleY = 106.0f, meterTop = 126.0f, meterBottom = 312.0f, meterReadoutY = 316.0f;
@@ -2276,7 +2276,7 @@ private:
                                    ImVec2(faceRight - 28, bottom - 16)})
             drawOptoScrew(dl, screw.x, screw.y, 8.0f);
 
-        // The nameplate (24) with its rule, the series under it (13, silk), the model badge at the top (20).
+        // The nameplate (24) with its rule, MC-2 OPTICAL under it (13, silk), the model badge at the top (20).
         constexpr const char* nameplate = "LEVELING AMPLIFIER";
         panel.text(dl, Layout::brandX, Layout::brandY, 24.0f, kOptoRed, nameplate, -1, true);
         const float nameplateSize = 24.0f * panel.scale();
@@ -2607,7 +2607,6 @@ private:
         static constexpr ImU32 blueInk = IM_COL32(240, 245, 250, 255);
         // The badge and nameplate
         static constexpr ImU32 badgeInk = IM_COL32(234, 234, 221, 255);
-        static constexpr ImU32 badgeSeries = IM_COL32(177, 179, 170, 255);
         static constexpr ImU32 badgeNameplate = IM_COL32(202, 204, 194, 255);
         // The RATIO and METER columns
         static constexpr ImU32 columnLegend = IM_COL32(230, 231, 219, 255);
@@ -2720,7 +2719,7 @@ private:
             trimScrewKnob(dl, "fet_mix", P_MIX, Layout::blueTrimX, Layout::blueMixY, Layout::trimRadius,
                           "MIX", "%.0f", "%", true);
             drawFetBlueRatioButtons(dl, Layout::blueRatioX, Layout::buttonsY);
-            // The blue meter section, top to bottom: the series mark, the VU, the nameplate.
+            // The blue meter section, top to bottom: MC-2, the VU, the nameplate.
             const ImVec2 b0 = panel.P(Layout::blueSectionX0, top + 4), b1 = panel.P(Layout::blueSectionX1, bottom - 4);
             dl->AddRectFilledMultiColor(b0, b1, FetTheme::blueSectionTop, FetTheme::blueSectionTop,
                                         FetTheme::blueSectionBottom, FetTheme::blueSectionBottom);
@@ -2736,8 +2735,7 @@ private:
         else
         {
             drawFetRatioButtons(dl, Layout::blackRatioX, Layout::buttonsY);
-            panel.text(dl, meterCentre, top + 6, 20.0f, FetTheme::badgeInk, "FET 76", 0, true);
-            panel.text(dl, meterCentre, top + 28, 13.0f, FetTheme::badgeSeries, "REFERENCE SERIES", 0, true);
+            panel.text(dl, meterCentre, top + 18, 20.0f, FetTheme::badgeInk, "FET 76", 0, true);
             drawOptoMeter(dl, Layout::meterX, Layout::blackMeterY, Layout::meterW, Layout::meterH, reading,
                           meterScale);
             panel.text(dl, meterCentre, Layout::blackMeterY + Layout::meterH + 10, 20.0f, FetTheme::badgeInk,
@@ -3362,7 +3360,6 @@ private:
         // screw as Opto and FET, in the column right of the meter, level with the badge.
         constexpr float meterCentre = 0.5f * (Meter::x0 + Meter::x1);
         spacedText(dl, meterCentre, Layout::modelY, 20.0f, VcaTheme::badgeInk, "VCA 60", 0, 0.12f);
-        spacedText(dl, meterCentre, Layout::seriesY, 13.0f, kVcaInk, "REFERENCE SERIES", 0, 0.12f);
         spacedText(dl, meterCentre, Layout::badgeY, 20.0f, VcaTheme::badgeInk, "MC-2", 0, 0.12f);
         spacedText(dl, meterCentre, Layout::nameplateY, 16.0f, kVcaInk, "COMPRESSOR/LIMITER", 0, 0.12f);
         trimScrewKnob(dl, "vca_mix", P_MIX, Layout::mixX, Layout::mixY, Layout::mixRadius, "MIX", "%.0f", "%", true);
@@ -3850,7 +3847,7 @@ private:
                 dl->AddCircle(panel.P(x, y), 6.0f * s, BusTheme::screwRim, 24, s);
                 dl->AddLine(panel.P(x - 3, y + 3), panel.P(x + 3, y - 3), BusTheme::screwSlot, 1.4f * s);
             }
-        // The silk-screened frame, its top edge carrying the name over the meter and its bottom edge the series line
+        // The silk-screened frame, its top edge carrying the name over the meter and its bottom edge a second line
         // under the IN switch, each on a plate that breaks the line.
         dl->AddRect(panel.P(Layout::frameX0, Layout::frameY0), panel.P(Layout::frameX1, Layout::frameY1),
                     BusTheme::ink, 6 * s, 0, 1.8f * s);
@@ -3862,7 +3859,7 @@ private:
             panel.text(dl, Layout::columnX, y, size, BusTheme::ink, text, 0, true);
         };
         edgeLabel(Layout::titleY, 22.0f, "BUS COMPRESSOR");
-        edgeLabel(Layout::seriesY, 13.0f, "STEREO BUS COMPRESSION");
+        edgeLabel(Layout::footY, 13.0f, "STEREO BUS COMPRESSION");
 
         static constexpr duskdaf::VuTick ticks[] = {
             {0, "0", true}, {4, "4", true}, {8, "8", true},
@@ -4655,10 +4652,9 @@ private:
         for (float x : {0.5f * ear + 1.0f, width - 0.5f * ear - 1.0f})
             for (float y : {top + 20.0f, bottom - 21.0f})
                 drawOptoScrew(dl, x, y, 5.0f);
-        // The name at the legend size (16); MC-2, the series and the foot line are small print (13).
+        // The name at the legend size (16); MC-2 and the foot line are small print (13).
         duskdaf::spacedText(panel, dl, width * 0.5f, Layout::titleY, 16.0f, kModernText, title, 0, 0.12f);
         panel.text(dl, Layout::printX0, Layout::titleY + 2.0f, 13.0f, kDim, "MC-2", -1, true);
-        panel.text(dl, Layout::printX1, Layout::titleY + 2.0f, 13.0f, kDim, "PRECISION SERIES", 1, true);
         dl->AddLine(panel.P(Layout::printX0, Layout::ruleY), panel.P(Layout::printX1, Layout::ruleY),
                     ModernTheme::titleRule, s);
         if (description != nullptr)
