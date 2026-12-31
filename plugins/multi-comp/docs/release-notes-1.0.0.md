@@ -1,7 +1,7 @@
 # Multi-Comp 2 1.0.0 release notes
 
 The text below the divider is the release text. The tag message and the draft release are copies of it, so change it
-here first. This part above the divider is for the maintainer and is not published.
+here first. The tag message needs a title line of its own above the copy: the release workflow drops the first line. This part above the divider is for the maintainer and is not published.
 
 The builds tagged on December 20 (`78826fcf`) and December 24, 2026 (`659bc2af`) do not go public. The release review of
 December 29 found faults in them (milestone 4), and the next tag replaces both. #559 tracks the launch.

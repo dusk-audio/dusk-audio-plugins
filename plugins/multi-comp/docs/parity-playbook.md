@@ -188,9 +188,23 @@ A straddling interval remains unresolved. Report deadline misses separately.
 
 The six modeled modes have to cost no more than their references, in the same paired trials and with the same pass
 rule: a ceiling of 1.00× at every supported rate, mono and stereo, at 16 frames and at larger blocks, and at 1×, 2×
-and 4×. Give both sides the same settings. For Studio VCA, match Auto Release and use the attack value the reference
-reads back. Check burst levels and latency before accepting a comparison. Keep the cost of each trial, the absolute
-readings of Digital and Multiband, the missed deadlines and the confidence intervals.
+and 4×. The grid has 72 settings per mode: the six rates above, mono and stereo, 16 and 256 frames, and the three
+oversampling selections. Both sides use these controls. Knob positions are a share of the knob's travel, and everything
+else stays at its default.
+
+| Mode | Controls on both sides |
+|---|---|
+| Opto | Peak Reduction 60%, Gain 25%, Compress |
+| FET Black | Input 56.25%, Output 50%, Attack 50% and Release 50% (4.0 on both dials), 4:1 |
+| FET Blue | the same positions, 2:1 |
+| VCA | Threshold −27 dB, Compression 50.5%, Output 0 dB |
+| Bus | Threshold −15 dB, 4:1, Attack 10 ms, Release 0.3 s, Makeup 0 dB |
+| Studio VCA | Threshold −24 dB, 4:1, Attack 9.49 ms, Release 300 ms, Auto Release off |
+
+The Studio VCA attack is the value the reference reads back when its knob is set for 10 ms. With these controls the two
+output levels were within 0.8 dB of each other on December 19. Check burst levels and latency before accepting a
+comparison. Keep the cost of each trial, the absolute readings of Digital and Multiband, the missed deadlines and the
+confidence intervals.
 
 ## CPU measurement history
 
@@ -264,6 +278,10 @@ setting. No 95% interval reached its ceiling.
 | Multiband, lowest crossover at 20 and 40 Hz | 48 | worst 0.94× | 1.00× |
 | Digital, native setting | 1 | 0.076% of one core | 0.09% |
 | Digital, other settings | 71 | all pass | 1.05× the fixed baseline |
+
+The six modeled modes were a spot check there, not the full grid of 72 settings per mode: eight sets of controls of its
+own, with output gains that were not matched, at seven combinations of rate, block, channels and oversampling, each with
+bursts and with steady noise. The full grid has to pass on the AU of the next tag.
 
 The gate does not test Digital with steady noise. There the native setting costs 0.110% of one core, 3.5% less than
 the fixed baseline. Repeat the gate on the AU of the next tag.
