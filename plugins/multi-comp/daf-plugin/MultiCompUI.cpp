@@ -221,9 +221,10 @@ struct StudioVcaFaceplateLayout
 };
 
 // The Digital and Multiband faces on the 1120 x 380 canvas at the readability floor (canvas coordinates; a text y is
-// its top). Both carry the title row, the INPUT and OUTPUT meters at the rack's edges and the foot line; Digital puts
-// the gain reduction display, the side-chain high-pass and two rows of knobs between the meters, Multiband the band
-// meters and the selected band's knobs. A knob's name (16) and value (17) clear its ring of ticks (radius + 8).
+// its top). Both carry the title row and the INPUT and OUTPUT meters at the rack's edges. Digital puts the gain
+// reduction display, the side-chain high-pass and two rows of knobs between the meters, Multiband the band meters and
+// the selected band's knobs, with a foot line below. A knob's name (16) and value (17) clear its ring of ticks
+// (radius + 8).
 struct ModernFaceLayout
 {
     static constexpr float top = kFaceAreaTop + 1.0f, bottom = kDesignHeight - 2.0f;   // the rack
@@ -4630,7 +4631,7 @@ private:
 
     // Same full-width rack, mounting ears and printed lettering as the hardware faces.
     // Kept local to these two modes so their finish does not alter the reference panels.
-    void drawModernBody(ImDrawList* dl, const char* title, const char* description)
+    void drawModernBody(ImDrawList* dl, const char* title, const char* description = nullptr)
     {
         using Layout = multicompp::ui_detail::ModernFaceLayout;
         const float s = panel.scale();
@@ -4660,7 +4661,8 @@ private:
         panel.text(dl, Layout::printX1, Layout::titleY + 2.0f, 13.0f, kDim, "PRECISION SERIES", 1, true);
         dl->AddLine(panel.P(Layout::printX0, Layout::ruleY), panel.P(Layout::printX1, Layout::ruleY),
                     ModernTheme::titleRule, s);
-        duskdaf::spacedText(panel, dl, width * 0.5f, Layout::descriptionY, 13.0f, kDim, description, 0, 0.12f);
+        if (description != nullptr)
+            duskdaf::spacedText(panel, dl, width * 0.5f, Layout::descriptionY, 13.0f, kDim, description, 0, 0.12f);
     }
 
     // One LED of the INPUT/OUTPUT ladders (LEDMeter::drawLEDSegment).
@@ -5062,7 +5064,7 @@ private:
         const float s = panel.scale();
         const float dt = ImGui::GetIO().DeltaTime;
         using Layout = multicompp::ui_detail::ModernFaceLayout;
-        drawModernBody(dl, "DIGITAL COMPRESSOR", "PRECISION DYNAMICS");
+        drawModernBody(dl, "DIGITAL COMPRESSOR");
         drawLevelMeters(dl, dt);
         dl->AddLine(panel.P(Layout::digitalDividerX, Layout::vuTop), panel.P(Layout::digitalDividerX, Layout::captionBottom + 30.0f),
                     ModernTheme::sectionRule, s);
