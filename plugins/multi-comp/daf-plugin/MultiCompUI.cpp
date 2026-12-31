@@ -1011,6 +1011,9 @@ protected:
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+        // The root window has no padding, but the windows that open from it do: preset list, knob menus, save dialog,
+        // tooltips. In whole pixels: ImGui cuts a window's height to one, and a fraction left over costs a scrollbar.
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(9.0f * scale), std::round(7.0f * scale)));
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ImVec2(winW, winH), IM_COL32(21, 22, 25, 255));
@@ -1049,6 +1052,7 @@ protected:
         duskdaf::ResizeGripState grip;
         if (!drawerOpen && !kEmbedded)
             grip = panel.resizeGrip(dl, winW, winH, kDesignW, kDesignH, 1.0f);
+        ImGui::PopStyleVar();
         ImGui::End();
         if (drawerOpen)
         {
@@ -1145,6 +1149,7 @@ private:
     std::vector<UserPreset> userPresets;
     char saveBuf[64] = {};
     const char* saveProblem = nullptr;   // why the preset just asked for is not saved
+    bool saveFailed = false;             // in the frame before this one
 
     float value(uint32_t p) const { return values[p]; }
 
@@ -1493,7 +1498,10 @@ private:
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kHeaderGreen);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(40, 58, 27, 255));
         ImGui::PushStyleColor(ImGuiCol_Text, kText);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, FLT_MAX));
+        // The list gets the room under the box and scrolls. Taller, ImGui would move it up over the box.
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX,
+            std::max(1.0f, static_cast<float>(getHeight()) - panel.P(0.0f, bandY1).y
+                               - ImGui::GetStyle().DisplaySafeAreaPadding.y - 1.0f)));
         // The names are drawn apart from the box and the list's rows: ImGui ends a label at "##", which a preset's name
         // may hold.
         const ImVec2 box = ImGui::GetCursorScreenPos(), padding = ImGui::GetStyle().FramePadding;
@@ -1522,7 +1530,9 @@ private:
                 {
                     ImGui::PushID(static_cast<int>(i));
                     const auto& preset = userPresets[i];
-                    const bool chosen = ImGui::Selectable("##name", currentPreset < 0 && preset.path == currentUserPath);
+                    const bool selected = currentPreset < 0 && preset.path == currentUserPath;
+                    const bool chosen = ImGui::Selectable("##name", selected);
+                    if (selected) ImGui::SetItemDefaultFocus();
                     ImGui::SameLine(0.0f, 0.0f);
                     ImGui::TextUnformatted(preset.name.c_str());
                     ImGui::PopID();
@@ -1551,6 +1561,7 @@ private:
     void drawSaveModal()
     {
         ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(26, 26, 28, 255));
+        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, kPanelRaised);
         ImGui::PushStyleColor(ImGuiCol_Text, kText);
         ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(90, 90, 94, 255));
         ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(40, 40, 43, 255));
@@ -1567,7 +1578,10 @@ private:
                 saveProblem = nullptr;
             ImGui::TextUnformatted("Preset name");
             ImGui::SetNextItemWidth(260.0f * panel.scale());
-            if (appearing) ImGui::SetKeyboardFocusHere();
+            // Enter lets go of the field. After a save that failed it takes the keys again, or the next name typed would
+            // go to the host.
+            if (appearing || saveFailed) ImGui::SetKeyboardFocusHere();
+            saveFailed = false;
             const bool enter = ImGui::InputText(
                 "##mc_savename", saveBuf, sizeof(saveBuf),
                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
@@ -1585,6 +1599,7 @@ private:
                 }
                 else
                     saveProblem = "Could not save. Try a different name, or check\nthat the preset folder can be written to.";
+                saveFailed = saveProblem != nullptr;
             }
             if (saveProblem != nullptr)
                 ImGui::TextColored(ImVec4(0.90f, 0.42f, 0.35f, 1.0f), "%s", saveProblem);
@@ -1595,7 +1610,7 @@ private:
             }
             ImGui::EndPopup();
         }
-        ImGui::PopStyleColor(9);
+        ImGui::PopStyleColor(10);
     }
 
     // The arrows step through the factory presets and stop at the ends. A user preset comes after them, as in the list:
