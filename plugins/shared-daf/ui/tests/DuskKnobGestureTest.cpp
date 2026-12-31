@@ -3,6 +3,7 @@
 #include "../DuskImGuiWidgets.hpp"
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 struct Host final : duskdaf::ParamHost
 {
@@ -384,6 +385,85 @@ int main()
                   "the knob takes a press after the keys");
         }
         ImGui::DestroyContext();
+    }
+
+    // The wheel on a stepped knob: whole steps as before, fractions of a step added up. The rest ends with the gesture (a
+    // second's pause, another knob), survives a finger that trembles, and does not take a step back that came early.
+    {
+        ImGui::CreateContext();
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = ImVec2(400, 300);
+        io.DeltaTime = 1.0f / 60.0f;
+        unsigned char* pixels; int width, height;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+        Host host;
+        duskdaf::DuskPanel panel;
+        float left = 0.0f, right = 0.0f;
+        const auto frame = [&] {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(ImVec2(400, 300));
+            ImGui::Begin("wheel", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+                | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse);
+            panel.begin(1.0f, ImVec2(0, 0), ImGui::GetFont(), &host);
+            panel.knob("left", 0, 0, 10, 100, 100, 30, left, 0, true);
+            panel.knob("right", 1, 0, 10, 250, 100, 30, right, 0, true);
+            ImGui::End();
+            ImGui::Render();
+        };
+        const auto wheel = [&](float x, float amount, int events) {
+            io.AddMousePosEvent(x, 100); frame();
+            for (int i = 0; i < events; ++i) { io.AddMouseWheelEvent(0, amount); frame(); }
+        };
+        frame();
+        wheel(100, 1.0f, 3);
+        check(left == 3.0f && host.edits == 3, "three whole wheel steps move a stepped knob three steps");
+        wheel(100, 0.05f, 60);
+        check(left == 6.0f && host.edits == 6, "sixty twentieths of a step move it three more");
+        const auto pause = [&] { for (int i = 0; i < 90; ++i) frame(); };
+        pause();
+        wheel(100, 0.05f, 9);
+        check(left == 6.0f, "under half a step moves nothing");
+        wheel(100, -0.02f, 1); wheel(100, 0.05f, 2);
+        check(left == 7.0f, "a finger that trembles does not start the scroll again");
+        wheel(100, -0.1f, 1);
+        check(left == 7.0f, "a step that came after half of it is not taken back at the turn");
+        pause();
+        wheel(100, 1.3f, 1); wheel(100, -1.0f, 1);
+        check(left == 7.0f && host.edits == 9, "a whole notch back moves the knob, whatever is left of the last one");
+        wheel(100, 1.0f, 1); wheel(100, -1.7f, 1);
+        const float before = left;
+        wheel(100, 0.1f, 1);
+        check(before == 6.0f && left == 6.0f, "an event never moves the knob against its direction");
+        pause();
+        wheel(100, 0.2f, 10); wheel(100, -0.2f, 5);
+        check(left == 7.0f, "a notch sent in five parts counts as one, both ways");
+        pause();
+        wheel(100, 0.05f, 9); wheel(250, 0.05f, 9);
+        check(left == 7.0f && right == 0.0f, "one knob's left-over does not count on another");
+        pause();
+        wheel(250, 0.05f, 9);
+        check(right == 0.0f, "a left-over ends when the wheel pauses");
+        wheel(250, 0.05f, 2);
+        check(right == 1.0f && host.begins == host.ends && host.begins == host.edits,
+              "half a step rounds to one, with one host gesture for each step");
+        ImGui::DestroyContext();
+    }
+
+    // A value just under zero is not printed with a sign.
+    struct Printed { const char* text; bool plus; const char* wanted; };
+    const Printed prints[] = {{"-0.0", false, "0.0"}, {"-0.00 dB", false, "0.00 dB"}, {"-0", false, "0"},
+                              {"-0,0", false, "0,0"}, {"-0.0", true, "+0.0"}, {"-0.1", false, "-0.1"},
+                              {"-0.01 dB", true, "-0.01 dB"}, {"-10.0", false, "-10.0"}, {"0.0", false, "0.0"},
+                              {"-inf", false, "-inf"}, {"-", false, "-"}, {"", false, ""}};
+    for (const auto& [text, plus, wanted] : prints)
+    {
+        char printed[16];
+        std::snprintf(printed, sizeof(printed), "%s", text);
+        duskdaf::dropNegativeZero(printed, plus);
+        std::printf("\"%s\" -> \"%s\"\n", text, printed);
+        check(std::strcmp(printed, wanted) == 0, "a printed zero carries no minus sign");
     }
     return failures ? 1 : 0;
 }

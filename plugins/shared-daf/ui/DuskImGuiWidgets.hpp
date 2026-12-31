@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>   // std::swap (RealFFT::transform) — don't rely on transitive headers
 #include <vector>
@@ -56,6 +57,17 @@ inline int dragDecimalPlaces(float fineStep, const char* fmt) noexcept
     int fine = static_cast<int>(std::ceil(-std::log10(fineStep)));
     fine = std::clamp(fine, 0, 4);
     return std::max(resting, fine);
+}
+
+// A value just under zero prints as "-0.0 dB": take the sign off, whatever the number of decimals. A format that signs
+// every value ("%+.1f") prints zero with a plus.
+inline void dropNegativeZero(char* text, bool plusSign = false) noexcept
+{
+    if (text[0] != '-' || text[1] < '0' || text[1] > '9') return;
+    for (const char* p = text + 1; (*p >= '0' && *p <= '9') || *p == '.' || *p == ','; ++p)
+        if (*p >= '1' && *p <= '9') return;
+    if (plusSign) text[0] = '+';
+    else std::memmove(text, text + 1, std::strlen(text));
 }
 
 inline float dragKnobCoordinate(float value, float mouseDeltaY,
@@ -655,7 +667,7 @@ public:
                     const float wheelStep = ImGui::GetIO().KeyShift
                         ? dragRange * 0.004f : dragRange * 0.02f;
                     const float wheelFrom = dragCoordinateOf(value);
-                    float wheelValue = wheelFrom + wheel * (stepped ? 1.0f : wheelStep);
+                    float wheelValue = wheelFrom + (stepped ? wheelSteps(item, wheel) : wheel * wheelStep);
                     wheelValue = wheelValue < dragMinimum ? dragMinimum
                         : (wheelValue > dragMaximum ? dragMaximum : wheelValue);
                     if (stepped && dragInDisplayDomain) wheelValue = std::round(wheelValue);
@@ -824,7 +836,7 @@ public:
                     std::snprintf(num, sizeof(num), fmt, displayValue(value));
                 else
                 {
-                    bool plus = false; for (const char* p = fmt; *p; ++p) if (*p == '+') { plus = true; break; }
+                    const bool plus = std::strchr(fmt, '+') != nullptr;
                     char f2[8]; std::snprintf(f2, sizeof(f2), plus ? "%%+.%df" : "%%.%df", d);
                     std::snprintf(num, sizeof(num), f2, displayValue(value));
                 }
@@ -832,7 +844,10 @@ public:
             else   // hovering only -> value at resting precision
                 std::snprintf(num, sizeof(num), fmt, displayValue(value));
             if (overrideText == nullptr && !showName)
+            {
+                dropNegativeZero(num, std::strchr(fmt, '+') != nullptr);
                 std::snprintf(buf, sizeof(buf), "%s%s", num, suffix);
+            }
             valueBubble(cx, cy, radius, buf);
         }
         if (persistent && valueEditId_ != id)
@@ -843,6 +858,7 @@ public:
             else
             {
                 std::snprintf(num, sizeof(num), fmt, displayValue(value));
+                dropNegativeZero(num, std::strchr(fmt, '+') != nullptr);
                 std::snprintf(buf, sizeof(buf), "%s%s", num, suffix);
             }
             // Brighten the resting readout while the knob is active so the live
@@ -1044,6 +1060,30 @@ private:
             startValueEdit(std::move(next), valueEditPendingSeed_);
         }
     }
+
+    // The whole steps a stepped knob moves for a wheel event. A touchpad moved slowly sends fractions of a step, and
+    // rounded one by one they never reach the next: add them up over a gesture, which ends at another knob or with a
+    // second's pause. Half a step is enough for the next one, but only a whole one goes back, so a finger that trembles
+    // just after a step does not move the knob to and fro. A whole notch always moves the knob.
+    float wheelSteps(ImGuiID item, float wheel) noexcept
+    {
+        const double now = ImGui::GetTime();
+        if (item != wheelItem_ || now - wheelTime_ > 1.0) wheelRest_ = wheelLastStep_ = 0.0f;
+        wheelItem_ = item;
+        wheelTime_ = now;
+        if (std::fabs(wheel) >= 1.0f && wheel * wheelRest_ < 0.0f) wheelRest_ = 0.0f;
+        wheelRest_ += wheel;
+        const bool back = wheelRest_ * wheelLastStep_ < 0.0f;
+        const float steps = back && std::fabs(wheelRest_) < 0.999f ? 0.0f : std::round(wheelRest_);   // a sum of floats
+        wheelRest_ -= steps;
+        if (steps != 0.0f) wheelLastStep_ = steps;
+        return steps;
+    }
+    ImGuiID     wheelItem_ = 0;
+    double      wheelTime_ = 0.0;
+    float       wheelRest_ = 0.0f;       // scrolled and not yet moved, or moved ahead of the scroll
+    float       wheelLastStep_ = 0.0f;   // of this gesture: its sign is the way the knob last went
+
     ImGuiID     pressedItem_ = 0;        // the knob the button went down on, while ImGui keeps it active
     bool        modResetActive_ = false; // that press reset the knob, so it drags nothing
 };
