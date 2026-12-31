@@ -667,7 +667,8 @@ public:
                     const float wheelStep = ImGui::GetIO().KeyShift
                         ? dragRange * 0.004f : dragRange * 0.02f;
                     const float wheelFrom = dragCoordinateOf(value);
-                    float wheelValue = wheelFrom + (stepped ? wheelSteps(item, wheel) : wheel * wheelStep);
+                    const float steps = wheelSteps(item, wheel);   // asked for every knob: another one ends the gesture
+                    float wheelValue = wheelFrom + (stepped ? steps : wheel * wheelStep);
                     wheelValue = wheelValue < dragMinimum ? dragMinimum
                         : (wheelValue > dragMaximum ? dragMaximum : wheelValue);
                     if (stepped && dragInDisplayDomain) wheelValue = std::round(wheelValue);
@@ -1064,14 +1065,16 @@ private:
     // The whole steps a stepped knob moves for a wheel event. A touchpad moved slowly sends fractions of a step, and
     // rounded one by one they never reach the next: add them up over a gesture, which ends at another knob or with a
     // second's pause. Half a step is enough for the next one, but only a whole one goes back, so a finger that trembles
-    // just after a step does not move the knob to and fro. A whole notch always moves the knob.
+    // just after a step does not move the knob to and fro. A whole notch is one step, whatever is left over: it drops
+    // what was scrolled before the turn, and a turn that was held back.
     float wheelSteps(ImGuiID item, float wheel) noexcept
     {
         const double now = ImGui::GetTime();
         if (item != wheelItem_ || now - wheelTime_ > 1.0) wheelRest_ = wheelLastStep_ = 0.0f;
         wheelItem_ = item;
         wheelTime_ = now;
-        if (std::fabs(wheel) >= 1.0f && wheel * wheelRest_ < 0.0f) wheelRest_ = 0.0f;
+        if (std::fabs(wheel) >= 1.0f && (wheel * wheelLastStep_ < 0.0f || std::fabs(wheelRest_) > 0.499f))
+            wheelRest_ = 0.0f;
         wheelRest_ += wheel;
         const bool back = wheelRest_ * wheelLastStep_ < 0.0f;
         const float steps = back && std::fabs(wheelRest_) < 0.999f ? 0.0f : std::round(wheelRest_);   // a sum of floats

@@ -399,7 +399,7 @@ int main()
         io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
         Host host;
         duskdaf::DuskPanel panel;
-        float left = 0.0f, right = 0.0f;
+        float left = 0.0f, right = 0.0f, smooth = 0.5f;
         const auto frame = [&] {
             ImGui::NewFrame();
             ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -409,6 +409,7 @@ int main()
             panel.begin(1.0f, ImVec2(0, 0), ImGui::GetFont(), &host);
             panel.knob("left", 0, 0, 10, 100, 100, 30, left, 0, true);
             panel.knob("right", 1, 0, 10, 250, 100, 30, right, 0, true);
+            panel.knob("smooth", 2, 0, 1, 350, 100, 30, smooth, 0);
             ImGui::End();
             ImGui::Render();
         };
@@ -437,8 +438,17 @@ int main()
         wheel(100, 0.1f, 1);
         check(before == 6.0f && left == 6.0f, "an event never moves the knob against its direction");
         pause();
+        wheel(100, 1.0f, 1); wheel(100, -0.6f, 1); wheel(100, -1.0f, 1);
+        check(left == 6.0f, "a whole notch after a turn that was held back is one step");
+        wheel(100, 0.6f, 1); wheel(100, -1.0f, 1);
+        check(left == 5.0f, "a whole notch the same way as before is one step too");
+        wheel(100, 1.0f, 1);
+        pause();
         wheel(100, 0.2f, 10); wheel(100, -0.2f, 5);
         check(left == 7.0f, "a notch sent in five parts counts as one, both ways");
+        pause();
+        wheel(100, 0.4f, 1); wheel(350, 1.0f, 1); wheel(100, 0.2f, 1);
+        check(left == 7.0f && smooth > 0.5f, "a knob without steps ends the gesture as well");
         pause();
         wheel(100, 0.05f, 9); wheel(250, 0.05f, 9);
         check(left == 7.0f && right == 0.0f, "one knob's left-over does not count on another");
