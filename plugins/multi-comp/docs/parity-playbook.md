@@ -136,7 +136,7 @@ Device specs (AU paths, parameter names, MC-2 mode and control indices, measured
 `references.py`; add a reference there, nowhere else. Candidates of every mode go through `lab.py` (full DSP from
 a patched core copy, byte-exact baseline check).
 
-## CPU gate for the original modes (#519, December 19, 2026)
+## CPU gate (#519, December 19, 2026)
 
 Digital's approved native target is approximately 0.07–0.09% of one core
 at 48 kHz, stereo, 256 frames and 1× on the arm64 benchmark machine.
@@ -185,6 +185,12 @@ repeat with 51 if the interval reaches or exceeds the ceiling or either
 side misses a deadline. Pass when the upper bound is
 at or below the ceiling. A confirmed lower bound above the ceiling fails.
 A straddling interval remains unresolved. Report deadline misses separately.
+
+The six modeled modes have to cost no more than their references, in the same paired trials and with the same pass
+rule: a ceiling of 1.00× at every supported rate, mono and stereo, at 16 frames and at larger blocks, and at 1×, 2×
+and 4×. Give both sides the same settings. For Studio VCA, match Auto Release and use the attack value the reference
+reads back. Check burst levels and latency before accepting a comparison. Keep the cost of each trial, the absolute
+readings of Digital and Multiband, the missed deadlines and the confidence intervals.
 
 ## CPU measurement history
 
@@ -247,6 +253,20 @@ bound was 1.0494×. Final trials recorded 7 and 28 wall-clock deadline misses
 respectively, all at 16 frames. The older #516 package failed both controls
 at 48 kHz stereo and 256 frames, with 0.3324% at 1× and a 4.3828× ratio
 at 4×. Repeat the full comparison on the tag-built AU before publication.
+
+On December 29 the gate ran on the AU of the December 24 build (`659bc2af`), with 11 or more alternating pairs per
+setting. No 95% interval reached its ceiling.
+
+| Mode | Settings | Result | Ceiling |
+|---|---|---|---|
+| Six modeled modes, steady noise included | 112 | worst 0.87× the reference | 1.00× |
+| Multiband | 48 | worst 0.84× | 1.00× |
+| Multiband, lowest crossover at 20 and 40 Hz | 48 | worst 0.94× | 1.00× |
+| Digital, native setting | 1 | 0.076% of one core | 0.09% |
+| Digital, other settings | 71 | all pass | 1.05× the fixed baseline |
+
+The gate does not test Digital with steady noise. There the native setting costs 0.110% of one core, 3.5% less than
+the fixed baseline. Repeat the gate on the AU of the next tag.
 
 ## Per-mode starting state
 

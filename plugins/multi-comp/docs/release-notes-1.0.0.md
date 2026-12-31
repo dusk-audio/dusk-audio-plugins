@@ -1,16 +1,14 @@
 # Multi-Comp 2 1.0.0 release notes
 
-**Candidate review, December 24, 2026.** The build tagged on December 20 (`78826fcf`) stays private. The candidate that
-replaces it rebuilds Opto, FET Black, FET Blue, VCA and Bus and carries the fixes listed below the divider. Every
-reading in the checklist that is dated before December 24 was taken on an older build, so repeat each check on the
-tag-built archives. Release approval is pending.
+The text below the divider is the release text. The tag message and the draft release are copies of it, so change it
+here first. This part above the divider is for the maintainer and is not published.
 
-Before tagging, confirm the framework revision again, stage the rebuilt manual PDF
-on the website branch used for packaging (#517) and clear the CPU gate for all eight
-modes (#519). During early access, complete #520 on the tag-built archives. Record
-the resolved framework revision, verify all four checksums and bundled manuals,
-and test session restore and editor reopen on each platform. Publish only the text
-below the divider after sign-off.
+The builds tagged on December 20 (`78826fcf`) and December 24, 2026 (`659bc2af`) do not go public. The release review of
+December 29 found faults in them (milestone 4), and the next tag replaces both. #559 tracks the launch.
+
+Before tagging, confirm the framework revision, stage the rebuilt manual PDF on the website branch used for packaging
+and check that no blocker of the milestone is open. Then go through the checklist below on the tag-built archives.
+Results of older builds do not count. They are in the issues named here and in the history of this file.
 
 ### Publication approval
 
@@ -46,93 +44,45 @@ website publication process.
 
 ### Verification checklist
 
-- Keep the live page hidden through early access. Website PR #52 merged as `3499987` (#473).
-  The merged site passed both visibility checks and the four-platform download check in a release preview.
-  Leave `published: false` in `_plugins/multi-comp-2.md`. The website enables the page when the catalog
-  marks the plugin released. Set the page and catalog versions, mark the entry released and featured,
-  add the dated changelog and build the manual PDF. Check both Multi-Comp pages
+- Keep the live page hidden through early access. Leave `published: false` in `_plugins/multi-comp-2.md`.
+  The website enables the page when the catalog marks the plugin released. Set the page and catalog versions,
+  mark the entry released and featured, add the dated changelog and build the manual PDF. Check both Multi-Comp pages
   in the generated site, including `_site/plugins/multi-comp-2/index.html`, its screenshot, manual, install
   paths and four download links. After a clean Jekyll build, run
   `sh plugins/multi-comp/tests/check_release_site.sh "$DUSK_WEBSITE_REPO/_site"` from the plugins repo.
   Download all four tag-built ZIPs and `SHA256SUMS` into an empty directory.
   Run `python3 plugins/multi-comp/tests/check_release_archives.py "$DOWNLOADS" "$DUSK_WEBSITE_REPO/assets/manuals/multi-comp-2-manual.pdf"`
-  against the staged PDF. Verify signatures and host behavior separately.
-  Rehearsals with PR packages cannot clear #520.
+  against the staged PDF. It does not look at signatures, so run `codesign --verify --deep --strict` on the extracted
+  AU, VST3 and CLAP bundles and on the library inside the LV2 folder. Verify host behavior separately.
+  Rehearsals with packages of a pull request do not count.
+- Check that every Windows binary needs no C++ runtime redistributable (#539). CI does this on the package. Install the
+  package on a PC that never had the redistributable, and use both formats with their editors there (#542).
+- Use the x64 and arm64 Linux packages with their editors in a host (#552), and the AU in an AU host (#553).
+- Follow the steps for unsigned downloads once on each system, with a copy downloaded in a browser (#541, #549).
 - For each extracted package, run `MultiCompSessionRestoreTest --vst3 "$VST3_BINARY"`
   and `MultiCompSessionRestoreTest --clap "$CLAP_BINARY"` from the test build.
   Pass the executable inside each bundle, or the single CLAP file where applicable.
   On macOS also run `MultiCompAUTest "$AU_BINARY"` and
   `MultiCompSessionRestoreTest --au "$AU_BINARY"`. Check the printed AU path.
   Omitting the argument to `MultiCompAUTest` tests the local build.
-  Repeat the session checks with `arch -x86_64` and run
-  `bash plugins/multi-comp/tests/check_macos_classes.sh "$AU_BINARY" "$CLAP_BINARY" "$VST3_BINARY" "$LV2_BINARY"`
-  from the repository. Open each format in a host, save a project and reopen its editor.
-- In REAPER, compare the first and repeated active CLAP and VST3 bounces against the expected render,
-  including startup timing and audio with both Digital lookaheads at 10 ms. Resolve the startup differences
-  in #492 or record an explicit waiver before publication. Bring source media online before each bounce
-  and check for nonzero audio. On #497 with DAF #150, REAPER 7.61 on macOS arm64 at 48 kHz and
-  a 256-frame device block reported 1,033 samples for Digital and 553 for Multiband before and
-  after all 24 renders. Previously VST3 showed 73 before the first Digital bounce. Three active
-  Digital bounces per format matched the reference sample for sample. All six active Multiband
-  bounces matched each other, with the first sample above 0.00001 at index 1. All twelve
-  host-bypassed bounces matched the input within 0.00000006 peak. Recheck live playback on the
-  release candidate. At 512 frames both formats aligned with dry on first and repeated Digital starts.
-  Verify the loaded binaries against the build before accepting the results. A custom search
-  path can still select an older installed CLAP with the same ID.
-  On December 18, the #516 packages aligned at sample 2 on six live starts with
-  a 20 ms control at sample 962.
-  The six active and six bypassed offline bounces matched their respective earlier renders
-  sample for sample. All 24 latency readings were 1,033 samples.
-- Run `MultiCompMacClassNames` on the release binaries and reopen a project with both CLAP and VST3
-  editors (#495). With DAF 6eb119dd, AU, CLAP, VST3 and LV2 had no shared Objective-C class names
-  on either arm64 or x86_64. In REAPER 7.61 on arm64, the seven duplicate class warnings disappeared
-  in both load orders. Each editor stayed open when the other closed, including after project reload.
-- Recheck the mono AU sidechain in Logic (#487). In Logic Pro 13.0.1 at 48 kHz, MC-2 and Apple's
-  Platinum Digital both responded to the left side alone when keyed directly from a stereo track.
-  On a prepared mono mix of that key, the left-only and right-only sections matched within 0.001 dB
-  in SC Listen and under Digital compression. Save with SC Listen on, reopen with a silent
-  key and verify silence from the first sample. Repeat with Listen off and check the program.
-  In the 48 kHz mono project, undoing a region bounce and bouncing again could drop the
-  opening 2,048 samples even with the insert bypassed. Another external AU also lost the
-  start on rebounce. Reopen the saved project for an independent first-bounce comparison.
-- Recheck VST3 teardown on the release build (#490). With DAF d39dd775, REAPER 7.61 on macOS arm64
-  completed 256 insertions and removals with another instance open, including 32 editor cycles, with
-  zero reference count warnings. A separate instrumented run recorded 16 timer registrations, 309
-  callbacks and 16 removals. No callbacks occurred outside the registration intervals. With both
-  DAF #148 and #149 applied, pluginval level 8 passed and teardown warnings fell from four to zero.
-- Recheck all four `MultiCompParity` groups on the release binaries (#474, #502).
-  The December 19 build failed none of their assertions. The December 24 candidate fails 3, one on Opto and two on
-  FET Black, while its error on music is several times smaller. The bounds stay as they were. The playbook lists the
-  three with their size; a fourth, or a larger one, needs a look before the release.
-  Keep timing and phase errors separate from the 1 dB level target.
-  Keep historical audit counts separate from candidate results. The in-tree tests
-  cover a different set of signals and settings.
-- Require CPU parity with the corresponding reference at every supported rate and setting
-  for the six modeled modes and Multiband. For Digital (#519) require at most 0.09%
-  of one core at 48 kHz stereo with 256 frames and 1× on the benchmark machine.
-  Elsewhere require at most 1.05× the fixed December 19 Digital build in paired
-  trials. Use the system single-band AU only for context. Follow the playbook for
-  the baseline hash, 51-pair retests and confidence intervals.
-  Compare paired trials after warmup, including mono and stereo, 16-frame and larger blocks,
-  and 1×, 2× and 4× at each rate. Check missed deadlines as well as median CPU.
-  For Studio VCA, match Auto Release and use the attack value the reference reads back.
-  Check burst levels and latency before accepting a comparison. See the playbook for the
-  original modes. The December 18 sweep covered six modeled modes only. On December 19
-  Digital and Multiband exceeded the ceiling in all 144 comparisons on the #516 AU.
-  At 4× and 16 frames, 51 paired stereo trials per mode also left Bus at 192 kHz
-  and Opto and FET Black at 48 kHz unresolved. Each 95% interval included 1.00×.
-  On the local follow-up build, the same 51-pair checks gave Bus 0.9823×,
-  Opto 0.9827× and FET Black 0.9848×, with all three upper bounds below 1.00×.
-  On the clean December 19 rebuild, Digital and Multiband each passed 72/72 settings.
-  Digital used 0.0803% of one core at the native setting. Its largest upper bound
-  elsewhere was 1.0465× against the fixed baseline. Multiband's worst median was
-  0.907×. At 16 frames, the retained runs included 5 wall-clock deadline misses
-  for Digital against 4 for the baseline, and 2 for Multiband against 21 for
-  the reference. In the three modeled 51-pair retests the upper bounds were
-  0.9872× for Bus, 0.9986× for Opto and 0.9886× for FET Black. Bus recorded
-  22 missed deadlines against 62 for the reference. Repeat on the release AU,
-  especially these narrow margins. Retain per-trial costs, absolute readings
-  for both original modes, missed deadlines and confidence intervals.
+  Repeat the session checks with `arch -x86_64`.
+- On macOS run `bash plugins/multi-comp/tests/check_macos_classes.sh "$AU_BINARY" "$CLAP_BINARY" "$VST3_BINARY" "$LV2_BINARY"`
+  from the repository. Then open the CLAP and the VST3 editor in one host, close each while the other stays open, and
+  reopen the project (#495).
+- Open each format in a host, save a project and reopen its editor. Check that the host loaded this build: a custom
+  search path can still select an older installed CLAP with the same ID, and the panel behind the title shows the build.
+- With both Digital lookaheads at 10 ms, compare the first and the repeated active CLAP and VST3 bounces with the
+  expected render (#492). At 48 kHz the host has to show 1,033 samples of latency for Digital and 553 for Multiband from
+  the first bounce on. Repeated bounces are identical, both formats are identical, and a bypassed bounce equals the
+  input. Bring the source media online first and check for nonzero audio. Check a live start as well.
+- On a mono AU track, key from a stereo source and from a mono mix of it (#487). Save with SC Listen on, reopen with a
+  silent key and verify silence from the first sample. Repeat with Listen off and check the program.
+- Insert and remove the VST3 repeatedly with another instance open, and look for reference count warnings (#490).
+- Run all four `MultiCompParity` groups on the release binaries (#474, #502). Three assertions fail, one on Opto and two
+  on FET Black. The bounds stay as they were. The playbook lists the three with their size. A fourth, or a larger one,
+  needs a look before the release. Keep timing and phase errors separate from the 1 dB level target.
+- Run the CPU gate for all eight modes on the release AU (#519). The playbook has the workloads, the ceilings and the
+  results of the December 24 build to compare with.
 
 ---
 
@@ -170,8 +120,24 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
 - **FET BLACK's TRANSIENT** eases the reduction only. It no longer deepens it after a hit or ripples on low notes.
 - **DIGITAL and MULTIBAND** no longer clip above full scale, and DIGITAL reads its key alike in every channel layout at
   2X and 4X. DRIVE HARD no longer gets quieter past full scale.
-- **Typing and right-clicking.** Knobs take text such as "-18 dB", "8:1" or a decimal comma, and a right click during a
-  drag no longer leaves automation recording open. The preset list refreshes when it opens.
+- **Windows without extra downloads.** The plug-in no longer needs the C++ runtime redistributable. Without it,
+  earlier builds did not load.
+- **The keyboard stays with the host.** After a knob was used, an arrow key and then Space set it to its maximum. The
+  editor now takes keys only while you type a value or a name or have a list or a menu open, and Escape while the
+  settings drawer is open.
+- **Typing, resetting and scrolling.** Every knob takes text with its own unit, such as "-18 dB" or "8:1", and a decimal
+  comma. A refused text shows one that works. Cmd-click on macOS resets a control, as Option-click does. Slow scrolling
+  on a touchpad now moves the stepped knobs too. A right click during a drag, or closing the VST3 editor during one, no
+  longer leaves automation recording open.
+- **Presets.** The preset list refreshes when it opens. On Windows, presets can be saved when the name of your account
+  has letters that the system's language does not use, and a preset file with such a name no longer breaks the list. A
+  name with "##" in it is shown whole. From a preset of your own, the arrows beside the list no longer jump to the first
+  factory preset.
+- **Meters fall when the host stops.** Needles and level meters no longer stand still at the last reading.
+- **Readouts.** FET INPUT no longer shows its scale in dB while you drag it, and tiny negative values no longer read
+  "-0.0 dB".
+- **Crash log and build number.** The panel behind the title opens the folder with the crash log and shows the exact
+  build. Include both when you report a problem.
 - **LV2 hosts with small event buffers** no longer print a line every block.
 - **CLAP and AU reset.** A host reset clears the compressor and delay lines in place. CLAP no longer
   asks the host to restart the plug-in at the beginning of a bounce.
@@ -189,7 +155,7 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
   Digital and Multiband; and FET Black's Threshold, Transient and Curve. A setting the current mode does not use
   stays in place, greyed out. Choosing a mode closes the drawer.
 - **Every face laid out again, for reading.** All eight faces are redrawn inside the same 1120 x 380 window, so that
-  at that size every control legend is at least 16 px and every value 17 px. They draw in Barlow Condensed, now
+  at that size every control legend is at least 16 px and every value 17 px. They draw in a condensed typeface, now
   built into the plugin, so they look the same on every system. The header has a mode row of its own: the eight
   modes, AUTO MAKEUP, BYPASS and SETTINGS. FET Blue takes its reference unit's arrangement, with Headroom above Mix
   between Input and Output, and the VCA meter keys read INPUT, OUTPUT and GR. The save-preset dialog, typed values,
@@ -205,17 +171,16 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
   changes too, and the plugin reports the new latency only once the new delay is in place. A preset or INIT that
   changes the mode and a Lookahead together no longer steps the output.
 - **AU hosts follow latency changes.** The AU version now tells the host when Lookahead changes the latency, so
-  hosts that listen for it, Logic among them, no longer keep the old delay compensation until the project is
-  reopened.
+  hosts that listen for it no longer keep the old delay compensation until the project is reopened.
 - **AU input changes during playback.** When the host changes the plugin's inputs while audio runs (connecting a
   sidechain during playback, for example), the AU version plays silence for that moment instead of processing while
   its inputs change.
 - **A session saved bypassed starts bypassed.** It used to play about 30 ms of processed audio each time the host
   activated it, and at the start of every bounce.
-- **Host text in every language setting.** Hosts that follow a comma-decimal language setting (Qt and GTK hosts on
-  Linux do) showed values such as "0,20 ms" or "8, kHz" and could not read their own text back. Host text now always
-  uses a decimal point. The FET Black and Bus ratios no longer read "4:1 :1" in VST3 hosts, and the Bus Headroom
-  steps carry their unit ("4 dB" to "28 dB").
+- **Host text in every language setting.** Hosts that follow a comma-decimal language setting showed values such as
+  "0,20 ms" or "8, kHz" and could not read their own text back. Host text now always uses a decimal point. The FET
+  Black and Bus ratios no longer read "4:1 :1" in VST3 hosts, and the Bus Headroom steps carry their unit ("4 dB" to
+  "28 dB").
 - **Cleaner automation.** The Opto and FET meter buttons write only what a press changes: a press on the lit button
   used to record an undo step or an automation point, and the FET row rewrote Bypass on every press. A knob that
   automation makes inapplicable while you hold it (Auto Makeup or the external key switching on) stops writing at
@@ -271,16 +236,16 @@ furthest off. The typical reading is the median.
 
 #### Other known issues
 
-- **Rapid playback restarts.** In REAPER 7.61 at 48 kHz with a 512-sample block, Digital
+- **Rapid playback restarts.** In one host at 48 kHz with a 512-sample block, Digital
   started in sync with the dry track on all six starts. On two restarts the VST3 peak
   was up to 0.012 dB lower than the CLAP peak. All 12 offline bounces matched their
   respective earlier renders sample for sample.
-- **Bouncing a mono region again after undo.** In Logic Pro 13.0.1 at 48 kHz, the
+- **Bouncing a mono region again after undo.** In one AU host at 48 kHz, the
   second bounce could lose the first 2,048 samples (about 43 ms), even with the
   insert bypassed. This also happened with another AU. Reopen the saved project
   and check the start of the first bounce before using it.
 
-- **Logic Pro mono sidechain.** On a mono track, a stereo key selected directly in Logic can drive
+- **Mono sidechain.** On a mono track, a stereo key selected directly in some hosts can drive
   the compressor from the left channel alone. To use both sides, sum the key to mono before routing
   it and check the result with SC Listen.
 
@@ -303,5 +268,6 @@ furthest off. The typical reading is the median.
 
 ### Feedback
 
-Report anything that sounds or reads off on GitHub, with the mode, the settings and the material: "FET Blue, 8:1,
-fastest Release, on a snare, the gain comes back slower than I expect" is the kind of note that can be acted on.
+Report anything that sounds or reads off in the issue tracker, with the mode, the settings and the material: "FET
+Blue, 8:1, fastest Release, on a snare, the gain comes back slower than I expect" is the kind of note that can be
+acted on.

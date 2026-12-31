@@ -2,7 +2,7 @@
 slug: multi-comp-2
 title: Multi-Comp 2
 version: 1.0.0
-last_updated: 2026-12-29
+last_updated: 2026-12-31
 tagline: Eight-mode compressor on hardware-style faces
 ---
 
@@ -171,15 +171,15 @@ Setting a value works like this:
 
 ### Header and mode row
 
-- **Preset list:** the 13 factory presets, then your own under User. It reads Default at the INIT state, a preset's name while every control that preset sets still matches it, and Custom otherwise; picking any mode but OPTO from the INIT state already reads Custom. The arrows on either side step through the factory presets and stop at the ends. A CLAP host does not list the factory presets in its own browser, so pick them here.
+- **Preset list:** the 13 factory presets, then your own under User. It reads Default at the INIT state, a preset's name while every control that preset sets still matches it, and Custom otherwise; picking any mode but OPTO from the INIT state already reads Custom. The arrows on either side step through the factory presets and stop at the ends. From one of your own presets, the left arrow goes to the last factory preset and the right arrow does nothing. A CLAP host does not list the factory presets in its own browser, so pick them here.
 - **INIT:** returns every control to its default, including the mode (OPTO) and everything in SETTINGS. BYPASS is left as it is.
-- **SAVE:** stores every control except BYPASS as a user preset. Saving under an existing name replaces that preset. User presets are files in `DuskAudio/MultiComp2/presets` inside your configuration folder: `~/.config` on macOS, `$XDG_CONFIG_HOME` (or `~/.config` when it is unset) on Linux, and `%APPDATA%` on Windows.
+- **SAVE:** stores every control except BYPASS as a user preset. Saving under an existing name replaces that preset. A name can hold any letters, but MC-2 can only draw Western European ones and shows a question mark for each of the others; the file keeps the name as you typed it. User presets are files in `DuskAudio/MultiComp2/presets` inside your configuration folder: `~/.config` on macOS, `$XDG_CONFIG_HOME` (or `~/.config` when it is unset) on Linux, and `%APPDATA%` on Windows.
 - **Title plate:** click MULTI-COMP MC-2 to see the project's supporters, the version with its build in brackets, and a link that opens the crash log folder.
 - **Mode tabs:** default OPTO. Each mode keeps its own settings while you visit the others, apart from the shared controls listed under Tips and Traps. A mode change ducks the output for a few milliseconds so it does not click.
 - **AUTO MAKEUP:** off by default. It matches the output's loudness to the input's (RMS over about two seconds, within 12 dB either way) and sets the face's own output or makeup control aside while it runs. It switches itself off while EXTERNAL KEY is in use.
 - **BYPASS:** off by default. A 30 ms crossfade to the input, delayed by MC-2's latency, so bypassing never shifts the track's timing.
 - **SETTINGS:** opens the drawer described at the end of this section.
-- **Window:** opens at 1120 x 380, which is also the minimum. Drag the lower-right corner to make it larger; everything scales together.
+- **Window:** opens at 1120 x 380. Drag the lower-right corner to resize it; everything scales together. On a standard display it cannot get smaller than that. On a high-resolution display it can, down to 560 x 190 at 200% scaling, where the text is half its intended size.
 
 ### OPTO
 
