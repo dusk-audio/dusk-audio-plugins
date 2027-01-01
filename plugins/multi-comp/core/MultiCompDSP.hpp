@@ -255,6 +255,7 @@ private:
     bool switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
     bool startsFromRest(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
     void armSwitchSettle(const SwitchConfig& to) noexcept;
+    void holdWaitInMode(MultiCompMode mode) noexcept;
     void advanceSwitchSettle(int nSamples) noexcept;
     void holdWetShare(int nSamples) noexcept;
     void releaseSwitchDuckDryPaths() noexcept;

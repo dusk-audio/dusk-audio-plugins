@@ -7195,7 +7195,7 @@ void testEnteredModeWaitsForItsReduction()
                      [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::DigitalMix, 50.0f); }});
 
     float worstSurge = -100.0f, worstReturn = 0.0f, worstIdle = 0.0f, worstBlocks = 0.0f, dryReturn = 0.0f, ownDryReturn = 0.0f,
-        lowSurge = -100.0f, lowOptoSurge = -100.0f;
+        lowSurge = -100.0f, lowOptoSurge = -100.0f, lateDryReturn = 0.0f, lateLeak = 0.0f;
     bool everyReturn = true;
     for (const double sampleRate : {48000.0, 96000.0})
     {
@@ -7219,6 +7219,15 @@ void testEnteredModeWaitsForItsReduction()
             return from + window < total ? 1000.0f * static_cast<float>(from + window - request)
                                                / static_cast<float>(sampleRate) : 1.0e6f;
         };
+        // From the silence on: the old mode's fade-out may be far louder than the entered mode.
+        const auto surgeDb = [&](const std::vector<float>& x) {
+            const float settled = levelDb(x, total - window);
+            int from = request;
+            while (from + 32 < total && peakBetween(x, from, from + 32) >= 1.0e-3f) from += 4;
+            float surge = -100.0f;
+            for (int n = from; n + window < total; n += window / 4) surge = std::max(surge, levelDb(x, n) - settled);
+            return surge;
+        };
         for (size_t c = 0; c < cases.size(); ++c)
         {
             const Case& change = cases[c];
@@ -7229,12 +7238,7 @@ void testEnteredModeWaitsForItsReduction()
                 const std::vector<float> out = renderParameterRequests(
                     sampleRate, kOversampling2xSetting, block, change.start, {{request, change.request}}, input, -20.0f,
                     ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, prepare);
-                const float settled = levelDb(out, total - window);
-                // From the silence on: the old mode's fade-out may be far louder than the entered mode.
-                int from = request;
-                while (from + 32 < total && peakBetween(out, from, from + 32) >= 1.0e-3f) from += 4;
-                float surge = -100.0f;
-                for (int n = from; n + window < total; n += window / 4) surge = std::max(surge, levelDb(out, n) - settled);
+                const float surge = surgeDb(out);
                 const float back = returnMs(out);
                 worstSurge = std::max(worstSurge, surge);
                 worstReturn = std::max(worstReturn, back);
@@ -7262,6 +7266,24 @@ void testEnteredModeWaitsForItsReduction()
             sampleRate, kOversampling2xSetting, 256, MultiCompMode::VCA,
             {{request, [](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(MultiCompMode::Multiband)); }}}, input,
             -20.0f, ModeRenderHost::Plugin, ModeRenderPath::Dry, {}, heavy));
+        // The mode first and its own MIX 50 % some blocks later, as a host may write a preset: the wait moves into the
+        // mode then. The dry comes in with the MIX ramp (20 ms), and none of the held wet signal before it.
+        for (const auto& [mode, mix] : {std::pair{MultiCompMode::Bus, Parameter::BusMix},
+                                        std::pair{MultiCompMode::Digital, Parameter::DigitalMix}})
+            for (const double late : {3.0, 5.0, 8.0})
+            {
+                const int entered = static_cast<int>(mode);
+                const Parameter own = mix;
+                const std::vector<float> out = renderParameterRequests(
+                    sampleRate, kOversampling2xSetting, 256, MultiCompMode::VCA,
+                    {{request, [entered](MultiCompDSP& dsp) { dsp.setMode(entered); }},
+                     {request + samples(late), [own](MultiCompDSP& dsp) { dsp.setParameter(own, 50.0f); }}},
+                    input, -20.0f, ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, heavy);
+                worstSurge = std::max(worstSurge, surgeDb(out));
+                lateDryReturn = std::max(lateDryReturn, returnMs(out) - static_cast<float>(late));
+                const int written = request + samples(late);
+                lateLeak = std::max(lateLeak, peakBetween(out, written, written + samples(2.6)));
+            }
         // A band's 10 ms release on a 200 Hz tone: the reduction rises and falls inside each step, and the wait must
         // not depend on where the host's blocks cut it.
         const auto tone = [&](double frequency) {
@@ -7310,9 +7332,10 @@ void testEnteredModeWaitsForItsReduction()
             }
     }
     std::printf("mode-entry wait: at most %+.2f dB over the settled level, back in %.1f ms (%.1f ms where nothing is "
-                "reduced), blocks differ by %.1e, dry back in %.1f ms, BUS and Digital's own in %.1f ms; at 50 Hz at most "
-                "%+.2f dB over (OPTO %+.2f)\n",
-                worstSurge, worstReturn, worstIdle, worstBlocks, dryReturn, ownDryReturn, lowSurge, lowOptoSurge);
+                "reduced), blocks differ by %.1e, dry back in %.1f ms, BUS and Digital's own in %.1f ms (%.1f ms "
+                "after a later MIX); at 50 Hz at most %+.2f dB over (OPTO %+.2f)\n",
+                worstSurge, worstReturn, worstIdle, worstBlocks, dryReturn, ownDryReturn, lateDryReturn, lowSurge,
+                lowOptoSurge);
     require(worstSurge < kSwitchSurgeBound, "an entered mode comes in at its settled level");
     require(lowSurge < kSwitchSurgeBound, "an entered mode comes in at its settled level on a low note");
     require(everyReturn && worstReturn < 42.0f, "the wait for an entered mode's gain reduction is bounded");
@@ -7320,6 +7343,8 @@ void testEnteredModeWaitsForItsReduction()
     require(worstBlocks < 1.0e-3f, "the wait ends at one sample whatever the host's blocks");
     require(dryReturn < 7.5f, "Mix's dry does not wait for the gain reduction");
     require(ownDryReturn < 7.5f, "the dry share of BUS and Digital's own MIX does not wait for the gain reduction");
+    require(lateLeak < 1.0e-3f, "a MIX written after the mode lets out none of the wet signal that was waiting");
+    require(lateDryReturn < 20.0f, "nor does it where their MIX is written after the mode");
 }
 
 // The duck's state at two awkward moments, 2x setting, each request starting a host block of up to 256 samples:

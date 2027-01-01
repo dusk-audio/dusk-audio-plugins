@@ -1767,10 +1767,22 @@ void MultiCompDSP::armSwitchSettle(const SwitchConfig& to) noexcept
     switchSettleStillSteps = 0;
     switchSettleDb.fill(0.0f);
     switchSettleEngaged = false;
-    const auto mode = static_cast<MultiCompMode>(std::clamp(to.mode, 0, 7));
+    switchSettleInMode = false;
+    switchWetSharePosition = switchDuckFadeSamples;
+    holdWaitInMode(static_cast<MultiCompMode>(std::clamp(to.mode, 0, 7)));
+}
+
+// Moves the wait into the mode where it blends a dry share of its own. Asked at the switch and again at each step: a
+// host may write the mode's MIX some blocks after the mode. The duck is silent then, and stays so until the
+// anti-alias filters have passed the wet signal they took in before the move.
+void MultiCompDSP::holdWaitInMode(MultiCompMode mode) noexcept
+{
+    if (switchSettleInMode) return;
     switchSettleInMode = (mode == MultiCompMode::Bus && wetShare(params.busMix) < 1.0f)
         || (mode == MultiCompMode::Digital && wetShare(params.digitalMix) < 1.0f);
-    switchWetSharePosition = switchSettleInMode ? 0 : switchDuckFadeSamples;
+    if (!switchSettleInMode) return;
+    switchWetSharePosition = 0;
+    switchDuckMuted = std::max(switchDuckMuted, kSwitchDuckMuteSamples);
 }
 
 // The part just processed, in the entered mode's wait for its gain reduction.
@@ -1800,6 +1812,7 @@ void MultiCompDSP::advanceSwitchSettle(int nSamples) noexcept
         switchSettleStillSteps = 0;
     else if (++switchSettleStillSteps >= (switchSettleEngaged ? kSwitchSettleEngagedSteps : kSwitchSettleSteps))
         switchSettleStepsLeft = 0;
+    if (switchSettleStepsLeft > 0) holdWaitInMode(mode);
 }
 
 // The wait where the mode blends its own dry (switchSettleInMode): the block's output gain, which both modes apply to
