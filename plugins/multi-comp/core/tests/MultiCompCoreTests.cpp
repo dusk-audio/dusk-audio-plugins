@@ -7930,6 +7930,76 @@ void testLatencyMovingSwitchDucksTheDryPaths()
     require(bypassOff == 0, "after the switch, a settled bypass is the input delayed by the entered mode's latency");
 }
 
+// An entered mode's wet path waits in silence for its gain reduction (testEnteredModeWaitsForItsReduction) long after
+// the dry paths that switch moved are back at full. They are released there: a second switch during the wait fades
+// only the paths it moves itself. Released with the wet path, they went silent again for a switch that left them
+// alone: a settled bypass, Mix's dry and Listen all dropped to 0. Padded as the plugin runs, 48 kHz 2x, Digital and
+// every Multiband band reducing the tone, blocks 32 and 256, the second request 10 to 35 ms after the first: from that
+// request on each path stays at its own level (every 1 ms, one period of the tone, peaks there).
+void testDryPathsIgnoreASecondSwitchDuringTheWait()
+{
+    using duskaudio::MultiCompMode;
+    using Parameter = MultiCompDSP::Parameter;
+    constexpr double kRate = 48000.0;
+    constexpr int kPeriod = 48;
+    struct Case
+    {
+        const char* name;
+        ModeRenderPath path;
+        float level;   // the path alone; the wet path may add to it once its wait is over
+        std::function<void(MultiCompDSP&)> setup, first, second;
+    };
+    const auto enter = [](MultiCompMode mode) {
+        const int index = static_cast<int>(mode);
+        return [index](MultiCompDSP& dsp) { dsp.setMode(index); };
+    };
+    const std::array<Case, 3> cases{{
+        {"bypass, VCA>Multiband>Digital at Global Lookahead 5.3 ms", ModeRenderPath::Bypass, 0.5f,
+         [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::GlobalLookahead, 5.3f); },
+         enter(MultiCompMode::Multiband), enter(MultiCompMode::Digital)},
+        {"Mix 50 %, VCA>Multiband, then DRIVE on", ModeRenderPath::Wet, 0.25f,
+         [](MultiCompDSP& dsp) {
+             dsp.setMix(50.0f);
+             dsp.setParameter(Parameter::MbMix, 50.0f);
+             dsp.setParameter(Parameter::DistortionAmount, 5.0f);
+         },
+         enter(MultiCompMode::Multiband), [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::Distortion, 1.0f); }},
+        {"Listen, VCA>Digital, then Oversampling 4x", ModeRenderPath::Listen, 0.5f, [](MultiCompDSP&) {},
+         enter(MultiCompMode::Digital), [](MultiCompDSP& dsp) { dsp.setOversampling(2); }}}};
+    const int firstAt = switchTestSegment(kRate) * 2;
+    const std::vector<float> input = modeSwitchTone(kRate, firstAt + switchTestSegment(kRate) * 2);
+    float worst = 1.0f;
+    for (const Case& c : cases)
+    {
+        const auto setup = [&c](MultiCompDSP& dsp) {
+            dsp.setParameter(Parameter::DigitalThreshold, -30.0f);
+            dsp.setParameter(Parameter::DigitalRatio, 6.0f);
+            for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+            {
+                dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -30.0f);
+                dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 5.0f);
+            }
+            c.setup(dsp);
+        };
+        for (const int block : {32, 256})
+            for (const int gapMs : {10, 15, 25, 35})
+            {
+                const int secondAt = firstAt + gapMs * kPeriod;
+                const std::vector<float> out = renderParameterRequests(
+                    kRate, kOversampling2xSetting, block, MultiCompMode::VCA,
+                    {{firstAt, c.first}, {secondAt, c.second}}, input, -20.0f, ModeRenderHost::Plugin, c.path, {},
+                    setup);
+                float lowest = 1.0f;
+                for (int n = secondAt; n < secondAt + 20 * kPeriod; n += kPeriod / 4)
+                    lowest = std::min(lowest, peakBetween(out, n, n + kPeriod) / c.level);
+                std::printf("second switch during the wait: %s, block %3d, %2d ms apart: lowest %.3f of the path's "
+                            "level\n", c.name, block, gapMs, static_cast<double>(lowest));
+                worst = std::min(worst, lowest);
+            }
+    }
+    require(worst > 0.9f, "a second switch during an entered mode's wait leaves the dry paths it does not move alone");
+}
+
 // A preset or INIT writes Mode and the lookaheads in one request. The duck holds the old lookaheads with the old mode
 // until its silence, so every delay line moves at the switch, in silence; at the request, the bypass and dry paths
 // stepped by the whole old lookahead with no fade. A lookahead change on its own is not a switch: it applies at once
@@ -18529,6 +18599,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::strcmp(argv[1], "--mode-entry-wait") == 0)
     {
         testEnteredModeWaitsForItsReduction();
+        testDryPathsIgnoreASecondSwitchDuringTheWait();
         std::puts("Multi-Comp mode-entry wait test: PASS");
         return 0;
     }
@@ -18542,6 +18613,7 @@ int main(int argc, char** argv)
         testOversamplingChangeIsDucked();
         testFetAllButtonsSwitchIsDucked();
         testLatencyMovingSwitchDucksTheDryPaths();
+        testDryPathsIgnoreASecondSwitchDuringTheWait();
         testLookaheadMovesWithTheSwitch();
         testLookaheadRampNeverGates();
         testLatencyReportFollowsTheSwitch();
@@ -18721,6 +18793,7 @@ static void runSwitchAndVoiceGates()
     testOversamplingChangeIsDucked();
     testFetAllButtonsSwitchIsDucked();
     testLatencyMovingSwitchDucksTheDryPaths();
+    testDryPathsIgnoreASecondSwitchDuringTheWait();
     testLookaheadMovesWithTheSwitch();
     testLookaheadRampNeverGates();
     testLatencyReportFollowsTheSwitch();

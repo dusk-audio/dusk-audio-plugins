@@ -164,9 +164,9 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
   button, while audio plays now fades the output out, makes the change in silence and fades it back in. Before, most
   switches cut straight across: the waveform jumped, entering VCA dropped out for about 1.4 ms, entering or leaving
   Multiband replayed or skipped a little audio, and Oversampling changes clicked.
-  A newly entered mode, and FET Black's All, stay silent until their gain reduction has caught up, so loud material
-  no longer comes in far above its settled level. That takes about 5 ms where the mode reduces nothing and up to about
-  40 ms where it reduces a lot.
+  A newly entered mode, FET Black's All and a change into or out of Mid-Side stay silent until their gain reduction
+  has caught up, so loud material no longer comes in far above its settled level. That takes about 5 ms where the mode
+  reduces nothing and up to about 40 ms where it reduces a lot.
   With SC Listen on, the key fades as well wherever the switch changes the sidechain filtering you hear, and Auto
   Makeup does not measure the fade.
 - **Lookahead moves with the switch.** When a switch changes the latency (a Lookahead set, and Digital or
@@ -259,6 +259,11 @@ furthest off. The typical reading is the median.
   its delay changes too: a few milliseconds between short fades, and up to about 13 ms when switching into Digital
   with its own Lookahead at 10 ms. With both Lookaheads at zero the latency is the same in every mode, so a mode
   switch never restarts the plugin or mutes the bypassed signal.
+- **Switching modes on loud material.** The silence of a mode switch lasts about 40 ms at most, and some gain
+  reduction takes longer to build up. With an Attack of 30 ms or more, or on bass notes, the entered mode can start
+  several dB above its settled level, and 13 dB at worst on a 30 Hz note. The first drum hit after entering FET Black,
+  FET Blue or Studio VCA can be about 22 dB above the level the mode holds once its slow release has built up, as it
+  is when playback starts.
 - **Moving a Lookahead while audio plays can click.** A Lookahead change on its own applies at once instead of
   fading, so that dragging or automating it never mutes the audio. The output can step while it moves.
 - **FET Black, Curve set to Measured, All button in:** quiet passages come out about 1.2 dB lower than they should.

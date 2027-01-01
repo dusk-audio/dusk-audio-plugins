@@ -257,6 +257,7 @@ private:
     void armSwitchSettle(const SwitchConfig& to) noexcept;
     void advanceSwitchSettle(int nSamples) noexcept;
     void holdWetShare(int nSamples) noexcept;
+    void releaseSwitchDuckDryPaths() noexcept;
     void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept;
     // The chain Sidechain Listen hears in a mode (listenChainFor): the switch duck fades the listen path where it
     // changes (switchDuckListenChain).
@@ -449,8 +450,9 @@ private:
     // share alone, at the mode's output gain (holdWetShare), and the duck opens for the dry after the mute.
     bool switchSettleInMode = false;
     int switchWetSharePosition = 1;      // the wet share's fade, on the duck's scale
-    // The dry paths a switch moves, faded with the wet path until the duck is idle again, each from full gain where
-    // it is armed (a request that retargets a fade can arm one mid-way) and on a position of its own, same scale:
+    // The dry paths a switch moves, faded with the wet path until each is back at full gain (the wet path may wait on
+    // in silence, switchSettleStepsLeft), each from full gain where it is armed (a request that retargets a fade can
+    // arm one mid-way) and on a position of its own, same scale:
     // - Mix's dry (switchDuckDryPosition) when Multiband comes in, goes or splits anew (its dry is the band sum), the
     //   reported latency moves (a lookahead counts in one mode and not the other, or, without host latency padding,
     //   any two base latencies), or its level does (the modes run different Mix controls, and Auto Makeup's gain,

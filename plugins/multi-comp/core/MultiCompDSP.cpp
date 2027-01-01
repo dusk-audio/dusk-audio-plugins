@@ -1751,7 +1751,8 @@ bool MultiCompDSP::switchChangesAudioPath(const SwitchConfig& from, const Switch
 }
 
 // Whether the switch clears the compressor's state (clearModeState): a mode change, FET BLACK's arm, and Mid-Side in or
-// out. Such a switch waits for the gain reduction (kSwitchSettleSteps); the others go on with the one they had.
+// out. Such a switch waits for the gain reduction (kSwitchSettleSteps); the others go on with the one they had, except
+// that a band Multiband's buttons bring back starts from rest without the wait.
 bool MultiCompDSP::startsFromRest(const SwitchConfig& from, const SwitchConfig& to) const noexcept
 {
     return from.mode != to.mode || (from.linkMode == 1) != (to.linkMode == 1)
@@ -1817,20 +1818,23 @@ void MultiCompDSP::holdWetShare(int nSamples) noexcept
     }
 }
 
+// Releases each dry path whose fade is done. The wet path may stay silent long after that, waiting for its gain
+// reduction (switchSettleStepsLeft): a path left armed until then would fade again for a switch that does not move it.
+void MultiCompDSP::releaseSwitchDuckDryPaths() noexcept
+{
+    if (switchDuckHeld.mode >= 0 || switchDuckMuted > 0) return;
+    if (switchDuckDryPosition >= switchDuckFadeSamples) switchDuckDryMix = false;
+    if (switchDuckLatencyPosition >= switchDuckFadeSamples) switchDuckDryLatency = false;
+    if (switchDuckListenPosition >= switchDuckFadeSamples) switchDuckListenChain = false;
+}
+
 // Which dry paths a switch from `from` to `to` moves (switchDuckDryMix, switchDuckDryLatency, switchDuckListenChain),
-// armed until the duck is idle again. Each path armed here that was not yet fading starts from full gain on its own
-// position, wherever the others are: a request that retargets a fade part-way arms it there.
+// armed until their own fade is done (releaseSwitchDuckDryPaths). Each path armed here that was not yet fading starts
+// from full gain on its own position, wherever the others are: a request that retargets a fade part-way arms it there.
 void MultiCompDSP::armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept
 {
     const int full = switchDuckFadeSamples;
-    // Flags left by a duck that has finished, but not yet been released by an idle block, belong to that switch.
-    if (switchDuckHeld.mode < 0 && switchDuckMuted == 0 && switchDuckPosition >= full && switchWetSharePosition >= full
-        && switchDuckDryPosition >= full && switchDuckLatencyPosition >= full && switchDuckListenPosition >= full)
-    {
-        switchDuckDryMix = false;
-        switchDuckDryLatency = false;
-        switchDuckListenChain = false;
-    }
+    releaseSwitchDuckDryPaths();   // a path the switch before this one has faded back belongs to that one
     if (!switchDuckListenChain && listenChainFor(from.mode) != listenChainFor(to.mode))
     {
         switchDuckListenChain = true;
@@ -1934,27 +1938,21 @@ void MultiCompDSP::publishCarriedLatency(MultiCompMode mode, int latency) noexce
 // The block's wet gain into switchDuckCurve, and each armed dry path's into its own curve (switchDuckDryCurve,
 // switchDuckLatencyCurve, switchDuckListenCurve), advancing the duck: down while the old configuration is held, held
 // at 0 while muted (the wet path until the entered mode's gain reduction has settled as well, advanceSwitchSettle),
-// then up (a smoothstep of the position: no slope step at either end). `shaped`: how many of the
-// block's first samples it shapes (after them every path is at full again). False, and the curves untouched, while
-// the duck is idle: the dry paths are released there.
+// then up (a smoothstep of the position: no slope step at either end). `shaped`: how many of the block's first samples
+// it shapes (after them every path is at full again). False, and the curves untouched, while the duck is idle.
 bool MultiCompDSP::advanceSwitchDuck(int nSamples, int& shaped) noexcept
 {
     shaped = 0;
     const bool held = switchDuckHeld.mode >= 0;
     const int full = switchDuckFadeSamples;
+    releaseSwitchDuckDryPaths();
     const bool dryMix = switchDuckDryMix, latency = switchDuckDryLatency, listenChain = switchDuckListenChain;
     const auto open = [&]() noexcept {
         return switchDuckPosition >= full && switchWetSharePosition >= full
             && (!dryMix || switchDuckDryPosition >= full) && (!latency || switchDuckLatencyPosition >= full)
             && (!listenChain || switchDuckListenPosition >= full);
     };
-    if (!held && switchDuckMuted == 0 && open())
-    {
-        switchDuckDryMix = false;
-        switchDuckDryLatency = false;
-        switchDuckListenChain = false;
-        return false;
-    }
+    if (!held && switchDuckMuted == 0 && open()) return false;
     const float inverseFade = 1.0f / static_cast<float>(full);
     const auto smoothstep = [inverseFade](int position) noexcept {
         const float x = static_cast<float>(position) * inverseFade;

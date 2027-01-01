@@ -515,10 +515,12 @@ in 1bea349e by the owner's ruling to duck every switch:
   - BUS and Digital blend their own MIX ahead of the duck. Below 100 % the wait therefore holds their wet share at the
     output gain (`holdWetShare`), and their dry is back after the mute like Mix's.
   - Not covered: an attack too slow for the 35 ms. At 30 ms Studio VCA and Digital come in 7 to 9 dB over (1 kHz), at
-    100 ms Digital and the bands move less than 0.5 dB in 3 ms and are not waited for at all.
+    100 ms Digital and the bands move less than 0.5 dB in 6 ms, so the wait ends there.
   - Nor are some low notes in full: with the threshold 12 dB under a 30 to 60 Hz note VCA comes in 7 to 8 dB over and
     Multiband 6, and Multiband 13 dB over at 30 Hz where the switch falls on the zero crossing. Holding 6 ms from the
     start would catch the last, for 3 ms more silence on every switch that reduces nothing.
+  - Nor are Multiband's band buttons: a band that another band's S or its own switch brings back starts from rest, 12 dB
+    over with every band at -30 dB (1 kHz at -6 dBFS), as before.
   - Nor is a reduction that a slow release holds from earlier hits. The first drum hit after a switch into either FET
     or Studio VCA is still up to 22 dB over the mode's own long-running render, as it is from any fresh start.
 - `getLatencySamples()` reports the requested mode from the request on, also while the duck still holds the old one
