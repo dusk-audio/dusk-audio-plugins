@@ -161,9 +161,12 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
   between Input and Output, and the VCA meter keys read INPUT, OUTPUT and GR. The save-preset dialog, typed values,
   tooltips and menus now use the faces' typeface at 17 px instead of a 13 px framework font.
 - **Every switch fades.** Changing the mode or the Oversampling setting, or pressing or releasing FET Black's All
-  button, while audio plays now fades the output out, makes the change in silence and fades it back in, all within
-  a few milliseconds. Before, most switches cut straight across: the waveform jumped, entering VCA dropped out for
-  about 1.4 ms, entering or leaving Multiband replayed or skipped a little audio, and Oversampling changes clicked.
+  button, while audio plays now fades the output out, makes the change in silence and fades it back in. Before, most
+  switches cut straight across: the waveform jumped, entering VCA dropped out for about 1.4 ms, entering or leaving
+  Multiband replayed or skipped a little audio, and Oversampling changes clicked.
+  A newly entered mode, and FET Black's All, stay silent until their gain reduction has caught up, so loud material
+  no longer comes in far above its settled level. That takes about 5 ms where the mode reduces little and up to about
+  40 ms where it reduces a lot.
   With SC Listen on, the key fades as well wherever the switch changes the sidechain filtering you hear, and Auto
   Makeup does not measure the fade.
 - **Lookahead moves with the switch.** When a switch changes the latency (a Lookahead set, and Digital or

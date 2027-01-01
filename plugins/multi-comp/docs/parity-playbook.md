@@ -499,8 +499,14 @@ in 1bea349e by the owner's ruling to duck every switch:
   mean of the gain in the OPTO/FET/VCA paths (linear for the VU needle, dB for VCA), measured against CPU parity.
   The FET needle reads true GR: the reference 1176's meter is not a function of GR (its drive has dynamics of its
   own; tools `needle_meter/README.md` has the kill-tests and a measurement plan).
-- Entering BUS from rest runs up to 14 dB above its steady level for about 10 ms (a level transient, not a click,
-  in alpha1 too; on 2026-10-21 the duck took about half of it). Not changed.
+- A mode entered during playback starts without gain reduction. Until 2027-01-01 it came in above its settled level:
+  1 kHz at -6 dBFS with heavy settings, BUS +24 dB, Studio VCA +16, Digital +15, Multiband +11, for 10 to 35 ms. Now
+  every switch that starts from rest keeps the wet path muted until the reduction has deepened by no more than 0.5 dB
+  in 3 ms, at most 35 ms (`kSwitchSettleSteps`, `--mode-entry-wait`): BUS +0.3, Studio VCA +0.7, Digital +3.0,
+  Multiband +2.0. Shorter waits let Digital and Multiband out 4 to 9 dB high; watching the sum of Multiband's bands
+  instead of the deepest cost 9 ms on noise for under 1 dB. Not covered: a reduction that a slow release holds from
+  earlier hits. The first drum hit after a switch into either FET or Studio VCA is still up to 22 dB over the mode's
+  own long-running render, as it is from any fresh start.
 - `getLatencySamples()` reports the requested mode from the request on, also while the duck still holds the old one
   (with the lookaheads at 0 the host report, `getHostLatencySamples()`, is the same in every mode).
 - Windows CI now selects `MultiCompCore` and `MultiCompPluginLayer`. On Windows ARM64

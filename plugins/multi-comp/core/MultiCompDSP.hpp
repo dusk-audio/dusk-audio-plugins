@@ -133,6 +133,14 @@ private:
     // the switches into and out of Studio VCA and Opto at 44.1 / 48 kHz stay inside it too).
     static constexpr double kSwitchDuckFadeMs = 1.0;
     static constexpr int kSwitchDuckMuteSamples = 128;
+    // A configuration that starts from rest (startsFromRest) starts without gain reduction too, and let loud audio out
+    // up to 24 dB above its settled level until its attack had caught up. Its wet path stays muted until the reduction
+    // has deepened by no more than kSwitchSettleDb over kSwitchSettleSteps steps of 1 ms, at most
+    // kSwitchSettleMaxSteps of them. A mode that reduces nothing here waits the 3 ms only.
+    static constexpr double kSwitchSettleStepMs = 1.0;
+    static constexpr int kSwitchSettleSteps = 3;
+    static constexpr int kSwitchSettleMaxSteps = 35;
+    static constexpr float kSwitchSettleDb = 0.5f;
 
     // Replaces any non-finite sample with silence, into `scratch`, and returns
     // the channel pointers to use downstream. Returns `source` untouched when
@@ -240,6 +248,8 @@ private:
     SwitchConfig requestedConfig(int nCh) const noexcept;
     unsigned multibandButtons() const noexcept;
     bool switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
+    bool startsFromRest(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
+    void advanceSwitchSettle(int nSamples) noexcept;
     void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept;
     // The chain Sidechain Listen hears in a mode (listenChainFor): the switch duck fades the listen path where it
     // changes (switchDuckListenChain).
@@ -412,12 +422,19 @@ private:
     // into or out of All, and its Curve at All, Mid-Side in or out, Multiband's band buttons and DRIVE's curve.
     // Instant, each replayed or skipped part of a delay line, restarted a filter from rest, swapped a running state
     // for one at rest or cut a band or a curve in under the audio. The old configuration is held while the wet path
-    // fades out, the switch happens at silence, the realignment stays muted and the new configuration
-    // fades in (processBlockExternal). A switch that also moves a dry path fades it too (switchDuckDryMix and below).
+    // fades out, the switch happens at silence, the realignment stays muted (one that starts from rest until its gain
+    // reduction has caught up, switchSettleStepsLeft) and the new configuration fades in (processBlockExternal). A
+    // switch that also moves a dry path fades it too (switchDuckDryMix and below).
     SwitchConfig switchDuckHeld;   // the old configuration, processed while the fade runs; mode -1: none held
     int switchDuckPosition = 1;    // wet fade position in samples: 0 silent .. switchDuckFadeSamples full
     int switchDuckMuted = 0;       // samples still muted after the switch (switchMuteSamples)
     int switchDuckFadeSamples = 1;
+    // The entered mode's wait for its gain reduction (kSwitchSettleSteps): the wet path alone stays muted for it.
+    int switchSettleStepSamples = 1;
+    int switchSettleStepsLeft = 0;       // steps the wait may still take; 0: none
+    int switchSettleStepRemaining = 0;   // samples to the end of this step; no block part runs past it
+    int switchSettleStillSteps = 0;      // steps since the reduction last deepened
+    float switchSettleDb = 0.0f;         // the reduction (dB, 0 or below) it deepened to then
     // The dry paths a switch moves, faded with the wet path until the duck is idle again, each from full gain where
     // it is armed (a request that retargets a fade can arm one mid-way) and on a position of its own, same scale:
     // - Mix's dry (switchDuckDryPosition) when Multiband comes in, goes or splits anew (its dry is the band sum), the

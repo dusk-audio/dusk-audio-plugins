@@ -388,6 +388,7 @@ void MultiCompDSP::prepare(double sr, int blockSize)
     sidechainListenRamp.prepare(sampleRate, static_cast<float>(kSidechainListenRampMs) * 0.001f);
     sidechainListenRamp.snap(params.globalSidechainListen.load(std::memory_order_relaxed) ? 1.0f : 0.0f);
     switchDuckFadeSamples = std::max(1, static_cast<int>(std::lround(sampleRate * kSwitchDuckFadeMs * 0.001)));
+    switchSettleStepSamples = std::max(1, static_cast<int>(std::lround(sampleRate * kSwitchSettleStepMs * 0.001)));
     resetSwitchDuck();
     bypassSettled = bypassed; lastBypass = bypassed; lastExternalSidechain = false;
     lastAutoMakeup = false; firstBlock = true; lastConfig = {}; autoGainHoldSamples = 0;
@@ -666,7 +667,21 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
         if (switchDuckSilentAt() > 0)
             switchDuckHeld = lastConfig;                // audible: fade the old configuration out first
         else
-        {   // already silent: switch now, mute the realignment. A held switch is made here too: once its fade is
+        {
+            if (startsFromRest(lastConfig, requested))
+            {
+                if (nSamples > switchSettleStepSamples)
+                {   // the wait's first step is a part of its own, and makes the switch
+                    processPart(0, switchSettleStepSamples);
+                    processPart(switchSettleStepSamples, nSamples - switchSettleStepSamples);
+                    return;
+                }
+                switchSettleStepsLeft = kSwitchSettleMaxSteps;
+                switchSettleStepRemaining = switchSettleStepSamples;
+                switchSettleStillSteps = 0;
+                switchSettleDb = 0.0f;
+            }
+            // already silent: switch now, mute the realignment. A held switch is made here too: once its fade is
             // silent, the part after the silence (processPart) finds it again.
             switchDuckMuted = switchMuteSamples(requested);
             holdPaddingThroughSwitch(lastConfig.mode);
@@ -686,6 +701,18 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
             switchDuckMuted = switchMuteSamples(requested);
         }
         processPart(silentAt, nSamples - silentAt);
+        return;
+    }
+    if (switchSettleStepsLeft > 0 && nSamples > switchSettleStepRemaining)
+    {
+        // The gain reduction is read at the end of each step, so the wait ends at one sample whatever the host's blocks.
+        for (int offset = 0; offset < nSamples;)
+        {
+            const int left = nSamples - offset;
+            const int count = switchSettleStepsLeft > 0 ? std::min(left, switchSettleStepRemaining) : left;
+            processPart(offset, count);
+            offset += count;
+        }
         return;
     }
     ScopedFlushDenormals guard;
@@ -1585,6 +1612,7 @@ void MultiCompDSP::processBlockExternal(const float* const* in, const float* con
     updateMeters(blockInputPeak, out, nCh, nSamples);
     publishCarriedLatency(mode, blockLatency);
     firstBlock = false;
+    if (switchSettleStepsLeft > 0) advanceSwitchSettle(nSamples);
 }
 
 // Host latency padding of the wet path, ahead of Mix: lastConfig's mode is the one this
@@ -1723,6 +1751,33 @@ bool MultiCompDSP::switchChangesAudioPath(const SwitchConfig& from, const Switch
     return mode == MultiCompMode::Opto && (fromFactor >= 2) != (toFactor >= 2);
 }
 
+// Whether the switch clears the compressor's state (clearModeState): a mode change, FET BLACK's arm, and Mid-Side in or
+// out. Such a switch waits for the gain reduction (kSwitchSettleSteps); the others go on with the one they had.
+bool MultiCompDSP::startsFromRest(const SwitchConfig& from, const SwitchConfig& to) const noexcept
+{
+    return from.mode != to.mode || (from.linkMode == 1) != (to.linkMode == 1)
+        || (to.mode == static_cast<int>(MultiCompMode::FET)
+            && fetBlackArm(from.fetRatio, from.fetCurve) != fetBlackArm(to.fetRatio, to.fetCurve));
+}
+
+// The part just processed, in the entered mode's wait for its gain reduction. Sidechain Listen and a settled bypass
+// read as no reduction: the wet path is not heard there, and the wait is the shortest.
+void MultiCompDSP::advanceSwitchSettle(int nSamples) noexcept
+{
+    switchSettleStepRemaining -= nSamples;
+    if (switchSettleStepRemaining > 0) return;
+    switchSettleStepRemaining = switchSettleStepSamples;
+    --switchSettleStepsLeft;
+    const float reduction = masterGR.load(std::memory_order_relaxed);
+    if (reduction < switchSettleDb - kSwitchSettleDb)
+    {
+        switchSettleDb = reduction;
+        switchSettleStillSteps = 0;
+    }
+    else if (++switchSettleStillSteps >= kSwitchSettleSteps)
+        switchSettleStepsLeft = 0;
+}
+
 // Which dry paths a switch from `from` to `to` moves (switchDuckDryMix, switchDuckDryLatency, switchDuckListenChain),
 // armed until the duck is idle again. Each path armed here that was not yet fading starts from full gain on its own
 // position, wherever the others are: a request that retargets a fade part-way arms it there.
@@ -1812,6 +1867,7 @@ void MultiCompDSP::resetSwitchDuck() noexcept
     oldGainSamples = -1;
     switchDuckHeld.mode = -1;
     switchDuckMuted = 0;
+    switchSettleStepsLeft = 0;
     switchDuckPosition = switchDuckFadeSamples;
     switchDuckDryPosition = switchDuckFadeSamples;
     switchDuckLatencyPosition = switchDuckFadeSamples;
@@ -1836,7 +1892,8 @@ void MultiCompDSP::publishCarriedLatency(MultiCompMode mode, int latency) noexce
 
 // The block's wet gain into switchDuckCurve, and each armed dry path's into its own curve (switchDuckDryCurve,
 // switchDuckLatencyCurve, switchDuckListenCurve), advancing the duck: down while the old configuration is held, held
-// at 0 while muted, then up (a smoothstep of the position: no slope step at either end). `shaped`: how many of the
+// at 0 while muted (the wet path until the entered mode's gain reduction has settled as well, advanceSwitchSettle),
+// then up (a smoothstep of the position: no slope step at either end). `shaped`: how many of the
 // block's first samples it shapes (after them every path is at full again). False, and the curves untouched, while
 // the duck is idle: the dry paths are released there.
 bool MultiCompDSP::advanceSwitchDuck(int nSamples, int& shaped) noexcept
@@ -1870,7 +1927,7 @@ bool MultiCompDSP::advanceSwitchDuck(int nSamples, int& shaped) noexcept
     {
         const bool muted = !held && switchDuckMuted > 0;
         if (muted) --switchDuckMuted;
-        step(switchDuckPosition, muted);
+        step(switchDuckPosition, muted || switchSettleStepsLeft > 0);
         switchDuckCurve[static_cast<size_t>(i)] = smoothstep(switchDuckPosition);
         if (dryMix)
         {
