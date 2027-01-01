@@ -112,7 +112,8 @@ public:
     }
 
     // The share of the input's own component the element leaves: 1 - <sample x term> / <sample x sample>, both running
-    // means over about 50 ms; for a sine, its loss at the fundamental. Only the display reads this value.
+    // means over about 50 ms; for a sine, its loss at the fundamental. The display reads this value, and
+    // the wait for an entered mode's gain reduction (MultiCompDSP::advanceSwitchSettle).
     float share(int ch) const noexcept
     {
         const auto& c = channels[static_cast<size_t>(ch)];

@@ -6261,8 +6261,9 @@ float renderHighRateToneDb(duskaudio::MultiCompMode mode, double rate, float& pe
 // the detector phase carried from one callback to the next.
 void testOptoHighRateBandwidth()
 {
-    // The route change fades out, mutes and fades in (512 samples at 192 kHz). The impulse right after it must play
-    // as through the destination route from startup: nothing of the old route is left in the path.
+    // The route change fades out, waits 3 ms for a gain reduction that does not come and fades in (960 samples at 192
+    // kHz). The impulse right after it must play as through the destination route from startup: nothing of the old route
+    // is left in the path.
     const auto impulse = [](int from, int to) {
         constexpr int block = 128;
         MultiCompDSP dsp;
@@ -6277,7 +6278,7 @@ void testOptoHighRateBandwidth()
         float* out[]{result[0].data(), result[1].data()};
         dsp.processBlock(in, out, 2, block);
         dsp.setParameter(MultiCompDSP::Parameter::StereoLinkMode, static_cast<float>(to));
-        for (int k = 0; k < 4; ++k) dsp.processBlock(in, out, 2, block);
+        for (int k = 0; k < 8; ++k) dsp.processBlock(in, out, 2, block);
         left.back() = 0.25f;
         dsp.processBlock(in, out, 2, block);
         left.back() = 0.0f;
@@ -6581,7 +6582,8 @@ float tailLevelDb(const std::vector<float>& out, size_t from)
 // left: 8 to 28 dB too deep 10 ms after switching back (FET worst), and still
 // several dB for seconds. The quiet stretch before the switch back keeps loud
 // audio out of the latency line, so the entered mode must match a freshly
-// prepared one from 10 ms on.
+// prepared one from 45 ms on: until then it may still be waiting, muted, for its
+// own gain reduction (MultiCompDSP::kSwitchSettleMaxSteps).
 void testModeReentryStartsFromRest()
 {
     using duskaudio::MultiCompMode;
@@ -6653,7 +6655,7 @@ void testModeReentryStartsFromRest()
                 // Same quiet tone, phase-aligned with the fresh render's start.
                 driver.phase = 0.0;
                 driver.run(0.3, 0.01f, &reenteredOut);
-                const size_t from = static_cast<size_t>(0.010 * rate);
+                const size_t from = static_cast<size_t>(0.045 * rate);
                 const float freshDb = tailLevelDb(freshOut, from);
                 const float reenteredDb = tailLevelDb(reenteredOut, from);
                 std::printf("mode re-entry %.0f Hz %s: mode %d via %d fresh %.3f dB re-entered %.3f dB\n",
@@ -6828,8 +6830,9 @@ std::vector<float> renderModeRequests(double sampleRate, int oversampling, int b
 
 // One segment per request, the mode's own renders included, so every render shares its samples (the same tone
 // from sample 0) with the ones it is compared with. Odd, so a request never falls on a block boundary of a chain
-// (21 samples into a 32-sample block, 85 into a 256-sample one); 11 ms even at 192 kHz, four times the longest duck.
-constexpr int kModeSwitchSegment = 2133;
+// (21 samples into a 32-sample block, 85 into a 256-sample one); 40 ms even at 192 kHz, as switchTestSegment(): an
+// entered mode that reduces the tone at all waits for its gain reduction (testEnteredModeWaitsForItsReduction).
+constexpr int kModeSwitchSegment = 7765;
 
 // The modes of `sequence` over the tone, a segment each: mode k is requested at sample k * kModeSwitchSegment.
 std::vector<float> renderModeSwitchSequence(double sampleRate, int oversampling, int block,
@@ -6920,12 +6923,12 @@ std::vector<duskaudio::MultiCompMode> everyModeSwitchChain()
     return chain;
 }
 
-// A switch test's segment: 30 ms, odd so a request never falls on a block boundary of a chain. Long enough for
-// every entered mode to settle in its second half (BUS, entered from rest, runs above its steady level for about
-// 10 ms).
+// A switch test's segment: 40 ms, odd so a request never falls on a block boundary of a chain. Long enough for
+// every entered mode to have settled by its second half (BUS, the one that reduces this tone by more than 2 dB, waits
+// for its gain reduction and is back about 17 ms after the request; testEnteredModeWaitsForItsReduction bounds the wait).
 int switchTestSegment(double sampleRate)
 {
-    return static_cast<int>(sampleRate * 0.030) | 1;
+    return static_cast<int>(sampleRate * 0.040) | 1;
 }
 
 // Whether the output went quiet after a request: some 32-sample window in [from, to) peaks under 1e-3. A ducked
@@ -6946,7 +6949,7 @@ bool wentQuietBetween(const std::vector<float>& x, int from, int to)
 // out of Multiband, moved the wet padding by the anti-alias latency (67 samples replayed or skipped). Every one of
 // the 56 ordered switches between the eight modes, at 48 kHz with Oversampling off, 2x and 4x and at 96 kHz 2x,
 // host blocks of 32 and 256: the output goes quiet after the request (ducked), steps at most kModeSwitchClickBound
-// times the larger of the two modes' own largest steps (BUS entered from rest runs up to 14 dB above its steady
+// times the larger of the two modes' own largest steps (BUS started from rest runs up to 14 dB above its steady
 // level for about 10 ms, so each mode's own render from rest is its measure, not its steady slope alone), and
 // completes into the entered mode's own render.
 void testEveryModeSwitchIsDucked()
@@ -7044,20 +7047,17 @@ void testEveryModeSwitchIsDucked()
     // Every switch between a mode at the host-rate side (Opto and FET at 96 / 192 kHz, Studio VCA always) and one that
     // runs the setting (VCA, Digital), both ways, at 96 and 192 kHz and both settings: one chain, so each request
     // leaves a steady mode that was itself entered through a duck. At 44.1 and 48 kHz, where Opto and FET run the 2x
-    // setting's rate, Studio VCA's switches to and from every other mode change the factor: a chain through it. BUS
-    // is left out here (entered from rest it runs up to 14 dB above its steady level for about 10 ms, a level
-    // transient that the steady slope below does not measure; the all-pairs check above measures it against its
-    // own render from rest). Multiband never runs the anti-alias path. Each switch's click must stay under
-    // kModeSwitchClickBound.
+    // setting's rate, Studio VCA's switches to and from every other mode change the factor: a chain through it.
+    // Multiband never runs the anti-alias path. Each switch's click must stay under kModeSwitchClickBound.
     const std::vector<MultiCompMode> factorChain{
         MultiCompMode::Opto, MultiCompMode::VCA, MultiCompMode::FET, MultiCompMode::Digital,
         MultiCompMode::StudioVCA, MultiCompMode::VCA, MultiCompMode::Opto, MultiCompMode::Digital,
         MultiCompMode::FET, MultiCompMode::VCA, MultiCompMode::StudioVCA, MultiCompMode::Digital,
-        MultiCompMode::Opto};
+        MultiCompMode::Opto, MultiCompMode::Bus, MultiCompMode::FET, MultiCompMode::Bus, MultiCompMode::Opto};
     const std::vector<MultiCompMode> hostRateChain{
         MultiCompMode::StudioVCA, MultiCompMode::VCA, MultiCompMode::StudioVCA, MultiCompMode::FET,
         MultiCompMode::StudioVCA, MultiCompMode::Digital, MultiCompMode::StudioVCA, MultiCompMode::Opto,
-        MultiCompMode::StudioVCA};
+        MultiCompMode::StudioVCA, MultiCompMode::Bus, MultiCompMode::StudioVCA};
     struct ChangeChain { double sampleRate; const std::vector<MultiCompMode>* modes; };
     const ChangeChain changeChains[] = {{96000.0, &factorChain}, {192000.0, &factorChain},
                                         {44100.0, &hostRateChain}, {48000.0, &hostRateChain}};
@@ -7071,7 +7071,7 @@ void testEveryModeSwitchIsDucked()
             std::array<std::vector<float>, duskaudio::kMultiCompModes> alone;
             std::array<float, duskaudio::kMultiCompModes> steadySlope{};
             for (const MultiCompMode mode : {MultiCompMode::Opto, MultiCompMode::FET, MultiCompMode::VCA,
-                                             MultiCompMode::StudioVCA, MultiCompMode::Digital})
+                                             MultiCompMode::Bus, MultiCompMode::StudioVCA, MultiCompMode::Digital})
             {
                 std::vector<float>& own = alone[static_cast<size_t>(mode)];
                 own = renderModeSwitchSequence(sampleRate, oversampling, 256,
@@ -7115,6 +7115,238 @@ void testEveryModeSwitchIsDucked()
     require(factorClick < kModeSwitchClickBound, "a mode switch that changes the anti-alias factor does not click");
     std::printf("mode-switch duck: %d switches that change the anti-alias factor (to 192 kHz) step at most %.2fx the "
                 "steady slope\n", changeSwitches, factorClick);
+}
+
+// An entered mode starts without gain reduction, and let loud audio out above its settled level until its attack had
+// caught up: with these settings up to 24 dB for 13 ms in BUS, 16 dB in Studio VCA, 15 dB in Digital, 11 dB in
+// Multiband. Its wet path stays muted until the reduction stops deepening (MultiCompDSP::kSwitchSettleSteps). A 1 kHz
+// tone at -6 dBFS, 48 and 96 kHz, host blocks of 32, 256 and 2048:
+// - after the silence no 2 ms window is over the level 0.3 s later by more than kSwitchSurgeBound. Into every mode,
+//   Multiband also with one fast and deep band beside slower ones, and for the switches inside a mode that start from
+//   rest: FET BLACK into All and BUS into Mid-Side;
+// - nor is any peak of a 50 Hz tone, wherever in its cycle the switch falls. OPTO is printed, not held: its cell goes
+//   on settling for longer than the longest wait (4.4 dB over with all 35 steps taken);
+// - the output is back (within 6 dB of that level) in 42 ms: the two fades, the longest wait and the latency;
+// - a mode that reduces nothing is back in 7.5 ms at 48 kHz, as before but for the shortest wait;
+// - the wait ends at one sample whatever the blocks, also where a band's fast release moves inside a step;
+// - Mix's dry does not wait: into Multiband at MB Mix 0 % the switch fades it, and it is back in 7.5 ms at 48 kHz while
+//   the bands, reducing 16 dB, still wait. So is the dry share BUS and Digital blend in themselves, at their MIX 50 %.
+constexpr float kSwitchSurgeBound = 3.5f;
+
+void testEnteredModeWaitsForItsReduction()
+{
+    using duskaudio::MultiCompMode;
+    using Parameter = MultiCompDSP::Parameter;
+    using Band = MultiCompDSP::MultibandParameter;
+    const auto heavy = [](MultiCompDSP& dsp) {
+        dsp.setParameter(Parameter::OptoPeakReduction, 70.0f);
+        dsp.setParameter(Parameter::OptoGain, 40.0f);
+        dsp.setParameter(Parameter::FetInput, 20.0f);
+        dsp.setParameter(Parameter::FetBlueRatio, 3.0f);
+        dsp.setParameter(Parameter::VcaThreshold, -35.0f);
+        dsp.setParameter(Parameter::VcaRatio, 0.7f);
+        dsp.setParameter(Parameter::BusThreshold, -15.0f);
+        dsp.setParameter(Parameter::BusRatio, 2.0f);
+        dsp.setParameter(Parameter::BusAttack, 4.0f);
+        dsp.setParameter(Parameter::BusRelease, 1.0f);
+        dsp.setParameter(Parameter::StudioVcaThreshold, -30.0f);
+        dsp.setParameter(Parameter::StudioVcaRatio, 5.0f);
+        dsp.setParameter(Parameter::DigitalThreshold, -30.0f);
+        dsp.setParameter(Parameter::DigitalRatio, 6.0f);
+        for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+        {
+            dsp.setMultibandParameter(band, Band::Threshold, -30.0f);
+            dsp.setMultibandParameter(band, Band::Ratio, 5.0f);
+        }
+    };
+    struct Case
+    {
+        std::string name;
+        MultiCompMode start;
+        std::function<void(MultiCompDSP&)> request;
+        std::function<void(MultiCompDSP&)> prepare = {};   // on top of `heavy`
+    };
+    std::vector<Case> cases;
+    for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+        cases.push_back({kModeSwitchModeNames[static_cast<size_t>(mode)],
+                         mode == static_cast<int>(MultiCompMode::VCA) ? MultiCompMode::Opto : MultiCompMode::VCA,
+                         [mode](MultiCompDSP& dsp) { dsp.setMode(mode); }, {}});
+    cases.push_back({"FET BLACK All", MultiCompMode::FET,
+                     [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::FetRatio, 4.0f); }, {}});
+    cases.push_back({"BUS Mid-Side", MultiCompMode::Bus,
+                     [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::StereoLinkMode, 1.0f); }, {}});
+
+    // A band that reduces deep and fast (the tone leaks into the lowest) beside slower, shallower ones.
+    cases.push_back({"Multiband, attacks apart", MultiCompMode::VCA,
+                     [](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(MultiCompMode::Multiband)); },
+                     [](MultiCompDSP& dsp) {
+                         for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+                         {
+                             dsp.setMultibandParameter(band, Band::Attack, band == 0 ? 0.1f : 10.0f);
+                             dsp.setMultibandParameter(band, Band::Threshold, band == 0 ? -36.0f : -26.0f);
+                         }
+                     }});
+    const size_t ownDry = cases.size();   // from here on the mode blends a dry share of its own, which does not wait
+    cases.push_back({"BUS at MIX 50 %", MultiCompMode::VCA,
+                     [](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(MultiCompMode::Bus)); },
+                     [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::BusMix, 50.0f); }});
+    cases.push_back({"Digital at MIX 50 %", MultiCompMode::VCA,
+                     [](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(MultiCompMode::Digital)); },
+                     [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::DigitalMix, 50.0f); }});
+
+    float worstSurge = -100.0f, worstReturn = 0.0f, worstIdle = 0.0f, worstBlocks = 0.0f, dryReturn = 0.0f, ownDryReturn = 0.0f,
+        lowSurge = -100.0f, lowOptoSurge = -100.0f, lateDryReturn = 0.0f, lateLeak = 0.0f;
+    bool everyReturn = true;
+    for (const double sampleRate : {48000.0, 96000.0})
+    {
+        const auto samples = [sampleRate](double ms) { return static_cast<int>(sampleRate * ms * 0.001); };
+        const int request = samples(200.0) + 21, total = samples(560.0), window = samples(2.0);
+        std::vector<float> input(static_cast<size_t>(total));
+        for (int n = 0; n < total; ++n)
+            input[static_cast<size_t>(n)] = 0.5f * static_cast<float>(std::sin(2.0 * kPi * 1000.0 * n / sampleRate));
+        const auto levelDb = [window](const std::vector<float>& x, int from) {
+            double power = 0.0;
+            for (int n = from; n < from + window; ++n)
+                power += static_cast<double>(x[static_cast<size_t>(n)]) * x[static_cast<size_t>(n)];
+            return static_cast<float>(10.0 * std::log10(power / window + 1.0e-12));
+        };
+        // The time from the request until the output is back within 6 dB of its level at the end, after its silence.
+        const auto returnMs = [&](const std::vector<float>& x) {
+            const float settled = levelDb(x, total - window);
+            if (!(settled > -60.0f)) return 1.0e6f;   // never back
+            int from = request;
+            while (from + 32 < total && peakBetween(x, from, from + 32) >= 1.0e-3f) from += 4;
+            while (from + window < total && levelDb(x, from) < settled - 6.0f) from += 4;
+            return from + window < total ? 1000.0f * static_cast<float>(from + window - request)
+                                               / static_cast<float>(sampleRate) : 1.0e6f;
+        };
+        // From the silence on: the old mode's fade-out may be far louder than the entered mode.
+        const auto surgeDb = [&](const std::vector<float>& x) {
+            const float settled = levelDb(x, total - window);
+            int from = request;
+            while (from + 32 < total && peakBetween(x, from, from + 32) >= 1.0e-3f) from += 4;
+            float surge = -100.0f;
+            for (int n = from; n + window < total; n += window / 4) surge = std::max(surge, levelDb(x, n) - settled);
+            return surge;
+        };
+        for (size_t c = 0; c < cases.size(); ++c)
+        {
+            const Case& change = cases[c];
+            const auto prepare = [&](MultiCompDSP& dsp) { heavy(dsp); if (change.prepare) change.prepare(dsp); };
+            std::vector<float> first;
+            for (const int block : {32, 256, 2048})
+            {
+                const std::vector<float> out = renderParameterRequests(
+                    sampleRate, kOversampling2xSetting, block, change.start, {{request, change.request}}, input, -20.0f,
+                    ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, prepare);
+                const float surge = surgeDb(out);
+                const float back = returnMs(out);
+                worstSurge = std::max(worstSurge, surge);
+                worstReturn = std::max(worstReturn, back);
+                if (c >= ownDry && sampleRate == 48000.0) ownDryReturn = std::max(ownDryReturn, back);
+                everyReturn = everyReturn && back < 1.0e6f;
+                if (first.empty()) first = out;
+                else worstBlocks = std::max(worstBlocks, largestDifferenceBetween(first, out, request, total));
+                if (surge > kSwitchSurgeBound || back > 42.0f)
+                    std::printf("mode-entry wait: %3.0f kHz block %4d, into %s: %+.2f dB over settled, back in %.1f ms\n",
+                                sampleRate / 1000.0, block, change.name.c_str(), surge, back);
+            }
+        }
+        if (sampleRate != 48000.0) continue;
+        // Near unity, as the other switch tests play, at -12 dBFS: these five reduce nothing at all there. At -6 dBFS
+        // Studio VCA and FET BLACK do (0.2 and 0.6 dB), and BUS and FET BLUE at both, so they wait longer.
+        std::vector<float> quiet(input);
+        for (float& sample : quiet) sample *= 0.5f;
+        for (const MultiCompMode to : {MultiCompMode::Opto, MultiCompMode::FET, MultiCompMode::StudioVCA,
+                                       MultiCompMode::Digital, MultiCompMode::Multiband})
+            worstIdle = std::max(worstIdle, returnMs(renderParameterRequests(
+                sampleRate, kOversampling2xSetting, 256, MultiCompMode::VCA,
+                {{request, [to](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(to)); }}}, quiet, -20.0f,
+                ModeRenderHost::Plugin)));
+        dryReturn = returnMs(renderParameterRequests(
+            sampleRate, kOversampling2xSetting, 256, MultiCompMode::VCA,
+            {{request, [](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(MultiCompMode::Multiband)); }}}, input,
+            -20.0f, ModeRenderHost::Plugin, ModeRenderPath::Dry, {}, heavy));
+        // The mode first and its own MIX 50 % some blocks later, as a host may write a preset: the wait moves into the
+        // mode then. The dry comes in with the MIX ramp (20 ms), and none of the held wet signal before it.
+        for (const auto& [mode, mix] : {std::pair{MultiCompMode::Bus, Parameter::BusMix},
+                                        std::pair{MultiCompMode::Digital, Parameter::DigitalMix}})
+            for (const double late : {3.0, 5.0, 8.0})
+            {
+                const int entered = static_cast<int>(mode);
+                const Parameter own = mix;
+                const std::vector<float> out = renderParameterRequests(
+                    sampleRate, kOversampling2xSetting, 256, MultiCompMode::VCA,
+                    {{request, [entered](MultiCompDSP& dsp) { dsp.setMode(entered); }},
+                     {request + samples(late), [own](MultiCompDSP& dsp) { dsp.setParameter(own, 50.0f); }}},
+                    input, -20.0f, ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, heavy);
+                worstSurge = std::max(worstSurge, surgeDb(out));
+                lateDryReturn = std::max(lateDryReturn, returnMs(out) - static_cast<float>(late));
+                const int written = request + samples(late);
+                lateLeak = std::max(lateLeak, peakBetween(out, written, written + samples(2.6)));
+            }
+        // A band's 10 ms release on a 200 Hz tone: the reduction rises and falls inside each step, and the wait must
+        // not depend on where the host's blocks cut it.
+        const auto tone = [&](double frequency) {
+            for (int n = 0; n < total; ++n)
+                input[static_cast<size_t>(n)]
+                    = 0.5f * static_cast<float>(std::sin(2.0 * kPi * frequency * n / sampleRate));
+        };
+        tone(200.0);
+        const auto quickRelease = [&](MultiCompDSP& dsp) {
+            heavy(dsp);
+            for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+            {
+                dsp.setMultibandParameter(band, Band::Attack, 5.0f);
+                dsp.setMultibandParameter(band, Band::Release, 10.0f);
+            }
+        };
+        for (int phase = 0; phase < 12; ++phase)
+        {
+            const auto render = [&](int block) {
+                return renderParameterRequests(
+                    sampleRate, kOversampling2xSetting, block, MultiCompMode::VCA,
+                    {{request + samples(2.5 * phase / 12.0),
+                      [](MultiCompDSP& dsp) { dsp.setMode(static_cast<int>(MultiCompMode::Multiband)); }}},
+                    input, -20.0f, ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, quickRelease);
+            };
+            worstBlocks = std::max(worstBlocks, largestDifferenceBetween(render(32), render(2048), request, total));
+        }
+        // A 50 Hz tone: its reduction holds still around each zero crossing, for longer than the shortest wait, and
+        // from a crossing it starts late. Peaks over a cycle, switched at twelve points of half a cycle.
+        tone(50.0);
+        const int cycle = samples(20.0);
+        for (int mode = 0; mode < duskaudio::kMultiCompModes; ++mode)
+            for (int phase = 0; phase < 12; ++phase)
+            {
+                const int at = request + samples(10.0 * phase / 12.0);
+                const std::vector<float> out = renderParameterRequests(
+                    sampleRate, kOversampling2xSetting, 256, cases[static_cast<size_t>(mode)].start,
+                    {{at, cases[static_cast<size_t>(mode)].request}}, input, -20.0f,
+                    ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, heavy);
+                int from = at;
+                while (from + 32 < total && peakBetween(out, from, from + 32) >= 1.0e-3f) from += 4;
+                const float settled = peakBetween(out, total - cycle, total);
+                const float surge = settled > 1.0e-3f
+                    ? 20.0f * std::log10(peakBetween(out, from, total - cycle) / settled) : 1.0e6f;   // never back
+                float& worst = mode == static_cast<int>(MultiCompMode::Opto) ? lowOptoSurge : lowSurge;
+                worst = std::max(worst, surge);
+            }
+    }
+    std::printf("mode-entry wait: at most %+.2f dB over the settled level, back in %.1f ms (%.1f ms where nothing is "
+                "reduced), blocks differ by %.1e, dry back in %.1f ms, BUS and Digital's own in %.1f ms (%.1f ms "
+                "after a later MIX); at 50 Hz at most %+.2f dB over (OPTO %+.2f)\n",
+                worstSurge, worstReturn, worstIdle, worstBlocks, dryReturn, ownDryReturn, lateDryReturn, lowSurge,
+                lowOptoSurge);
+    require(worstSurge < kSwitchSurgeBound, "an entered mode comes in at its settled level");
+    require(lowSurge < kSwitchSurgeBound, "an entered mode comes in at its settled level on a low note");
+    require(everyReturn && worstReturn < 42.0f, "the wait for an entered mode's gain reduction is bounded");
+    require(worstIdle < 7.5f, "a mode that reduces nothing does not keep the output muted");
+    require(worstBlocks < 1.0e-3f, "the wait ends at one sample whatever the host's blocks");
+    require(dryReturn < 7.5f, "Mix's dry does not wait for the gain reduction");
+    require(ownDryReturn < 7.5f, "the dry share of BUS and Digital's own MIX does not wait for the gain reduction");
+    require(lateLeak < 1.0e-3f, "a MIX written after the mode lets out none of the wet signal that was waiting");
+    require(lateDryReturn < 20.0f, "nor does it where their MIX is written after the mode");
 }
 
 // The duck's state at two awkward moments, 2x setting, each request starting a host block of up to 256 samples:
@@ -7723,6 +7955,104 @@ void testLatencyMovingSwitchDucksTheDryPaths()
     require(worstBypassClick < kModeSwitchClickBound, "a switch that moves the host latency does not click bypassed");
     require(worstMixClick < kModeSwitchClickBound, "a switch that moves the host latency does not click at Mix 50 %");
     require(bypassOff == 0, "after the switch, a settled bypass is the input delayed by the entered mode's latency");
+}
+
+// An entered mode's wet path waits in silence for its gain reduction (testEnteredModeWaitsForItsReduction) long after
+// the dry paths that switch moved are back at full. They are released there: a second switch during the wait fades
+// only the paths it moves itself. Released with the wet path, they went silent again for a switch that left them
+// alone: a settled bypass, Mix's dry and Listen all dropped to 0. Padded as the plugin runs, 48 kHz 2x, Digital and
+// every Multiband band reducing the tone, blocks 32 and 256, the second request 10 to 35 ms after the first: from that
+// request on each path stays at its own level (every 1 ms, one period of the tone, peaks there).
+void testDryPathsIgnoreASecondSwitchDuringTheWait()
+{
+    using duskaudio::MultiCompMode;
+    using Parameter = MultiCompDSP::Parameter;
+    constexpr double kRate = 48000.0;
+    constexpr int kPeriod = 48;
+    struct Case
+    {
+        const char* name;
+        ModeRenderPath path;
+        float level;   // the path alone; the wet path may add to it once its wait is over
+        std::function<void(MultiCompDSP&)> setup, first, second;
+    };
+    const auto enter = [](MultiCompMode mode) {
+        const int index = static_cast<int>(mode);
+        return [index](MultiCompDSP& dsp) { dsp.setMode(index); };
+    };
+    const std::array<Case, 3> cases{{
+        {"bypass, VCA>Multiband>Digital at Global Lookahead 5.3 ms", ModeRenderPath::Bypass, 0.5f,
+         [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::GlobalLookahead, 5.3f); },
+         enter(MultiCompMode::Multiband), enter(MultiCompMode::Digital)},
+        {"Mix 50 %, VCA>Multiband, then DRIVE on", ModeRenderPath::Wet, 0.25f,
+         [](MultiCompDSP& dsp) {
+             dsp.setMix(50.0f);
+             dsp.setParameter(Parameter::MbMix, 50.0f);
+             dsp.setParameter(Parameter::DistortionAmount, 5.0f);
+         },
+         enter(MultiCompMode::Multiband), [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::Distortion, 1.0f); }},
+        {"Listen, VCA>Digital, then Oversampling 4x", ModeRenderPath::Listen, 0.5f, [](MultiCompDSP&) {},
+         enter(MultiCompMode::Digital), [](MultiCompDSP& dsp) { dsp.setOversampling(2); }}}};
+    const int firstAt = switchTestSegment(kRate) * 2;
+    const std::vector<float> input = modeSwitchTone(kRate, firstAt + switchTestSegment(kRate) * 2);
+    float worst = 1.0f;
+    for (const Case& c : cases)
+    {
+        const auto setup = [&c](MultiCompDSP& dsp) {
+            dsp.setParameter(Parameter::DigitalThreshold, -30.0f);
+            dsp.setParameter(Parameter::DigitalRatio, 6.0f);
+            for (int band = 0; band < duskaudio::kMultiCompBands; ++band)
+            {
+                dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Threshold, -30.0f);
+                dsp.setMultibandParameter(band, MultiCompDSP::MultibandParameter::Ratio, 5.0f);
+            }
+            c.setup(dsp);
+        };
+        for (const int block : {32, 256})
+            for (const int gapMs : {10, 15, 25, 35})
+            {
+                const int secondAt = firstAt + gapMs * kPeriod;
+                const std::vector<float> out = renderParameterRequests(
+                    kRate, kOversampling2xSetting, block, MultiCompMode::VCA,
+                    {{firstAt, c.first}, {secondAt, c.second}}, input, -20.0f, ModeRenderHost::Plugin, c.path, {},
+                    setup);
+                float lowest = 1.0f;
+                for (int n = secondAt; n < secondAt + 20 * kPeriod; n += kPeriod / 4)
+                    lowest = std::min(lowest, peakBetween(out, n, n + kPeriod) / c.level);
+                std::printf("second switch during the wait: %s, block %3d, %2d ms apart: lowest %.3f of the path's "
+                            "level\n", c.name, block, gapMs, static_cast<double>(lowest));
+                worst = std::min(worst, lowest);
+            }
+    }
+    require(worst > 0.9f, "a second switch during an entered mode's wait leaves the dry paths it does not move alone");
+
+    // The entered mode's MIX, written after the mode, moves the wait into the mode and mutes the wet path once more.
+    // The dry paths that switch moved are on their way back by then and go on as they were: the output of a settled
+    // bypass and of Listen is the same, bit for bit, with that write and without it.
+    int moved = 0;
+    for (const ModeRenderPath path : {ModeRenderPath::Bypass, ModeRenderPath::Listen})
+        for (const int block : {32, 256})
+            for (const int gapMs : {1, 2, 3, 4, 5, 6, 8})
+            {
+                const auto render = [&](bool writesMix) {
+                    std::vector<ParameterRequest> requests{{firstAt, enter(MultiCompMode::Digital)}};
+                    if (writesMix)
+                        requests.push_back({firstAt + gapMs * kPeriod, [](MultiCompDSP& dsp) {
+                            dsp.setParameter(Parameter::DigitalMix, 50.0f);
+                        }});
+                    return renderParameterRequests(
+                        kRate, kOversampling2xSetting, block, MultiCompMode::VCA, requests, input, -20.0f,
+                        ModeRenderHost::Plugin, path, {},
+                        [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::GlobalLookahead, 5.3f); });
+                };
+                const std::vector<float> with = render(true), without = render(false);
+                int differ = 0;
+                for (size_t n = 0; n < with.size(); ++n) differ += with[n] != without[n] ? 1 : 0;
+                std::printf("Digital's MIX during the wait: %s, block %3d, %d ms after the mode: %d samples differ\n",
+                            path == ModeRenderPath::Bypass ? "bypass" : "Listen", block, gapMs, differ);
+                moved += differ;
+            }
+    require(moved == 0, "the mode's MIX written during its wait leaves the bypass and Listen fades alone");
 }
 
 // A preset or INIT writes Mode and the lookaheads in one request. The duck holds the old lookaheads with the old mode
@@ -9045,6 +9375,7 @@ std::array<std::vector<float>, 2> renderHostLatencyStereo(MultiCompDSP& dsp, con
 // input's own largest step from the request on.
 void testMultibandDryPaddedToHostLatency()
 {
+    static constexpr int kEntryRequest = 2133;   // on no block boundary, inside the 0.1 s render
     using duskaudio::MultiCompMode;
     using Parameter = MultiCompDSP::Parameter;
     constexpr int kBlock = 256;
@@ -9119,9 +9450,9 @@ void testMultibandDryPaddedToHostLatency()
             dsp.setParameter(Parameter::MbMix, 0.0f);
             dsp.prepare(sampleRate, kBlock);
             const int hostLatency = dsp.getHostLatencySamples();
-            const auto out = renderHostLatencyStereo(dsp, left, right, kBlock, kModeSwitchSegment,
+            const auto out = renderHostLatencyStereo(dsp, left, right, kBlock, kEntryRequest,
                                                      static_cast<int>(MultiCompMode::Multiband));
-            const size_t request = static_cast<size_t>(kModeSwitchSegment);
+            const size_t request = static_cast<size_t>(kEntryRequest);
             int off = 0;
             bool silent = true;
             float worstStep = 0.0f, inputStep = 0.0f;
@@ -9152,7 +9483,7 @@ void testMultibandDryPaddedToHostLatency()
             if (click >= kModeSwitchClickBound) ++off;
             std::printf("host latency: %.0f kHz VCA>Multiband at sample %d, Mix 0, link %s: %d samples off the input "
                         "delayed by the host latency (%d), then faded%s; step %.2fx the input's\n",
-                        sampleRate / 1000.0, kModeSwitchSegment, linkMode == 1 ? "M/S" : "L/R", off, hostLatency,
+                        sampleRate / 1000.0, kEntryRequest, linkMode == 1 ? "M/S" : "L/R", off, hostLatency,
                         silent ? " to silence" : ", NEVER silent", static_cast<double>(click));
             entryOff += off;
             // The dry fades back in after the switch: over the second half after the request, both channels play what
@@ -18320,15 +18651,24 @@ int main(int argc, char** argv)
         std::puts("Multi-Comp latency retarget duck test: PASS");
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--mode-entry-wait") == 0)
+    {
+        testEnteredModeWaitsForItsReduction();
+        testDryPathsIgnoreASecondSwitchDuringTheWait();
+        std::puts("Multi-Comp mode-entry wait test: PASS");
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--mode-switch-duck") == 0)
     {
         testEveryModeSwitchIsDucked();
+        testEnteredModeWaitsForItsReduction();
         testModeSwitchDuckRearmsAndSurvivesRecovery();
         testModeSwitchDuckPaddedToHostLatency();
         testModeSwitchKeepsDryPathsAtHostLatency();
         testOversamplingChangeIsDucked();
         testFetAllButtonsSwitchIsDucked();
         testLatencyMovingSwitchDucksTheDryPaths();
+        testDryPathsIgnoreASecondSwitchDuringTheWait();
         testLookaheadMovesWithTheSwitch();
         testLookaheadRampNeverGates();
         testLatencyReportFollowsTheSwitch();
@@ -18501,12 +18841,14 @@ static void runSwitchAndVoiceGates()
     testModeReentryStartsFromRest();
     testOversamplingRiseDoesNotReplayStaleAudio();
     testEveryModeSwitchIsDucked();
+    testEnteredModeWaitsForItsReduction();
     testModeSwitchDuckRearmsAndSurvivesRecovery();
     testModeSwitchDuckPaddedToHostLatency();
     testModeSwitchKeepsDryPathsAtHostLatency();
     testOversamplingChangeIsDucked();
     testFetAllButtonsSwitchIsDucked();
     testLatencyMovingSwitchDucksTheDryPaths();
+    testDryPathsIgnoreASecondSwitchDuringTheWait();
     testLookaheadMovesWithTheSwitch();
     testLookaheadRampNeverGates();
     testLatencyReportFollowsTheSwitch();
