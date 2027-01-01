@@ -134,11 +134,15 @@ private:
     static constexpr double kSwitchDuckFadeMs = 1.0;
     static constexpr int kSwitchDuckMuteSamples = 128;
     // A configuration that starts from rest (startsFromRest) starts without gain reduction too, and let loud audio out
-    // up to 24 dB above its settled level until its attack had caught up. Its wet path stays muted until the reduction
-    // has deepened by no more than kSwitchSettleDb over kSwitchSettleSteps steps of 1 ms, at most
-    // kSwitchSettleMaxSteps of them. A mode that reduces nothing here waits the 3 ms only.
+    // up to 24 dB above its settled level until its attack had caught up. Its wet path stays muted until the reduction,
+    // in Multiband every band's, has deepened by no more than kSwitchSettleDb over some steps of 1 ms:
+    // kSwitchSettleSteps, or once it has deepened at all kSwitchSettleEngagedSteps, since on a low note it holds still
+    // around each zero crossing (at 50 Hz three steps let Digital out 7.2 dB over, six 2.4 dB). At most
+    // kSwitchSettleMaxSteps in all. A mode that reduces nothing here waits the 3 ms only. An attack so slow that it
+    // moves less than that (Digital and the bands near 100 ms) is not waited for: no mute of this length covers it.
     static constexpr double kSwitchSettleStepMs = 1.0;
     static constexpr int kSwitchSettleSteps = 3;
+    static constexpr int kSwitchSettleEngagedSteps = 6;
     static constexpr int kSwitchSettleMaxSteps = 35;
     static constexpr float kSwitchSettleDb = 0.5f;
 
@@ -249,7 +253,9 @@ private:
     unsigned multibandButtons() const noexcept;
     bool switchChangesAudioPath(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
     bool startsFromRest(const SwitchConfig& from, const SwitchConfig& to) const noexcept;
+    void armSwitchSettle(const SwitchConfig& to) noexcept;
     void advanceSwitchSettle(int nSamples) noexcept;
+    void holdWetShare(int nSamples) noexcept;
     void armSwitchDuckDryPaths(const SwitchConfig& from, const SwitchConfig& to) noexcept;
     // The chain Sidechain Listen hears in a mode (listenChainFor): the switch duck fades the listen path where it
     // changes (switchDuckListenChain).
@@ -434,7 +440,12 @@ private:
     int switchSettleStepsLeft = 0;       // steps the wait may still take; 0: none
     int switchSettleStepRemaining = 0;   // samples to the end of this step; no block part runs past it
     int switchSettleStillSteps = 0;      // steps since the reduction last deepened
-    float switchSettleDb = 0.0f;         // the reduction (dB, 0 or below) it deepened to then
+    std::array<float, kMultiCompBands> switchSettleDb{};   // the reduction (dB, 0 or below) it deepened to then: each
+                                                           // band's in Multiband, elsewhere the first is the mode's
+    // BUS and Digital with their own MIX below 100 % blend their dry in ahead of the duck. There the wait holds the wet
+    // share alone, at the mode's output gain (holdWetShare), and the duck opens for the dry after the mute.
+    bool switchSettleInMode = false;
+    int switchWetSharePosition = 1;      // the wet share's fade, on the duck's scale
     // The dry paths a switch moves, faded with the wet path until the duck is idle again, each from full gain where
     // it is armed (a request that retargets a fade can arm one mid-way) and on a position of its own, same scale:
     // - Mix's dry (switchDuckDryPosition) when Multiband comes in, goes or splits anew (its dry is the band sum), the

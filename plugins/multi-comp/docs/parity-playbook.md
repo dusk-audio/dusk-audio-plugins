@@ -502,11 +502,19 @@ in 1bea349e by the owner's ruling to duck every switch:
 - A mode entered during playback starts without gain reduction. Until 2027-01-01 it came in above its settled level:
   1 kHz at -6 dBFS with heavy settings, BUS +24 dB, Studio VCA +16, Digital +15, Multiband +11, for 10 to 35 ms. Now
   every switch that starts from rest keeps the wet path muted until the reduction has deepened by no more than 0.5 dB
-  in 3 ms, at most 35 ms (`kSwitchSettleSteps`, `--mode-entry-wait`): BUS +0.3, Studio VCA +0.7, Digital +3.0,
-  Multiband +2.0. Shorter waits let Digital and Multiband out 4 to 9 dB high; watching the sum of Multiband's bands
-  instead of the deepest cost 9 ms on noise for under 1 dB. Not covered: a reduction that a slow release holds from
-  earlier hits. The first drum hit after a switch into either FET or Studio VCA is still up to 22 dB over the mode's
-  own long-running render, as it is from any fresh start.
+  in 3 ms, or in 6 ms once it has deepened at all, at most 35 ms (`kSwitchSettleSteps`, `--mode-entry-wait`): BUS
+  +0.1, Studio VCA +0.3, Digital +3.0, Multiband +2.0. The mean mute there is 8 ms in VCA, 15 in the FETs, 20 in OPTO,
+  27 in BUS, 32 in Studio VCA and 35 in Digital and Multiband.
+  - The 6 ms are for low notes, where the reduction holds still around each zero crossing: with 3 ms throughout, 50 Hz
+    came in 7.2 dB over in Digital and 5.9 in Multiband, now 2.4 and 2.9. OPTO stays about 5 dB over at 50 Hz; its
+    cell settles for longer than the 35 ms.
+  - Multiband waits for every band. Watching the deepest alone let a slower, shallower band in up to 8 dB over.
+  - BUS and Digital blend their own MIX ahead of the duck. Below 100 % the wait therefore holds their wet share at the
+    output gain (`holdWetShare`), and their dry is back after the mute like Mix's.
+  - Not covered: an attack too slow for the 35 ms. At 30 ms Studio VCA and Digital come in 7 to 9 dB over (1 kHz), at
+    100 ms Digital and the bands move less than 0.5 dB in 3 ms and are not waited for at all.
+  - Nor is a reduction that a slow release holds from earlier hits. The first drum hit after a switch into either FET
+    or Studio VCA is still up to 22 dB over the mode's own long-running render, as it is from any fresh start.
 - `getLatencySamples()` reports the requested mode from the request on, also while the duck still holds the old one
   (with the lookaheads at 0 the host report, `getHostLatencySamples()`, is the same in every mode).
 - Windows CI now selects `MultiCompCore` and `MultiCompPluginLayer`. On Windows ARM64
