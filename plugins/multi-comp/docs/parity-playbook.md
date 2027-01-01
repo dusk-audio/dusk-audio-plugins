@@ -502,17 +502,23 @@ in 1bea349e by the owner's ruling to duck every switch:
 - A mode entered during playback starts without gain reduction. Until 2027-01-01 it came in above its settled level:
   1 kHz at -6 dBFS with heavy settings, BUS +24 dB, Studio VCA +16, Digital +15, Multiband +11, for 10 to 35 ms. Now
   every switch that starts from rest keeps the wet path muted until the reduction has deepened by no more than 0.5 dB
-  in 3 ms, or in 6 ms once it has deepened at all, at most 35 ms (`kSwitchSettleSteps`, `--mode-entry-wait`): BUS
+  in 3 ms, or in 6 ms once there is any (0.05 dB), at most 35 ms (`kSwitchSettleSteps`, `--mode-entry-wait`): BUS
   +0.1, Studio VCA +0.3, Digital +3.0, Multiband +2.0. The mean mute there is 8 ms in VCA, 15 in the FETs, 20 in OPTO,
   27 in BUS, 32 in Studio VCA and 35 in Digital and Multiband.
   - The 6 ms are for low notes, where the reduction holds still around each zero crossing: with 3 ms throughout, 50 Hz
-    came in 7.2 dB over in Digital and 5.9 in Multiband, now 2.4 and 2.9. OPTO stays about 5 dB over at 50 Hz; its
-    cell settles for longer than the 35 ms.
-  - Multiband waits for every band. Watching the deepest alone let a slower, shallower band in up to 8 dB over.
+    came in 7.2 dB over in Digital and 5.9 in Multiband, now 2.4 and 2.9. OPTO stays 5 to 6 dB over at 50 Hz; its
+    cell settles for longer than the 35 ms. From a zero crossing the reduction starts late, so any movement at all
+    takes the 6 ms: waiting for 0.5 dB first let Multiband in 14 dB over at one switch point in twelve.
+  - It waits for every channel, and in Multiband for every band. Watching the deepest alone let a slower, shallower
+    band in up to 8 dB over. It reads the envelopes, not the meters: Multiband's hold the lowest gain of the last
+    block part, which moved the end of the wait with the host's block size (200 Hz, 10 ms release).
   - BUS and Digital blend their own MIX ahead of the duck. Below 100 % the wait therefore holds their wet share at the
     output gain (`holdWetShare`), and their dry is back after the mute like Mix's.
   - Not covered: an attack too slow for the 35 ms. At 30 ms Studio VCA and Digital come in 7 to 9 dB over (1 kHz), at
     100 ms Digital and the bands move less than 0.5 dB in 3 ms and are not waited for at all.
+  - Nor are some low notes in full: with the threshold 12 dB under a 30 to 60 Hz note VCA comes in 7 to 8 dB over and
+    Multiband 6, and Multiband 13 dB over at 30 Hz where the switch falls on the zero crossing. Holding 6 ms from the
+    start would catch the last, for 3 ms more silence on every switch that reduces nothing.
   - Nor is a reduction that a slow release holds from earlier hits. The first drum hit after a switch into either FET
     or Studio VCA is still up to 22 dB over the mode's own long-running render, as it is from any fresh start.
 - `getLatencySamples()` reports the requested mode from the request on, also while the duck still holds the old one

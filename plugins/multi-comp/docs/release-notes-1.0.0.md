@@ -165,7 +165,7 @@ next to the original Multi-Comp without replacing it. Thank you to everyone who 
   switches cut straight across: the waveform jumped, entering VCA dropped out for about 1.4 ms, entering or leaving
   Multiband replayed or skipped a little audio, and Oversampling changes clicked.
   A newly entered mode, and FET Black's All, stay silent until their gain reduction has caught up, so loud material
-  no longer comes in far above its settled level. That takes about 5 ms where the mode reduces little and up to about
+  no longer comes in far above its settled level. That takes about 5 ms where the mode reduces nothing and up to about
   40 ms where it reduces a lot.
   With SC Listen on, the key fades as well wherever the switch changes the sidechain filtering you hear, and Auto
   Makeup does not measure the fade.

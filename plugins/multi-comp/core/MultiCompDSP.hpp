@@ -134,17 +134,18 @@ private:
     static constexpr double kSwitchDuckFadeMs = 1.0;
     static constexpr int kSwitchDuckMuteSamples = 128;
     // A configuration that starts from rest (startsFromRest) starts without gain reduction too, and let loud audio out
-    // up to 24 dB above its settled level until its attack had caught up. Its wet path stays muted until the reduction,
-    // in Multiband every band's, has deepened by no more than kSwitchSettleDb over some steps of 1 ms:
-    // kSwitchSettleSteps, or once it has deepened at all kSwitchSettleEngagedSteps, since on a low note it holds still
-    // around each zero crossing (at 50 Hz three steps let Digital out 7.2 dB over, six 2.4 dB). At most
-    // kSwitchSettleMaxSteps in all. A mode that reduces nothing here waits the 3 ms only. An attack so slow that it
-    // moves less than that (Digital and the bands near 100 ms) is not waited for: no mute of this length covers it.
+    // up to 24 dB above its settled level until its attack had caught up. Its wet path stays muted until the reduction
+    // of every channel, in Multiband of every band, has deepened by no more than kSwitchSettleDb over some steps of
+    // 1 ms: kSwitchSettleSteps where there is none (within kSwitchSettleEngageDb), kSwitchSettleEngagedSteps once
+    // there is any, since on a low note it holds still around each zero crossing (at 50 Hz three steps let Digital out
+    // 7.2 dB over, six 2.4 dB). At most kSwitchSettleMaxSteps in all. An attack so slow that it moves less than that
+    // (Digital and the bands near 100 ms) is not waited for: no mute of this length covers it.
     static constexpr double kSwitchSettleStepMs = 1.0;
     static constexpr int kSwitchSettleSteps = 3;
     static constexpr int kSwitchSettleEngagedSteps = 6;
     static constexpr int kSwitchSettleMaxSteps = 35;
     static constexpr float kSwitchSettleDb = 0.5f;
+    static constexpr float kSwitchSettleEngageDb = 0.05f;
 
     // Replaces any non-finite sample with silence, into `scratch`, and returns
     // the channel pointers to use downstream. Returns `source` untouched when
@@ -440,8 +441,10 @@ private:
     int switchSettleStepsLeft = 0;       // steps the wait may still take; 0: none
     int switchSettleStepRemaining = 0;   // samples to the end of this step; no block part runs past it
     int switchSettleStillSteps = 0;      // steps since the reduction last deepened
-    std::array<float, kMultiCompBands> switchSettleDb{};   // the reduction (dB, 0 or below) it deepened to then: each
-                                                           // band's in Multiband, elsewhere the first is the mode's
+    bool switchSettleEngaged = false;    // some channel has started to reduce
+    // The reduction (dB, 0 or below) each channel deepened to then; in Multiband each band's in each channel, as
+    // multibandEnvelopes.
+    std::array<float, kMultiCompBands * kMaxChannels> switchSettleDb{};
     // BUS and Digital with their own MIX below 100 % blend their dry in ahead of the duck. There the wait holds the wet
     // share alone, at the mode's output gain (holdWetShare), and the duck opens for the dry after the mute.
     bool switchSettleInMode = false;

@@ -1765,35 +1765,39 @@ void MultiCompDSP::armSwitchSettle(const SwitchConfig& to) noexcept
     switchSettleStepRemaining = switchSettleStepSamples;
     switchSettleStillSteps = 0;
     switchSettleDb.fill(0.0f);
+    switchSettleEngaged = false;
     const auto mode = static_cast<MultiCompMode>(std::clamp(to.mode, 0, 7));
     switchSettleInMode = (mode == MultiCompMode::Bus && wetShare(params.busMix) < 1.0f)
         || (mode == MultiCompMode::Digital && wetShare(params.digitalMix) < 1.0f);
     switchWetSharePosition = switchSettleInMode ? 0 : switchDuckFadeSamples;
 }
 
-// The part just processed, in the entered mode's wait for its gain reduction. Sidechain Listen and a settled bypass
-// read as no reduction: the wet path is not heard there, and the wait is the shortest.
+// The part just processed, in the entered mode's wait for its gain reduction.
 void MultiCompDSP::advanceSwitchSettle(int nSamples) noexcept
 {
     switchSettleStepRemaining -= nSamples;
     if (switchSettleStepRemaining > 0) return;
     switchSettleStepRemaining = switchSettleStepSamples;
     --switchSettleStepsLeft;
-    const bool multiband = lastConfig.mode == static_cast<int>(MultiCompMode::Multiband);
-    bool deepened = false, engaged = false;
-    for (size_t band = 0; band < (multiband ? switchSettleDb.size() : 1); ++band)
+    // Each channel's own, as the envelopes stand at the end of the step. The meters hold the deepest channel's, and
+    // Multiband's the lowest gain of the last block part, which depends on how the host's blocks cut the step.
+    const auto mode = static_cast<MultiCompMode>(std::clamp(lastConfig.mode, 0, 7));
+    const bool multiband = mode == MultiCompMode::Multiband;
+    bool deepened = false;
+    for (size_t k = 0; k < (multiband ? switchSettleDb.size() : kMaxChannels); ++k)
     {
-        const float reduction = (multiband ? bandGR[band] : masterGR).load(std::memory_order_relaxed);
-        if (reduction < switchSettleDb[band] - kSwitchSettleDb)
+        const float reduction = multiband ? gainToDecibels(static_cast<float>(multibandEnvelopes[k]))
+                                          : modes.gainReduction(mode, static_cast<int>(k));
+        if (reduction < switchSettleDb[k] - kSwitchSettleDb)
         {
-            switchSettleDb[band] = reduction;
+            switchSettleDb[k] = reduction;
             deepened = true;
         }
-        engaged = engaged || switchSettleDb[band] < 0.0f;
+        switchSettleEngaged = switchSettleEngaged || reduction < -kSwitchSettleEngageDb;
     }
     if (deepened)
         switchSettleStillSteps = 0;
-    else if (++switchSettleStillSteps >= (engaged ? kSwitchSettleEngagedSteps : kSwitchSettleSteps))
+    else if (++switchSettleStillSteps >= (switchSettleEngaged ? kSwitchSettleEngagedSteps : kSwitchSettleSteps))
         switchSettleStepsLeft = 0;
 }
 
