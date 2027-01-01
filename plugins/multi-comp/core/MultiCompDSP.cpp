@@ -1768,13 +1768,14 @@ void MultiCompDSP::armSwitchSettle(const SwitchConfig& to) noexcept
     switchSettleDb.fill(0.0f);
     switchSettleEngaged = false;
     switchSettleInMode = false;
+    switchWetMuted = 0;
     switchWetSharePosition = switchDuckFadeSamples;
     holdWaitInMode(static_cast<MultiCompMode>(std::clamp(to.mode, 0, 7)));
 }
 
 // Moves the wait into the mode where it blends a dry share of its own. Asked at the switch and again at each step: a
-// host may write the mode's MIX some blocks after the mode. The duck is silent then, and stays so until the
-// anti-alias filters have passed the wet signal they took in before the move.
+// host may write the mode's MIX some blocks after the mode. The wet path is silent then, and stays so until the
+// anti-alias filters have passed what they took in before the move. The dry paths come back as they would have.
 void MultiCompDSP::holdWaitInMode(MultiCompMode mode) noexcept
 {
     if (switchSettleInMode) return;
@@ -1782,7 +1783,7 @@ void MultiCompDSP::holdWaitInMode(MultiCompMode mode) noexcept
         || (mode == MultiCompMode::Digital && wetShare(params.digitalMix) < 1.0f);
     if (!switchSettleInMode) return;
     switchWetSharePosition = 0;
-    switchDuckMuted = std::max(switchDuckMuted, kSwitchDuckMuteSamples);
+    switchWetMuted = kSwitchDuckMuteSamples;
 }
 
 // The part just processed, in the entered mode's wait for its gain reduction.
@@ -1925,6 +1926,7 @@ void MultiCompDSP::resetSwitchDuck() noexcept
     switchDuckMuted = 0;
     switchSettleStepsLeft = 0;
     switchSettleInMode = false;
+    switchWetMuted = 0;
     switchWetSharePosition = switchDuckFadeSamples;
     switchDuckPosition = switchDuckFadeSamples;
     switchDuckDryPosition = switchDuckFadeSamples;
@@ -1981,7 +1983,8 @@ bool MultiCompDSP::advanceSwitchDuck(int nSamples, int& shaped) noexcept
         const bool muted = !held && switchDuckMuted > 0;
         if (muted) --switchDuckMuted;
         const bool waiting = switchSettleStepsLeft > 0;
-        step(switchDuckPosition, muted || (waiting && !switchSettleInMode));
+        step(switchDuckPosition, muted || switchWetMuted > 0 || (waiting && !switchSettleInMode));
+        if (switchWetMuted > 0) --switchWetMuted;
         if (!waiting && switchWetSharePosition < full) ++switchWetSharePosition;
         switchDuckCurve[static_cast<size_t>(i)] = smoothstep(switchDuckPosition);
         if (dryMix)

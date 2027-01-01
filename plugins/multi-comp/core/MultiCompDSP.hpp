@@ -451,6 +451,7 @@ private:
     // share alone, at the mode's output gain (holdWetShare), and the duck opens for the dry after the mute.
     bool switchSettleInMode = false;
     int switchWetSharePosition = 1;      // the wet share's fade, on the duck's scale
+    int switchWetMuted = 0;              // samples the duck's wet path stays muted after the wait moved into the mode
     // The dry paths a switch moves, faded with the wet path until each is back at full gain (the wet path may wait on
     // in silence, switchSettleStepsLeft), each from full gain where it is armed (a request that retargets a fade can
     // arm one mid-way) and on a position of its own, same scale:

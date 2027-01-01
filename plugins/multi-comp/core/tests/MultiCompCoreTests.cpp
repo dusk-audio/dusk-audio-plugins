@@ -7213,6 +7213,7 @@ void testEnteredModeWaitsForItsReduction()
         // The time from the request until the output is back within 6 dB of its level at the end, after its silence.
         const auto returnMs = [&](const std::vector<float>& x) {
             const float settled = levelDb(x, total - window);
+            if (!(settled > -60.0f)) return 1.0e6f;   // never back
             int from = request;
             while (from + 32 < total && peakBetween(x, from, from + 32) >= 1.0e-3f) from += 4;
             while (from + window < total && levelDb(x, from) < settled - 6.0f) from += 4;
@@ -7325,8 +7326,9 @@ void testEnteredModeWaitsForItsReduction()
                     ModeRenderHost::Plugin, ModeRenderPath::Wet, {}, heavy);
                 int from = at;
                 while (from + 32 < total && peakBetween(out, from, from + 32) >= 1.0e-3f) from += 4;
-                const float surge = 20.0f * std::log10(peakBetween(out, from, total - cycle)
-                                                       / peakBetween(out, total - cycle, total));
+                const float settled = peakBetween(out, total - cycle, total);
+                const float surge = settled > 1.0e-3f
+                    ? 20.0f * std::log10(peakBetween(out, from, total - cycle) / settled) : 1.0e6f;   // never back
                 float& worst = mode == static_cast<int>(MultiCompMode::Opto) ? lowOptoSurge : lowSurge;
                 worst = std::max(worst, surge);
             }
@@ -8023,6 +8025,34 @@ void testDryPathsIgnoreASecondSwitchDuringTheWait()
             }
     }
     require(worst > 0.9f, "a second switch during an entered mode's wait leaves the dry paths it does not move alone");
+
+    // The entered mode's MIX, written after the mode, moves the wait into the mode and mutes the wet path once more.
+    // The dry paths that switch moved are on their way back by then and go on as they were: the output of a settled
+    // bypass and of Listen is the same, bit for bit, with that write and without it.
+    int moved = 0;
+    for (const ModeRenderPath path : {ModeRenderPath::Bypass, ModeRenderPath::Listen})
+        for (const int block : {32, 256})
+            for (const int gapMs : {1, 2, 3, 4, 5, 6, 8})
+            {
+                const auto render = [&](bool writesMix) {
+                    std::vector<ParameterRequest> requests{{firstAt, enter(MultiCompMode::Digital)}};
+                    if (writesMix)
+                        requests.push_back({firstAt + gapMs * kPeriod, [](MultiCompDSP& dsp) {
+                            dsp.setParameter(Parameter::DigitalMix, 50.0f);
+                        }});
+                    return renderParameterRequests(
+                        kRate, kOversampling2xSetting, block, MultiCompMode::VCA, requests, input, -20.0f,
+                        ModeRenderHost::Plugin, path, {},
+                        [](MultiCompDSP& dsp) { dsp.setParameter(Parameter::GlobalLookahead, 5.3f); });
+                };
+                const std::vector<float> with = render(true), without = render(false);
+                int differ = 0;
+                for (size_t n = 0; n < with.size(); ++n) differ += with[n] != without[n] ? 1 : 0;
+                std::printf("Digital's MIX during the wait: %s, block %3d, %d ms after the mode: %d samples differ\n",
+                            path == ModeRenderPath::Bypass ? "bypass" : "Listen", block, gapMs, differ);
+                moved += differ;
+            }
+    require(moved == 0, "the mode's MIX written during its wait leaves the bypass and Listen fades alone");
 }
 
 // A preset or INIT writes Mode and the lookaheads in one request. The duck holds the old lookaheads with the old mode
